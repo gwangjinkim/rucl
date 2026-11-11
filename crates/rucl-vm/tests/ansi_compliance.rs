@@ -508,3 +508,57 @@ deftest_ansi!(
          (list result (reverse trace))))",
     "(:DOG (:AROUND-ENTER :BEFORE-DOG :BEFORE-ANIMAL (:PRIMARY-DOG T) :PRIMARY-ANIMAL :AFTER-ANIMAL :AFTER-DOG :AROUND-EXIT))"
 );
+
+// ============================================================================
+// Chapter 14, 17, 21, 22: Rich FORMAT (~{...~^...~}, ~[...~], ~X/~B),
+// Extended LOOP (across, always, never, thereis, count, maximize),
+// String Streams (with-output-to-string, read-from-string), and Sequences/Sets
+// ============================================================================
+
+deftest_ansi!(
+    ansi_format_iteration_conditionals_and_radices,
+    "(list
+       (format nil \"[~{~A~^, ~}]\" '(10 20 30))
+       (format nil \"~:[no~;yes~] ~:[no~;yes~]\" nil t)
+       (format nil \"hex=~X bin=~B\" 255 10))",
+    "(\"[10, 20, 30]\" \"no yes\" \"hex=FF bin=1010\")"
+);
+
+deftest_ansi!(
+    ansi_loop_across_vector_always_never_thereis_count_maximize,
+    "(list
+       (loop for x across #(10 20 30) collect (+ x 1))
+       (loop for x in '(2 4 6 8) always (evenp x))
+       (loop for x in '(2 4 5 8) always (evenp x))
+       (loop for x in '(1 3 5) never (evenp x))
+       (loop for x in '(1 3 8 9) thereis (and (evenp x) (* x 10)))
+       (loop for x in '(1 2 3 4 5 6) count (oddp x))
+       (loop for x in '(10 50 30 20) maximize x))",
+    "((11 21 31) T NIL T 80 3 50)"
+);
+
+deftest_ansi!(
+    ansi_string_streams_and_read_from_string,
+    "(list
+       (with-output-to-string (s)
+         (princ \"value=\" s)
+         (prin1 '(a b) s))
+       (read-from-string \"(defun add (x y) (+ x y))\")
+       (prin1-to-string '(1 \"two\" :three))
+       (princ-to-string \"plain\"))",
+    "(\"value=(A B)\" (DEFUN ADD (X Y) (+ X Y)) \"(1 \\\"two\\\" :THREE)\" \"plain\")"
+);
+
+deftest_ansi!(
+    ansi_higher_order_sequences_sets_and_coerce,
+    "(list
+       (remove-if-not #'evenp '(1 2 3 4 5 6))
+       (find-if #'evenp '(1 3 4 7 8))
+       (position-if #'evenp '(1 3 4 7 8))
+       (count-if #'evenp '(1 2 3 4 5 6))
+       (mapcan (lambda (x) (list x (* x 10))) '(1 2 3))
+       (coerce #(a b c) 'list)
+       (coerce '(10 20) 'vector)
+       (multiple-value-list (floor 17 5)))",
+    "((2 4 6) 4 2 3 (1 10 2 20 3 30) (A B C) #(10 20) (3 2))"
+);
