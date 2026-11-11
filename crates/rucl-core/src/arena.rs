@@ -296,6 +296,9 @@ pub struct Heap {
     pub symbols: SymbolTable,
     pub vectors: Vec<SpecializedVector>,
     pub floats: Vec<f64>,
+    pub bignums: Vec<i128>,
+    pub ratios: Vec<(i128, i128)>,
+    pub complexes: Vec<(Value, Value)>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
     /// Hash tables stored on the heap (`(make-hash-table)`), using `Value` (or `String` for `EQUAL`) keys.
@@ -486,6 +489,105 @@ impl Heap {
         }
     }
 
+    /// Allocate an exact integer: immediate `Fixnum` if it fits in 61 signed bits,
+    /// or `Bignum` (`HeapNumber` kind 1) on overflow!
+    pub fn alloc_int(&mut self, n: i128) -> Value {
+        if n >= Value::MOST_NEGATIVE_FIXNUM as i128 && n <= Value::MOST_POSITIVE_FIXNUM as i128 {
+            Value::from_fixnum(n as i64)
+        } else {
+            let idx = self.bignums.len() as u32;
+            self.bignums.push(n);
+            Value::from_heap_number(1, idx)
+        }
+    }
+
+    /// Extract an exact integer (`Fixnum` or `Bignum`) as `i128`.
+    pub fn get_int(&self, val: Value) -> Option<i128> {
+        if let Some(n) = val.as_fixnum() {
+            return Some(n as i128);
+        }
+        let (kind, idx) = val.as_heap_number()?;
+        if kind == 1 {
+            self.bignums.get(idx as usize).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Greatest common divisor for canonical Ratio reduction.
+    pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a
+    }
+
+    /// Allocate an exact `Ratio` (`num/den`), automatically reducing by `gcd` and demoting
+    /// to an exact integer when `den == 1`, as required by ANSI Common Lisp!
+    pub fn alloc_ratio(&mut self, mut num: i128, mut den: i128) -> Result<Value, String> {
+        if den == 0 {
+            return Err("DIVISION-BY-ZERO".to_string());
+        }
+        if num == 0 {
+            return Ok(Value::from_fixnum(0));
+        }
+        if den < 0 {
+            num = -num;
+            den = -den;
+        }
+        let g = Self::gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        num /= g;
+        den /= g;
+        if den == 1 {
+            Ok(self.alloc_int(num))
+        } else {
+            let idx = self.ratios.len() as u32;
+            self.ratios.push((num, den));
+            Ok(Value::from_heap_number(2, idx))
+        }
+    }
+
+    pub fn get_ratio(&self, val: Value) -> Option<(i128, i128)> {
+        let (kind, idx) = val.as_heap_number()?;
+        if kind == 2 {
+            self.ratios.get(idx as usize).copied()
+        } else {
+            None
+        }
+    }
+
+    /// Extract any exact `Rational` (`Fixnum`, `Bignum`, or `Ratio`) as `(num, den)`.
+    pub fn get_rational(&self, val: Value) -> Option<(i128, i128)> {
+        if let Some(n) = self.get_int(val) {
+            Some((n, 1))
+        } else {
+            self.get_ratio(val)
+        }
+    }
+
+    /// Allocate a `Complex` number (`#C(real imag)`).
+    /// Per ANSI CL, a complex number with an exact rational imaginary part of `0`
+    /// canonicalizes to its real part!
+    pub fn alloc_complex(&mut self, real: Value, imag: Value) -> Value {
+        if self.get_int(imag) == Some(0) {
+            return real;
+        }
+        let idx = self.complexes.len() as u32;
+        self.complexes.push((real, imag));
+        Value::from_heap_number(3, idx)
+    }
+
+    pub fn get_complex(&self, val: Value) -> Option<(Value, Value)> {
+        let (kind, idx) = val.as_heap_number()?;
+        if kind == 3 {
+            self.complexes.get(idx as usize).copied()
+        } else {
+            None
+        }
+    }
+
     /// Format any Lisp `Value` using standard Common Lisp `PRIN1` syntax (cycle-safe with depth bound).
     pub fn prin1(&self, val: Value) -> String {
         let mut out = String::new();
@@ -626,6 +728,16 @@ impl Heap {
                     } else {
                         let _ = write!(out, "{f}");
                     }
+                } else if let Some(n) = self.get_int(val) {
+                    let _ = write!(out, "{n}");
+                } else if let Some((num, den)) = self.get_ratio(val) {
+                    let _ = write!(out, "{num}/{den}");
+                } else if let Some((r, i)) = self.get_complex(val) {
+                    out.push_str("#C(");
+                    self.fmt_value(r, out, readably, depth + 1);
+                    out.push(' ');
+                    self.fmt_value(i, out, readably, depth + 1);
+                    out.push(')');
                 } else {
                     out.push_str("#<NUMBER>");
                 }

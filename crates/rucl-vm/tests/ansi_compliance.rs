@@ -382,3 +382,73 @@ fn test_agentic_fuel_limit_stops_infinite_loop_and_rolls_back_state() {
     let val = vm.eval_str("*counter*").unwrap();
     assert_eq!(vm.heap.prin1(val), "100");
 }
+
+// ============================================================================
+// Chapter 12: Full ANSI Numerical Tower (Ratios, Bignums, Complex, Bitwise)
+// ============================================================================
+
+deftest_ansi!(
+    ansi_numerical_tower_ratios_and_canonical_reduction,
+    "(list
+       1/3
+       2/4
+       -6/3
+       (/ 1 3)
+       (/ 6 3)
+       (+ 1/3 1/6)
+       (+ 1/3 2/3)
+       (* 2/3 3/4)
+       (/ 1/2 1/4)
+       (numerator 3/4)
+       (denominator 3/4)
+       (rationalp 3/4)
+       (< 1/3 1/2))",
+    "(1/3 1/2 -2 1/3 2 1/2 1 1/2 2 3 4 T T)"
+);
+
+deftest_ansi!(
+    ansi_numerical_tower_complex_numbers,
+    "(list
+       #C(3 4)
+       #C(7 0)
+       (complex 5 0)
+       (+ #C(1 2) #C(3 4))
+       (- #C(5 6) #C(2 1))
+       (* #C(1 2) #C(3 4))
+       (realpart #C(3 4))
+       (imagpart #C(3 4))
+       (conjugate #C(3 4))
+       (complexp #C(3 4))
+       (complexp #C(7 0)))",
+    "(#C(3 4) 7 5 #C(4 6) #C(3 5) #C(-5 10) 3 4 #C(3 -4) T NIL)"
+);
+
+deftest_ansi!(
+    ansi_numerical_tower_bignums_and_expt,
+    "(list
+       (expt 2 100)
+       (integerp (expt 2 100))
+       (> (expt 2 100) (expt 2 60))
+       (/ (expt 2 100) (expt 2 90)))",
+    "(1267650600228229401496703205376 T T 1024)"
+);
+
+deftest_ansi!(
+    ansi_numerical_tower_bitwise_and_rounding_multiple_values,
+    "(list
+       (logand 12 10)
+       (logior 12 10)
+       (logxor 12 10)
+       (ash 1 10)
+       (ash 1024 -3)
+       (abs -42)
+       (min 5 2 9 -3 4)
+       (max 5 2 9 -3 4)
+       (gcd 48 18)
+       (lcm 12 18)
+       (multiple-value-bind (q r) (floor 17 5) (list q r))
+       (multiple-value-bind (q r) (floor -17 5) (list q r))
+       (multiple-value-bind (q r) (truncate -17 5) (list q r))
+       (multiple-value-bind (q r) (ceiling 17 5) (list q r)))",
+    "(8 14 6 1024 128 42 -3 9 6 36 (3 2) (-4 3) (-3 -2) (4 -3))"
+);

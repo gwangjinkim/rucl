@@ -2463,6 +2463,167 @@ impl Vm {
         }
     }
 
+    pub fn num_to_f64(&self, val: Value) -> Result<f64, ControlSignal> {
+        if let Some(f) = self.heap.get_f64(val) {
+            return Ok(f);
+        }
+        if let Some((num, den)) = self.heap.get_rational(val) {
+            return Ok((num as f64) / (den as f64));
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected a REAL NUMBER", val))
+    }
+
+    pub fn num_add(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        // Fast path: Fixnum + Fixnum without overflow
+        if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
+            return Ok(self.heap.alloc_int((x as i128) + (y as i128)));
+        }
+        // Complex contagion
+        if self.heap.get_complex(a).is_some() || self.heap.get_complex(b).is_some() {
+            let (ar, ai) = self
+                .heap
+                .get_complex(a)
+                .unwrap_or((a, Value::from_fixnum(0)));
+            let (br, bi) = self
+                .heap
+                .get_complex(b)
+                .unwrap_or((b, Value::from_fixnum(0)));
+            let r = self.num_add(ar, br)?;
+            let i = self.num_add(ai, bi)?;
+            return Ok(self.heap.alloc_complex(r, i));
+        }
+        // Exact Rational (Fixnum / Bignum / Ratio)
+        if let (Some((n1, d1)), Some((n2, d2))) =
+            (self.heap.get_rational(a), self.heap.get_rational(b))
+        {
+            if d1 == 1 && d2 == 1 {
+                return Ok(self.heap.alloc_int(n1 + n2));
+            }
+            return self
+                .heap
+                .alloc_ratio(n1 * d2 + n2 * d1, d1 * d2)
+                .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
+        }
+        // Float contagion
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        Ok(self.heap.alloc_f64(fa + fb))
+    }
+
+    pub fn num_sub(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
+            return Ok(self.heap.alloc_int((x as i128) - (y as i128)));
+        }
+        if self.heap.get_complex(a).is_some() || self.heap.get_complex(b).is_some() {
+            let (ar, ai) = self
+                .heap
+                .get_complex(a)
+                .unwrap_or((a, Value::from_fixnum(0)));
+            let (br, bi) = self
+                .heap
+                .get_complex(b)
+                .unwrap_or((b, Value::from_fixnum(0)));
+            let r = self.num_sub(ar, br)?;
+            let i = self.num_sub(ai, bi)?;
+            return Ok(self.heap.alloc_complex(r, i));
+        }
+        if let (Some((n1, d1)), Some((n2, d2))) =
+            (self.heap.get_rational(a), self.heap.get_rational(b))
+        {
+            if d1 == 1 && d2 == 1 {
+                return Ok(self.heap.alloc_int(n1 - n2));
+            }
+            return self
+                .heap
+                .alloc_ratio(n1 * d2 - n2 * d1, d1 * d2)
+                .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
+        }
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        Ok(self.heap.alloc_f64(fa - fb))
+    }
+
+    pub fn num_mul(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
+            return Ok(self.heap.alloc_int((x as i128) * (y as i128)));
+        }
+        if self.heap.get_complex(a).is_some() || self.heap.get_complex(b).is_some() {
+            // (ar + ai*i) * (br + bi*i) = (ar*br - ai*bi) + (ar*bi + ai*br)*i
+            let (ar, ai) = self
+                .heap
+                .get_complex(a)
+                .unwrap_or((a, Value::from_fixnum(0)));
+            let (br, bi) = self
+                .heap
+                .get_complex(b)
+                .unwrap_or((b, Value::from_fixnum(0)));
+            let ar_br = self.num_mul(ar, br)?;
+            let ai_bi = self.num_mul(ai, bi)?;
+            let ar_bi = self.num_mul(ar, bi)?;
+            let ai_br = self.num_mul(ai, br)?;
+            let r = self.num_sub(ar_br, ai_bi)?;
+            let i = self.num_add(ar_bi, ai_br)?;
+            return Ok(self.heap.alloc_complex(r, i));
+        }
+        if let (Some((n1, d1)), Some((n2, d2))) =
+            (self.heap.get_rational(a), self.heap.get_rational(b))
+        {
+            if d1 == 1 && d2 == 1 {
+                return Ok(self.heap.alloc_int(n1 * n2));
+            }
+            return self
+                .heap
+                .alloc_ratio(n1 * n2, d1 * d2)
+                .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
+        }
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        Ok(self.heap.alloc_f64(fa * fb))
+    }
+
+    pub fn num_div(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        // Exact rational division produces exact Ratios (or demotes to Integer when divisible)!
+        if let (Some((n1, d1)), Some((n2, d2))) =
+            (self.heap.get_rational(a), self.heap.get_rational(b))
+        {
+            if n2 == 0 {
+                return Err(self.make_error(
+                    "DIVISION-BY-ZERO",
+                    "Arithmetic error DIVISION-BY-ZERO",
+                    b,
+                ));
+            }
+            return self
+                .heap
+                .alloc_ratio(n1 * d2, d1 * n2)
+                .map_err(|m| self.make_error("DIVISION-BY-ZERO", &m, b));
+        }
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        if fb == 0.0 {
+            return Err(self.make_error(
+                "DIVISION-BY-ZERO",
+                "Arithmetic error DIVISION-BY-ZERO",
+                b,
+            ));
+        }
+        Ok(self.heap.alloc_f64(fa / fb))
+    }
+
+    pub fn num_cmp(&self, a: Value, b: Value) -> Result<std::cmp::Ordering, ControlSignal> {
+        if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
+            return Ok(x.cmp(&y));
+        }
+        if let (Some((n1, d1)), Some((n2, d2))) =
+            (self.heap.get_rational(a), self.heap.get_rational(b))
+        {
+            return Ok((n1 * d2).cmp(&(n2 * d1)));
+        }
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        Ok(fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
     fn def_builtin_in_pkg(&mut self, pkg: &str, name: &'static str, func: BuiltinFn) {
         let idx = self.builtins.len() as u32;
         self.builtins.push((name, func));
@@ -2665,8 +2826,34 @@ impl Vm {
             );
             Ok(if is_num { Value::T } else { Value::NIL })
         });
-        self.def_builtin("INTEGERP", |_, args| {
-            Ok(if args[0].is_fixnum() {
+        self.def_builtin("INTEGERP", |vm, args| {
+            Ok(if vm.heap.get_int(args[0]).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("RATIONALP", |vm, args| {
+            Ok(if vm.heap.get_rational(args[0]).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("FLOATP", |vm, args| {
+            Ok(if vm.heap.get_f64(args[0]).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("REALP", |vm, args| {
+            let is_real =
+                vm.heap.get_rational(args[0]).is_some() || vm.heap.get_f64(args[0]).is_some();
+            Ok(if is_real { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("COMPLEXP", |vm, args| {
+            Ok(if vm.heap.get_complex(args[0]).is_some() {
                 Value::T
             } else {
                 Value::NIL
@@ -2687,32 +2874,13 @@ impl Vm {
             })
         });
 
-        // Fast Fixnum & Float Arithmetic
+        // Full ANSI Numerical Tower Arithmetic (`+`, `-`, `*`, `/`)
         self.def_builtin("+", |vm, args| {
-            let mut int_sum = 0_i64;
-            let mut float_mode = false;
-            let mut float_sum = 0.0_f64;
+            let mut acc = Value::from_fixnum(0);
             for &a in args {
-                if !float_mode {
-                    if let Some(n) = a.as_fixnum() {
-                        int_sum = int_sum.saturating_add(n);
-                        continue;
-                    }
-                    float_mode = true;
-                    float_sum = int_sum as f64;
-                }
-                let f = a
-                    .as_fixnum()
-                    .map(|n| n as f64)
-                    .or_else(|| vm.heap.get_f64(a))
-                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
-                float_sum += f;
+                acc = vm.num_add(acc, a)?;
             }
-            if float_mode {
-                Ok(vm.heap.alloc_f64(float_sum))
-            } else {
-                Ok(Value::from_fixnum(int_sum))
-            }
+            Ok(acc)
         });
 
         self.def_builtin("-", |vm, args| {
@@ -2724,132 +2892,372 @@ impl Vm {
                 ));
             }
             if args.len() == 1 {
-                if let Some(n) = args[0].as_fixnum() {
-                    return Ok(Value::from_fixnum(-n));
-                }
-                if let Some(f) = vm.heap.get_f64(args[0]) {
-                    return Ok(vm.heap.alloc_f64(-f));
-                }
-                return Err(vm.make_error("TYPE-ERROR", "Expected a NUMBER", args[0]));
+                return vm.num_sub(Value::from_fixnum(0), args[0]);
             }
-            if args.iter().all(|a| a.is_fixnum()) {
-                let mut acc = args[0].as_fixnum().unwrap();
-                for &a in &args[1..] {
-                    acc -= a.as_fixnum().unwrap();
-                }
-                Ok(Value::from_fixnum(acc))
-            } else {
-                let mut acc = args[0]
-                    .as_fixnum()
-                    .map(|n| n as f64)
-                    .or_else(|| vm.heap.get_f64(args[0]))
-                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", args[0]))?;
-                for &a in &args[1..] {
-                    let f = a
-                        .as_fixnum()
-                        .map(|n| n as f64)
-                        .or_else(|| vm.heap.get_f64(a))
-                        .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
-                    acc -= f;
-                }
-                Ok(vm.heap.alloc_f64(acc))
+            let mut acc = args[0];
+            for &a in &args[1..] {
+                acc = vm.num_sub(acc, a)?;
             }
+            Ok(acc)
         });
 
         self.def_builtin("*", |vm, args| {
-            let mut int_prod = 1_i64;
-            let mut float_mode = false;
-            let mut float_prod = 1.0_f64;
+            let mut acc = Value::from_fixnum(1);
             for &a in args {
-                if !float_mode {
-                    if let Some(n) = a.as_fixnum() {
-                        int_prod = int_prod.saturating_mul(n);
-                        continue;
-                    }
-                    float_mode = true;
-                    float_prod = int_prod as f64;
-                }
-                let f = a
-                    .as_fixnum()
-                    .map(|n| n as f64)
-                    .or_else(|| vm.heap.get_f64(a))
-                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
-                float_prod *= f;
+                acc = vm.num_mul(acc, a)?;
             }
-            if float_mode {
-                Ok(vm.heap.alloc_f64(float_prod))
-            } else {
-                Ok(Value::from_fixnum(int_prod))
-            }
+            Ok(acc)
         });
 
         self.def_builtin("/", |vm, args| {
-            if args.len() < 2 {
+            if args.is_empty() {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "/ requires at least 2 arguments",
+                    "/ requires at least 1 argument",
                     Value::NIL,
                 ));
             }
-            let num = args[0].as_fixnum().unwrap_or(0);
-            let den = args[1].as_fixnum().unwrap_or(0);
-            if den == 0 {
-                return Err(vm.make_error(
-                    "DIVISION-BY-ZERO",
-                    "Arithmetic error DIVISION-BY-ZERO",
-                    args[1],
-                ));
+            if args.len() == 1 {
+                return vm.num_div(Value::from_fixnum(1), args[0]);
             }
-            Ok(Value::from_fixnum(num / den))
+            let mut acc = args[0];
+            for &a in &args[1..] {
+                acc = vm.num_div(acc, a)?;
+            }
+            Ok(acc)
+        });
+
+        self.def_builtin("NUMERATOR", |vm, args| {
+            let (num, _) = vm
+                .heap
+                .get_rational(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a RATIONAL", args[0]))?;
+            Ok(vm.heap.alloc_int(num))
+        });
+
+        self.def_builtin("DENOMINATOR", |vm, args| {
+            let (_, den) = vm
+                .heap
+                .get_rational(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a RATIONAL", args[0]))?;
+            Ok(vm.heap.alloc_int(den))
+        });
+
+        self.def_builtin("COMPLEX", |vm, args| {
+            let real = args[0];
+            let imag = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
+            Ok(vm.heap.alloc_complex(real, imag))
+        });
+
+        self.def_builtin("REALPART", |vm, args| {
+            if let Some((r, _)) = vm.heap.get_complex(args[0]) {
+                Ok(r)
+            } else {
+                Ok(args[0])
+            }
+        });
+
+        self.def_builtin("IMAGPART", |vm, args| {
+            if let Some((_, i)) = vm.heap.get_complex(args[0]) {
+                Ok(i)
+            } else {
+                Ok(Value::from_fixnum(0))
+            }
+        });
+
+        self.def_builtin("CONJUGATE", |vm, args| {
+            if let Some((r, i)) = vm.heap.get_complex(args[0]) {
+                let neg_i = vm.num_sub(Value::from_fixnum(0), i)?;
+                Ok(vm.heap.alloc_complex(r, neg_i))
+            } else {
+                Ok(args[0])
+            }
+        });
+
+        self.def_builtin("EXPT", |vm, args| {
+            let base = args[0];
+            let power = args[1];
+            if let (Some(b), Some(p)) = (vm.heap.get_int(base), vm.heap.get_int(power)) {
+                if p >= 0 {
+                    let res = b.pow(p as u32);
+                    return Ok(vm.heap.alloc_int(res));
+                }
+                let den = b.pow((-p) as u32);
+                return vm
+                    .heap
+                    .alloc_ratio(1, den)
+                    .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
+            }
+            let bf = vm.num_to_f64(base)?;
+            let pf = vm.num_to_f64(power)?;
+            Ok(vm.heap.alloc_f64(bf.powf(pf)))
+        });
+
+        self.def_builtin("SQRT", |vm, args| {
+            let f = vm.num_to_f64(args[0])?;
+            Ok(vm.heap.alloc_f64(f.sqrt()))
+        });
+        self.def_builtin("SIN", |vm, args| {
+            let f = vm.num_to_f64(args[0])?;
+            Ok(vm.heap.alloc_f64(f.sin()))
+        });
+        self.def_builtin("COS", |vm, args| {
+            let f = vm.num_to_f64(args[0])?;
+            Ok(vm.heap.alloc_f64(f.cos()))
+        });
+        self.def_builtin("EXP", |vm, args| {
+            let f = vm.num_to_f64(args[0])?;
+            Ok(vm.heap.alloc_f64(f.exp()))
+        });
+        self.def_builtin("LOG", |vm, args| {
+            let f = vm.num_to_f64(args[0])?;
+            let res = if let Some(&base) = args.get(1) {
+                f.log(vm.num_to_f64(base)?)
+            } else {
+                f.ln()
+            };
+            Ok(vm.heap.alloc_f64(res))
+        });
+
+        self.def_builtin("ABS", |vm, args| {
+            if let Some(n) = vm.heap.get_int(args[0]) {
+                return Ok(vm.heap.alloc_int(n.abs()));
+            }
+            if let Some((num, den)) = vm.heap.get_ratio(args[0]) {
+                return vm
+                    .heap
+                    .alloc_ratio(num.abs(), den)
+                    .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, args[0]));
+            }
+            let f = vm.num_to_f64(args[0])?;
+            Ok(vm.heap.alloc_f64(f.abs()))
+        });
+
+        self.def_builtin("MIN", |vm, args| {
+            let mut best = args[0];
+            for &a in &args[1..] {
+                if vm.num_cmp(a, best)? == std::cmp::Ordering::Less {
+                    best = a;
+                }
+            }
+            Ok(best)
+        });
+
+        self.def_builtin("MAX", |vm, args| {
+            let mut best = args[0];
+            for &a in &args[1..] {
+                if vm.num_cmp(a, best)? == std::cmp::Ordering::Greater {
+                    best = a;
+                }
+            }
+            Ok(best)
+        });
+
+        self.def_builtin("GCD", |vm, args| {
+            let mut acc = 0_u128;
+            for &a in args {
+                let n = vm
+                    .heap
+                    .get_int(a)
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", a))?;
+                acc = Heap::gcd_u128(acc, n.unsigned_abs());
+            }
+            Ok(vm.heap.alloc_int(acc as i128))
+        });
+
+        self.def_builtin("LCM", |vm, args| {
+            if args.is_empty() {
+                return Ok(Value::from_fixnum(1));
+            }
+            let mut acc = 1_u128;
+            for &a in args {
+                let n = vm
+                    .heap
+                    .get_int(a)
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", a))?
+                    .unsigned_abs();
+                if n == 0 {
+                    return Ok(Value::from_fixnum(0));
+                }
+                let g = Heap::gcd_u128(acc, n);
+                acc = (acc / g) * n;
+            }
+            Ok(vm.heap.alloc_int(acc as i128))
+        });
+
+        self.def_builtin("FLOOR", |vm, args| {
+            let a = vm
+                .heap
+                .get_int(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
+            let b = args
+                .get(1)
+                .map_or(Some(1), |&v| vm.heap.get_int(v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
+            if b == 0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "FLOOR by zero", args[0]));
+            }
+            let q = a.div_euclid(b);
+            let r = a.rem_euclid(b);
+            let qv = vm.heap.alloc_int(q);
+            let rv = vm.heap.alloc_int(r);
+            vm.multiple_values = vec![qv, rv];
+            Ok(qv)
+        });
+
+        self.def_builtin("TRUNCATE", |vm, args| {
+            let a = vm
+                .heap
+                .get_int(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
+            let b = args
+                .get(1)
+                .map_or(Some(1), |&v| vm.heap.get_int(v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
+            if b == 0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "TRUNCATE by zero", args[0]));
+            }
+            let q = a / b;
+            let r = a % b;
+            let qv = vm.heap.alloc_int(q);
+            let rv = vm.heap.alloc_int(r);
+            vm.multiple_values = vec![qv, rv];
+            Ok(qv)
+        });
+
+        self.def_builtin("CEILING", |vm, args| {
+            let a = vm
+                .heap
+                .get_int(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
+            let b = args
+                .get(1)
+                .map_or(Some(1), |&v| vm.heap.get_int(v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
+            if b == 0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "CEILING by zero", args[0]));
+            }
+            let mut q = a / b;
+            let r_trunc = a % b;
+            if r_trunc != 0 && ((a > 0) == (b > 0)) {
+                q += 1;
+            }
+            let r = a - q * b;
+            let qv = vm.heap.alloc_int(q);
+            let rv = vm.heap.alloc_int(r);
+            vm.multiple_values = vec![qv, rv];
+            Ok(qv)
         });
 
         self.def_builtin("MOD", |vm, args| {
-            let a = args[0].as_fixnum().unwrap_or(0);
-            let b = args[1].as_fixnum().unwrap_or(1);
+            let a = vm.heap.get_int(args[0]).unwrap_or(0);
+            let b = vm.heap.get_int(args[1]).unwrap_or(1);
             if b == 0 {
                 return Err(vm.make_error("DIVISION-BY-ZERO", "MOD by zero", args[1]));
             }
-            Ok(Value::from_fixnum(a.rem_euclid(b)))
+            Ok(vm.heap.alloc_int(a.rem_euclid(b)))
         });
 
-        self.def_builtin("1+", |_, args| {
-            Ok(Value::from_fixnum(args[0].as_fixnum().unwrap_or(0) + 1))
-        });
-        self.def_builtin("1-", |_, args| {
-            Ok(Value::from_fixnum(args[0].as_fixnum().unwrap_or(0) - 1))
+        self.def_builtin("REM", |vm, args| {
+            let a = vm.heap.get_int(args[0]).unwrap_or(0);
+            let b = vm.heap.get_int(args[1]).unwrap_or(1);
+            if b == 0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "REM by zero", args[1]));
+            }
+            Ok(vm.heap.alloc_int(a % b))
         });
 
-        // Numeric Comparisons
-        self.def_builtin("=", |_, args| {
-            Ok(if args.windows(2).all(|w| w[0] == w[1]) {
-                Value::T
+        // Bitwise Integer Operations (`LOGAND`, `LOGIOR`, `LOGXOR`, `LOGNOT`, `ASH`)
+        self.def_builtin("LOGAND", |vm, args| {
+            let mut acc = -1_i128;
+            for &a in args {
+                acc &= vm.heap.get_int(a).unwrap_or(0);
+            }
+            Ok(vm.heap.alloc_int(acc))
+        });
+        self.def_builtin("LOGIOR", |vm, args| {
+            let mut acc = 0_i128;
+            for &a in args {
+                acc |= vm.heap.get_int(a).unwrap_or(0);
+            }
+            Ok(vm.heap.alloc_int(acc))
+        });
+        self.def_builtin("LOGXOR", |vm, args| {
+            let mut acc = 0_i128;
+            for &a in args {
+                acc ^= vm.heap.get_int(a).unwrap_or(0);
+            }
+            Ok(vm.heap.alloc_int(acc))
+        });
+        self.def_builtin("LOGNOT", |vm, args| {
+            let n = vm.heap.get_int(args[0]).unwrap_or(0);
+            Ok(vm.heap.alloc_int(!n))
+        });
+        self.def_builtin("ASH", |vm, args| {
+            let n = vm.heap.get_int(args[0]).unwrap_or(0);
+            let shift = vm.heap.get_int(args[1]).unwrap_or(0);
+            let res = if shift >= 0 {
+                n << (shift as u32)
             } else {
-                Value::NIL
-            })
+                n >> ((-shift) as u32)
+            };
+            Ok(vm.heap.alloc_int(res))
         });
-        self.def_builtin("<", |_, args| {
-            let ok = args
-                .windows(2)
-                .all(|w| w[0].as_fixnum().unwrap_or(0) < w[1].as_fixnum().unwrap_or(0));
-            Ok(if ok { Value::T } else { Value::NIL })
+
+        self.def_builtin("1+", |vm, args| vm.num_add(args[0], Value::from_fixnum(1)));
+        self.def_builtin("1-", |vm, args| vm.num_sub(args[0], Value::from_fixnum(1)));
+
+        // Numeric Comparisons (`=`, `/=`, `<`, `<=`, `>`, `>=`) across the entire Numerical Tower!
+        self.def_builtin("=", |vm, args| {
+            for w in args.windows(2) {
+                if let (Some((r1, i1)), Some((r2, i2))) =
+                    (vm.heap.get_complex(w[0]), vm.heap.get_complex(w[1]))
+                {
+                    if vm.num_cmp(r1, r2)? != std::cmp::Ordering::Equal
+                        || vm.num_cmp(i1, i2)? != std::cmp::Ordering::Equal
+                    {
+                        return Ok(Value::NIL);
+                    }
+                } else if vm.heap.get_complex(w[0]).is_some()
+                    || vm.heap.get_complex(w[1]).is_some()
+                    || vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Equal
+                {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
         });
-        self.def_builtin("<=", |_, args| {
-            let ok = args
-                .windows(2)
-                .all(|w| w[0].as_fixnum().unwrap_or(0) <= w[1].as_fixnum().unwrap_or(0));
-            Ok(if ok { Value::T } else { Value::NIL })
+        self.def_builtin("<", |vm, args| {
+            for w in args.windows(2) {
+                if vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Less {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
         });
-        self.def_builtin(">", |_, args| {
-            let ok = args
-                .windows(2)
-                .all(|w| w[0].as_fixnum().unwrap_or(0) > w[1].as_fixnum().unwrap_or(0));
-            Ok(if ok { Value::T } else { Value::NIL })
+        self.def_builtin("<=", |vm, args| {
+            for w in args.windows(2) {
+                if vm.num_cmp(w[0], w[1])? == std::cmp::Ordering::Greater {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
         });
-        self.def_builtin(">=", |_, args| {
-            let ok = args
-                .windows(2)
-                .all(|w| w[0].as_fixnum().unwrap_or(0) >= w[1].as_fixnum().unwrap_or(0));
-            Ok(if ok { Value::T } else { Value::NIL })
+        self.def_builtin(">", |vm, args| {
+            for w in args.windows(2) {
+                if vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Greater {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin(">=", |vm, args| {
+            for w in args.windows(2) {
+                if vm.num_cmp(w[0], w[1])? == std::cmp::Ordering::Less {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
         });
 
         // Higher-Order Functions & Dynamic Evaluation (`FUNCALL`, `APPLY`, `EVAL`, `VALUES`)

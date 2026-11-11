@@ -475,9 +475,28 @@ impl<'a> Reader<'a> {
                     })
                 }
             }
-            b'x' | b'X' => self.read_radix_int(16, start, s_line, s_col).map(Some),
-            b'b' | b'B' => self.read_radix_int(2, start, s_line, s_col).map(Some),
-            b'o' | b'O' => self.read_radix_int(8, start, s_line, s_col).map(Some),
+            b'x' | b'X' => self
+                .read_radix_int(16, start, s_line, s_col, heap)
+                .map(Some),
+            b'b' | b'B' => self.read_radix_int(2, start, s_line, s_col, heap).map(Some),
+            b'o' | b'O' => self.read_radix_int(8, start, s_line, s_col, heap).map(Some),
+            b'c' | b'C' => {
+                // Complex number literal `#C(real imag)`
+                let pair_list = self.read_form(heap)?;
+                let parts = heap.list_to_vec(pair_list).map_err(|msg| ReadError {
+                    message: msg,
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if parts.len() != 2 {
+                    return Err(ReadError {
+                        message: "#C(...) requires exactly 2 elements (real imag)".to_string(),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                }
+                Ok(Some(heap.alloc_complex(parts[0], parts[1])))
+            }
             b':' => {
                 // Uninterned gensym `#:G1`
                 let tok = self.read_symbol_token();
@@ -522,10 +541,11 @@ impl<'a> Reader<'a> {
         start: usize,
         s_line: u32,
         s_col: u32,
+        heap: &mut Heap,
     ) -> Result<Value, ReadError> {
         let tok = self.read_symbol_token();
-        i64::from_str_radix(&tok, radix)
-            .map(Value::from_fixnum)
+        i128::from_str_radix(&tok, radix)
+            .map(|n| heap.alloc_int(n))
             .map_err(|_| ReadError {
                 message: format!("Invalid base-{radix} integer: {tok}"),
                 span: self.current_span(start, s_line, s_col),
@@ -559,8 +579,19 @@ impl<'a> Reader<'a> {
         let raw_tok = self.read_symbol_token();
         // Common Lisp `1+` and `1-` are standard functions, not numbers!
         if raw_tok != "1+" && raw_tok != "1-" {
-            if let Ok(n) = raw_tok.parse::<i64>() {
-                return Ok(Value::from_fixnum(n));
+            if let Ok(n) = raw_tok.parse::<i128>() {
+                return Ok(heap.alloc_int(n));
+            }
+            // Exact Ratio literal (`num/den`, e.g., `1/3`, `-6/3`, `2/4`)
+            if let Some((num_s, den_s)) = raw_tok.split_once('/')
+                && !num_s.is_empty()
+                && !den_s.is_empty()
+                && !den_s.contains('/')
+                && let (Ok(num), Ok(den)) = (num_s.parse::<i128>(), den_s.parse::<i128>())
+                && den > 0
+                && let Ok(ratio_val) = heap.alloc_ratio(num, den)
+            {
+                return Ok(ratio_val);
             }
             // Check Common Lisp float markers (`1.5`, `1.5d0`, `1.5f0`, `1e-3`)
             let normalized = raw_tok.replace(['D', 'F', 'S', 'L'], "E");
