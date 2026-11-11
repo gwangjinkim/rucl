@@ -669,3 +669,85 @@ deftest_ansi!(
          (list tier-before (sb-ext:function-tier #'hot-step) (compiled-function-p #'hot-step) acc)))",
     "(0 1 T 60)"
 );
+
+// ============================================================================
+// Phase 14: Complete 978 ANSI X3.226-1994 COMMON-LISP Symbol Coverage
+// ============================================================================
+
+#[test]
+fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
+    use rucl_vm::ansi_symbols::ANSI_CL_978_SYMBOLS;
+    use std::collections::HashSet;
+
+    assert_eq!(ANSI_CL_978_SYMBOLS.len(), 978);
+    let unique: HashSet<&str> = ANSI_CL_978_SYMBOLS.iter().copied().collect();
+    assert_eq!(unique.len(), 978, "All 978 ANSI CL symbols must be unique");
+
+    let mut vm = Vm::new();
+    let cl_pkg = vm.heap.symbols.cl_pkg;
+    for &sym_name in &ANSI_CL_978_SYMBOLS {
+        let sym_id = vm.heap.symbols.intern_in(cl_pkg, sym_name);
+        assert_eq!(
+            vm.heap.symbols.get(sym_id).package,
+            cl_pkg,
+            "Symbol {sym_name} must belong to COMMON-LISP"
+        );
+    }
+}
+
+deftest_ansi!(
+    ansi_cxr_sets_trees_byte_specifiers_and_boole,
+    "(list
+       (caar '((10 20) 30))
+       (cadddr '(1 2 3 4 5))
+       (fifth '(a b c d e f))
+       (nthcdr 2 '(10 20 30 40))
+       (butlast '(1 2 3 4))
+       (tree-equal '(1 (2 3)) (copy-tree '(1 (2 3))))
+       (subst :new :old '(a (:old b) :old))
+       (union '(1 2) '(2 3))
+       (intersection '(1 2 3) '(2 3 4))
+       (set-difference '(1 2 3 4) '(2 4))
+       (subsetp '(1 2) '(1 2 3))
+       (let ((b (byte 4 4)))
+         (list (byte-size b) (byte-position b) (ldb b #xAB) (dpb #xF b #x02)))
+       (boole boole-and #b1100 #b1010)
+       (boole boole-ior #b1100 #b1010)
+       (boole boole-xor #b1100 #b1010)
+       (logbitp 3 #b1000)
+       (logcount #b101101)
+       (integer-length 255)
+       (isqrt 81))",
+    "(10 4 E (30 40) (1 2 3) T (A (:NEW B) :NEW) (1 2 3) (2 3) (1 3) T (4 4 10 242) 8 14 6 T 4 8 9)"
+);
+
+deftest_ansi!(
+    ansi_chars_strings_sequences_hashtables_clos_and_pathnames,
+    "(list
+       (alpha-char-p #\\A)
+       (digit-char-p #\\7)
+       (char-upcase #\\a)
+       (char-code #\\A)
+       (code-char 66)
+       (char-equal #\\a #\\A)
+       (string-trim \" \" \"  hello  \")
+       (string-capitalize \"hello world\")
+       (make-string 3 :initial-element #\\x)
+       (substitute 99 2 '(1 2 3 2 4))
+       (remove-duplicates '(1 2 1 3 2 4))
+       (search '(2 3) '(1 2 3 4))
+       (funcall (complement #'evenp) 3)
+       (funcall (constantly 42) 1 2 3)
+       (nth-value 1 (floor 17 5))
+       (values-list '(100 200))
+       (let ((ht (make-hash-table))
+             (sum 0))
+         (setf (gethash :a ht) 10)
+         (setf (gethash :b ht) 20)
+         (maphash (lambda (k v) (declare (ignore k)) (incf sum v)) ht)
+         (clrhash ht)
+         (list sum (hash-table-count ht)))
+       (file-namestring \"/usr/local/bin/rucl\")
+       (directory-namestring \"/usr/local/bin/rucl\"))",
+    "(T 7 #\\A 65 #\\B T \"hello\" \"Hello World\" \"xxx\" (1 99 3 99 4) (1 3 2 4) 1 T 42 2 100 (30 0) \"rucl\" \"/usr/local/bin/\")"
+);

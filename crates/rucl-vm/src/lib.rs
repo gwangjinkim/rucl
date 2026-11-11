@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+pub mod ansi_symbols;
 pub mod bytecode;
 pub use bytecode::{BytecodeChunk, Op};
 
@@ -274,6 +275,7 @@ impl Vm {
         };
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
+        vm.register_all_978_ansi_symbols();
         vm
     }
 
