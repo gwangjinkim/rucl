@@ -862,3 +862,39 @@ deftest_ansi!(
        (directory-namestring \"/usr/local/bin/rucl\"))",
     "(T 7 #\\A 65 #\\B T \"hello\" \"Hello World\" \"xxx\" (1 99 3 99 4) (1 3 2 4) 1 T 42 2 100 (30 0) \"rucl\" \"/usr/local/bin/\")"
 );
+
+deftest_ansi!(
+    ansi_ecosystem_packages_alexandria_bordeaux_threads_edicl,
+    "(progn
+       (defpackage :alexandria (:nicknames :alex) (:use :cl) (:export #:flatten #:iota))
+       (in-package :alexandria)
+       (defun flatten (tree)
+         (let ((list nil))
+           (labels ((traverse (subtree)
+                      (when subtree
+                        (if (consp subtree)
+                            (progn
+                              (traverse (car subtree))
+                              (traverse (cdr subtree)))
+                            (push subtree list)))))
+             (traverse tree))
+           (nreverse list)))
+       (defun iota (n &key (start 0) (step 1))
+         (loop for i from 0 below n collect (+ start (* i step))))
+       (in-package :cl-user)
+       (let ((lock (sb-thread:make-mutex :name \"bt-lock\"))
+             (sem (sb-thread:make-semaphore :name \"bt-sem\" :count 1))
+             (acc 0))
+         (sb-thread:with-mutex (lock)
+           (incf acc 10))
+         (sb-thread:signal-semaphore sem 2)
+         (let ((th (sb-thread:make-thread (lambda () (sb-thread:with-mutex (lock) (+ acc 32))) :name \"worker\")))
+           (list
+             (alex:flatten '(1 (2 (3 4)) 5))
+             (alexandria:iota 4 :start 10 :step 5)
+             (sb-thread:thread-name th)
+             (sb-thread:join-thread th)
+             (sb-thread:wait-on-semaphore sem)
+             (> (get-internal-real-time) 0)))))",
+    "((1 2 3 4 5) (10 15 20 25) \"worker\" 42 2 T)"
+);

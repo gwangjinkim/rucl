@@ -1655,6 +1655,55 @@ impl Vm {
             }
             Ok(vm.heap.list(&vec![init_elem; len]))
         });
+        self.def_builtin("GET-INTERNAL-REAL-TIME", |vm, _| {
+            let us = vm.start_instant.elapsed().as_micros().max(1) as i64;
+            Ok(Value::from_fixnum(us))
+        });
+        self.def_builtin("GET-INTERNAL-RUN-TIME", |vm, _| {
+            let us = vm.start_instant.elapsed().as_micros().max(1) as i64;
+            Ok(Value::from_fixnum(us))
+        });
+        self.def_builtin("GET-UNIVERSAL-TIME", |_, _| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+                + 2_208_988_800;
+            Ok(Value::from_fixnum(secs))
+        });
+        self.def_builtin("NCONC", |vm, args| {
+            let mut out = Vec::new();
+            for &a in args {
+                if let Ok(items) = vm.heap.list_to_vec(a) {
+                    out.extend(items);
+                }
+            }
+            Ok(vm.heap.list(&out))
+        });
+        self.def_builtin("LAST", |vm, args| {
+            let list = args.first().copied().unwrap_or(Value::NIL);
+            let n = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(1).max(0) as usize;
+            let Ok(items) = vm.heap.list_to_vec(list) else {
+                return Ok(Value::NIL);
+            };
+            if items.is_empty() || n == 0 {
+                return Ok(Value::NIL);
+            }
+            let start = items.len().saturating_sub(n);
+            Ok(vm.heap.list(&items[start..]))
+        });
+        self.def_builtin("NREVERSE", |vm, args| {
+            let seq = args.first().copied().unwrap_or(Value::NIL);
+            if let Some(s) = vm.heap.get_str(seq) {
+                let rev: String = s.chars().rev().collect();
+                return Ok(vm.heap.alloc_str(&rev));
+            }
+            let mut items = vm
+                .heap
+                .list_to_vec(seq)
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
+            items.reverse();
+            Ok(vm.heap.list(&items))
+        });
 
         // 5. Bootstrap Lisp implementations for CxR, Lists, Trees, Sets, Combinators & Macros
         let extra_boot = r#"
@@ -1763,6 +1812,44 @@ impl Vm {
 
             (defun notevery (pred list)
               (not (every pred list)))
+
+            (defun nsubst (new old tree) (subst new old tree))
+            (defun nsubstitute (new old seq) (substitute new old seq))
+            (defun nunion (l1 l2) (union l1 l2))
+            (defun nintersection (l1 l2) (intersection l1 l2))
+            (defun nset-difference (l1 l2) (set-difference l1 l2))
+            (defun nbutlast (list &optional (n 1)) (butlast list n))
+            (defun nstring-upcase (s) (string-upcase s))
+            (defun nstring-downcase (s) (string-downcase s))
+            (defun nstring-capitalize (s) (string-capitalize s))
+            (defun stable-sort (seq pred) (sort seq pred))
+            (defun delete (item seq) (remove item seq))
+            (defun delete-if (pred seq) (remove-if pred seq))
+            (defun delete-duplicates (seq) (remove-duplicates seq))
+            (defun remove-if-not (pred xs)
+              (let ((acc nil))
+                (dolist (x xs (reverse acc))
+                  (when (funcall pred x)
+                    (push x acc)))))
+            (defun find-if (pred xs)
+              (dolist (x xs nil)
+                (when (funcall pred x)
+                  (return x))))
+            (defun position-if (pred xs)
+              (let ((idx 0))
+                (dolist (x xs nil)
+                  (when (funcall pred x)
+                    (return idx))
+                  (incf idx))))
+            (defun count-if (pred xs)
+              (let ((cnt 0))
+                (dolist (x xs cnt)
+                  (when (funcall pred x)
+                    (incf cnt)))))
+            (defun mapcan (fn xs)
+              (let ((acc nil))
+                (dolist (x xs acc)
+                  (setq acc (append acc (funcall fn x))))))
 
             (defun complement (fn)
               (lambda (&rest args)

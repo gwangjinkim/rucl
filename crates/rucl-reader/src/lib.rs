@@ -62,6 +62,9 @@ impl<'a> Reader<'a> {
                 "UNIX".to_string(),
                 "SBCL-COMPAT".to_string(),
                 "SBCL".to_string(), // Enabled by default for seamless Quicklisp/SBCL compatibility
+                "SB-THREAD".to_string(),
+                "BORDEAUX-THREADS".to_string(),
+                "THREAD-SUPPORT".to_string(),
             ],
         }
     }
@@ -500,7 +503,7 @@ impl<'a> Reader<'a> {
             b':' => {
                 // Uninterned gensym `#:G1`
                 let tok = self.read_symbol_token();
-                let sym = heap.symbols.intern(&format!("GENSYM::{tok}"));
+                let sym = heap.symbols.make_uninterned(&tok);
                 Ok(Some(sym))
             }
             other => Err(ReadError {

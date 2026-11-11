@@ -124,6 +124,38 @@ impl SymbolTable {
         self.pkg_by_name.get(&name.to_ascii_uppercase()).copied()
     }
 
+    pub fn add_nicknames(&mut self, pkg_id: PackageId, nicknames: &[String]) {
+        for n in nicknames {
+            let up = n.to_ascii_uppercase();
+            self.pkg_by_name.insert(up.clone(), pkg_id);
+            if !self.packages[pkg_id.0 as usize].nicknames.contains(&up) {
+                self.packages[pkg_id.0 as usize].nicknames.push(up);
+            }
+        }
+    }
+
+    pub fn use_package(&mut self, pkg_id: PackageId, used_id: PackageId) {
+        if !self.packages[pkg_id.0 as usize].use_list.contains(&used_id) {
+            self.packages[pkg_id.0 as usize].use_list.push(used_id);
+        }
+    }
+
+    /// Create a fresh uninterned symbol (`#:SYM`) without adding it to any package's symbol map.
+    pub fn make_uninterned(&mut self, raw_name: &str) -> Value {
+        let id = SymbolId(self.symbols.len() as u32);
+        self.symbols.push(SymbolEntry {
+            name: raw_name.to_ascii_uppercase(),
+            package: self.current_pkg,
+            value: Value::UNBOUND,
+            function: Value::UNBOUND,
+            is_macro: false,
+            is_special: false,
+            is_constant: false,
+            plist: Value::NIL,
+        });
+        Value::from_symbol_raw(id.0)
+    }
+
     pub fn export(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
         let name = self.symbols[sym_id.0 as usize].name.clone();
         self.packages[pkg_id.0 as usize]

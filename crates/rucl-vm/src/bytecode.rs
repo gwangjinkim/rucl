@@ -445,6 +445,65 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Cdr);
                     }
+                    "LOOP"
+                    | "DO"
+                    | "DO*"
+                    | "SETF"
+                    | "INCF"
+                    | "DECF"
+                    | "PUSH"
+                    | "POP"
+                    | "FLET"
+                    | "LABELS"
+                    | "MACROLET"
+                    | "SYMBOL-MACROLET"
+                    | "LAMBDA"
+                    | "FUNCTION"
+                    | "DEFMACRO"
+                    | "DEFVAR"
+                    | "DEFPARAMETER"
+                    | "DEFCONSTANT"
+                    | "DEFSTRUCT"
+                    | "DEFCLASS"
+                    | "DEFINE-CONDITION"
+                    | "DEFGENERIC"
+                    | "DEFMETHOD"
+                    | "CASE"
+                    | "ECASE"
+                    | "TYPECASE"
+                    | "ETYPECASE"
+                    | "DESTRUCTURING-BIND"
+                    | "MULTIPLE-VALUE-BIND"
+                    | "MULTIPLE-VALUE-SETQ"
+                    | "MULTIPLE-VALUE-LIST"
+                    | "MULTIPLE-VALUE-CALL"
+                    | "MULTIPLE-VALUE-PROG1"
+                    | "CATCH"
+                    | "THROW"
+                    | "UNWIND-PROTECT"
+                    | "HANDLER-CASE"
+                    | "IGNORE-ERRORS"
+                    | "RESTART-CASE"
+                    | "WITH-SLOTS"
+                    | "WITH-OUTPUT-TO-STRING"
+                    | "WITH-INPUT-FROM-STRING"
+                    | "WITH-OPEN-FILE"
+                    | "WITH-MUTEX"
+                    | "WITH-RECURSIVE-LOCK"
+                    | "DEFPACKAGE"
+                    | "IN-PACKAGE"
+                    | "PROGV"
+                    | "PROG2"
+                    | "PSETQ"
+                    | "PSETF"
+                    | "ROTATEF"
+                    | "SHIFTF" => {
+                        return Err(self.make_error(
+                            "COMPILE-BAILOUT",
+                            "Form stays in Tier-0 AST",
+                            form,
+                        ));
+                    }
                     _ => {
                         for &arg in &items[1..] {
                             self.compile_expr(arg, chunk, scope, macro_env)?;
@@ -673,7 +732,8 @@ impl Vm {
         if let Some(existing) = closure.compiled_bc {
             return Ok(Some(existing));
         }
-        if !closure.params.optional.is_empty()
+        if !closure.env.is_empty()
+            || !closure.params.optional.is_empty()
             || closure.params.rest.is_some()
             || !closure.params.keys.is_empty()
             || !closure
@@ -716,7 +776,9 @@ impl Vm {
         let bc_idx = self.bytecode_chunks.len() as u32;
         self.bytecode_chunks.push(fn_chunk);
         self.closures[c_idx].compiled_bc = Some(bc_idx);
-        if let Some(fn_sym) = closure.name {
+        if let Some(fn_sym) = closure.name
+            && self.heap.symbols.get(fn_sym).function == Value::from_function(0, c_idx as u32)
+        {
             self.heap.symbols.get_mut(fn_sym).function = Value::from_function(2, bc_idx);
         }
         Ok(Some(bc_idx))

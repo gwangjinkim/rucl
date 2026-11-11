@@ -75,6 +75,10 @@ impl LexicalEnv {
         }
         None
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty() && self.funcs.is_empty() && self.symbol_macros.is_empty()
+    }
 }
 
 /// Parsed Common Lisp Lambda List (`(a b &optional (c 10) &rest r &key (k 1))`),
@@ -237,6 +241,8 @@ pub struct Vm {
     pub stdout_capture: String,
     /// Named world snapshots for AI agent `fork-world` / `commit` / `rollback`.
     pub snapshots: HashMap<String, HeapSnapshot>,
+    /// Monotonic start instant for `GET-INTERNAL-REAL-TIME` and `GET-INTERNAL-RUN-TIME`.
+    pub start_instant: std::time::Instant,
 }
 
 impl Default for Vm {
@@ -272,10 +278,13 @@ impl Vm {
             fuel_remaining: None,
             stdout_capture: String::new(),
             snapshots: HashMap::new(),
+            start_instant: std::time::Instant::now(),
         };
+        vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
+        vm.heap.symbols.current_pkg = vm.heap.symbols.cl_user_pkg;
         vm
     }
 
@@ -575,6 +584,194 @@ impl Vm {
                         } else {
                             Ok(Value::NIL)
                         }
+                    }
+                    "WHEN" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        if self.eval(args[0], env)?.is_truthy() {
+                            self.eval_body(&args[1..], env)
+                        } else {
+                            Ok(Value::NIL)
+                        }
+                    }
+                    "UNLESS" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        if self.eval(args[0], env)?.is_nil() {
+                            self.eval_body(&args[1..], env)
+                        } else {
+                            Ok(Value::NIL)
+                        }
+                    }
+                    "COND" => {
+                        let clauses = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        for clause in clauses {
+                            let parts = self
+                                .heap
+                                .list_to_vec(clause)
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+                            if parts.is_empty() {
+                                continue;
+                            }
+                            let test_val = self.eval(parts[0], env)?;
+                            if test_val.is_truthy() {
+                                return if parts.len() == 1 {
+                                    Ok(test_val)
+                                } else {
+                                    self.eval_body(&parts[1..], env)
+                                };
+                            }
+                        }
+                        Ok(Value::NIL)
+                    }
+                    "AND" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let mut last = Value::T;
+                        for a in args {
+                            last = self.eval(a, env)?;
+                            if last.is_nil() {
+                                return Ok(Value::NIL);
+                            }
+                        }
+                        Ok(last)
+                    }
+                    "OR" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        for a in args {
+                            let v = self.eval(a, env)?;
+                            if v.is_truthy() {
+                                return Ok(v);
+                            }
+                        }
+                        Ok(Value::NIL)
+                    }
+                    "PROG1" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        let first = self.eval(args[0], env)?;
+                        let _ = self.eval_body(&args[1..], env)?;
+                        Ok(first)
+                    }
+                    "RETURN" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let val = if let Some(&expr) = args.first() {
+                            self.eval(expr, env)?
+                        } else {
+                            Value::NIL
+                        };
+                        Err(ControlSignal::ReturnFrom {
+                            name: SymbolId(0),
+                            value: val,
+                        })
+                    }
+                    "DOLIST" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let spec = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let var_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                        let list_val = self.eval(spec[1], env)?;
+                        let items = self
+                            .heap
+                            .list_to_vec(list_val)
+                            .map_err(|m| self.make_error("TYPE-ERROR", &m, list_val))?;
+                        let result_form = spec.get(2).copied();
+                        let body = &args[1..];
+                        let saved_vars_len = env.vars.len();
+                        let cell = Rc::new(RefCell::new(Value::NIL));
+                        env.vars.push((var_sym, Rc::clone(&cell)));
+                        for item in items {
+                            *cell.borrow_mut() = item;
+                            match self.eval_body(body, env) {
+                                Ok(_) => {}
+                                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                                    env.vars.truncate(saved_vars_len);
+                                    return Ok(value);
+                                }
+                                Err(other) => {
+                                    env.vars.truncate(saved_vars_len);
+                                    return Err(other);
+                                }
+                            }
+                        }
+                        *cell.borrow_mut() = Value::NIL;
+                        let res = if let Some(rf) = result_form {
+                            self.eval(rf, env)
+                        } else {
+                            Ok(Value::NIL)
+                        };
+                        env.vars.truncate(saved_vars_len);
+                        res
+                    }
+                    "DOTIMES" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let spec = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let var_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                        let count = self.eval(spec[1], env)?.as_fixnum().unwrap_or(0).max(0);
+                        let result_form = spec.get(2).copied();
+                        let body = &args[1..];
+                        let saved_vars_len = env.vars.len();
+                        let cell = Rc::new(RefCell::new(Value::from_fixnum(0)));
+                        env.vars.push((var_sym, Rc::clone(&cell)));
+                        for i in 0..count {
+                            *cell.borrow_mut() = Value::from_fixnum(i);
+                            match self.eval_body(body, env) {
+                                Ok(_) => {}
+                                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                                    env.vars.truncate(saved_vars_len);
+                                    return Ok(value);
+                                }
+                                Err(other) => {
+                                    env.vars.truncate(saved_vars_len);
+                                    return Err(other);
+                                }
+                            }
+                        }
+                        *cell.borrow_mut() = Value::from_fixnum(count);
+                        let res = if let Some(rf) = result_form {
+                            self.eval(rf, env)
+                        } else {
+                            Ok(Value::NIL)
+                        };
+                        env.vars.truncate(saved_vars_len);
+                        res
                     }
                     "PROGN" | "LOCALLY" => self.eval_progn(tail, env),
                     "EVAL-WHEN" => {
@@ -969,6 +1166,23 @@ impl Vm {
                     "DESTRUCTURING-BIND" => self.eval_destructuring_bind(tail, env, form),
                     "DEFPACKAGE" => self.eval_defpackage(tail, form),
                     "IN-PACKAGE" => self.eval_in_package(tail, form),
+                    "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        let spec = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        if let Some(&mutex_expr) = spec.first() {
+                            let _ = self.eval(mutex_expr, env)?;
+                        }
+                        self.eval_body(&args[1..], env)
+                    }
                     _ => {
                         // 2. Check if `sym` is a Macro
                         if self.heap.symbols.get(sym).is_macro {
@@ -1099,19 +1313,31 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
 
-        let mut new_env = env.clone();
+        let saved_vars_len = env.vars.len();
         let mut dynamic_restores: Vec<(SymbolId, Value)> = Vec::new();
 
         if sequential {
             for b in bindings {
-                let (sym, init_expr) = self.parse_let_binding(b, form)?;
-                let val = self.eval(init_expr, &mut new_env)?;
+                let (sym, init_expr) = match self.parse_let_binding(b, form) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        env.vars.truncate(saved_vars_len);
+                        return Err(e);
+                    }
+                };
+                let val = match self.eval(init_expr, env) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        env.vars.truncate(saved_vars_len);
+                        return Err(e);
+                    }
+                };
                 if self.heap.symbols.get(sym).is_special {
                     let old_val = self.heap.symbols.get(sym).value;
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
                 } else {
-                    new_env.bind_var(sym, val);
+                    env.bind_var(sym, val);
                 }
             }
         } else {
@@ -1127,12 +1353,13 @@ impl Vm {
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
                 } else {
-                    new_env.bind_var(sym, val);
+                    env.bind_var(sym, val);
                 }
             }
         }
 
-        let result = self.eval_body(&args[1..], &mut new_env);
+        let result = self.eval_body(&args[1..], env);
+        env.vars.truncate(saved_vars_len);
         // Always unwind dynamic (`special`) variable bindings!
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
             self.heap.symbols.get_mut(sym).value = old_val;
@@ -1754,14 +1981,16 @@ impl Vm {
             std::mem::take(&mut self.multiple_values)
         };
 
-        let mut new_env = env.clone();
+        let saved_vars_len = env.vars.len();
         for (i, v_sym) in var_list.iter().enumerate() {
             if let Some(s) = v_sym.as_symbol_raw() {
                 let bound_val = vals.get(i).copied().unwrap_or(Value::NIL);
-                new_env.bind_var(SymbolId(s), bound_val);
+                env.bind_var(SymbolId(s), bound_val);
             }
         }
-        self.eval_body(&args[2..], &mut new_env)
+        let res = self.eval_body(&args[2..], env);
+        env.vars.truncate(saved_vars_len);
+        res
     }
 
     fn eval_progv(
@@ -1921,6 +2150,41 @@ impl Vm {
             }
         }
 
+        // `(loop while <cond> do <body...>)` or `(loop until <cond> do <body...>)`
+        if let Some(first_sym) = tokens.first().and_then(|v| v.as_symbol_raw()) {
+            let first_kw = self.heap.symbols.name(SymbolId(first_sym));
+            if (first_kw == "WHILE" || first_kw == "UNTIL") && tokens.len() >= 3 {
+                let is_while = first_kw == "WHILE";
+                let cond_form = tokens[1];
+                let body_start = if tokens
+                    .get(2)
+                    .and_then(|v| v.as_symbol_raw())
+                    .is_some_and(|s| {
+                        let n = self.heap.symbols.name(SymbolId(s));
+                        n == "DO" || n == "DOING"
+                    }) {
+                    3
+                } else {
+                    2
+                };
+                let body_forms = &tokens[body_start..];
+                loop {
+                    self.tick_fuel(form)?;
+                    let c_val = self.eval(cond_form, env)?;
+                    if c_val.is_truthy() != is_while {
+                        return Ok(Value::NIL);
+                    }
+                    match self.eval_body(body_forms, env) {
+                        Ok(_) => {}
+                        Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                            return Ok(value);
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+        }
+
         // Extended ANSI `LOOP`: parse `for var in list` or `for var from a to b`, `when`/`unless`, `do`/`collect`/`sum`
         let mut idx = 0;
         let mut var_sym = SymbolId(0);
@@ -1999,8 +2263,9 @@ impl Vm {
             .unwrap_or_default();
         let body_expr = tokens.get(idx + 1).copied().unwrap_or(Value::NIL);
 
-        let mut loop_env = env.clone();
-        loop_env.bind_var(var_sym, Value::NIL);
+        let saved_vars_len = env.vars.len();
+        let cell = Rc::new(RefCell::new(Value::NIL));
+        env.vars.push((var_sym, Rc::clone(&cell)));
         let mut collected = Vec::new();
         let mut sum_acc = 0_i64;
         let mut count_acc = 0_i64;
@@ -2008,70 +2273,106 @@ impl Vm {
         let mut min_acc: Option<i64> = None;
 
         for item in iter_values {
-            loop_env.set_var(var_sym, item);
+            *cell.borrow_mut() = item;
             if let Some((expect_truthy, c_expr)) = cond_expr {
-                let c_val = self.eval(c_expr, &mut loop_env)?;
+                let c_val = match self.eval(c_expr, env) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        env.vars.truncate(saved_vars_len);
+                        return Err(e);
+                    }
+                };
                 if c_val.is_truthy() != expect_truthy {
                     continue;
                 }
             }
-            match action_kw.as_str() {
+            let step_res: Result<Option<Value>, ControlSignal> = (|| match action_kw.as_str() {
                 "COLLECT" | "COLLECTING" => {
-                    collected.push(self.eval(body_expr, &mut loop_env)?);
+                    collected.push(self.eval(body_expr, env)?);
+                    Ok(None)
+                }
+                "APPEND" | "APPENDING" | "NCONC" | "NCONCING" => {
+                    let sub_val = self.eval(body_expr, env)?;
+                    if let Ok(sub_items) = self.heap.list_to_vec(sub_val) {
+                        collected.extend(sub_items);
+                    }
+                    Ok(None)
                 }
                 "SUM" | "SUMMING" => {
-                    let v = self.eval(body_expr, &mut loop_env)?;
+                    let v = self.eval(body_expr, env)?;
                     sum_acc += v.as_fixnum().unwrap_or(0);
+                    Ok(None)
                 }
                 "COUNT" | "COUNTING" => {
-                    let v = self.eval(body_expr, &mut loop_env)?;
+                    let v = self.eval(body_expr, env)?;
                     if v.is_truthy() {
                         count_acc += 1;
                     }
+                    Ok(None)
                 }
                 "MAXIMIZE" | "MAXIMIZING" => {
-                    let n = self
-                        .eval(body_expr, &mut loop_env)?
-                        .as_fixnum()
-                        .unwrap_or(0);
+                    let n = self.eval(body_expr, env)?.as_fixnum().unwrap_or(0);
                     max_acc = Some(max_acc.map_or(n, |m| m.max(n)));
+                    Ok(None)
                 }
                 "MINIMIZE" | "MINIMIZING" => {
-                    let n = self
-                        .eval(body_expr, &mut loop_env)?
-                        .as_fixnum()
-                        .unwrap_or(0);
+                    let n = self.eval(body_expr, env)?.as_fixnum().unwrap_or(0);
                     min_acc = Some(min_acc.map_or(n, |m| m.min(n)));
+                    Ok(None)
                 }
                 "ALWAYS" => {
-                    let v = self.eval(body_expr, &mut loop_env)?;
+                    let v = self.eval(body_expr, env)?;
                     if v.is_nil() {
-                        return Ok(Value::NIL);
+                        return Ok(Some(Value::NIL));
                     }
+                    Ok(None)
                 }
                 "NEVER" => {
-                    let v = self.eval(body_expr, &mut loop_env)?;
+                    let v = self.eval(body_expr, env)?;
                     if v.is_truthy() {
-                        return Ok(Value::NIL);
+                        return Ok(Some(Value::NIL));
                     }
+                    Ok(None)
                 }
                 "THEREIS" => {
-                    let v = self.eval(body_expr, &mut loop_env)?;
+                    let v = self.eval(body_expr, env)?;
                     if v.is_truthy() {
-                        return Ok(v);
+                        return Ok(Some(v));
                     }
+                    Ok(None)
                 }
                 "DO" | "DOING" => {
                     for &e in &tokens[idx + 1..] {
-                        self.eval(e, &mut loop_env)?;
+                        match self.eval(e, env) {
+                            Ok(_) => {}
+                            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                                return Ok(Some(value));
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
+                    Ok(None)
                 }
-                _ => {}
+                _ => Ok(None),
+            })();
+            match step_res {
+                Ok(Some(early_val)) => {
+                    env.vars.truncate(saved_vars_len);
+                    return Ok(early_val);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    env.vars.truncate(saved_vars_len);
+                    return Err(e);
+                }
             }
         }
+        env.vars.truncate(saved_vars_len);
 
         match action_kw.as_str() {
-            "COLLECT" | "COLLECTING" => Ok(self.heap.list(&collected)),
+            "COLLECT" | "COLLECTING" | "APPEND" | "APPENDING" | "NCONC" | "NCONCING" => {
+                Ok(self.heap.list(&collected))
+            }
             "SUM" | "SUMMING" => Ok(Value::from_fixnum(sum_acc)),
             "COUNT" | "COUNTING" => Ok(Value::from_fixnum(count_acc)),
             "MAXIMIZE" | "MAXIMIZING" => Ok(Value::from_fixnum(max_acc.unwrap_or(0))),
@@ -2813,12 +3114,30 @@ impl Vm {
                 && !opt_items.is_empty()
             {
                 let head = self.designator_str(opt_items[0]);
-                if head == "EXPORT" {
-                    for &exp in &opt_items[1..] {
-                        let s_name = self.designator_str(exp);
-                        let sym_id = self.heap.symbols.intern_in(pkg_id, &s_name);
-                        self.heap.symbols.export(pkg_id, sym_id);
+                match head.as_str() {
+                    "NICKNAMES" => {
+                        let nicks: Vec<String> = opt_items[1..]
+                            .iter()
+                            .map(|&x| self.designator_str(x))
+                            .collect();
+                        self.heap.symbols.add_nicknames(pkg_id, &nicks);
                     }
+                    "USE" => {
+                        for &u in &opt_items[1..] {
+                            let u_name = self.designator_str(u);
+                            if let Some(u_id) = self.heap.symbols.find_package(&u_name) {
+                                self.heap.symbols.use_package(pkg_id, u_id);
+                            }
+                        }
+                    }
+                    "EXPORT" => {
+                        for &exp in &opt_items[1..] {
+                            let s_name = self.designator_str(exp);
+                            let sym_id = self.heap.symbols.intern_in(pkg_id, &s_name);
+                            self.heap.symbols.export(pkg_id, sym_id);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3000,7 +3319,7 @@ impl Vm {
                     return self.exec_bytecode(&chunk, args);
                 }
                 self.closures[c_idx].call_count += 1;
-                if self.closures[c_idx].call_count >= 50
+                if self.closures[c_idx].call_count == 50
                     && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
                 {
                     let chunk = self.bytecode_chunks[bc_idx as usize].clone();
@@ -5122,7 +5441,19 @@ impl Vm {
         self.def_builtin_in_pkg("SB-EXT", "POSIX-GETENV", getenv_fn);
         self.def_builtin_in_pkg("UIOP", "GETENV", getenv_fn);
 
-        // `SB-THREAD:MAKE-THREAD` -> Runs closure in an isolated Rust snapshot or thread!
+        // `SB-THREAD` compatibility suite for `bordeaux-threads` (`bt`)!
+        if let Some(sb_thread_pkg) = self.heap.symbols.find_package("SB-THREAD") {
+            let cur_th_id = self
+                .heap
+                .symbols
+                .intern_in(sb_thread_pkg, "*CURRENT-THREAD*");
+            self.heap.symbols.export(sb_thread_pkg, cur_th_id);
+            let tag = self.heap.symbols.intern(":SB-THREAD");
+            let main_name = self.heap.alloc_str("main thread");
+            let main_th = self.heap.alloc_vector(vec![tag, main_name, Value::T]);
+            self.heap.symbols.get_mut(cur_th_id).is_special = true;
+            self.heap.symbols.get_mut(cur_th_id).value = main_th;
+        }
         self.def_builtin_in_pkg("SB-THREAD", "MAKE-THREAD", |vm, args| {
             if args.is_empty() {
                 return Err(vm.make_error(
@@ -5131,11 +5462,202 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            let mut name_val = vm.heap.alloc_str("anonymous-thread");
+            let mut call_args = Vec::new();
+            for pair in args[1..].chunks(2) {
+                if pair.len() == 2 {
+                    match vm.designator_str(pair[0]).as_str() {
+                        "NAME" => name_val = pair[1],
+                        "ARGUMENTS" => {
+                            call_args = if pair[1].is_list() {
+                                vm.heap.list_to_vec(pair[1]).unwrap_or_default()
+                            } else {
+                                vec![pair[1]]
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let mut env = LexicalEnv::new();
-            vm.apply_function(args[0], &[], &mut env)
+            let res = vm.apply_function(args[0], &call_args, &mut env)?;
+            let tag = vm.heap.symbols.intern(":SB-THREAD");
+            Ok(vm.heap.alloc_vector(vec![tag, name_val, res]))
         });
-        self.def_builtin_in_pkg("SB-THREAD", "JOIN-THREAD", |_, args| {
-            Ok(args.first().copied().unwrap_or(Value::NIL))
+        self.def_builtin_in_pkg("SB-THREAD", "JOIN-THREAD", |vm, args| {
+            let th = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = th.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() == 3
+            {
+                return Ok(vec[2]);
+            }
+            Ok(th)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "THREAD-NAME", |vm, args| {
+            let th = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = th.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(vm.heap.alloc_str("main thread"))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "THREAD-ALIVE-P", |_, _| Ok(Value::NIL));
+        self.def_builtin_in_pkg("SB-THREAD", "THREAD-P", |vm, args| {
+            let th = args.first().copied().unwrap_or(Value::NIL);
+            let tag = vm.heap.symbols.intern(":SB-THREAD");
+            let is_th = if let Some((0, v_idx)) = th.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+            {
+                vec.first().copied() == Some(tag)
+            } else {
+                false
+            };
+            Ok(if is_th { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "LIST-ALL-THREADS", |vm, _| {
+            let tag = vm.heap.symbols.intern(":SB-THREAD");
+            let main_name = vm.heap.alloc_str("main thread");
+            let main_th = vm.heap.alloc_vector(vec![tag, main_name, Value::T]);
+            Ok(vm.heap.list(&[main_th]))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "MAKE-MUTEX", |vm, args| {
+            let mut name_val = vm.heap.alloc_str("anonymous-mutex");
+            for pair in args.chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "NAME" {
+                    name_val = pair[1];
+                }
+            }
+            let tag = vm.heap.symbols.intern(":SB-MUTEX");
+            Ok(vm
+                .heap
+                .alloc_vector(vec![tag, name_val, Value::from_fixnum(0)]))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "MUTEX-NAME", |vm, args| {
+            let m = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = m.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "GRAB-MUTEX", |vm, args| {
+            let m = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = m.as_vector()
+                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+            {
+                let cur = vec[2].as_fixnum().unwrap_or(0);
+                vec[2] = Value::from_fixnum(cur + 1);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "RELEASE-MUTEX", |vm, args| {
+            let m = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = m.as_vector()
+                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+            {
+                let cur = vec[2].as_fixnum().unwrap_or(0);
+                vec[2] = Value::from_fixnum((cur - 1).max(0));
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "WITH-MUTEX", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-THREAD", "WITH-RECURSIVE-LOCK", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-THREAD", "MAKE-WAITQUEUE", |vm, args| {
+            let mut name_val = vm.heap.alloc_str("anonymous-waitqueue");
+            for pair in args.chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "NAME" {
+                    name_val = pair[1];
+                }
+            }
+            let tag = vm.heap.symbols.intern(":SB-WAITQUEUE");
+            Ok(vm
+                .heap
+                .alloc_vector(vec![tag, name_val, Value::from_fixnum(0)]))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "WAITQUEUE-NAME", |vm, args| {
+            let wq = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = wq.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "CONDITION-WAIT", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-THREAD", "CONDITION-NOTIFY", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-THREAD", "MAKE-SEMAPHORE", |vm, args| {
+            let mut name_val = vm.heap.alloc_str("anonymous-semaphore");
+            let mut count_val = Value::from_fixnum(0);
+            for pair in args.chunks(2) {
+                if pair.len() == 2 {
+                    match vm.designator_str(pair[0]).as_str() {
+                        "NAME" => name_val = pair[1],
+                        "COUNT" => count_val = pair[1],
+                        _ => {}
+                    }
+                }
+            }
+            let tag = vm.heap.symbols.intern(":SB-SEMAPHORE");
+            Ok(vm.heap.alloc_vector(vec![tag, name_val, count_val]))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "SEMAPHORE-NAME", |vm, args| {
+            let sem = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = sem.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "SEMAPHORE-COUNT", |vm, args| {
+            let sem = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = sem.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+            {
+                return Ok(vec[2]);
+            }
+            Ok(Value::from_fixnum(0))
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "SIGNAL-SEMAPHORE", |vm, args| {
+            let sem = args.first().copied().unwrap_or(Value::NIL);
+            let delta = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(1);
+            if let Some((0, v_idx)) = sem.as_vector()
+                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+            {
+                let cur = vec[2].as_fixnum().unwrap_or(0);
+                vec[2] = Value::from_fixnum(cur + delta);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "WAIT-ON-SEMAPHORE", |vm, args| {
+            let sem = args.first().copied().unwrap_or(Value::NIL);
+            let mut n = 1_i64;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "N" {
+                    n = pair[1].as_fixnum().unwrap_or(1);
+                }
+            }
+            if let Some((0, v_idx)) = sem.as_vector()
+                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+            {
+                let cur = vec[2].as_fixnum().unwrap_or(0);
+                let next = (cur - n).max(0);
+                vec[2] = Value::from_fixnum(next);
+                return Ok(vec[2]);
+            }
+            Ok(Value::from_fixnum(0))
         });
 
         // `SB-SYS:INT-SAP` & `SB-SYS:SAP-INT` (System Area Pointers for FFI)
