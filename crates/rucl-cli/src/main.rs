@@ -2,7 +2,7 @@
 //! and `--agent-eval` JSON Sandbox Mode.
 
 use rucl_mcp::McpServer;
-use rucl_vm::{ControlSignal, Vm};
+use rucl_vm::{ControlSignal, EvaluatorMode, Vm};
 use rucll::Rucll;
 use ruclo::RucloManifest;
 use std::env;
@@ -12,14 +12,26 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let mut vm = Vm::new();
 
-    if args.len() >= 2 && args[1] == "mcp" {
+    let mut arg_idx = 1;
+    while arg_idx < args.len() {
+        match args[arg_idx].as_str() {
+            "--interpret" => vm.set_evaluator_mode(EvaluatorMode::Interpret),
+            "--compile" => vm.set_evaluator_mode(EvaluatorMode::Compile),
+            "--auto" => vm.set_evaluator_mode(EvaluatorMode::Auto),
+            _ => break,
+        }
+        arg_idx += 1;
+    }
+    let rest = &args[arg_idx..];
+
+    if !rest.is_empty() && rest[0] == "mcp" {
         let mut mcp = McpServer { vm };
         mcp.run_stdio_loop();
         return;
     }
 
-    if args.len() >= 3 && args[1] == "--eval" {
-        match vm.eval_str(&args[2]) {
+    if rest.len() >= 2 && rest[0] == "--eval" {
+        match vm.eval_str(&rest[1]) {
             Ok(val) => {
                 if !vm.stdout_capture.is_empty() {
                     print!("{}", vm.stdout_capture);
@@ -34,18 +46,18 @@ fn main() {
         return;
     }
 
-    let is_lisp_file = args.get(1).is_some_and(|a| {
+    let is_lisp_file = rest.first().is_some_and(|a| {
         std::path::Path::new(a)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lisp"))
     });
-    if args.len() >= 2
-        && (args[1] == "--script" || args[1] == "--load" || args[1] == "run" || is_lisp_file)
+    if !rest.is_empty()
+        && (rest[0] == "--script" || rest[0] == "--load" || rest[0] == "run" || is_lisp_file)
     {
         let path = if is_lisp_file {
-            &args[1]
+            rest[0].as_str()
         } else {
-            args.get(2).map_or("", String::as_str)
+            rest.get(1).map_or("", String::as_str)
         };
         let src = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -68,12 +80,12 @@ fn main() {
         return;
     }
 
-    if args.len() >= 3 && (args[1] == "rucll" || args[1] == "lint") {
-        let fix_mode = args.get(2).is_some_and(|a| a == "--fix");
+    if rest.len() >= 2 && (rest[0] == "rucll" || rest[0] == "lint") {
+        let fix_mode = rest.get(1).is_some_and(|a| a == "--fix");
         let code = if fix_mode {
-            args.get(3).map_or("", String::as_str)
+            rest.get(2).map_or("", String::as_str)
         } else {
-            args[2].as_str()
+            rest[1].as_str()
         };
         if fix_mode {
             match Rucll::fix_str(code) {
@@ -104,8 +116,8 @@ fn main() {
         return;
     }
 
-    if args.len() >= 3 && args[1] == "ruclo" {
-        match RucloManifest::from_asd_str(&args[2]) {
+    if rest.len() >= 2 && rest[0] == "ruclo" {
+        match RucloManifest::from_asd_str(&rest[1]) {
             Ok(manifest) => {
                 print!("{}", manifest.to_ruclo_toml());
             }
@@ -117,9 +129,9 @@ fn main() {
         return;
     }
 
-    if args.len() >= 3 && args[1] == "--agent-eval" {
+    if rest.len() >= 2 && rest[0] == "--agent-eval" {
         // AI-Agent JSON mode: evaluates with fuel bound and outputs structured JSON!
-        match vm.eval_sandboxed(&args[2], 1_000_000, true) {
+        match vm.eval_sandboxed(&rest[1], 1_000_000, true) {
             Ok(val) => {
                 let prin1 = vm.heap.prin1(val).replace('"', "\\\"");
                 println!(r#"{{"status":"OK","result":"{prin1}"}}"#);

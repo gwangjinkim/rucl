@@ -587,6 +587,30 @@ fn ansi_file_io_with_open_file_probe_file_and_load() {
     assert_eq!(vm.heap.prin1(val), "(T T 64)");
 }
 
+#[test]
+fn ansi_compile_file_forces_compile_mode_and_restores_evaluator_mode() {
+    let mut vm = Vm::new();
+    let tmp_path = std::env::temp_dir().join("rucl_test_compile_file_mode.lisp");
+    let path_str = tmp_path.to_str().unwrap().replace('\\', "/");
+
+    let code = format!(
+        r#"(progn
+             (with-open-file (out "{path_str}" :direction :output)
+               (princ "(defun cf-square (n) (* n n))" out))
+             (setf sb-ext:*evaluator-mode* :interpret)
+             (let* ((out-path (compile-file "{path_str}"))
+                    (tier-after (sb-ext:function-tier #'cf-square))
+                    (comp-after (compiled-function-p #'cf-square))
+                    (mode-after sb-ext:*evaluator-mode*)
+                    (res (cf-square 9)))
+               (list (stringp out-path) tier-after comp-after mode-after res)))"#
+    );
+
+    let val = vm.eval_str(&code).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(vm.heap.prin1(val), "(T 1 T :INTERPRET 81)");
+}
+
 // ============================================================================
 // Phases 10–13: CL:COMPILE, CL:DISASSEMBLE, DO/DO*, ROTATEF/SHIFTF,
 // DEFINE-CONDITION, MAKE-ARRAY, SET-MACRO-CHARACTER, and Auto-Tiering JIT
@@ -897,4 +921,71 @@ deftest_ansi!(
              (sb-thread:wait-on-semaphore sem)
              (> (get-internal-real-time) 0)))))",
     "((1 2 3 4 5) (10 15 20 25) \"worker\" 42 2 T)"
+);
+
+deftest_ansi!(
+    ansi_sb_ext_evaluator_mode_interpret_compile_auto,
+    "(progn
+       (let ((default-mode sb-ext:*evaluator-mode*))
+         (setf sb-ext:*evaluator-mode* :interpret)
+         (defun interp-add (x) (+ x 1))
+         (let ((acc 0)
+               (tier-init (sb-ext:function-tier #'interp-add))
+               (comp-init (compiled-function-p #'interp-add)))
+           (dotimes (i 20)
+             (setq acc (interp-add acc)))
+           (let ((tier-after-calls (sb-ext:function-tier #'interp-add))
+                 (comp-after-calls (compiled-function-p #'interp-add)))
+             (compile 'interp-add)
+             (let ((tier-manual (sb-ext:function-tier #'interp-add))
+                   (comp-manual (compiled-function-p #'interp-add))
+                   (manual-res (interp-add 41)))
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun comp-mul (x y) (* x y))
+               (let* ((lam (lambda (x) (+ x 5)))
+                      (comp-tier (sb-ext:function-tier #'comp-mul))
+                      (comp-p (compiled-function-p #'comp-mul))
+                      (lam-tier (sb-ext:function-tier lam))
+                      (lam-p (compiled-function-p lam))
+                      (top-sum (eval '(let ((s 0)) (dotimes (i 10) (setq s (+ s i))) s))))
+                 (let ((dyn-tier
+                         (let ((sb-ext:*evaluator-mode* :interpret))
+                           (defun dyn-interp (x) (+ x 2))
+                           (dyn-interp 1)
+                           (sb-ext:function-tier #'dyn-interp))))
+                   (defun dyn-comp (x) (+ x 3))
+                   (let* ((restored-mode sb-ext:*evaluator-mode*)
+                          (dyn-after-tier (sb-ext:function-tier #'dyn-comp))
+                          (anon-compiled (compile nil '(lambda (x) (+ x 10)))))
+                     (setf sb-ext:*evaluator-mode* :auto)
+                     (list default-mode
+                           tier-init comp-init
+                           tier-after-calls comp-after-calls acc
+                           tier-manual comp-manual manual-res
+                           comp-tier comp-p lam-tier lam-p top-sum
+                           dyn-tier restored-mode dyn-after-tier
+                           (compiled-function-p anon-compiled)
+                           (funcall anon-compiled 5))))))))))",
+    "(:AUTO 0 NIL 0 NIL 20 1 T 42 1 T 1 T 45 0 :COMPILE 1 T 15)"
+);
+
+deftest_ansi!(
+    ansi_sb_ext_evaluator_mode_resume_auto_and_fallback,
+    "(progn
+       (setf sb-ext:*evaluator-mode* :interpret)
+       (defun resume-fn (x) (+ x 10))
+       (dotimes (i 5) (resume-fn i))
+       (let ((tier-in-interp (sb-ext:function-tier #'resume-fn)))
+         (setf sb-ext:*evaluator-mode* :auto)
+         (let ((res (resume-fn 7))
+               (tier-in-auto (sb-ext:function-tier #'resume-fn)))
+           (setf sb-ext:*evaluator-mode* :compile)
+           (defun opt-fallback (x &optional (y 1)) (+ x y))
+           (let* ((k 100)
+                  (cap-fn (lambda (x) (+ x k))))
+             (setf sb-ext:*evaluator-mode* :auto)
+             (list tier-in-interp res tier-in-auto
+                   (opt-fallback 5) (opt-fallback 5 6)
+                   (funcall cap-fn 23))))))",
+    "(0 17 1 6 11 123)"
 );

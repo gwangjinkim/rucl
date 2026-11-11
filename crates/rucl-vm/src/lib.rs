@@ -80,6 +80,14 @@ impl LexicalEnv {
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty() && self.funcs.is_empty() && self.symbol_macros.is_empty()
     }
+
+    pub fn var_syms(&self) -> Vec<SymbolId> {
+        self.vars.iter().map(|(s, _)| *s).collect()
+    }
+
+    pub fn has_funcs_or_symbol_macros(&self) -> bool {
+        !self.funcs.is_empty() || !self.symbol_macros.is_empty()
+    }
 }
 
 /// Parsed Common Lisp Lambda List (`(a b &optional (c 10) &rest r &key (k 1))`),
@@ -384,6 +392,17 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
     })
 }
 
+/// Evaluator execution policy controlled via `SB-EXT:*EVALUATOR-MODE*` and CLI flags.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EvaluatorMode {
+    /// Default RUCL hybrid mode: start closures in Tier-0 AST and auto-promote on first call.
+    Auto,
+    /// SBCL `:interpret`-style mode: keep uncompiled closures in Tier-0 AST without auto-promotion.
+    Interpret,
+    /// SBCL `:compile`-style mode: eagerly compile eligible `defun`, `lambda`, and top-level forms to Tier-1 bytecode.
+    Compile,
+}
+
 /// The RUCL Virtual Machine & Compiler Environment.
 #[derive(Clone)]
 pub struct Vm {
@@ -410,8 +429,11 @@ pub struct Vm {
     pub snapshots: HashMap<String, HeapSnapshot>,
     /// Monotonic start instant for `GET-INTERNAL-REAL-TIME` and `GET-INTERNAL-RUN-TIME`.
     pub start_instant: std::time::Instant,
-    /// When `true` (after bootstrap completes), `DEFUN` eagerly compiles eligible closures to bytecode.
-    pub eager_compile: bool,
+    /// Cached `SB-EXT:*EVALUATOR-MODE*` symbol ID and keyword values (`:AUTO` / `:INTERPRET` / `:COMPILE`).
+    evaluator_mode_sym: Option<SymbolId>,
+    kw_auto: Value,
+    kw_interpret: Value,
+    kw_compile: Value,
     /// Packages whose pre-registered native Rust intrinsics (`kind == 1`) should not be shadowed by slow Lisp `DEFUN`s.
     pub accelerated_pkgs: Vec<rucl_core::PackageId>,
     /// Native combinator closures (`CURRY`, `RCURRY`, `COMPOSE`), indexed by `Function` kind `4`.
@@ -457,7 +479,10 @@ impl Vm {
             stdout_capture: String::new(),
             snapshots: HashMap::new(),
             start_instant: std::time::Instant::now(),
-            eager_compile: false,
+            evaluator_mode_sym: None,
+            kw_auto: Value::NIL,
+            kw_interpret: Value::NIL,
+            kw_compile: Value::NIL,
             accelerated_pkgs: Vec::new(),
             native_closures: Vec::new(),
             cached_anon_thread_name: None,
@@ -468,9 +493,101 @@ impl Vm {
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
-        vm.eager_compile = true;
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_user_pkg;
         vm
+    }
+
+    /// Return the active evaluator mode from `SB-EXT:*EVALUATOR-MODE*` (`:AUTO` default).
+    #[inline]
+    pub fn evaluator_mode(&self) -> EvaluatorMode {
+        let Some(sym) = self.evaluator_mode_sym else {
+            return EvaluatorMode::Auto;
+        };
+        let val = self.heap.symbols.get(sym).value;
+        if val == self.kw_interpret {
+            EvaluatorMode::Interpret
+        } else if val == self.kw_compile {
+            EvaluatorMode::Compile
+        } else {
+            EvaluatorMode::Auto
+        }
+    }
+
+    /// Update `SB-EXT:*EVALUATOR-MODE*` programmatically (e.g. from `--interpret` / `--compile`).
+    pub fn set_evaluator_mode(&mut self, mode: EvaluatorMode) {
+        if let Some(sym) = self.evaluator_mode_sym {
+            self.heap.symbols.get_mut(sym).value = match mode {
+                EvaluatorMode::Auto => self.kw_auto,
+                EvaluatorMode::Interpret => self.kw_interpret,
+                EvaluatorMode::Compile => self.kw_compile,
+            };
+        }
+    }
+
+    /// Eagerly compile an eligible closure when `SB-EXT:*EVALUATOR-MODE*` is `:COMPILE`.
+    #[inline]
+    fn maybe_compile_closure_eager(&mut self, fn_val: Value) {
+        if self.evaluator_mode() == EvaluatorMode::Compile
+            && let Some((0, c_idx)) = fn_val.as_function()
+        {
+            let _ = self.compile_closure_idx(c_idx as usize);
+        }
+    }
+
+    /// Compile an explicit `(compile target &optional definition)` call per ANSI CL.
+    fn compile_definition(
+        &mut self,
+        target: Value,
+        def: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        if let Some(def) = def {
+            let name_sym_opt = target
+                .as_symbol_raw()
+                .filter(|_| !target.is_nil())
+                .map(SymbolId);
+            let mut env = LexicalEnv::new();
+            let fn_val = if let Some(cid) = def.as_cons()
+                && self
+                    .heap
+                    .conses
+                    .car(cid)
+                    .as_symbol_raw()
+                    .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "LAMBDA")
+            {
+                self.make_closure(name_sym_opt, self.heap.conses.cdr(cid), &env)?
+            } else if def.tag() == Tag::Function {
+                def
+            } else {
+                self.eval(def, &mut env)?
+            };
+            let compiled_fn = if let Some((0, c_idx)) = fn_val.as_function()
+                && let Some(bc_idx) = self.compile_closure_idx(c_idx as usize)?
+            {
+                Value::from_function(2, bc_idx)
+            } else {
+                fn_val
+            };
+            let result = if let Some(fn_sym) = name_sym_opt {
+                let entry = self.heap.symbols.get_mut(fn_sym);
+                entry.function = compiled_fn;
+                entry.is_macro = false;
+                target
+            } else {
+                compiled_fn
+            };
+            self.multiple_values = vec![result, Value::NIL, Value::NIL];
+            return Ok(result);
+        }
+        if let Some(sym_raw) = target.as_symbol_raw() {
+            let fn_val = self.heap.symbols.get(SymbolId(sym_raw)).function;
+            if let Some((0, c_idx)) = fn_val.as_function() {
+                let _ = self.compile_closure_idx(c_idx as usize)?;
+            }
+        } else if let Some((0, c_idx)) = target.as_function() {
+            let _ = self.compile_closure_idx(c_idx as usize)?;
+        }
+        self.multiple_values = vec![target, Value::NIL, Value::NIL];
+        Ok(target)
     }
 
     /// Expand any user-registered `set-macro-character` reader macros in `src`.
@@ -536,6 +653,54 @@ impl Vm {
         Ok(out)
     }
 
+    /// Evaluate a single top-level form under the active `SB-EXT:*EVALUATOR-MODE*`.
+    pub fn eval_toplevel(&mut self, raw_form: Value) -> Result<Value, ControlSignal> {
+        let mut env = LexicalEnv::new();
+        if self.evaluator_mode() != EvaluatorMode::Compile {
+            return self.eval(raw_form, &mut env);
+        }
+        let form = self.macroexpand(raw_form, &mut env)?;
+        if let Some(cid) = form.as_cons() {
+            let head = self.heap.conses.car(cid);
+            if let Some(sym_raw) = head.as_symbol_raw() {
+                let name = self.heap.symbols.name(SymbolId(sym_raw));
+                if name == "PROGN" {
+                    let mut cur = self.heap.conses.cdr(cid);
+                    let mut last = Value::NIL;
+                    while let Some(sub_cid) = cur.as_cons() {
+                        let sub_form = self.heap.conses.car(sub_cid);
+                        last = self.eval_toplevel(sub_form)?;
+                        cur = self.heap.conses.cdr(sub_cid);
+                    }
+                    return Ok(last);
+                }
+                if !matches!(
+                    name,
+                    "DEFUN"
+                        | "DEFMACRO"
+                        | "DEFVAR"
+                        | "DEFPARAMETER"
+                        | "DEFCONSTANT"
+                        | "DEFPACKAGE"
+                        | "IN-PACKAGE"
+                        | "DEFSTRUCT"
+                        | "DEFCLASS"
+                        | "DEFINE-CONDITION"
+                        | "DEFGENERIC"
+                        | "DEFMETHOD"
+                ) {
+                    match self.compile_toplevel_form_pure(form) {
+                        Ok(chunk) => return self.exec_bytecode(&chunk, &[]),
+                        Err(ControlSignal::Condition(ref rep))
+                            if rep.condition_type == "COMPILE-BAILOUT" => {}
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+        }
+        self.eval(form, &mut env)
+    }
+
     /// Parse & evaluate a string of Common Lisp code, returning the last value.
     /// Reads and evaluates form-by-form so `(in-package ...)` and `defpackage`
     /// take effect immediately for subsequent forms in the same file/string!
@@ -543,12 +708,11 @@ impl Vm {
         let processed = self.preprocess_reader_macros(src)?;
         let mut reader = Reader::new(&processed);
         let mut last = Value::NIL;
-        let mut env = LexicalEnv::new();
         while let Some(form) = reader
             .read_next(&mut self.heap)
             .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?
         {
-            last = self.eval(form, &mut env)?;
+            last = self.eval_toplevel(form)?;
         }
         Ok(last)
     }
@@ -711,6 +875,7 @@ impl Vm {
                     {
                         let closure_val =
                             self.make_closure(None, self.heap.conses.cdr(head_cid), env)?;
+                        self.maybe_compile_closure_eager(closure_val);
                         return self.apply_call_list(closure_val, tail, env, form);
                     }
                 }
@@ -1017,7 +1182,11 @@ impl Vm {
                     Some(SpecialOp::Setq) => self.eval_setq(tail, env, form),
                     Some(SpecialOp::Let) => self.eval_let(tail, env, false, form),
                     Some(SpecialOp::LetStar) => self.eval_let(tail, env, true, form),
-                    Some(SpecialOp::Lambda) => self.make_closure(None, tail, env),
+                    Some(SpecialOp::Lambda) => {
+                        let closure_val = self.make_closure(None, tail, env)?;
+                        self.maybe_compile_closure_eager(closure_val);
+                        Ok(closure_val)
+                    }
                     Some(SpecialOp::Function) => self.eval_function_special(tail, env, form),
                     Some(SpecialOp::Defun) => self.eval_defun(tail, env, form),
                     Some(SpecialOp::Defmacro) => self.eval_defmacro(tail, env, form),
@@ -1701,7 +1870,9 @@ impl Vm {
             let head = self.heap.conses.car(cid);
             if let Some(s) = head.as_symbol_raw() {
                 if self.heap.symbols.name(SymbolId(s)) == "LAMBDA" {
-                    return self.make_closure(None, self.heap.conses.cdr(cid), env);
+                    let closure_val = self.make_closure(None, self.heap.conses.cdr(cid), env)?;
+                    self.maybe_compile_closure_eager(closure_val);
+                    return Ok(closure_val);
                 }
             }
             Err(self.make_error("PROGRAM-ERROR", "Invalid FUNCTION designator", form))
@@ -1880,6 +2051,7 @@ impl Vm {
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
         entry.is_macro = false;
+        self.maybe_compile_closure_eager(closure_val);
         Ok(parts[0])
     }
 
@@ -3715,11 +3887,13 @@ impl Vm {
                 if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
                     return self.exec_bytecode_idx(bc_idx, args);
                 }
-                self.closures[c_idx].call_count += 1;
-                if self.closures[c_idx].call_count == 1
-                    && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
-                {
-                    return self.exec_bytecode_idx(bc_idx, args);
+                if self.evaluator_mode() != EvaluatorMode::Interpret {
+                    self.closures[c_idx].call_count += 1;
+                    if self.closures[c_idx].call_count == 1
+                        && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
+                    {
+                        return self.exec_bytecode_idx(bc_idx, args);
+                    }
                 }
 
                 // Lexical Closure (Tier-0 AST Interpreter)
@@ -4940,8 +5114,8 @@ impl Vm {
             vm.apply_function(args[0], &call_args, &mut env)
         });
         self.def_builtin("EVAL", |vm, args| {
-            let mut env = LexicalEnv::new();
-            vm.eval(args[0], &mut env)
+            let form = args.first().copied().unwrap_or(Value::NIL);
+            vm.eval_toplevel(form)
         });
         self.def_builtin("VALUES", |vm, args| {
             vm.multiple_values = args.to_vec();
@@ -5108,17 +5282,7 @@ impl Vm {
         });
         self.def_builtin("COMPILE", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);
-            if let Some(sym_raw) = target.as_symbol_raw() {
-                let fn_sym = SymbolId(sym_raw);
-                let fn_val = vm.heap.symbols.get(fn_sym).function;
-                if let Some((0, c_idx)) = fn_val.as_function() {
-                    let _ = vm.compile_closure_idx(c_idx as usize)?;
-                }
-            } else if let Some((0, c_idx)) = target.as_function() {
-                let _ = vm.compile_closure_idx(c_idx as usize)?;
-            }
-            vm.multiple_values = vec![target, Value::NIL, Value::NIL];
-            Ok(target)
+            vm.compile_definition(target, args.get(1).copied())
         });
         self.def_builtin("COMPILED-FUNCTION-P", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);
@@ -5203,7 +5367,13 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
             let src = std::fs::read_to_string(&p)
                 .map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
-            vm.eval_str(&src)?;
+            let prev_mode = vm.evaluator_mode_sym.map(|s| vm.heap.symbols.get(s).value);
+            vm.set_evaluator_mode(EvaluatorMode::Compile);
+            let eval_res = vm.eval_str(&src);
+            if let (Some(sym), Some(val)) = (vm.evaluator_mode_sym, prev_mode) {
+                vm.heap.symbols.get_mut(sym).value = val;
+            }
+            eval_res?;
             let fasl_path = format!("{p}.fasl");
             let out_val = vm.heap.alloc_str(&fasl_path);
             vm.multiple_values = vec![out_val, Value::NIL, Value::NIL];
@@ -6105,6 +6275,21 @@ impl Vm {
         let feat_sym = SymbolId(feat_sym_val.as_symbol_raw().unwrap());
         self.heap.symbols.get_mut(feat_sym).is_special = true;
         self.heap.symbols.get_mut(feat_sym).value = feat_list;
+
+        // `SB-EXT:*EVALUATOR-MODE*` -> `:AUTO` (default), `:INTERPRET`, or `:COMPILE`
+        if let Some(sb_ext_pkg) = self.heap.symbols.find_package("SB-EXT") {
+            let mode_sym_id = self.heap.symbols.intern_in(sb_ext_pkg, "*EVALUATOR-MODE*");
+            self.heap.symbols.export(sb_ext_pkg, mode_sym_id);
+            let kw_auto = self.heap.symbols.intern(":AUTO");
+            let kw_interpret = self.heap.symbols.intern(":INTERPRET");
+            let kw_compile = self.heap.symbols.intern(":COMPILE");
+            self.heap.symbols.get_mut(mode_sym_id).is_special = true;
+            self.heap.symbols.get_mut(mode_sym_id).value = kw_auto;
+            self.evaluator_mode_sym = Some(mode_sym_id);
+            self.kw_auto = kw_auto;
+            self.kw_interpret = kw_interpret;
+            self.kw_compile = kw_compile;
+        }
 
         // `SB-EXT:GC` -> Triggers Nursery Minor GC!
         self.def_builtin_in_pkg("SB-EXT", "GC", |vm, _| {

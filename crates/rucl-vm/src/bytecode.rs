@@ -95,21 +95,28 @@ impl BytecodeChunk {
 struct CompilerScope {
     /// Active lexical variables mapped to exact `frame_base + stack_slot` offsets.
     locals: Vec<(SymbolId, u16)>,
+    /// Outer lexical variables present in a closure's captured `LexicalEnv` (`!env.vars.is_empty()`).
+    /// Referenced only if mentioned without local shadowing -> triggers `COMPILE-BAILOUT`.
+    captured_env_vars: Vec<SymbolId>,
     /// Current operand + local stack depth relative to `frame_base`.
     stack_depth: u16,
     /// Active `(tagbody ...)` labels -> `(label_val, target_pc_opt, pending_jumps, stack_depth)`
     tagbody_tags: Vec<(Value, Option<u32>, Vec<usize>, u16)>,
     /// Active `(block name ...)` -> `(block_sym, pending_exit_jumps, stack_depth)`
     blocks: Vec<(SymbolId, Vec<usize>, u16)>,
+    /// When `false` (top-level expression thunk compilation), `DEFUN` bails out cleanly to Tier-0.
+    allow_defun: bool,
 }
 
 impl CompilerScope {
     fn new() -> Self {
         Self {
             locals: Vec::new(),
+            captured_env_vars: Vec::new(),
             stack_depth: 0,
             tagbody_tags: Vec::new(),
             blocks: Vec::new(),
+            allow_defun: true,
         }
     }
 
@@ -267,20 +274,22 @@ fn classify_compile_op(name: &str) -> CompileOp {
 }
 
 /// Returns `true` if `form` mentions any outer lexical variable from `locals`
-/// outside `QUOTE` forms and outside `shadowed` parameter bindings.
+/// or `captured_env_vars` outside `QUOTE` forms and outside `shadowed` parameter bindings.
 fn form_captures_outer_local(
     form: Value,
     locals: &[(SymbolId, u16)],
+    captured_env_vars: &[SymbolId],
     shadowed: &[SymbolId],
     heap: &Heap,
 ) -> bool {
-    if locals.is_empty() {
+    if locals.is_empty() && captured_env_vars.is_empty() {
         return false;
     }
     match form.tag() {
         Tag::Symbol => {
             let sym = SymbolId(form.as_symbol_raw().unwrap());
-            !shadowed.contains(&sym) && locals.iter().any(|&(s, _)| s == sym)
+            !shadowed.contains(&sym)
+                && (locals.iter().any(|&(s, _)| s == sym) || captured_env_vars.contains(&sym))
         }
         Tag::Cons => {
             let mut cur = form;
@@ -293,13 +302,19 @@ fn form_captures_outer_local(
                 }
             }
             while let Some(cid) = cur.as_cons() {
-                if form_captures_outer_local(heap.conses.car(cid), locals, shadowed, heap) {
+                if form_captures_outer_local(
+                    heap.conses.car(cid),
+                    locals,
+                    captured_env_vars,
+                    shadowed,
+                    heap,
+                ) {
                     return true;
                 }
                 cur = heap.conses.cdr(cid);
             }
             if !cur.is_nil() {
-                return form_captures_outer_local(cur, locals, shadowed, heap);
+                return form_captures_outer_local(cur, locals, captured_env_vars, shadowed, heap);
             }
             false
         }
@@ -329,20 +344,43 @@ impl Vm {
         Ok(chunk)
     }
 
+    /// Compile an already-macroexpanded top-level expression thunk without executing `DEFUN` side effects.
+    pub fn compile_toplevel_form_pure(
+        &mut self,
+        form: Value,
+    ) -> Result<BytecodeChunk, ControlSignal> {
+        let mut chunk = BytecodeChunk::default();
+        let mut scope = CompilerScope::new();
+        scope.allow_defun = false;
+        let mut env = LexicalEnv::new();
+        self.compile_expr(form, &mut chunk, &mut scope, &mut env)?;
+        chunk.emit(Op::Return);
+        Ok(chunk)
+    }
+
     fn emit_load_var(
         &self,
         target_sym: SymbolId,
         chunk: &mut BytecodeChunk,
         scope: &mut CompilerScope,
-    ) {
-        if !self.heap.symbols.get(target_sym).is_special
-            && let Some(slot) = scope.resolve_local(target_sym)
-        {
-            chunk.emit(Op::GetLocal(slot));
-        } else {
-            chunk.emit(Op::GetGlobal(target_sym));
+    ) -> Result<(), ControlSignal> {
+        if !self.heap.symbols.get(target_sym).is_special {
+            if let Some(slot) = scope.resolve_local(target_sym) {
+                chunk.emit(Op::GetLocal(slot));
+                scope.stack_depth += 1;
+                return Ok(());
+            }
+            if scope.captured_env_vars.contains(&target_sym) {
+                return Err(self.make_error(
+                    "COMPILE-BAILOUT",
+                    "Captured lexical variable stays in Tier-0 AST",
+                    Value::from_symbol_raw(target_sym.0),
+                ));
+            }
         }
+        chunk.emit(Op::GetGlobal(target_sym));
         scope.stack_depth += 1;
+        Ok(())
     }
 
     fn emit_store_var(
@@ -350,14 +388,22 @@ impl Vm {
         target_sym: SymbolId,
         chunk: &mut BytecodeChunk,
         scope: &CompilerScope,
-    ) {
-        if !self.heap.symbols.get(target_sym).is_special
-            && let Some(slot) = scope.resolve_local(target_sym)
-        {
-            chunk.emit(Op::SetLocal(slot));
-        } else {
-            chunk.emit(Op::SetGlobal(target_sym));
+    ) -> Result<(), ControlSignal> {
+        if !self.heap.symbols.get(target_sym).is_special {
+            if let Some(slot) = scope.resolve_local(target_sym) {
+                chunk.emit(Op::SetLocal(slot));
+                return Ok(());
+            }
+            if scope.captured_env_vars.contains(&target_sym) {
+                return Err(self.make_error(
+                    "COMPILE-BAILOUT",
+                    "Captured lexical variable stays in Tier-0 AST",
+                    Value::from_symbol_raw(target_sym.0),
+                ));
+            }
         }
+        chunk.emit(Op::SetGlobal(target_sym));
+        Ok(())
     }
 
     fn compile_noncapturing_lambda(
@@ -398,7 +444,13 @@ impl Vm {
             })
             .collect();
         for &body_form in &items[1..] {
-            if form_captures_outer_local(body_form, &scope.locals, &bound, &self.heap) {
+            if form_captures_outer_local(
+                body_form,
+                &scope.locals,
+                &scope.captured_env_vars,
+                &bound,
+                &self.heap,
+            ) {
                 return Err(self.make_error(
                     "COMPILE-BAILOUT",
                     "Capturing lambda stays in Tier-0 AST",
@@ -445,20 +497,18 @@ impl Vm {
                 let sym = SymbolId(form.as_symbol_raw().unwrap());
                 if sym.0 == 0 {
                     chunk.emit(Op::Nil);
+                    scope.stack_depth += 1;
                 } else if sym.0 == 1 {
                     chunk.emit(Op::True);
+                    scope.stack_depth += 1;
                 } else if self.heap.symbols.get(sym).is_constant {
                     let v = self.heap.symbols.get(sym).value;
                     let c = chunk.add_const(v);
                     chunk.emit(Op::Const(c));
-                } else if !self.heap.symbols.get(sym).is_special
-                    && let Some(slot) = scope.resolve_local(sym)
-                {
-                    chunk.emit(Op::GetLocal(slot));
+                    scope.stack_depth += 1;
                 } else {
-                    chunk.emit(Op::GetGlobal(sym));
+                    self.emit_load_var(sym, chunk, scope)?;
                 }
-                scope.stack_depth += 1;
                 Ok(())
             }
             Tag::Cons => {
@@ -677,7 +727,7 @@ impl Vm {
                                 }
                                 let target_sym = SymbolId(pair[0].as_symbol_raw().unwrap());
                                 self.compile_expr(pair[1], chunk, scope, macro_env)?;
-                                self.emit_store_var(target_sym, chunk, scope);
+                                self.emit_store_var(target_sym, chunk, scope)?;
                             }
                         }
                     }
@@ -697,7 +747,7 @@ impl Vm {
                             ));
                         };
                         let target_sym = SymbolId(target_raw);
-                        self.emit_load_var(target_sym, chunk, scope);
+                        self.emit_load_var(target_sym, chunk, scope)?;
                         if items.len() == 3 {
                             self.compile_expr(items[2], chunk, scope, macro_env)?;
                         } else {
@@ -711,7 +761,7 @@ impl Vm {
                             Op::Sub2
                         });
                         scope.stack_depth -= 1;
-                        self.emit_store_var(target_sym, chunk, scope);
+                        self.emit_store_var(target_sym, chunk, scope)?;
                     }
                     CompileOp::Push => {
                         if items.len() != 3 {
@@ -730,10 +780,10 @@ impl Vm {
                         };
                         let target_sym = SymbolId(target_raw);
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        self.emit_load_var(target_sym, chunk, scope);
+                        self.emit_load_var(target_sym, chunk, scope)?;
                         chunk.emit(Op::Cons);
                         scope.stack_depth -= 1;
-                        self.emit_store_var(target_sym, chunk, scope);
+                        self.emit_store_var(target_sym, chunk, scope)?;
                     }
                     CompileOp::Pop => {
                         if items.len() != 2 {
@@ -751,10 +801,10 @@ impl Vm {
                             ));
                         };
                         let target_sym = SymbolId(target_raw);
-                        self.emit_load_var(target_sym, chunk, scope);
+                        self.emit_load_var(target_sym, chunk, scope)?;
                         chunk.emit(Op::Dup);
                         chunk.emit(Op::Cdr);
-                        self.emit_store_var(target_sym, chunk, scope);
+                        self.emit_store_var(target_sym, chunk, scope)?;
                         chunk.emit(Op::Pop);
                         chunk.emit(Op::Car);
                     }
@@ -937,6 +987,13 @@ impl Vm {
                         }
                     }
                     CompileOp::Defun => {
+                        if !scope.allow_defun {
+                            return Err(self.make_error(
+                                "COMPILE-BAILOUT",
+                                "DEFUN stays in Tier-0 AST during top-level thunk compilation",
+                                form,
+                            ));
+                        }
                         // Also register the function in the VM and compile its body to bytecode if simple!
                         let tail = self.heap.cdr(form).unwrap_or(Value::NIL);
                         let res = self.eval_defun(tail, macro_env, form)?;
@@ -1473,7 +1530,9 @@ impl Vm {
                                             pc = 0;
                                             continue;
                                         }
-                                    } else {
+                                    } else if self.evaluator_mode()
+                                        != crate::EvaluatorMode::Interpret
+                                    {
                                         self.closures[c_idx].call_count += 1;
                                         if self.closures[c_idx].call_count == 1
                                             && let Ok(Some(bc_idx)) =
@@ -1539,7 +1598,7 @@ impl Vm {
         if let Some(existing) = closure.compiled_bc {
             return Ok(Some(existing));
         }
-        if !closure.env.is_empty()
+        if closure.env.has_funcs_or_symbol_macros()
             || !closure.params.optional.is_empty()
             || closure.params.rest.is_some()
             || !closure.params.keys.is_empty()
@@ -1559,6 +1618,12 @@ impl Vm {
             consts: Vec::new(),
         };
         let mut fn_scope = CompilerScope::new();
+        for sym in closure.env.var_syms() {
+            if !self.heap.symbols.get(sym).is_special && !fn_scope.captured_env_vars.contains(&sym)
+            {
+                fn_scope.captured_env_vars.push(sym);
+            }
+        }
         for pat in &closure.params.required {
             if let ParamPattern::Symbol(s) = pat {
                 if self.heap.symbols.get(*s).is_special {
@@ -1573,7 +1638,13 @@ impl Vm {
                 .push((fn_sym, Vec::new(), fn_scope.stack_depth));
         }
         let mut macro_env = closure.env.clone();
-        self.compile_sequence(&closure.body, &mut fn_chunk, &mut fn_scope, &mut macro_env)?;
+        match self.compile_sequence(&closure.body, &mut fn_chunk, &mut fn_scope, &mut macro_env) {
+            Ok(()) => {}
+            Err(ControlSignal::Condition(ref rep)) if rep.condition_type == "COMPILE-BAILOUT" => {
+                return Ok(None);
+            }
+            Err(other) => return Err(other),
+        }
         if closure.name.is_some() {
             let (_, exit_jumps, _) = fn_scope.blocks.pop().unwrap();
             let end_pc = fn_chunk.code.len() as u32;
