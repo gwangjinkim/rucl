@@ -1,0 +1,13 @@
+[package]
+name = "consit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rucl-core = { path = "../rucl-core" }
+rucl-reader = { path = "../rucl-reader" }
+rucl-lint = { path = "../rucl-lint" }
+
+[lints]
+workspace = true

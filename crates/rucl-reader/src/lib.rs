@@ -42,6 +42,8 @@ pub struct Reader<'a> {
     pos: usize,
     line: u32,
     col: u32,
+    /// Active `*features*` keywords for `#+` and `#-` reader conditionals.
+    pub features: Vec<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -52,6 +54,15 @@ impl<'a> Reader<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            features: vec![
+                "RUCL".to_string(),
+                "ANSI-CL".to_string(),
+                "COMMON-LISP".to_string(),
+                "IEEE-FLOATING-POINT".to_string(),
+                "UNIX".to_string(),
+                "SBCL-COMPAT".to_string(),
+                "SBCL".to_string(), // Enabled by default for seamless Quicklisp/SBCL compatibility
+            ],
         }
     }
 
@@ -67,12 +78,15 @@ impl<'a> Reader<'a> {
 
     /// Read the next top-level S-expression, returning `Ok(None)` on EOF.
     pub fn read_next(&mut self, heap: &mut Heap) -> Result<Option<Value>, ReadError> {
-        self.skip_whitespace_and_comments()?;
-        if self.is_eof() {
-            return Ok(None);
+        loop {
+            self.skip_whitespace_and_comments()?;
+            if self.is_eof() {
+                return Ok(None);
+            }
+            if let Some(val) = self.read_form_opt(heap)? {
+                return Ok(Some(val));
+            }
         }
-        let val = self.read_form(heap)?;
-        Ok(Some(val))
     }
 
     fn current_span(&self, start: usize, start_line: u32, start_col: u32) -> Span {
@@ -151,6 +165,16 @@ impl<'a> Reader<'a> {
     }
 
     fn read_form(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
+        loop {
+            self.skip_whitespace_and_comments()?;
+            if let Some(v) = self.read_form_opt(heap)? {
+                return Ok(v);
+            }
+        }
+    }
+
+    /// Reads a form, or returns `Ok(None)` if a `#+` / `#-` reader conditional skipped the form!
+    fn read_form_opt(&mut self, heap: &mut Heap) -> Result<Option<Value>, ReadError> {
         self.skip_whitespace_and_comments()?;
         let start = self.pos;
         let s_line = self.line;
@@ -165,7 +189,7 @@ impl<'a> Reader<'a> {
         };
 
         match b {
-            b'(' => self.read_list(heap),
+            b'(' => self.read_list(heap).map(Some),
             b')' => Err(ReadError {
                 message: "Unmatched closing parenthesis ')'".to_string(),
                 span: self.current_span(start, s_line, s_col),
@@ -175,12 +199,12 @@ impl<'a> Reader<'a> {
                 self.bump();
                 let inner = self.read_form(heap)?;
                 let quote_sym = heap.symbols.intern_cl("QUOTE");
-                Ok(heap.list(&[quote_sym, inner]))
+                Ok(Some(heap.list(&[quote_sym, inner])))
             }
             b'`' => {
                 self.bump();
                 let inner = self.read_form(heap)?;
-                self.expand_quasiquote(inner, heap)
+                self.expand_quasiquote(inner, heap).map(Some)
             }
             b',' => {
                 self.bump();
@@ -196,11 +220,11 @@ impl<'a> Reader<'a> {
                 } else {
                     heap.symbols.intern("RUCL::UNQUOTE")
                 };
-                Ok(heap.list(&[marker, inner]))
+                Ok(Some(heap.list(&[marker, inner])))
             }
-            b'"' => self.read_string(heap),
+            b'"' => self.read_string(heap).map(Some),
             b'#' => self.read_dispatch(heap),
-            _ => self.read_atom_or_number(heap),
+            _ => self.read_atom_or_number(heap).map(Some),
         }
     }
 
@@ -309,7 +333,9 @@ impl<'a> Reader<'a> {
                 break;
             }
 
-            let elem = self.read_form(heap)?;
+            let Some(elem) = self.read_form_opt(heap)? else {
+                continue;
+            };
             elements.push(elem);
         }
 
@@ -368,7 +394,7 @@ impl<'a> Reader<'a> {
         Ok(heap.alloc_str(&buf))
     }
 
-    fn read_dispatch(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
+    fn read_dispatch(&mut self, heap: &mut Heap) -> Result<Option<Value>, ReadError> {
         let start = self.pos;
         let s_line = self.line;
         let s_col = self.col;
@@ -383,11 +409,23 @@ impl<'a> Reader<'a> {
         };
 
         match d {
+            b'+' | b'-' => {
+                // Reader conditional `#+feature form` or `#-feature form`
+                let feat_expr = self.read_form(heap)?;
+                let matched = self.eval_feature_expr(feat_expr, heap);
+                let include = if d == b'+' { matched } else { !matched };
+                let target_form = self.read_form(heap)?;
+                if include {
+                    Ok(Some(target_form))
+                } else {
+                    Ok(None)
+                }
+            }
             b'\'' => {
                 // `#'foo` -> `(FUNCTION foo)`
                 let inner = self.read_form(heap)?;
                 let fn_sym = heap.symbols.intern_cl("FUNCTION");
-                Ok(heap.list(&[fn_sym, inner]))
+                Ok(Some(heap.list(&[fn_sym, inner])))
             }
             b'(' => {
                 // Vector literal `#(1 2 3)`
@@ -398,7 +436,7 @@ impl<'a> Reader<'a> {
                     span: self.current_span(start, s_line, s_col),
                     agent_hint: None,
                 })?;
-                Ok(heap.alloc_vector(elems))
+                Ok(Some(heap.alloc_vector(elems)))
             }
             b'\\' => {
                 // Character literal `#\a`, `#\Space`, `#\Newline`, `#\Tab`
@@ -428,7 +466,7 @@ impl<'a> Reader<'a> {
                     } else {
                         name.chars().next().unwrap_or(first as char)
                     };
-                    Ok(Value::from_char(ch))
+                    Ok(Some(Value::from_char(ch)))
                 } else {
                     Err(ReadError {
                         message: "EOF after '#\\'".to_string(),
@@ -437,14 +475,14 @@ impl<'a> Reader<'a> {
                     })
                 }
             }
-            b'x' | b'X' => self.read_radix_int(16, start, s_line, s_col),
-            b'b' | b'B' => self.read_radix_int(2, start, s_line, s_col),
-            b'o' | b'O' => self.read_radix_int(8, start, s_line, s_col),
+            b'x' | b'X' => self.read_radix_int(16, start, s_line, s_col).map(Some),
+            b'b' | b'B' => self.read_radix_int(2, start, s_line, s_col).map(Some),
+            b'o' | b'O' => self.read_radix_int(8, start, s_line, s_col).map(Some),
             b':' => {
                 // Uninterned gensym `#:G1`
                 let tok = self.read_symbol_token();
                 let sym = heap.symbols.intern(&format!("GENSYM::{tok}"));
-                Ok(sym)
+                Ok(Some(sym))
             }
             other => Err(ReadError {
                 message: format!("Unknown reader dispatch macro '#{}'", other as char),
@@ -452,6 +490,30 @@ impl<'a> Reader<'a> {
                 agent_hint: None,
             }),
         }
+    }
+
+    fn eval_feature_expr(&self, expr: Value, heap: &Heap) -> bool {
+        if let Some(sym_raw) = expr.as_symbol_raw() {
+            let name = heap.symbols.name(rucl_core::SymbolId(sym_raw));
+            let clean = name.strip_prefix(':').unwrap_or(name);
+            return self.features.iter().any(|f| f.eq_ignore_ascii_case(clean));
+        }
+        if let Ok(items) = heap.list_to_vec(expr) {
+            if let Some(first) = items.first().and_then(|v| v.as_symbol_raw()) {
+                let op = heap.symbols.name(rucl_core::SymbolId(first));
+                match op {
+                    "AND" => return items[1..].iter().all(|&x| self.eval_feature_expr(x, heap)),
+                    "OR" => return items[1..].iter().any(|&x| self.eval_feature_expr(x, heap)),
+                    "NOT" => {
+                        return items
+                            .get(1)
+                            .is_some_and(|&x| !self.eval_feature_expr(x, heap));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     fn read_radix_int(
@@ -553,5 +615,16 @@ mod tests {
         let err = Reader::read_all("(defun broken (x)\n  (+ x 1)", &mut heap).unwrap_err();
         assert_eq!(err.span.line, 1);
         assert!(err.agent_hint.unwrap().contains("Append ')'"));
+    }
+
+    #[test]
+    fn test_reader_conditionals_sbcl_and_rucl_features() {
+        let mut heap = Heap::new();
+        let forms = Reader::read_all(
+            "(list #+sbcl :on-sbcl #-sbcl :not-sbcl #+(and rucl unix) :rucl-unix #+(or clisp ecl) :gpl)",
+            &mut heap,
+        )
+        .unwrap();
+        assert_eq!(heap.prin1(forms[0]), "(LIST :ON-SBCL :RUCL-UNIX)");
     }
 }

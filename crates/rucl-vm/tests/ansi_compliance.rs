@@ -176,6 +176,19 @@ deftest_ansi!(
     ":RECOVERED-FROM-DIV-ZERO"
 );
 
+deftest_ansi!(
+    sbcl_compat_reader_conditionals_and_sb_packages,
+    "(progn
+       (defun sample-fn (alpha beta) (+ alpha beta))
+       (list
+         #+sbcl :sbcl-active
+         #-sbcl :sbcl-inactive
+         (sb-introspect:function-lambda-list 'sample-fn)
+         (sb-sys:sap-int (sb-sys:int-sap 4096))
+         (sb-thread:join-thread (sb-thread:make-thread (lambda () (* 6 7))))))",
+    "(:SBCL-ACTIVE (ALPHA BETA) 4096 42)"
+);
+
 #[test]
 fn test_agentic_structured_json_condition_and_restarts() {
     let mut vm = Vm::new();

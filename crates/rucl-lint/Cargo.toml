@@ -1,0 +1,12 @@
+[package]
+name = "rucl-lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rucl-core = { path = "../rucl-core" }
+rucl-reader = { path = "../rucl-reader" }
+
+[lints]
+workspace = true

@@ -4,6 +4,8 @@ members = [
     "crates/rucl-core",
     "crates/rucl-reader",
     "crates/rucl-vm",
+    "crates/rucl-lint",
+    "crates/consit",
     "crates/rucl-cli",
 ]
 

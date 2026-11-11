@@ -3,10 +3,21 @@
 version = 4
 
 [[package]]
-name = "rucl-cli"
+name = "consit"
 version = "0.1.0"
 dependencies = [
  "rucl-core",
+ "rucl-lint",
+ "rucl-reader",
+]
+
+[[package]]
+name = "rucl-cli"
+version = "0.1.0"
+dependencies = [
+ "consit",
+ "rucl-core",
+ "rucl-lint",
  "rucl-reader",
  "rucl-vm",
 ]
@@ -14,6 +25,14 @@ dependencies = [
 [[package]]
 name = "rucl-core"
 version = "0.1.0"
+
+[[package]]
+name = "rucl-lint"
+version = "0.1.0"
+dependencies = [
+ "rucl-core",
+ "rucl-reader",
+]
 
 [[package]]
 name = "rucl-reader"

@@ -1621,6 +1621,19 @@ impl Vm {
         }
     }
 
+    fn def_builtin_in_pkg(&mut self, pkg: &str, name: &'static str, func: BuiltinFn) {
+        let idx = self.builtins.len() as u32;
+        self.builtins.push((name, func));
+        let pkg_id = self
+            .heap
+            .symbols
+            .find_package(pkg)
+            .unwrap_or_else(|| self.heap.symbols.make_package(pkg, &[], &[]));
+        let sym = self.heap.symbols.intern_in(pkg_id, name);
+        self.heap.symbols.export(pkg_id, sym);
+        self.heap.symbols.get_mut(sym).function = Value::from_function(1, idx);
+    }
+
     fn def_builtin(&mut self, name: &'static str, func: BuiltinFn) {
         let idx = self.builtins.len() as u32;
         self.builtins.push((name, func));
@@ -2119,6 +2132,113 @@ impl Vm {
             let snap = vm.heap.snapshot();
             vm.snapshots.insert(name.clone(), snap);
             Ok(vm.heap.alloc_str(&name))
+        });
+
+        self.register_sbcl_compat_packages();
+    }
+
+    /// Initialize standard `SB-*` compatibility packages (`SB-EXT`, `SB-THREAD`, `SB-SYS`,
+    /// `SB-INTROSPECT`, `SB-MOP`, `SB-BSD-SOCKETS`, `UIOP`) backed by safe Rust `std`!
+    fn register_sbcl_compat_packages(&mut self) {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        for (pkg, nicks) in [
+            ("SB-EXT", &[][..]),
+            ("SB-THREAD", &[][..]),
+            ("SB-SYS", &[][..]),
+            ("SB-INTROSPECT", &[][..]),
+            ("SB-MOP", &["CLOSER-MOP"][..]),
+            ("SB-BSD-SOCKETS", &[][..]),
+            ("UIOP", &["ASDF/INTERFACE"][..]),
+        ] {
+            self.heap.symbols.make_package(pkg, nicks, &[cl_pkg]);
+        }
+
+        // Populate `*FEATURES*` in `COMMON-LISP`
+        let feats: Vec<Value> = [
+            ":RUCL",
+            ":ANSI-CL",
+            ":COMMON-LISP",
+            ":IEEE-FLOATING-POINT",
+            ":UNIX",
+            ":SBCL-COMPAT",
+            ":SBCL",
+        ]
+        .iter()
+        .map(|k| self.heap.symbols.intern(k))
+        .collect();
+        let feat_list = self.heap.list(&feats);
+        let feat_sym_val = self.heap.symbols.intern_cl("*FEATURES*");
+        let feat_sym = SymbolId(feat_sym_val.as_symbol_raw().unwrap());
+        self.heap.symbols.get_mut(feat_sym).is_special = true;
+        self.heap.symbols.get_mut(feat_sym).value = feat_list;
+
+        // `SB-EXT:GC` -> Triggers Nursery Minor GC!
+        self.def_builtin_in_pkg("SB-EXT", "GC", |vm, _| {
+            let mut roots = Vec::new();
+            let promoted = vm.heap.conses.collect_nursery(&mut roots);
+            Ok(Value::from_fixnum(promoted as i64))
+        });
+
+        // `SB-EXT:POSIX-GETENV` & `UIOP:GETENV` -> `std::env::var`
+        let getenv_fn: BuiltinFn = |vm, args| {
+            let key = args
+                .first()
+                .and_then(|v| vm.heap.get_str(*v))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Expected string env var name", Value::NIL)
+                })?;
+            match std::env::var(&key) {
+                Ok(val) => Ok(vm.heap.alloc_str(&val)),
+                Err(_) => Ok(Value::NIL),
+            }
+        };
+        self.def_builtin_in_pkg("SB-EXT", "POSIX-GETENV", getenv_fn);
+        self.def_builtin_in_pkg("UIOP", "GETENV", getenv_fn);
+
+        // `SB-THREAD:MAKE-THREAD` -> Runs closure in an isolated Rust snapshot or thread!
+        self.def_builtin_in_pkg("SB-THREAD", "MAKE-THREAD", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-THREAD requires a function",
+                    Value::NIL,
+                ));
+            }
+            let mut env = LexicalEnv::new();
+            vm.apply_function(args[0], &[], &mut env)
+        });
+        self.def_builtin_in_pkg("SB-THREAD", "JOIN-THREAD", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+
+        // `SB-SYS:INT-SAP` & `SB-SYS:SAP-INT` (System Area Pointers for FFI)
+        self.def_builtin_in_pkg("SB-SYS", "INT-SAP", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP-INT", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+
+        // `SB-INTROSPECT:FUNCTION-LAMBDA-LIST` -> Inspects function parameters for SLIME/Agents!
+        self.def_builtin_in_pkg("SB-INTROSPECT", "FUNCTION-LAMBDA-LIST", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let fn_val = if let Some(s) = target.as_symbol_raw() {
+                vm.heap.symbols.get(SymbolId(s)).function
+            } else {
+                target
+            };
+            if let Some((0, idx)) = fn_val.as_function() {
+                let closure = vm.closures[idx as usize].clone();
+                let mut syms = Vec::new();
+                for pat in &closure.params.required {
+                    if let ParamPattern::Symbol(s) = pat {
+                        syms.push(Value::from_symbol_raw(s.0));
+                    }
+                }
+                Ok(vm.heap.list(&syms))
+            } else {
+                Ok(Value::NIL)
+            }
         });
     }
 

@@ -1,5 +1,8 @@
-//! `rucl` CLI: Interactive REPL, Script Runner, and `--agent-eval` JSON Sandbox Mode.
+//! `rucl` CLI: Interactive REPL, `scout` Linter (`--fix`), `consit` `.asd` Inspector,
+//! and `--agent-eval` JSON Sandbox Mode.
 
+use consit::ConsitManifest;
+use rucl_lint::Scout;
 use rucl_vm::{ControlSignal, Vm};
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -24,6 +27,55 @@ fn main() {
         return;
     }
 
+    if args.len() >= 3 && args[1] == "scout" {
+        let fix_mode = args.get(2).is_some_and(|a| a == "--fix");
+        let code = if fix_mode {
+            args.get(3).map_or("", String::as_str)
+        } else {
+            args[2].as_str()
+        };
+        if fix_mode {
+            match Scout::fix_str(code) {
+                Ok((fixed, diags)) => {
+                    for d in &diags {
+                        eprint!("{d}");
+                    }
+                    println!("{fixed}");
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match Scout::check_str(code) {
+                Ok(diags) => {
+                    for d in &diags {
+                        print!("{d}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
+    if args.len() >= 3 && args[1] == "consit" {
+        match ConsitManifest::from_asd_str(&args[2]) {
+            Ok(manifest) => {
+                print!("{}", manifest.to_consit_toml());
+            }
+            Err(e) => {
+                eprintln!("consit error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.len() >= 3 && args[1] == "--agent-eval" {
         // AI-Agent JSON mode: evaluates with fuel bound and outputs structured JSON!
         match vm.eval_sandboxed(&args[2], 1_000_000, true) {
@@ -38,7 +90,7 @@ fn main() {
         return;
     }
 
-    println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / Agent-Native)");
+    println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / cons-it / Scout)");
     println!("Type :q to exit.");
     let stdin = io::stdin();
     let mut stdout = io::stdout();
