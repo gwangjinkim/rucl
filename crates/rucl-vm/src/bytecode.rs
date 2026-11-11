@@ -541,9 +541,7 @@ impl Vm {
                     if let Some(fast) = a.add_fixnum_fast(b) {
                         stack.push(fast);
                     } else {
-                        let res = Value::from_fixnum(
-                            a.as_fixnum().unwrap_or(0) + b.as_fixnum().unwrap_or(0),
-                        );
+                        let res = self.num_add(a, b)?;
                         stack.push(res);
                     }
                 }
@@ -553,45 +551,53 @@ impl Vm {
                     if let Some(fast) = a.sub_fixnum_fast(b) {
                         stack.push(fast);
                     } else {
-                        let res = Value::from_fixnum(
-                            a.as_fixnum().unwrap_or(0) - b.as_fixnum().unwrap_or(0),
-                        );
+                        let res = self.num_sub(a, b)?;
                         stack.push(res);
                     }
                 }
                 Op::Mul2 => {
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    stack.push(Value::from_fixnum(
-                        a.as_fixnum().unwrap_or(0) * b.as_fixnum().unwrap_or(0),
-                    ));
+                    if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum())
+                        && let Some(prod) = fa.checked_mul(fb)
+                        && (-(1_i64 << 59)..(1_i64 << 59)).contains(&prod)
+                    {
+                        stack.push(Value::from_fixnum(prod));
+                    } else {
+                        let res = self.num_mul(a, b)?;
+                        stack.push(res);
+                    }
                 }
                 Op::NumEq2 => {
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    stack.push(if a == b { Value::T } else { Value::NIL });
+                    let eq = if a == b {
+                        true
+                    } else {
+                        self.num_cmp(a, b)
+                            .is_ok_and(|ord| ord == std::cmp::Ordering::Equal)
+                    };
+                    stack.push(if eq { Value::T } else { Value::NIL });
                 }
                 Op::Le2 => {
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    stack.push(
-                        if a.as_fixnum().unwrap_or(0) <= b.as_fixnum().unwrap_or(0) {
-                            Value::T
-                        } else {
-                            Value::NIL
-                        },
-                    );
+                    let le = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
+                        fa <= fb
+                    } else {
+                        self.num_cmp(a, b)? <= std::cmp::Ordering::Equal
+                    };
+                    stack.push(if le { Value::T } else { Value::NIL });
                 }
                 Op::Ge2 => {
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    stack.push(
-                        if a.as_fixnum().unwrap_or(0) >= b.as_fixnum().unwrap_or(0) {
-                            Value::T
-                        } else {
-                            Value::NIL
-                        },
-                    );
+                    let ge = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
+                        fa >= fb
+                    } else {
+                        self.num_cmp(a, b)? >= std::cmp::Ordering::Equal
+                    };
+                    stack.push(if ge { Value::T } else { Value::NIL });
                 }
                 Op::Cons => {
                     let b = stack.pop().unwrap();
@@ -638,6 +644,83 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Compile an interpreted `Closure` (at `closures[c_idx]`) into a Tier-1 `BytecodeChunk`.
+    /// Returns `Some(bc_idx)` if compilation succeeded.
+    pub fn compile_closure_idx(&mut self, c_idx: usize) -> Result<Option<u32>, ControlSignal> {
+        let closure = self.closures[c_idx].clone();
+        if let Some(existing) = closure.compiled_bc {
+            return Ok(Some(existing));
+        }
+        if !closure.params.optional.is_empty()
+            || closure.params.rest.is_some()
+            || !closure.params.keys.is_empty()
+            || !closure
+                .params
+                .required
+                .iter()
+                .all(|p| matches!(p, ParamPattern::Symbol(_)))
+        {
+            return Ok(None);
+        }
+
+        let mut fn_chunk = BytecodeChunk {
+            name: closure.name,
+            arity: closure.params.required.len() as u16,
+            code: Vec::new(),
+            consts: Vec::new(),
+        };
+        let mut fn_scope = CompilerScope::new();
+        for pat in &closure.params.required {
+            if let ParamPattern::Symbol(s) = pat {
+                fn_scope.locals.push(*s);
+            }
+        }
+        if let Some(fn_sym) = closure.name {
+            fn_scope
+                .blocks
+                .push((fn_sym, Vec::new(), fn_scope.locals.len() as u16));
+        }
+        let mut macro_env = closure.env.clone();
+        self.compile_sequence(&closure.body, &mut fn_chunk, &mut fn_scope, &mut macro_env)?;
+        if closure.name.is_some() {
+            let (_, exit_jumps, _) = fn_scope.blocks.pop().unwrap();
+            let end_pc = fn_chunk.code.len() as u32;
+            for j in exit_jumps {
+                fn_chunk.code[j] = Op::Jump(end_pc);
+            }
+        }
+        fn_chunk.emit(Op::Return);
+
+        let bc_idx = self.bytecode_chunks.len() as u32;
+        self.bytecode_chunks.push(fn_chunk);
+        self.closures[c_idx].compiled_bc = Some(bc_idx);
+        if let Some(fn_sym) = closure.name {
+            self.heap.symbols.get_mut(fn_sym).function = Value::from_function(2, bc_idx);
+        }
+        Ok(Some(bc_idx))
+    }
+
+    /// Format a human- & agent-readable disassembly of a `BytecodeChunk`.
+    pub fn disassemble_chunk(&self, chunk: &BytecodeChunk) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let title = chunk.name.map_or_else(
+            || "ANONYMOUS-LAMBDA".to_string(),
+            |s| self.heap.symbols.name(s).to_string(),
+        );
+        let _ = writeln!(
+            out,
+            "; Disassembly for {} (arity {}, {} ops)",
+            title,
+            chunk.arity,
+            chunk.code.len()
+        );
+        for (pc, op) in chunk.code.iter().enumerate() {
+            let _ = writeln!(out, "  {pc:04}: {op:?}");
+        }
+        out
     }
 }
 

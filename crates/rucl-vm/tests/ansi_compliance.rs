@@ -586,3 +586,86 @@ fn ansi_file_io_with_open_file_probe_file_and_load() {
     let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(vm.heap.prin1(val), "(T T 64)");
 }
+
+// ============================================================================
+// Phases 10–13: CL:COMPILE, CL:DISASSEMBLE, DO/DO*, ROTATEF/SHIFTF,
+// DEFINE-CONDITION, MAKE-ARRAY, SET-MACRO-CHARACTER, and Auto-Tiering JIT
+// ============================================================================
+
+deftest_ansi!(
+    ansi_compile_disassemble_and_compiled_function_p,
+    "(progn
+       (defun fib-comp (n)
+         (if (<= n 1)
+             n
+             (+ (fib-comp (- n 1)) (fib-comp (- n 2)))))
+       (defun ratio-comp (a b) (+ a b))
+       (let ((before (compiled-function-p #'fib-comp))
+             (c1 (compile 'fib-comp))
+             (c2 (compile 'ratio-comp))
+             (after (compiled-function-p #'fib-comp))
+             (asm (disassemble 'fib-comp)))
+         (list before c1 c2 after (fib-comp 10) (ratio-comp 1/3 1/6) (> (length asm) 10))))",
+    "(NIL FIB-COMP RATIO-COMP T 55 1/2 T)"
+);
+
+deftest_ansi!(
+    ansi_do_do_star_rotatef_shiftf_prog2_psetq_symbol_macrolet,
+    "(list
+       (do ((i 0 (1+ i))
+            (acc 0 (+ acc i)))
+           ((> i 5) acc))
+       (do* ((x 1 (1+ x))
+             (y (* x 2) (* x 2)))
+            ((= x 4) y))
+       (let ((a 10) (b 20) (c 30))
+         (rotatef a b c)
+         (list a b c))
+       (let ((a 10) (b 20))
+         (list (shiftf a b 99) a b))
+       (let ((x 1) (y 2))
+         (psetq x y y x)
+         (list x y))
+       (prog2 10 20 30)
+       (symbol-macrolet ((magic 42))
+         (+ magic 8)))",
+    "(15 8 (20 30 10) (10 20 99) (2 1) 20 50)"
+);
+
+deftest_ansi!(
+    ansi_define_condition_ignore_errors_and_make_array,
+    "(progn
+       (define-condition http-error (error)
+         ((status :initarg :status :reader http-status)))
+       (let ((caught (handler-case
+                         (error 'http-error :status 404)
+                       (http-error (c) (http-status c))))
+             (ignored (ignore-errors (/ 1 0)))
+             (arr (make-array 4 :initial-element 7)))
+         (setf (aref arr 2) 99)
+         (list caught ignored (length arr) (aref arr 0) (aref arr 2))))",
+    "(404 NIL 4 7 99)"
+);
+
+deftest_ansi!(
+    ansi_programmable_readtable_set_macro_character,
+    "(progn
+       (set-macro-character #\\$
+         (lambda (stream ch)
+           (list 'cents (read-from-string stream))))
+       (defun cents (x) (* x 100))
+       (eval (read-from-string \"(+ $5 $2)\")))",
+    "700"
+);
+
+deftest_ansi!(
+    ansi_auto_tiering_hot_function_promotion,
+    "(progn
+       (defun hot-step (x) (+ x 1))
+       (let ((tier-before (sb-ext:function-tier #'hot-step))
+             (acc 0))
+         (dotimes (i 60)
+           (setq acc (hot-step acc)))
+         (list tier-before (sb-ext:function-tier #'hot-step) (compiled-function-p #'hot-step) acc)))",
+    "(0 1 T 60)"
+);

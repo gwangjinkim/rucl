@@ -18,6 +18,7 @@ pub use bytecode::{BytecodeChunk, Op};
 pub struct LexicalEnv {
     vars: Vec<(SymbolId, Rc<RefCell<Value>>)>,
     funcs: Vec<(SymbolId, Value)>,
+    symbol_macros: Vec<(SymbolId, Value)>,
 }
 
 impl LexicalEnv {
@@ -60,6 +61,19 @@ impl LexicalEnv {
         }
         None
     }
+
+    pub fn bind_symbol_macro(&mut self, sym: SymbolId, expansion: Value) {
+        self.symbol_macros.push((sym, expansion));
+    }
+
+    pub fn lookup_symbol_macro(&self, sym: SymbolId) -> Option<Value> {
+        for (s, exp) in self.symbol_macros.iter().rev() {
+            if *s == sym {
+                return Some(*exp);
+            }
+        }
+        None
+    }
 }
 
 /// Parsed Common Lisp Lambda List (`(a b &optional (c 10) &rest r &key (k 1))`),
@@ -85,6 +99,8 @@ pub struct Closure {
     pub body: Vec<Value>,
     pub env: LexicalEnv,
     pub docstring: Option<String>,
+    pub call_count: u32,
+    pub compiled_bc: Option<u32>,
 }
 
 /// CLOS / `defstruct` Class Metadata using RUCL's 24-bit inline `ClassId`.
@@ -153,6 +169,7 @@ pub struct ConditionReport {
     pub message: String,
     pub form: String,
     pub restarts: Vec<RestartOption>,
+    pub instance: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +224,8 @@ pub struct Vm {
     pub generics: Vec<GenericFunction>,
     pub accessor_slots: HashMap<SymbolId, SymbolId>,
     pub next_method_stack: Vec<(Vec<Value>, Vec<NextMethodStep>)>,
+    /// User-defined reader macro character table (`set-macro-character`).
+    pub reader_macros: HashMap<char, Value>,
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
@@ -237,6 +256,7 @@ impl Vm {
             generics: Vec::new(),
             accessor_slots: HashMap::new(),
             next_method_stack: Vec::new(),
+            reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
             active_restarts: vec![
                 RestartOption {
@@ -257,11 +277,75 @@ impl Vm {
         vm
     }
 
+    /// Expand any user-registered `set-macro-character` reader macros in `src`.
+    pub fn preprocess_reader_macros(&mut self, src: &str) -> Result<String, ControlSignal> {
+        if self.reader_macros.is_empty() {
+            return Ok(src.to_string());
+        }
+        let chars: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        let mut in_string = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_string {
+                out.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    out.push(chars[i]);
+                } else if c == '"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_string = true;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '#' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                // Character literal `#\...`: do not trigger reader macro on the literal character!
+                out.push(c);
+                out.push(chars[i + 1]);
+                i += 2;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(&macro_fn) = self.reader_macros.get(&c) {
+                i += 1;
+                let start = i;
+                while i < chars.len()
+                    && !chars[i].is_whitespace()
+                    && chars[i] != ')'
+                    && chars[i] != '('
+                {
+                    i += 1;
+                }
+                let token_str: String = chars[start..i].iter().collect();
+                let stream_val = self.heap.alloc_str(&token_str);
+                let ch_val = Value::from_char(c);
+                let mut env = LexicalEnv::new();
+                let expanded = self.apply_function(macro_fn, &[stream_val, ch_val], &mut env)?;
+                out.push_str(&self.heap.prin1(expanded));
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        Ok(out)
+    }
+
     /// Parse & evaluate a string of Common Lisp code, returning the last value.
     /// Reads and evaluates form-by-form so `(in-package ...)` and `defpackage`
     /// take effect immediately for subsequent forms in the same file/string!
     pub fn eval_str(&mut self, src: &str) -> Result<Value, ControlSignal> {
-        let mut reader = Reader::new(src);
+        let processed = self.preprocess_reader_macros(src)?;
+        let mut reader = Reader::new(&processed);
         let mut last = Value::NIL;
         let mut env = LexicalEnv::new();
         while let Some(form) = reader
@@ -311,6 +395,7 @@ impl Vm {
                         message: other.to_string(),
                         form: src.to_string(),
                         restarts: self.active_restarts.clone(),
+                        instance: None,
                     }),
                 }
             }
@@ -323,6 +408,7 @@ impl Vm {
             message: msg.to_string(),
             form: self.heap.prin1(form),
             restarts: self.active_restarts.clone(),
+            instance: None,
         })
     }
 
@@ -395,10 +481,13 @@ impl Vm {
                 if entry.is_constant {
                     return Ok(entry.value);
                 }
-                // If NOT proclaimed special, check lexical environment first
+                // If NOT proclaimed special, check lexical environment and symbol-macros first
                 if !entry.is_special {
                     if let Some(val) = env.lookup_var(sym) {
                         return Ok(val);
+                    }
+                    if let Some(exp) = env.lookup_symbol_macro(sym) {
+                        return self.eval(exp, env);
                     }
                 }
                 let val = self.heap.symbols.get(sym).value;
@@ -536,6 +625,19 @@ impl Vm {
                         let is_defparameter = op_name == "DEFPARAMETER";
                         self.eval_defvar(tail, env, is_defparameter, form)
                     }
+                    "DEFCONSTANT" => {
+                        let parts = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+                        let val = self.eval(parts[1], env)?;
+                        let entry = self.heap.symbols.get_mut(sym);
+                        entry.value = val;
+                        entry.is_constant = true;
+                        entry.is_special = true;
+                        Ok(parts[0])
+                    }
                     "FLET" => self.eval_flet_or_labels(tail, env, false, form),
                     "LABELS" => self.eval_flet_or_labels(tail, env, true, form),
                     "MACROLET" => self.eval_macrolet(tail, env, form),
@@ -547,7 +649,23 @@ impl Vm {
                         if args.is_empty() {
                             return Ok(Value::NIL);
                         }
-                        self.eval_body(&args[1..], env)
+                        let mut sub_env = env.clone();
+                        let specs = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        for spec in specs {
+                            let pair = self
+                                .heap
+                                .list_to_vec(spec)
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec))?;
+                            if pair.len() == 2
+                                && let Some(s) = pair[0].as_symbol_raw()
+                            {
+                                sub_env.bind_symbol_macro(SymbolId(s), pair[1]);
+                            }
+                        }
+                        self.eval_body(&args[1..], &mut sub_env)
                     }
                     "BLOCK" => self.eval_block(tail, env, form),
                     "RETURN-FROM" => self.eval_return_from(tail, env, form),
@@ -671,10 +789,106 @@ impl Vm {
                     }
                     "PROGV" => self.eval_progv(tail, env, form),
                     "HANDLER-CASE" => self.eval_handler_case(tail, env, form),
+                    "IGNORE-ERRORS" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        match self.eval_body(&args, env) {
+                            Ok(v) => Ok(v),
+                            Err(ControlSignal::Condition(_)) => Ok(Value::NIL),
+                            Err(other) => Err(other),
+                        }
+                    }
                     "RESTART-CASE" => self.eval_restart_case(tail, env, form),
                     "LOOP" => self.eval_loop(tail, env, form),
+                    "DO" | "DO*" => {
+                        let is_star = op_name == "DO*";
+                        self.eval_do(tail, env, is_star, form)
+                    }
+                    "PROG2" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() < 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "PROG2 requires at least 2 forms",
+                                form,
+                            ));
+                        }
+                        let _ = self.eval(args[0], env)?;
+                        let second = self.eval(args[1], env)?;
+                        let _ = self.eval_body(&args[2..], env)?;
+                        Ok(second)
+                    }
+                    "PSETQ" | "PSETF" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let mut evaluated = Vec::new();
+                        for pair in args.chunks(2) {
+                            if pair.len() == 2 {
+                                evaluated.push((pair[0], self.eval(pair[1], env)?));
+                            }
+                        }
+                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                        for (place, val) in evaluated {
+                            let quoted = self.heap.list(&[quote_sym, val]);
+                            let setf_tail = self.heap.list(&[place, quoted]);
+                            let _ = self.eval_setf(setf_tail, env, form)?;
+                        }
+                        Ok(Value::NIL)
+                    }
+                    "ROTATEF" => {
+                        let places = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if places.len() >= 2 {
+                            let mut vals = Vec::with_capacity(places.len());
+                            for &p in &places {
+                                vals.push(self.eval(p, env)?);
+                            }
+                            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                            for i in 0..places.len() {
+                                let next_val = vals[(i + 1) % vals.len()];
+                                let quoted = self.heap.list(&[quote_sym, next_val]);
+                                let setf_tail = self.heap.list(&[places[i], quoted]);
+                                let _ = self.eval_setf(setf_tail, env, form)?;
+                            }
+                        }
+                        Ok(Value::NIL)
+                    }
+                    "SHIFTF" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() < 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "SHIFTF requires at least 2 arguments",
+                                form,
+                            ));
+                        }
+                        let mut vals = Vec::with_capacity(args.len());
+                        for &a in &args {
+                            vals.push(self.eval(a, env)?);
+                        }
+                        let first_old = vals[0];
+                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                        for i in 0..args.len() - 1 {
+                            let quoted = self.heap.list(&[quote_sym, vals[i + 1]]);
+                            let setf_tail = self.heap.list(&[args[i], quoted]);
+                            let _ = self.eval_setf(setf_tail, env, form)?;
+                        }
+                        Ok(first_old)
+                    }
                     "DEFSTRUCT" => self.eval_defstruct(tail, env, form),
-                    "DEFCLASS" => self.eval_defclass(tail, env, form),
+                    "DEFCLASS" | "DEFINE-CONDITION" => self.eval_defclass(tail, env, form),
                     "DEFGENERIC" => self.eval_defgeneric(tail, form),
                     "DEFMETHOD" => self.eval_defmethod(tail, env, form),
                     "SETF" => self.eval_setf(tail, env, form),
@@ -957,6 +1171,8 @@ impl Vm {
             body,
             env: env.clone(),
             docstring,
+            call_count: 0,
+            compiled_bc: None,
         });
         Ok(Value::from_function(0, idx))
     }
@@ -1566,8 +1782,10 @@ impl Vm {
                         let var_list = self.heap.list_to_vec(parts[1]).unwrap_or_default();
                         if let Some(first_var) = var_list.first() {
                             if let Some(vs) = first_var.as_symbol_raw() {
-                                let msg_val = self.heap.alloc_str(&rep.message);
-                                handler_env.bind_var(SymbolId(vs), msg_val);
+                                let bound_val = rep
+                                    .instance
+                                    .unwrap_or_else(|| self.heap.alloc_str(&rep.message));
+                                handler_env.bind_var(SymbolId(vs), bound_val);
                             }
                         }
                         return self.eval_body(&parts[2..], &mut handler_env);
@@ -1859,6 +2077,8 @@ impl Vm {
             body: vec![body_form],
             env: LexicalEnv::new(),
             docstring: None,
+            call_count: 0,
+            compiled_bc: None,
         });
         self.heap.symbols.get_mut(make_sym).function = Value::from_function(0, c_idx);
 
@@ -1886,6 +2106,8 @@ impl Vm {
             body: vec![pred_body],
             env: LexicalEnv::new(),
             docstring: None,
+            call_count: 0,
+            compiled_bc: None,
         });
         self.heap.symbols.get_mut(pred_sym).function = Value::from_function(0, p_idx);
 
@@ -1914,6 +2136,8 @@ impl Vm {
                 body: vec![acc_body],
                 env: LexicalEnv::new(),
                 docstring: None,
+                call_count: 0,
+                compiled_bc: None,
             });
             self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
         }
@@ -2036,6 +2260,8 @@ impl Vm {
                         body: vec![reader_body],
                         env: LexicalEnv::new(),
                         docstring: None,
+                        call_count: 0,
+                        compiled_bc: None,
                     });
                     self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
                 }
@@ -2515,6 +2741,111 @@ impl Vm {
         Ok(self.heap.alloc_str(&pkg_name))
     }
 
+    fn eval_do(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        is_star: bool,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DO requires var-specs and end-spec",
+                form,
+            ));
+        }
+        let var_specs_raw = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+        let end_spec = self
+            .heap
+            .list_to_vec(args[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[1]))?;
+        let end_test = end_spec.first().copied().unwrap_or(Value::NIL);
+        let result_forms = if end_spec.len() > 1 {
+            &end_spec[1..]
+        } else {
+            &[]
+        };
+        let body = &args[2..];
+
+        // Parse `(var init-form [step-form])`
+        let mut specs: Vec<(SymbolId, Value, Option<Value>)> =
+            Vec::with_capacity(var_specs_raw.len());
+        for vs in var_specs_raw {
+            if let Some(s) = vs.as_symbol_raw() {
+                specs.push((SymbolId(s), Value::NIL, None));
+            } else {
+                let parts = self
+                    .heap
+                    .list_to_vec(vs)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, vs))?;
+                let sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+                let init = parts.get(1).copied().unwrap_or(Value::NIL);
+                let step = parts.get(2).copied();
+                specs.push((sym, init, step));
+            }
+        }
+
+        let mut loop_env = env.clone();
+        if is_star {
+            for &(sym, init, _) in &specs {
+                let v = self.eval(init, &mut loop_env)?;
+                loop_env.bind_var(sym, v);
+            }
+        } else {
+            let mut inits = Vec::with_capacity(specs.len());
+            for &(sym, init, _) in &specs {
+                inits.push((sym, self.eval(init, env)?));
+            }
+            for (sym, v) in inits {
+                loop_env.bind_var(sym, v);
+            }
+        }
+
+        loop {
+            self.tick_fuel(form)?;
+            if self.eval(end_test, &mut loop_env)?.is_truthy() {
+                return if result_forms.is_empty() {
+                    Ok(Value::NIL)
+                } else {
+                    self.eval_body(result_forms, &mut loop_env)
+                };
+            }
+            match self.eval_body(body, &mut loop_env) {
+                Ok(_) => {}
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                    return Ok(value);
+                }
+                Err(other) => return Err(other),
+            }
+            if is_star {
+                for &(sym, _, step_opt) in &specs {
+                    if let Some(step) = step_opt {
+                        let next_v = self.eval(step, &mut loop_env)?;
+                        loop_env.set_var(sym, next_v);
+                    }
+                }
+            } else {
+                let mut steps = Vec::new();
+                for &(sym, _, step_opt) in &specs {
+                    if let Some(step) = step_opt {
+                        steps.push((sym, self.eval(step, &mut loop_env)?));
+                    }
+                }
+                for (sym, next_v) in steps {
+                    loop_env.set_var(sym, next_v);
+                }
+            }
+        }
+    }
+
     fn designator_str(&self, val: Value) -> String {
         if let Some(s) = self.heap.get_str(val) {
             return s.to_ascii_uppercase();
@@ -2563,8 +2894,22 @@ impl Vm {
 
         match kind {
             0 => {
-                // Lexical Closure
-                let closure = self.closures[idx as usize].clone();
+                // Automatic Hot-Function Tier Promotion (Tier-0 AST -> Tier-1 Bytecode after 50 calls)
+                let c_idx = idx as usize;
+                if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
+                    let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+                    return self.exec_bytecode(&chunk, args);
+                }
+                self.closures[c_idx].call_count += 1;
+                if self.closures[c_idx].call_count >= 50
+                    && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
+                {
+                    let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+                    return self.exec_bytecode(&chunk, args);
+                }
+
+                // Lexical Closure (Tier-0 AST Interpreter)
+                let closure = self.closures[c_idx].clone();
                 let mut call_env = closure.env;
                 let mut dynamic_restores = Vec::new();
                 self.bind_lambda_list(
@@ -3770,6 +4115,36 @@ impl Vm {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
+            if let Some(&first) = args.first()
+                && let Some(sym_raw) = first.as_symbol_raw()
+                && let Some(&class_id) = vm.class_by_name.get(&SymbolId(sym_raw))
+            {
+                let cond_name = vm.heap.symbols.name(SymbolId(sym_raw)).to_string();
+                let meta = vm.classes[class_id.0 as usize].clone();
+                let mut slot_vals = Vec::with_capacity(meta.slots.len());
+                let kw_args = &args[1..];
+                for &(_, initarg_opt, default_val) in &meta.slots {
+                    let mut found = None;
+                    if let Some(init_kw) = initarg_opt {
+                        let kw_val = Value::from_symbol_raw(init_kw.0);
+                        for pair in kw_args.chunks(2) {
+                            if pair.len() == 2 && pair[0] == kw_val {
+                                found = Some(pair[1]);
+                                break;
+                            }
+                        }
+                    }
+                    slot_vals.push(found.unwrap_or(default_val));
+                }
+                let inst = vm.heap.alloc_instance(class_id, slot_vals);
+                return Err(ControlSignal::Condition(ConditionReport {
+                    condition_type: cond_name.clone(),
+                    message: cond_name,
+                    form: "NIL".to_string(),
+                    restarts: vm.active_restarts.clone(),
+                    instance: Some(inst),
+                }));
+            }
             let msg = if let Some(first) = args.first() {
                 vm.heap.princ(*first)
             } else {
@@ -3873,16 +4248,99 @@ impl Vm {
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("READ-FROM-STRING", |vm, args| {
-            let s = vm
+            let raw_s = vm
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a STRING", args[0]))?;
+            let s = vm.preprocess_reader_macros(&raw_s)?;
             let mut reader = Reader::new(&s);
             let val = reader
                 .read_next(&mut vm.heap)
                 .map_err(|e| vm.make_error("READER-ERROR", &e.to_string(), args[0]))?
                 .unwrap_or(Value::NIL);
             Ok(val)
+        });
+        self.def_builtin("SET-MACRO-CHARACTER", |vm, args| {
+            let ch = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            vm.reader_macros.insert(ch, args[1]);
+            Ok(Value::T)
+        });
+        self.def_builtin("GET-MACRO-CHARACTER", |vm, args| {
+            let ch = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            Ok(vm.reader_macros.get(&ch).copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin("COMPILE", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            if let Some(sym_raw) = target.as_symbol_raw() {
+                let fn_sym = SymbolId(sym_raw);
+                let fn_val = vm.heap.symbols.get(fn_sym).function;
+                if let Some((0, c_idx)) = fn_val.as_function() {
+                    let _ = vm.compile_closure_idx(c_idx as usize)?;
+                }
+            } else if let Some((0, c_idx)) = target.as_function() {
+                let _ = vm.compile_closure_idx(c_idx as usize)?;
+            }
+            vm.multiple_values = vec![target, Value::NIL, Value::NIL];
+            Ok(target)
+        });
+        self.def_builtin("COMPILED-FUNCTION-P", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let is_compiled = match target.as_function() {
+                Some((1 | 2, _)) => true,
+                Some((0, c_idx)) => vm.closures[c_idx as usize].compiled_bc.is_some(),
+                _ => false,
+            };
+            Ok(if is_compiled { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("DISASSEMBLE", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let fn_val = if let Some(sym_raw) = target.as_symbol_raw() {
+                vm.heap.symbols.get(SymbolId(sym_raw)).function
+            } else {
+                target
+            };
+            let bc_idx_opt = match fn_val.as_function() {
+                Some((2, bc_idx)) => Some(bc_idx),
+                Some((0, c_idx)) => vm.compile_closure_idx(c_idx as usize)?,
+                _ => None,
+            };
+            if let Some(bc_idx) = bc_idx_opt {
+                let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+                let asm = vm.disassemble_chunk(&chunk);
+                vm.stdout_capture.push_str(&asm);
+                Ok(vm.heap.alloc_str(&asm))
+            } else {
+                let asm = "; Native Builtin Function\n";
+                vm.stdout_capture.push_str(asm);
+                Ok(vm.heap.alloc_str(asm))
+            }
+        });
+        self.def_builtin("MAKE-ARRAY", |vm, args| {
+            let dim_arg = args.first().copied().unwrap_or(Value::from_fixnum(0));
+            let total_len = if let Some(n) = dim_arg.as_fixnum() {
+                n.max(0) as usize
+            } else if dim_arg.is_list() {
+                let dims = vm
+                    .heap
+                    .list_to_vec(dim_arg)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, dim_arg))?;
+                dims.iter()
+                    .map(|v| v.as_fixnum().unwrap_or(1).max(0) as usize)
+                    .product()
+            } else {
+                0
+            };
+            let mut init_elem = Value::NIL;
+            for pair in args[1..].chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+                    init_elem = pair[1];
+                }
+            }
+            Ok(vm.heap.alloc_vector(vec![init_elem; total_len]))
         });
         self.def_builtin("PROBE-FILE", |vm, args| {
             let p = vm
@@ -4530,6 +4988,23 @@ impl Vm {
             let mut roots = Vec::new();
             let promoted = vm.heap.conses.collect_nursery(&mut roots);
             Ok(Value::from_fixnum(promoted as i64))
+        });
+
+        // `SB-EXT:FUNCTION-TIER` -> Returns `0` (Tier-0 AST), `1` (Tier-1 Bytecode), or `2` (Native/JIT)!
+        self.def_builtin_in_pkg("SB-EXT", "FUNCTION-TIER", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let fn_val = if let Some(s) = target.as_symbol_raw() {
+                vm.heap.symbols.get(SymbolId(s)).function
+            } else {
+                target
+            };
+            let tier = match fn_val.as_function() {
+                Some((2, _)) => 1,
+                Some((0, c_idx)) if vm.closures[c_idx as usize].compiled_bc.is_some() => 1,
+                Some((1, _)) => 2,
+                _ => 0,
+            };
+            Ok(Value::from_fixnum(tier))
         });
 
         // `SB-EXT:POSIX-GETENV` & `UIOP:GETENV` -> `std::env::var`
