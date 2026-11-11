@@ -487,14 +487,19 @@ impl Vm {
         chunk: &BytecodeChunk,
         initial_args: &[Value],
     ) -> Result<Value, ControlSignal> {
-        let mut stack: Vec<Value> = Vec::with_capacity(64);
+        let mut stack: Vec<Value> = Vec::with_capacity(256);
         stack.extend_from_slice(initial_args);
+        let mut frames: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut frame_base: usize = 0;
         let mut pc: usize = 0;
         let code = &chunk.code;
         let consts = &chunk.consts;
+        let self_sym = chunk.name;
 
         loop {
-            self.tick_fuel(Value::NIL)?;
+            if self.fuel_remaining.is_some() {
+                self.tick_fuel(Value::NIL)?;
+            }
             let op = code[pc];
             pc += 1;
             match op {
@@ -505,11 +510,11 @@ impl Vm {
                     stack.pop();
                 }
                 Op::GetLocal(slot) => {
-                    stack.push(stack[slot as usize]);
+                    stack.push(stack[frame_base + slot as usize]);
                 }
                 Op::SetLocal(slot) => {
                     let val = *stack.last().unwrap();
-                    stack[slot as usize] = val;
+                    stack[frame_base + slot as usize] = val;
                 }
                 Op::GetGlobal(sym) => {
                     let v = self.heap.symbols.get(sym).value;
@@ -621,26 +626,41 @@ impl Vm {
                     stack.push(v);
                 }
                 Op::CallGlobal { sym, argc } => {
-                    let start = stack.len() - argc as usize;
-                    let call_args: Vec<Value> = stack.drain(start..).collect();
-                    let fn_val = self.heap.symbols.get(sym).function;
-                    if let Some((2, bc_idx)) = fn_val.as_function() {
-                        let callee_chunk = self.bytecode_chunks[bc_idx as usize].clone();
-                        let res = self.exec_bytecode(&callee_chunk, &call_args)?;
-                        stack.push(res);
+                    if self_sym == Some(sym) {
+                        // Zero-allocation fast path for recursive bytecode calls!
+                        frames.push((pc, frame_base));
+                        frame_base = stack.len() - argc as usize;
+                        pc = 0;
                     } else {
-                        let mut env = LexicalEnv::new();
-                        let res = self.apply_function(fn_val, &call_args, &mut env)?;
-                        stack.push(res);
+                        let start = stack.len() - argc as usize;
+                        let call_args: Vec<Value> = stack.drain(start..).collect();
+                        let fn_val = self.heap.symbols.get(sym).function;
+                        if let Some((2, bc_idx)) = fn_val.as_function() {
+                            let callee_chunk = self.bytecode_chunks[bc_idx as usize].clone();
+                            let res = self.exec_bytecode(&callee_chunk, &call_args)?;
+                            stack.push(res);
+                        } else {
+                            let mut env = LexicalEnv::new();
+                            let res = self.apply_function(fn_val, &call_args, &mut env)?;
+                            stack.push(res);
+                        }
                     }
                 }
                 Op::TrimLocals(keep) => {
                     let top_val = stack.pop().unwrap_or(Value::NIL);
-                    stack.truncate(keep as usize);
+                    stack.truncate(frame_base + keep as usize);
                     stack.push(top_val);
                 }
                 Op::Return => {
-                    return Ok(stack.pop().unwrap_or(Value::NIL));
+                    let ret_val = stack.pop().unwrap_or(Value::NIL);
+                    stack.truncate(frame_base);
+                    if let Some((ret_pc, caller_base)) = frames.pop() {
+                        stack.push(ret_val);
+                        pc = ret_pc;
+                        frame_base = caller_base;
+                    } else {
+                        return Ok(ret_val);
+                    }
                 }
             }
         }
