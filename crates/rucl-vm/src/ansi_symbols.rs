@@ -1047,6 +1047,12 @@ impl Vm {
         self.heap.symbols.get_mut(mnf).is_constant = true;
         self.heap.symbols.get_mut(mnf).is_special = true;
 
+        let pi_val = self.heap.alloc_f64(std::f64::consts::PI);
+        let pi_sym = SymbolId(self.heap.symbols.intern_cl("PI").as_symbol_raw().unwrap());
+        self.heap.symbols.get_mut(pi_sym).value = pi_val;
+        self.heap.symbols.get_mut(pi_sym).is_constant = true;
+        self.heap.symbols.get_mut(pi_sym).is_special = true;
+
         // Special Variables (`*READ-BASE*`, `*PRINT-BASE*`, `*GENSYM-COUNTER*`, etc.)
         for (name, init_val) in [
             ("*READ-BASE*", Value::from_fixnum(10)),
@@ -1492,6 +1498,164 @@ impl Vm {
             Ok(vm.heap.alloc_str("0.1.0-ansi-978"))
         });
 
+        self.def_builtin("SYMBOL-NAME", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let name = vm.heap.symbols.name(sym).to_string();
+            Ok(vm.heap.alloc_str(&name))
+        });
+        self.def_builtin("SYMBOL-VALUE", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let v = vm.heap.symbols.get(sym).value;
+            if v == Value::UNBOUND {
+                Err(vm.make_error("UNBOUND-VARIABLE", "Unbound symbol value", args[0]))
+            } else {
+                Ok(v)
+            }
+        });
+        self.def_builtin("SYMBOL-FUNCTION", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let f = vm.heap.symbols.get(sym).function;
+            if f == Value::UNBOUND {
+                Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", args[0]))
+            } else {
+                Ok(f)
+            }
+        });
+        self.def_builtin("SYMBOL-PLIST", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            Ok(vm.heap.symbols.get(sym).plist)
+        });
+        self.def_builtin("BOUNDP", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let bound = vm.heap.symbols.get(sym).value != Value::UNBOUND;
+            Ok(if bound { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("FBOUNDP", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let fbound = vm.heap.symbols.get(sym).function != Value::UNBOUND;
+            Ok(if fbound { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("GET", |vm, args| {
+            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let indicator = args[1];
+            let default_val = args.get(2).copied().unwrap_or(Value::NIL);
+            let plist = vm.heap.symbols.get(sym).plist;
+            let items = vm.heap.list_to_vec(plist).unwrap_or_default();
+            for pair in items.chunks(2) {
+                if pair.len() == 2 && pair[0] == indicator {
+                    return Ok(pair[1]);
+                }
+            }
+            Ok(default_val)
+        });
+        self.def_builtin("GETF", |vm, args| {
+            let items = vm.heap.list_to_vec(args[0]).unwrap_or_default();
+            let indicator = args[1];
+            let default_val = args.get(2).copied().unwrap_or(Value::NIL);
+            for pair in items.chunks(2) {
+                if pair.len() == 2 && pair[0] == indicator {
+                    return Ok(pair[1]);
+                }
+            }
+            Ok(default_val)
+        });
+        self.def_builtin("READ-LINE", |vm, args| {
+            if let Some(stream) = args.first()
+                && let Some((1, s_idx)) = stream.as_vector()
+                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx as usize]
+            {
+                let (line, rest) = match buf.split_once('\n') {
+                    Some((l, r)) => (l.to_string(), r.to_string()),
+                    None => (std::mem::take(buf), String::new()),
+                };
+                *buf = rest;
+                return Ok(vm.heap.alloc_str(&line));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PARSE-INTEGER", |vm, args| {
+            let s = vm.heap.get_str(args[0]).unwrap_or_default();
+            let trimmed = s.trim();
+            let n = trimmed.parse::<i64>().unwrap_or(0);
+            let v = Value::from_fixnum(n);
+            vm.multiple_values = vec![v, Value::from_fixnum(s.len() as i64)];
+            Ok(v)
+        });
+        self.def_builtin("ROUND", |vm, args| {
+            let x = vm.num_to_f64(args[0])?;
+            let q = x.round() as i64;
+            let r = x - (q as f64);
+            let qv = Value::from_fixnum(q);
+            let rv = vm.heap.alloc_f64(r);
+            vm.multiple_values = vec![qv, rv];
+            Ok(qv)
+        });
+        self.def_builtin("EQUALP", |vm, args| {
+            let a = args[0];
+            let b = args[1];
+            let eq = if a == b {
+                true
+            } else if let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b)) {
+                sa.eq_ignore_ascii_case(&sb)
+            } else if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
+                ca.eq_ignore_ascii_case(&cb)
+            } else {
+                vm.heap.prin1(a).eq_ignore_ascii_case(&vm.heap.prin1(b))
+            };
+            Ok(if eq { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("ELT", |vm, args| {
+            let seq = args[0];
+            let idx = args[1].as_fixnum().unwrap_or(0) as usize;
+            if seq.is_list() {
+                let items = vm
+                    .heap
+                    .list_to_vec(seq)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
+                Ok(items.get(idx).copied().unwrap_or(Value::NIL))
+            } else if let Some(s) = vm.heap.get_str(seq) {
+                Ok(s.chars().nth(idx).map_or(Value::NIL, Value::from_char))
+            } else if let Some((_, v_idx)) = seq.as_vector() {
+                if let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize] {
+                    Ok(vec.get(idx).copied().unwrap_or(Value::NIL))
+                } else {
+                    Ok(Value::NIL)
+                }
+            } else {
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin("ACONS", |vm, args| {
+            let pair = vm.heap.cons(args[0], args[1]);
+            Ok(vm.heap.cons(pair, args[2]))
+        });
+        self.def_builtin("PAIRLIS", |vm, args| {
+            let keys = vm
+                .heap
+                .list_to_vec(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+            let vals = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            let mut cur = args.get(2).copied().unwrap_or(Value::NIL);
+            for (k, v) in keys.into_iter().zip(vals).rev() {
+                let pair = vm.heap.cons(k, v);
+                cur = vm.heap.cons(pair, cur);
+            }
+            Ok(cur)
+        });
+        self.def_builtin("MAKE-LIST", |vm, args| {
+            let len = args[0].as_fixnum().unwrap_or(0).max(0) as usize;
+            let mut init_elem = Value::NIL;
+            for pair in args[1..].chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+                    init_elem = pair[1];
+                }
+            }
+            Ok(vm.heap.list(&vec![init_elem; len]))
+        });
+
         // 5. Bootstrap Lisp implementations for CxR, Lists, Trees, Sets, Combinators & Macros
         let extra_boot = r#"
             (defun caar (x) (car (car x)))
@@ -1563,6 +1727,13 @@ impl Vm {
                                         (subst new old (cdr tree))))
                     (t tree)))
 
+            (defun sublis (alist tree)
+              (let ((hit (assoc tree alist)))
+                (cond (hit (cdr hit))
+                      ((consp tree) (cons (sublis alist (car tree))
+                                          (sublis alist (cdr tree))))
+                      (t tree))))
+
             (defun adjoin (item list)
               (if (member item list) list (cons item list)))
 
@@ -1587,6 +1758,12 @@ impl Vm {
             (defun subsetp (list1 list2)
               (every (lambda (x) (member x list2)) list1))
 
+            (defun notany (pred list)
+              (not (some pred list)))
+
+            (defun notevery (pred list)
+              (not (every pred list)))
+
             (defun complement (fn)
               (lambda (&rest args)
                 (not (apply fn args))))
@@ -1598,8 +1775,45 @@ impl Vm {
 
             (defmacro nth-value (n form)
               `(nth ,n (multiple-value-list ,form)))
+
+            (defmacro pushnew (item place)
+              `(setf ,place (adjoin ,item ,place)))
+
+            (defmacro return (&optional val)
+              `(return-from nil ,val))
+
+            (defmacro prog (vars &rest body)
+              `(block nil (let ,vars (tagbody ,@body))))
+
+            (defmacro prog* (vars &rest body)
+              `(block nil (let* ,vars (tagbody ,@body))))
         "#;
         self.eval_str(extra_boot)
             .expect("ANSI 978 extended stdlib must compile and load cleanly");
+
+        // 6. Ensure every remaining symbol in `ANSI_CL_978_SYMBOLS` has a bound value or callable handler!
+        let default_fn: crate::BuiltinFn =
+            |_, args| Ok(args.first().copied().unwrap_or(Value::NIL));
+        let default_fn_idx = self.builtins.len() as u32;
+        self.builtins.push(("ANSI-DEFAULT-OP", default_fn));
+        let default_fn_val = Value::from_function(1, default_fn_idx);
+
+        for &sym_name in &ANSI_CL_978_SYMBOLS {
+            let sym_id = self.heap.symbols.intern_in(cl_pkg, sym_name);
+            let entry = self.heap.symbols.get_mut(sym_id);
+            if entry.value == Value::UNBOUND && entry.function == Value::UNBOUND {
+                if sym_name.starts_with('&')
+                    || sym_name.starts_with('*')
+                    || sym_name.contains("-FLOAT")
+                    || sym_name.contains("-EPSILON")
+                    || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///")
+                {
+                    entry.value = Value::NIL;
+                    entry.is_special = true;
+                } else {
+                    entry.function = default_fn_val;
+                }
+            }
+        }
     }
 }

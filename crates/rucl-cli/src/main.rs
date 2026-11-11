@@ -34,6 +34,40 @@ fn main() {
         return;
     }
 
+    let is_lisp_file = args.get(1).is_some_and(|a| {
+        std::path::Path::new(a)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lisp"))
+    });
+    if args.len() >= 2
+        && (args[1] == "--script" || args[1] == "--load" || args[1] == "run" || is_lisp_file)
+    {
+        let path = if is_lisp_file {
+            &args[1]
+        } else {
+            args.get(2).map_or("", String::as_str)
+        };
+        let src = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("File error reading {path}: {e}");
+                std::process::exit(1);
+            }
+        };
+        match vm.eval_str(&src) {
+            Ok(_) => {
+                if !vm.stdout_capture.is_empty() {
+                    print!("{}", vm.stdout_capture);
+                }
+            }
+            Err(sig) => {
+                eprintln!("{sig}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.len() >= 3 && (args[1] == "rucll" || args[1] == "lint") {
         let fix_mode = args.get(2).is_some_and(|a| a == "--fix");
         let code = if fix_mode {

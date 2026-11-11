@@ -687,13 +687,54 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
     let cl_pkg = vm.heap.symbols.cl_pkg;
     for &sym_name in &ANSI_CL_978_SYMBOLS {
         let sym_id = vm.heap.symbols.intern_in(cl_pkg, sym_name);
+        let entry = vm.heap.symbols.get(sym_id);
         assert_eq!(
-            vm.heap.symbols.get(sym_id).package,
-            cl_pkg,
+            entry.package, cl_pkg,
             "Symbol {sym_name} must belong to COMMON-LISP"
+        );
+        assert!(
+            entry.function != rucl_core::Value::UNBOUND || entry.value != rucl_core::Value::UNBOUND,
+            "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
         );
     }
 }
+
+deftest_ansi!(
+    ansi_plist_symbols_prog_with_slots_streams_and_math,
+    "(progn
+       (defclass Box () ((val :initarg :val :accessor box-val)))
+       (list
+         (symbol-name 'hello)
+         (boundp 'pi)
+         (fboundp 'car)
+         (progn (setf (get 'item :color) :blue) (get 'item :color))
+         (getf '(:a 10 :b 20 :c 30) :b)
+         (let ((xs '(2 3))) (pushnew 2 xs) (pushnew 1 xs) xs)
+         (prog ((i 0))
+           top
+           (incf i)
+           (when (= i 5) (return (* i 10)))
+           (go top))
+         (let ((b (make-instance 'Box :val 77)))
+           (with-slots (val) b
+             (+ val 3)))
+         (with-input-from-string (s \"line1\nline2\")
+           (read-line s))
+         (parse-integer \"42\")
+         (round 3.6)
+         (equalp \"Hello\" \"hello\")
+         (elt '(10 20 30) 1)
+         (acons :k 99 '((:a . 1)))
+         (pairlis '(a b) '(1 2))
+         (sublis '((x . 10) (y . 20)) '(+ x y))
+         (make-list 3 :initial-element :ok)
+         (notany #'evenp '(1 3 5))
+         (notevery #'evenp '(2 4 5))
+         (let (q r)
+           (multiple-value-setq (q r) (floor 17 5))
+           (list q r))))",
+    "(\"HELLO\" T T :BLUE 20 (1 2 3) 50 80 \"line1\" 42 4 T 20 ((:K . 99) (:A . 1)) ((A . 1) (B . 2)) (+ 10 20) (:OK :OK :OK) T T (3 2))"
+);
 
 deftest_ansi!(
     ansi_cxr_sets_trees_byte_specifiers_and_boole,

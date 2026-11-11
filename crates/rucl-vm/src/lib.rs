@@ -707,6 +707,30 @@ impl Vm {
                     "MULTIPLE-VALUE-CALL" => self.eval_multiple_value_call(tail, env, form),
                     "MULTIPLE-VALUE-PROG1" => self.eval_multiple_value_prog1(tail, env, form),
                     "MULTIPLE-VALUE-BIND" => self.eval_multiple_value_bind(tail, env, form),
+                    "MULTIPLE-VALUE-SETQ" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let vars = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let primary = self.eval(args[1], env)?;
+                        let vals = if self.multiple_values.is_empty() {
+                            vec![primary]
+                        } else {
+                            std::mem::take(&mut self.multiple_values)
+                        };
+                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                        for (i, &v_place) in vars.iter().enumerate() {
+                            let val = vals.get(i).copied().unwrap_or(Value::NIL);
+                            let quoted = self.heap.list(&[quote_sym, val]);
+                            let setf_tail = self.heap.list(&[v_place, quoted]);
+                            let _ = self.eval_setf(setf_tail, env, form)?;
+                        }
+                        Ok(primary)
+                    }
                     "MULTIPLE-VALUE-LIST" => {
                         let args = self
                             .heap
@@ -719,6 +743,48 @@ impl Vm {
                             let vals = std::mem::take(&mut self.multiple_values);
                             Ok(self.heap.list(&vals))
                         }
+                    }
+                    "WITH-SLOTS" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let slot_syms = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let inst = self.eval(args[1], env)?;
+                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                        let sv_sym = self.heap.symbols.intern_cl("SLOT-VALUE");
+                        let quoted_inst = self.heap.list(&[quote_sym, inst]);
+                        let mut sub_env = env.clone();
+                        for s_val in slot_syms {
+                            if let Some(s_raw) = s_val.as_symbol_raw() {
+                                let quoted_slot = self.heap.list(&[quote_sym, s_val]);
+                                let expansion = self.heap.list(&[sv_sym, quoted_inst, quoted_slot]);
+                                sub_env.bind_symbol_macro(SymbolId(s_raw), expansion);
+                            }
+                        }
+                        self.eval_body(&args[2..], &mut sub_env)
+                    }
+                    "WITH-INPUT-FROM-STRING" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let spec = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                        let str_val = self.eval(spec[1], env)?;
+                        let init_s = self.heap.get_str(str_val).unwrap_or_default();
+                        let stream_idx = self.heap.vectors.len() as u32;
+                        self.heap.vectors.push(SpecializedVector::String(init_s));
+                        let stream_val = Value::from_vector(1, stream_idx);
+                        let mut sub_env = env.clone();
+                        sub_env.bind_var(stream_sym, stream_val);
+                        self.eval_body(&args[1..], &mut sub_env)
                     }
                     "WITH-OUTPUT-TO-STRING" => {
                         let args = self
@@ -2486,6 +2552,37 @@ impl Vm {
                         {
                             self.heap.set_instance_slot(inst, slot_idx, new_val);
                         }
+                    }
+                    "GET" => {
+                        let sym_val = self.eval(p_items[1], env)?;
+                        let indicator = self.eval(p_items[2], env)?;
+                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                        let old_plist = self.heap.symbols.get(sym).plist;
+                        let mut items = self.heap.list_to_vec(old_plist).unwrap_or_default();
+                        let mut updated = false;
+                        for pair in items.chunks_mut(2) {
+                            if pair.len() == 2 && pair[0] == indicator {
+                                pair[1] = new_val;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if !updated {
+                            items.push(indicator);
+                            items.push(new_val);
+                        }
+                        let new_plist = self.heap.list(&items);
+                        self.heap.symbols.get_mut(sym).plist = new_plist;
+                    }
+                    "SYMBOL-VALUE" => {
+                        let sym_val = self.eval(p_items[1], env)?;
+                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                        self.heap.symbols.get_mut(sym).value = new_val;
+                    }
+                    "SYMBOL-FUNCTION" | "FDEFINITION" => {
+                        let sym_val = self.eval(p_items[1], env)?;
+                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                        self.heap.symbols.get_mut(sym).function = new_val;
                     }
                     _ => {
                         if let Some(&slot_sym) = self.accessor_slots.get(&op_sym) {
