@@ -1,0 +1,2370 @@
+//! Native Safe-Rust Intrinsics for Popular Common Lisp Ecosystem Packages.
+//!
+//! Pre-registers `ALEXANDRIA`, `CL-PPCRE`, `CL-WHO`, `FLEXI-STREAMS`, `CL-FAD`,
+//! `SPLIT-SEQUENCE`, and `SERAPEUM` with exact Common Lisp / package semantics,
+//! executing directly on native compiled Rust machine code with zero `unsafe`.
+
+use crate::{ControlSignal, LexicalEnv, NativeClosure, Vm};
+use rucl_core::{PackageId, SpecializedVector, SymbolId, Value};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+
+impl Vm {
+    /// Register native safe-Rust implementations for high-volume Common Lisp ecosystem packages
+    /// and mark those packages so Lisp `DEFUN` forms preserve native `kind == 1` intrinsics.
+    pub(crate) fn register_ecosystem_intrinsics(&mut self) {
+        let cl = self.heap.symbols.cl_pkg;
+        let specs: [(&str, &[&str]); 7] = [
+            ("ALEXANDRIA", &["ALEX"]),
+            ("CL-PPCRE", &["PPCRE"]),
+            ("CL-WHO", &["WHO"]),
+            ("FLEXI-STREAMS", &["FLEX"]),
+            ("CL-FAD", &["FAD"]),
+            ("SPLIT-SEQUENCE", &[]),
+            ("SERAPEUM", &[]),
+        ];
+        for (name, nicks) in specs {
+            let pkg_id: PackageId = self.heap.symbols.make_package(name, nicks, &[cl]);
+            if !self.accelerated_pkgs.contains(&pkg_id) {
+                self.accelerated_pkgs.push(pkg_id);
+            }
+        }
+
+        self.register_alexandria_intrinsics();
+        self.register_ppcre_intrinsics();
+        self.register_who_flex_fad_intrinsics();
+        self.register_split_serapeum_intrinsics();
+    }
+
+    fn register_alexandria_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("ALEXANDRIA", "CURRY", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CURRY requires a function",
+                    Value::NIL,
+                ));
+            }
+            let func = vm.resolve_callable(args[0])?;
+            let nc = if args.len() == 2 {
+                NativeClosure::Curry1 { func, arg: args[1] }
+            } else {
+                NativeClosure::Curry {
+                    func,
+                    fixed: std::rc::Rc::from(&args[1..]),
+                }
+            };
+            Ok(vm.alloc_native_closure(nc))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "RCURRY", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RCURRY requires a function",
+                    Value::NIL,
+                ));
+            }
+            let func = vm.resolve_callable(args[0])?;
+            let nc = if args.len() == 2 {
+                NativeClosure::RCurry1 { func, arg: args[1] }
+            } else {
+                NativeClosure::RCurry {
+                    func,
+                    fixed: std::rc::Rc::from(&args[1..]),
+                }
+            };
+            Ok(vm.alloc_native_closure(nc))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "COMPOSE", |vm, args| {
+            if args.is_empty() {
+                let id_sym = SymbolId(
+                    vm.heap
+                        .symbols
+                        .intern_cl("IDENTITY")
+                        .as_symbol_raw()
+                        .unwrap(),
+                );
+                return Ok(vm.heap.symbols.get(id_sym).function);
+            }
+            if args.len() == 1 {
+                return vm.resolve_callable(args[0]);
+            }
+            if args.len() == 2 {
+                let outer = vm.resolve_callable(args[0])?;
+                let inner = vm.resolve_callable(args[1])?;
+                return Ok(vm.alloc_native_closure(NativeClosure::Compose2 { outer, inner }));
+            }
+            let mut funcs = Vec::with_capacity(args.len());
+            for &f in args {
+                funcs.push(vm.resolve_callable(f)?);
+            }
+            Ok(vm.alloc_native_closure(NativeClosure::Compose {
+                funcs: funcs.into(),
+            }))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "FLATTEN", |vm, args| {
+            let tree = args.first().copied().unwrap_or(Value::NIL);
+            let mut out = Vec::new();
+            let mut stack = vec![tree];
+            while let Some(cur) = stack.pop() {
+                if cur.is_nil() {
+                    continue;
+                }
+                if let Some(cid) = cur.as_cons() {
+                    let car = vm.heap.conses.car(cid);
+                    let cdr = vm.heap.conses.cdr(cid);
+                    if !cdr.is_nil() {
+                        stack.push(cdr);
+                    }
+                    stack.push(car);
+                } else {
+                    out.push(cur);
+                }
+            }
+            Ok(vm.heap.list(&out))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "IOTA", |vm, args| {
+            let n = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "IOTA expects integer N", args[0]))?;
+            if n <= 0 {
+                return Ok(Value::NIL);
+            }
+            let start = lookup_kw(vm, &args[1..], "START").unwrap_or(Value::from_fixnum(0));
+            let step = lookup_kw(vm, &args[1..], "STEP").unwrap_or(Value::from_fixnum(1));
+
+            let count = n as usize;
+            if let (Some(s), Some(st)) = (start.as_fixnum(), step.as_fixnum())
+                && st
+                    .checked_mul(n - 1)
+                    .and_then(|d| s.checked_add(d))
+                    .is_some_and(|end| (-(1_i64 << 59)..(1_i64 << 59)).contains(&end))
+            {
+                let mut acc = Value::NIL;
+                let mut cur_val = s + st * (n - 1);
+                for _ in 0..count {
+                    acc = vm.heap.cons(Value::from_fixnum(cur_val), acc);
+                    cur_val -= st;
+                }
+                return Ok(acc);
+            }
+
+            let mut items = Vec::with_capacity(count);
+            let mut cur = start;
+            for i in 0..count {
+                items.push(cur);
+                if i + 1 < count {
+                    cur = vm.num_add(cur, step)?;
+                }
+            }
+            Ok(vm.heap.list(&items))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "LASTCAR", |vm, args| {
+            let mut cur = args.first().copied().unwrap_or(Value::NIL);
+            if cur.is_nil() {
+                return Ok(Value::NIL);
+            }
+            let Some(mut last_cid) = cur.as_cons() else {
+                return Err(vm.make_error("TYPE-ERROR", "LASTCAR expects a list", cur));
+            };
+            while let Some(next_cid) = vm.heap.conses.cdr(last_cid).as_cons() {
+                last_cid = next_cid;
+                cur = vm.heap.conses.cdr(last_cid);
+                let _ = cur;
+            }
+            Ok(vm.heap.conses.car(last_cid))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "MAPPEND", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAPPEND requires function and at least 1 list",
+                    Value::NIL,
+                ));
+            }
+            let fn_val = vm.resolve_callable(args[0])?;
+            let mut env = LexicalEnv::new();
+            let mut out = Vec::new();
+
+            if args.len() == 2 {
+                let mut cur = args[1];
+                while let Some(cid) = cur.as_cons() {
+                    let elem = vm.heap.conses.car(cid);
+                    let next = vm.heap.conses.cdr(cid);
+                    let mut piece = vm.apply_function(fn_val, &[elem], &mut env)?;
+                    while let Some(pcid) = piece.as_cons() {
+                        out.push(vm.heap.conses.car(pcid));
+                        piece = vm.heap.conses.cdr(pcid);
+                    }
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", args[1]));
+                }
+            } else {
+                let mut cursors: Vec<Value> = args[1..].to_vec();
+                let mut call_args = Vec::with_capacity(cursors.len());
+                loop {
+                    call_args.clear();
+                    for cur in &mut cursors {
+                        let Some(cid) = cur.as_cons() else {
+                            return Ok(vm.heap.list(&out));
+                        };
+                        call_args.push(vm.heap.conses.car(cid));
+                        *cur = vm.heap.conses.cdr(cid);
+                    }
+                    let piece = vm.apply_function(fn_val, &call_args, &mut env)?;
+                    let mut p = piece;
+                    while let Some(cid) = p.as_cons() {
+                        out.push(vm.heap.conses.car(cid));
+                        p = vm.heap.conses.cdr(cid);
+                    }
+                }
+            }
+            Ok(vm.heap.list(&out))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "ALIST-HASH-TABLE", |vm, args| {
+            let alist = args.first().copied().unwrap_or(Value::NIL);
+            let ht = vm.heap.alloc_hash_table();
+            let ht_id = vm.heap.hash_table_id(ht).unwrap();
+            let mut cur = alist;
+            let mut steps = 0usize;
+            while let Some(cid) = cur.as_cons() {
+                let entry = vm.heap.conses.car(cid);
+                if let Some(ecid) = entry.as_cons() {
+                    let key = vm.heap.conses.car(ecid);
+                    let val = vm.heap.conses.cdr(ecid);
+                    vm.heap.hash_table_insert_if_absent(ht_id, key, val);
+                }
+                cur = vm.heap.conses.cdr(cid);
+                steps += 1;
+                if steps > 1_000_000 {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Circular list in ALIST-HASH-TABLE",
+                        alist,
+                    ));
+                }
+            }
+            if !cur.is_nil() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected proper list", alist));
+            }
+            Ok(ht)
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "HASH-TABLE-ALIST", |vm, args| {
+            let ht = args.first().copied().unwrap_or(Value::NIL);
+            let Some(ht_id) = vm.heap.hash_table_id(ht) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+            };
+            let pairs: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id]
+                .iter()
+                .map(|(_, k, v)| (*k, *v))
+                .collect();
+            let mut cons_list = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                cons_list.push(vm.heap.cons(k, v));
+            }
+            Ok(vm.heap.list(&cons_list))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "CLAMP", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CLAMP requires (number min max)",
+                    Value::NIL,
+                ));
+            }
+            let (n, lo, hi) = (args[0], args[1], args[2]);
+            if let (Some(fn_), Some(flo), Some(fhi)) =
+                (n.as_fixnum(), lo.as_fixnum(), hi.as_fixnum())
+            {
+                return Ok(Value::from_fixnum(fn_.clamp(flo, fhi)));
+            }
+            if num_cmp_fast(vm, n, lo)? == Ordering::Less {
+                Ok(lo)
+            } else if num_cmp_fast(vm, n, hi)? == Ordering::Greater {
+                Ok(hi)
+            } else {
+                Ok(n)
+            }
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "FACTORIAL", |vm, args| {
+            let n = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "FACTORIAL expects integer", args[0]))?;
+            if n < 0 {
+                return Err(vm.make_error("ARITHMETIC-ERROR", "Negative factorial", args[0]));
+            }
+            let mut acc: i128 = 1;
+            for i in 2..=n as i128 {
+                acc = acc.checked_mul(i).ok_or_else(|| {
+                    vm.make_error("ARITHMETIC-ERROR", "Factorial overflow", args[0])
+                })?;
+            }
+            Ok(int128_to_value(vm, acc))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "BINOMIAL-COEFFICIENT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BINOMIAL-COEFFICIENT expects (n k)",
+                    Value::NIL,
+                ));
+            }
+            let n = args[0]
+                .as_fixnum()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer N", args[0]))?;
+            let k = args[1]
+                .as_fixnum()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer K", args[1]))?;
+            if k < 0 || k > n {
+                return Ok(Value::from_fixnum(0));
+            }
+            let k = k.min(n - k) as i128;
+            let n128 = n as i128;
+            let mut acc: i128 = 1;
+            for i in 0..k {
+                acc = (acc * (n128 - i)) / (i + 1);
+            }
+            Ok(int128_to_value(vm, acc))
+        });
+
+        self.def_builtin_in_pkg("ALEXANDRIA", "MEAN", |vm, args| {
+            let seq = args.first().copied().unwrap_or(Value::NIL);
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            if elems.is_empty() {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "MEAN of empty sequence", seq));
+            }
+            let mut fix_sum: i64 = 0;
+            let mut all_fix = true;
+            for &v in &elems {
+                if let Some(f) = v.as_fixnum()
+                    && let Some(next) = fix_sum.checked_add(f)
+                    && (-(1_i64 << 59)..(1_i64 << 59)).contains(&next)
+                {
+                    fix_sum = next;
+                } else {
+                    all_fix = false;
+                    break;
+                }
+            }
+            let sum_val = if all_fix {
+                Value::from_fixnum(fix_sum)
+            } else {
+                let mut total = elems[0];
+                for &v in &elems[1..] {
+                    total = vm.num_add(total, v)?;
+                }
+                total
+            };
+            vm.num_div(sum_val, Value::from_fixnum(elems.len() as i64))
+        });
+    }
+
+    fn register_ppcre_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("CL-PPCRE", "CREATE-SCANNER", |_vm, args| {
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+
+        self.def_builtin_in_pkg("CL-PPCRE", "SCAN", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SCAN requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let regex = compile_cached_regex_val(vm, args[0])?;
+            let found = with_str_arg(vm, args[1], |target| {
+                let char_len = if target.is_ascii() {
+                    target.len()
+                } else {
+                    target.chars().count()
+                };
+                let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
+                Ok(regex.find_in(target, start, end))
+            })??;
+            let Some(m) = found else {
+                vm.multiple_values.clear();
+                return Ok(Value::NIL);
+            };
+
+            let cap_count = m.captures.len();
+            let mut reg_starts = Vec::with_capacity(cap_count);
+            let mut reg_ends = Vec::with_capacity(cap_count);
+            for (cs, ce) in m.captures {
+                reg_starts.push(cs.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
+                reg_ends.push(ce.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
+            }
+            let rs_vec = vm.heap.alloc_vector(reg_starts);
+            let re_vec = vm.heap.alloc_vector(reg_ends);
+            let sv = Value::from_fixnum(m.start as i64);
+            let ev = Value::from_fixnum(m.end as i64);
+            vm.multiple_values.clear();
+            vm.multiple_values
+                .extend_from_slice(&[sv, ev, rs_vec, re_vec]);
+            Ok(sv)
+        });
+
+        self.def_builtin_in_pkg("CL-PPCRE", "SCAN-TO-STRINGS", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SCAN-TO-STRINGS requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let regex = compile_cached_regex_val(vm, args[0])?;
+            enum ScanStrings {
+                None,
+                Ascii((usize, usize), Vec<Option<(usize, usize)>>),
+                Owned(String, Vec<Option<String>>),
+            }
+            let res = with_str_arg(vm, args[1], |target| {
+                if target.is_ascii() {
+                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                    let mut caps = vec![(None, None); regex.num_captures];
+                    let Some((m_start, m_end)) = regex.find_into_slice(
+                        &AsciiSlice(target.as_bytes()),
+                        start,
+                        end,
+                        &mut caps,
+                    ) else {
+                        return Ok(ScanStrings::None);
+                    };
+                    let cap_ranges = caps.into_iter().map(|(cs, ce)| cs.zip(ce)).collect();
+                    return Ok(ScanStrings::Ascii((m_start, m_end), cap_ranges));
+                }
+                let chars: Vec<char> = target.chars().collect();
+                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                let Some(m) = regex.find_in_chars(&chars, start, end) else {
+                    return Ok(ScanStrings::None);
+                };
+                let full: String = chars[m.start..m.end].iter().collect();
+                let caps = m
+                    .captures
+                    .into_iter()
+                    .map(|(cs, ce)| cs.zip(ce).map(|(a, b)| chars[a..b].iter().collect()))
+                    .collect();
+                Ok(ScanStrings::Owned(full, caps))
+            })??;
+            let (full_val, regs) = match res {
+                ScanStrings::None => {
+                    vm.multiple_values.clear();
+                    return Ok(Value::NIL);
+                }
+                ScanStrings::Ascii((ms, me), cap_ranges) => {
+                    let fv = vm.heap.alloc_substr(args[1], ms, me).unwrap_or(Value::NIL);
+                    let mut rv = Vec::with_capacity(cap_ranges.len());
+                    for r in cap_ranges {
+                        if let Some((a, b)) = r {
+                            rv.push(vm.heap.alloc_substr(args[1], a, b).unwrap_or(Value::NIL));
+                        } else {
+                            rv.push(Value::NIL);
+                        }
+                    }
+                    (fv, rv)
+                }
+                ScanStrings::Owned(full, cap_strs) => {
+                    let fv = vm.heap.alloc_str(&full);
+                    let mut rv = Vec::with_capacity(cap_strs.len());
+                    for c in cap_strs {
+                        if let Some(s) = c {
+                            rv.push(vm.heap.alloc_str(&s));
+                        } else {
+                            rv.push(Value::NIL);
+                        }
+                    }
+                    (fv, rv)
+                }
+            };
+            let regs_vec = vm.heap.alloc_vector(regs);
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(&[full_val, regs_vec]);
+            Ok(full_val)
+        });
+
+        self.def_builtin_in_pkg("CL-PPCRE", "ALL-MATCHES-AS-STRINGS", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ALL-MATCHES-AS-STRINGS requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let regex = compile_cached_regex_val(vm, args[0])?;
+            enum AllMatches {
+                Ascii(Vec<(usize, usize)>),
+                Owned(Vec<String>),
+            }
+            let res = with_str_arg(vm, args[1], |target| {
+                if target.is_ascii() {
+                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                    let slice = AsciiSlice(target.as_bytes());
+                    let mut ranges = Vec::new();
+                    let mut caps = vec![(None, None); regex.num_captures];
+                    let mut cur = start;
+                    while cur <= end {
+                        let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                        else {
+                            break;
+                        };
+                        ranges.push((ms, me));
+                        cur = if me > cur { me } else { me + 1 };
+                    }
+                    return Ok(AllMatches::Ascii(ranges));
+                }
+                let chars: Vec<char> = target.chars().collect();
+                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                let slice = CharSlice(&chars);
+                let mut owned = Vec::new();
+                let mut caps = vec![(None, None); regex.num_captures];
+                let mut cur = start;
+                while cur <= end {
+                    let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
+                        break;
+                    };
+                    owned.push(chars[ms..me].iter().collect());
+                    cur = if me > cur { me } else { me + 1 };
+                }
+                Ok(AllMatches::Owned(owned))
+            })??;
+            match res {
+                AllMatches::Ascii(ranges) => Ok(vm
+                    .heap
+                    .alloc_str_ranges_list(args[1], &ranges)
+                    .unwrap_or(Value::NIL)),
+                AllMatches::Owned(owned) => {
+                    let mut acc = Value::NIL;
+                    for s in owned.iter().rev() {
+                        let v = vm.heap.alloc_str(s);
+                        acc = vm.heap.cons(v, acc);
+                    }
+                    Ok(acc)
+                }
+            }
+        });
+
+        self.def_builtin_in_pkg("CL-PPCRE", "SPLIT", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SPLIT requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let regex = compile_cached_regex_val(vm, args[0])?;
+            let limit = lookup_kw(vm, &args[2..], "LIMIT").and_then(Value::as_fixnum);
+            enum SplitOut {
+                Empty,
+                Ascii(Vec<(usize, usize)>),
+                Owned(Vec<String>),
+            }
+            let res = with_str_arg(vm, args[1], |target| {
+                if target.is_ascii() {
+                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                    if start >= end {
+                        return Ok(SplitOut::Empty);
+                    }
+                    let slice = AsciiSlice(target.as_bytes());
+                    let mut parts: Vec<(usize, usize)> = Vec::new();
+                    let mut caps = vec![(None, None); regex.num_captures];
+                    let mut cur = start;
+                    while cur <= end {
+                        if let Some(lim) = limit
+                            && parts.len() as i64 + 1 >= lim
+                        {
+                            break;
+                        }
+                        let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                        else {
+                            break;
+                        };
+                        if ms == me && ms == cur {
+                            if cur == end {
+                                break;
+                            }
+                            parts.push((cur, cur + 1));
+                            cur += 1;
+                            continue;
+                        }
+                        parts.push((cur, ms));
+                        cur = me;
+                    }
+                    if cur <= end {
+                        parts.push((cur, end));
+                    }
+                    if limit.is_none() {
+                        while parts.last().is_some_and(|&(a, b)| a == b) {
+                            parts.pop();
+                        }
+                    }
+                    return Ok(SplitOut::Ascii(parts));
+                }
+                let chars: Vec<char> = target.chars().collect();
+                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                if start >= end {
+                    return Ok(SplitOut::Empty);
+                }
+                let slice = CharSlice(&chars);
+                let mut parts: Vec<String> = Vec::new();
+                let mut caps = vec![(None, None); regex.num_captures];
+                let mut cur = start;
+                while cur <= end {
+                    if let Some(lim) = limit
+                        && parts.len() as i64 + 1 >= lim
+                    {
+                        break;
+                    }
+                    let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
+                        break;
+                    };
+                    if ms == me && ms == cur {
+                        if cur == end {
+                            break;
+                        }
+                        parts.push(chars[cur].to_string());
+                        cur += 1;
+                        continue;
+                    }
+                    parts.push(chars[cur..ms].iter().collect());
+                    cur = me;
+                }
+                if cur <= end {
+                    parts.push(chars[cur..end].iter().collect());
+                }
+                if limit.is_none() {
+                    while parts.last().is_some_and(String::is_empty) {
+                        parts.pop();
+                    }
+                }
+                Ok(SplitOut::Owned(parts))
+            })??;
+            match res {
+                SplitOut::Empty => Ok(Value::NIL),
+                SplitOut::Ascii(ranges) => Ok(vm
+                    .heap
+                    .alloc_str_ranges_list(args[1], &ranges)
+                    .unwrap_or(Value::NIL)),
+                SplitOut::Owned(parts) => {
+                    let mut acc = Value::NIL;
+                    for p in parts.iter().rev() {
+                        let v = vm.heap.alloc_str(p);
+                        acc = vm.heap.cons(v, acc);
+                    }
+                    Ok(acc)
+                }
+            }
+        });
+
+        self.def_builtin_in_pkg("CL-PPCRE", "REGEX-REPLACE-ALL", |vm, args| {
+            if args.len() < 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "REGEX-REPLACE-ALL requires (regex target replacement)",
+                    Value::NIL,
+                ));
+            }
+            let regex = compile_cached_regex_val(vm, args[0])?;
+            let rep_arg = args[2];
+            if let Some(out) = vm.heap.with_str(rep_arg, |tpl| {
+                with_str_arg(vm, args[1], |target| {
+                    if target.is_ascii() {
+                        let (start, end) = parse_start_end(vm, &args[3..], target.len())?;
+                        let mut out = String::with_capacity(target.len());
+                        out.push_str(&target[..start]);
+                        let slice = AsciiSlice(target.as_bytes());
+                        let mut caps = vec![(None, None); regex.num_captures];
+                        let mut cur = start;
+                        while cur <= end {
+                            let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                            else {
+                                break;
+                            };
+                            out.push_str(&target[cur..ms]);
+                            expand_replacement_template(tpl, &slice, ms, me, &caps, &mut out);
+                            if me > cur {
+                                cur = me;
+                            } else {
+                                if cur < end {
+                                    out.push(target.as_bytes()[cur] as char);
+                                }
+                                cur += 1;
+                            }
+                        }
+                        out.push_str(&target[cur..]);
+                        return Ok(out);
+                    }
+                    let chars: Vec<char> = target.chars().collect();
+                    let (start, end) = parse_start_end(vm, &args[3..], chars.len())?;
+                    let mut out = String::with_capacity(target.len());
+                    for &ch in &chars[..start] {
+                        out.push(ch);
+                    }
+                    let slice = CharSlice(&chars);
+                    let mut caps = vec![(None, None); regex.num_captures];
+                    let mut cur = start;
+                    while cur <= end {
+                        let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                        else {
+                            break;
+                        };
+                        for &ch in &chars[cur..ms] {
+                            out.push(ch);
+                        }
+                        expand_replacement_template(tpl, &slice, ms, me, &caps, &mut out);
+                        if me > cur {
+                            cur = me;
+                        } else {
+                            if cur < end {
+                                out.push(chars[cur]);
+                            }
+                            cur += 1;
+                        }
+                    }
+                    for &ch in &chars[cur..] {
+                        out.push(ch);
+                    }
+                    Ok(out)
+                })
+            }) {
+                let replaced = out??;
+                return Ok(vm.heap.alloc_str(&replaced));
+            }
+
+            let (chars, cap_hint) = with_str_arg(vm, args[1], |target| {
+                (target.chars().collect::<Vec<char>>(), target.len())
+            })?;
+            let (start, end) = parse_start_end(vm, &args[3..], chars.len())?;
+            let mut out = String::with_capacity(cap_hint);
+            for &ch in &chars[..start] {
+                out.push(ch);
+            }
+            let slice = CharSlice(&chars);
+            let mut caps = vec![(None, None); regex.num_captures];
+            let mut cur = start;
+            let mut env = LexicalEnv::new();
+            while cur <= end {
+                let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
+                    break;
+                };
+                for &ch in &chars[cur..ms] {
+                    out.push(ch);
+                }
+                let rep_val = vm.apply_function(
+                    rep_arg,
+                    &[
+                        args[1],
+                        Value::from_fixnum(start as i64),
+                        Value::from_fixnum(end as i64),
+                        Value::from_fixnum(ms as i64),
+                        Value::from_fixnum(me as i64),
+                        Value::NIL,
+                        Value::NIL,
+                    ],
+                    &mut env,
+                )?;
+                let _ = vm.heap.with_str(rep_val, |s| out.push_str(s));
+                if me > cur {
+                    cur = me;
+                } else {
+                    if cur < end {
+                        out.push(chars[cur]);
+                    }
+                    cur += 1;
+                }
+            }
+            for &ch in &chars[cur..] {
+                out.push(ch);
+            }
+            Ok(vm.heap.alloc_str(&out))
+        });
+    }
+
+    fn register_who_flex_fad_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("CL-WHO", "ESCAPE-STRING", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let escaped = with_str_arg(vm, val, |s| {
+                if !s
+                    .bytes()
+                    .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+                {
+                    None
+                } else {
+                    let mut out = String::with_capacity(s.len() + 16);
+                    escape_html_into(s, &mut out);
+                    Some(out)
+                }
+            })?;
+            match escaped {
+                None => Ok(val),
+                Some(out) => Ok(vm.heap.alloc_str(&out)),
+            }
+        });
+
+        self.def_builtin_in_pkg("CL-WHO", "RENDER-HTML", |vm, args| {
+            let form = args.first().copied().unwrap_or(Value::NIL);
+            let mut out = String::with_capacity(128);
+            render_who_form(vm, form, &mut out)?;
+            Ok(vm.heap.alloc_str(&out))
+        });
+
+        self.def_builtin_in_pkg("FLEXI-STREAMS", "STRING-TO-OCTETS", |vm, args| {
+            let s_val = args.first().copied().unwrap_or(Value::NIL);
+            let is_latin1 = lookup_kw(vm, &args[1..], "EXTERNAL-FORMAT")
+                .is_some_and(|v| matches!(vm.designator_str(v).as_str(), "LATIN-1" | "ISO-8859-1"));
+            let elems = with_str_arg(vm, s_val, |s| {
+                if is_latin1 {
+                    s.chars()
+                        .map(|c| Value::from_fixnum((c as u8) as i64))
+                        .collect()
+                } else {
+                    s.bytes().map(|b| Value::from_fixnum(b as i64)).collect()
+                }
+            })?;
+            Ok(vm.heap.alloc_vector(elems))
+        });
+
+        self.def_builtin_in_pkg("FLEXI-STREAMS", "OCTETS-TO-STRING", |vm, args| {
+            let octets_val = args.first().copied().unwrap_or(Value::NIL);
+            let is_latin1 = lookup_kw(vm, &args[1..], "EXTERNAL-FORMAT")
+                .is_some_and(|v| matches!(vm.designator_str(v).as_str(), "LATIN-1" | "ISO-8859-1"));
+            let mut bytes = Vec::new();
+            if let Some((_, vec_idx)) = octets_val.as_vector() {
+                match &vm.heap.vectors[vec_idx as usize] {
+                    SpecializedVector::U8(u8s) => bytes.extend_from_slice(u8s),
+                    SpecializedVector::General(vals) => {
+                        bytes.reserve(vals.len());
+                        for v in vals {
+                            bytes.push(v.as_fixnum().unwrap_or(0) as u8);
+                        }
+                    }
+                    SpecializedVector::I32(ints) => {
+                        bytes.extend(ints.iter().map(|&n| n as u8));
+                    }
+                    _ => {}
+                }
+            } else {
+                let mut cur = octets_val;
+                while let Some(cid) = cur.as_cons() {
+                    bytes.push(vm.heap.conses.car(cid).as_fixnum().unwrap_or(0) as u8);
+                    cur = vm.heap.conses.cdr(cid);
+                }
+            }
+            let text = if is_latin1 {
+                bytes.into_iter().map(|b| b as char).collect()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            Ok(vm.heap.alloc_str(&text))
+        });
+
+        self.def_builtin_in_pkg("CL-FAD", "DIRECTORY-PATHNAME-P", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let is_dir = with_str_arg(vm, val, |s| s.ends_with('/') || s.ends_with('\\'))?;
+            Ok(if is_dir { Value::T } else { Value::NIL })
+        });
+
+        self.def_builtin_in_pkg("CL-FAD", "PATHNAME-AS-DIRECTORY", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let appended = with_str_arg(vm, val, |s| {
+                if s.ends_with('/') || s.ends_with('\\') {
+                    None
+                } else {
+                    let mut out = String::with_capacity(s.len() + 1);
+                    out.push_str(s);
+                    out.push('/');
+                    Some(out)
+                }
+            })?;
+            match appended {
+                None => Ok(val),
+                Some(out) => Ok(vm.heap.alloc_str(&out)),
+            }
+        });
+
+        self.def_builtin_in_pkg("CL-FAD", "PATHNAME-AS-FILE", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let trimmed = with_str_arg(vm, val, |s| {
+                let t = s.trim_end_matches(['/', '\\']);
+                if t.len() == s.len() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            })?;
+            match trimmed {
+                None => Ok(val),
+                Some(out) => Ok(vm.heap.alloc_str(&out)),
+            }
+        });
+
+        self.def_builtin_in_pkg("CL-FAD", "FILE-EXISTS-P", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let exists = with_str_arg(vm, val, |s| Path::new(s).exists())?;
+            Ok(if exists { Value::T } else { Value::NIL })
+        });
+    }
+
+    fn register_split_serapeum_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SPLIT-SEQUENCE requires (delimiter sequence)",
+                    Value::NIL,
+                ));
+            }
+            let delim = args[0];
+            let seq = args[1];
+            let remove_empty =
+                lookup_kw(vm, &args[2..], "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
+            let count_limit = lookup_kw(vm, &args[2..], "COUNT").and_then(Value::as_fixnum);
+            let test_fn = lookup_kw(vm, &args[2..], "TEST");
+
+            enum SplitStr {
+                AsciiRanges(Vec<(usize, usize)>, usize),
+                Chars(Vec<char>, usize, usize),
+            }
+            if let Some(res) = vm.heap.with_str(seq, |s| {
+                let delim_ch = delim.as_char().ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Expected CHAR delimiter for string", delim)
+                })?;
+                if s.is_ascii() && test_fn.is_none() && delim_ch.is_ascii() {
+                    let (start, end) = parse_start_end(vm, &args[2..], s.len())?;
+                    let delim_b = delim_ch as u8;
+                    let bytes = s.as_bytes();
+                    let mut ranges = Vec::new();
+                    let mut cur = start;
+                    let mut i = start;
+                    while i < end {
+                        if let Some(lim) = count_limit
+                            && ranges.len() as i64 >= lim
+                        {
+                            break;
+                        }
+                        if bytes[i] == delim_b {
+                            if !remove_empty || i > cur {
+                                ranges.push((cur, i));
+                            }
+                            cur = i + 1;
+                        }
+                        i += 1;
+                    }
+                    let can_push_tail = count_limit.is_none_or(|lim| (ranges.len() as i64) < lim);
+                    if can_push_tail && (!remove_empty || i > cur) {
+                        ranges.push((cur, i));
+                    }
+                    return Ok(SplitStr::AsciiRanges(ranges, i));
+                }
+                let chars: Vec<char> = s.chars().collect();
+                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                Ok(SplitStr::Chars(chars, start, end))
+            }) {
+                match res? {
+                    SplitStr::AsciiRanges(ranges, stop) => {
+                        let list = vm
+                            .heap
+                            .alloc_str_ranges_list(seq, &ranges)
+                            .unwrap_or(Value::NIL);
+                        let stop_idx = Value::from_fixnum(stop as i64);
+                        vm.multiple_values.clear();
+                        vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                        return Ok(list);
+                    }
+                    SplitStr::Chars(chars, start, end) => {
+                        let delim_ch = delim.as_char().unwrap_or('\0');
+                        let mut subseqs = Vec::new();
+                        let mut cur = start;
+                        let mut i = start;
+                        let mut env = LexicalEnv::new();
+                        while i < end {
+                            if let Some(lim) = count_limit
+                                && subseqs.len() as i64 >= lim
+                            {
+                                break;
+                            }
+                            let is_match = if let Some(tf) = test_fn {
+                                vm.apply_function(
+                                    tf,
+                                    &[delim, Value::from_char(chars[i])],
+                                    &mut env,
+                                )?
+                                .is_truthy()
+                            } else {
+                                chars[i] == delim_ch
+                            };
+                            if is_match {
+                                if !remove_empty || i > cur {
+                                    let piece: String = chars[cur..i].iter().collect();
+                                    subseqs.push(vm.heap.alloc_str(&piece));
+                                }
+                                cur = i + 1;
+                            }
+                            i += 1;
+                        }
+                        let can_push_tail =
+                            count_limit.is_none_or(|lim| (subseqs.len() as i64) < lim);
+                        if can_push_tail && (!remove_empty || i > cur) {
+                            let piece: String = chars[cur..i].iter().collect();
+                            subseqs.push(vm.heap.alloc_str(&piece));
+                        }
+                        let list = vm.heap.list(&subseqs);
+                        let stop_idx = Value::from_fixnum(i as i64);
+                        vm.multiple_values.clear();
+                        vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                        return Ok(list);
+                    }
+                }
+            }
+
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            let is_vec = seq.as_vector().is_some();
+            let (start, end) = parse_start_end(vm, &args[2..], elems.len())?;
+            let mut subseqs = Vec::new();
+            let mut cur = start;
+            let mut i = start;
+            let mut env = LexicalEnv::new();
+            while i < end {
+                if let Some(lim) = count_limit
+                    && subseqs.len() as i64 >= lim
+                {
+                    break;
+                }
+                let is_match = if let Some(tf) = test_fn {
+                    vm.apply_function(tf, &[delim, elems[i]], &mut env)?
+                        .is_truthy()
+                } else {
+                    elems[i] == delim
+                };
+                if is_match {
+                    if !remove_empty || i > cur {
+                        let chunk = if is_vec {
+                            vm.heap.alloc_vector(elems[cur..i].to_vec())
+                        } else {
+                            vm.heap.list(&elems[cur..i])
+                        };
+                        subseqs.push(chunk);
+                    }
+                    cur = i + 1;
+                }
+                i += 1;
+            }
+            let can_push_tail = count_limit.is_none_or(|lim| (subseqs.len() as i64) < lim);
+            if can_push_tail && (!remove_empty || i > cur) {
+                let chunk = if is_vec {
+                    vm.heap.alloc_vector(elems[cur..i].to_vec())
+                } else {
+                    vm.heap.list(&elems[cur..i])
+                };
+                subseqs.push(chunk);
+            }
+            let list = vm.heap.list(&subseqs);
+            let stop_idx = Value::from_fixnum(i as i64);
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+            Ok(list)
+        });
+
+        self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE-IF", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SPLIT-SEQUENCE-IF requires (pred sequence)",
+                    Value::NIL,
+                ));
+            }
+            let pred = args[0];
+            let seq = args[1];
+            let remove_empty =
+                lookup_kw(vm, &args[2..], "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            let (start, end) = parse_start_end(vm, &args[2..], elems.len())?;
+            let mut subseqs = Vec::new();
+            let mut cur = start;
+            let mut env = LexicalEnv::new();
+            for i in start..end {
+                if vm.apply_function(pred, &[elems[i]], &mut env)?.is_truthy() {
+                    if !remove_empty || i > cur {
+                        subseqs.push(vm.heap.list(&elems[cur..i]));
+                    }
+                    cur = i + 1;
+                }
+            }
+            if !remove_empty || end > cur {
+                subseqs.push(vm.heap.list(&elems[cur..end]));
+            }
+            let list = vm.heap.list(&subseqs);
+            let stop_idx = Value::from_fixnum(end as i64);
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+            Ok(list)
+        });
+
+        self.def_builtin_in_pkg("SERAPEUM", "BATCHES", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BATCHES requires (sequence n)",
+                    Value::NIL,
+                ));
+            }
+            let seq = args[0];
+            let n = args[1]
+                .as_fixnum()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer N", args[1]))?;
+            if n <= 0 {
+                return Err(vm.make_error("TYPE-ERROR", "BATCHES size must be positive", args[1]));
+            }
+            let even_only = lookup_kw(vm, &args[2..], "EVEN").is_some_and(Value::is_truthy);
+            let step = n as usize;
+
+            if let Some(res) = vm.heap.with_str(seq, |s| {
+                if s.is_ascii() {
+                    let mut ranges = Vec::new();
+                    let mut pos = 0;
+                    while pos < s.len() {
+                        let next = (pos + step).min(s.len());
+                        if even_only && next - pos < step {
+                            break;
+                        }
+                        ranges.push((pos, next));
+                        pos = next;
+                    }
+                    Ok(ranges)
+                } else {
+                    let chars: Vec<char> = s.chars().collect();
+                    let mut owned = Vec::new();
+                    for slice in chars.chunks(step) {
+                        if even_only && slice.len() < step {
+                            break;
+                        }
+                        owned.push(slice.iter().collect::<String>());
+                    }
+                    Err(owned)
+                }
+            }) {
+                return match res {
+                    Ok(ranges) => Ok(vm
+                        .heap
+                        .alloc_str_ranges_list(seq, &ranges)
+                        .unwrap_or(Value::NIL)),
+                    Err(owned) => {
+                        let mut acc = Value::NIL;
+                        for s in owned.iter().rev() {
+                            let v = vm.heap.alloc_str(s);
+                            acc = vm.heap.cons(v, acc);
+                        }
+                        Ok(acc)
+                    }
+                };
+            }
+
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            let is_vec = seq.as_vector().is_some();
+            let mut chunks = Vec::new();
+            for slice in elems.chunks(step) {
+                if even_only && slice.len() < step {
+                    break;
+                }
+                let item = if is_vec {
+                    vm.heap.alloc_vector(slice.to_vec())
+                } else {
+                    vm.heap.list(slice)
+                };
+                chunks.push(item);
+            }
+            Ok(vm.heap.list(&chunks))
+        });
+
+        self.def_builtin_in_pkg("SERAPEUM", "PARTITION", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARTITION requires (pred sequence)",
+                    Value::NIL,
+                ));
+            }
+            let pred = args[0];
+            let seq = args[1];
+
+            // Fast predicate identification (`evenp` / `oddp` / `plusp` / `minusp`) for fixnum loops
+            let fast_pred = classify_fast_predicate(vm, pred);
+            let mut kept = Vec::new();
+            let mut dropped = Vec::new();
+            let mut env = LexicalEnv::new();
+
+            if seq.is_cons() || seq.is_nil() {
+                let mut cur = seq;
+                while let Some(cid) = cur.as_cons() {
+                    let el = vm.heap.conses.car(cid);
+                    let next = vm.heap.conses.cdr(cid);
+                    let is_match = eval_partition_pred(vm, pred, fast_pred, el, &mut env)?;
+                    if is_match {
+                        kept.push(el);
+                    } else {
+                        dropped.push(el);
+                    }
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+            } else {
+                let mut elems = Vec::new();
+                collect_seq_values(vm, seq, &mut elems)?;
+                kept.reserve(elems.len());
+                dropped.reserve(elems.len());
+                for el in elems {
+                    let is_match = eval_partition_pred(vm, pred, fast_pred, el, &mut env)?;
+                    if is_match {
+                        kept.push(el);
+                    } else {
+                        dropped.push(el);
+                    }
+                }
+            }
+
+            let kept_list = vm.heap.list(&kept);
+            let dropped_list = vm.heap.list(&dropped);
+            vm.multiple_values.clear();
+            vm.multiple_values
+                .extend_from_slice(&[kept_list, dropped_list]);
+            Ok(kept_list)
+        });
+
+        self.def_builtin_in_pkg("SERAPEUM", "STRING-JOIN", |vm, args| {
+            let seq = args.first().copied().unwrap_or(Value::NIL);
+            let sep_val = args.get(1).copied().unwrap_or(Value::NIL);
+            if !sep_val.is_nil() && vm.heap.with_str(sep_val, |_| ()).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected STRING", sep_val));
+            }
+            let push_elem = |vm: &Vm, el: Value, out: &mut String| {
+                if vm.heap.with_str(el, |s| out.push_str(s)).is_none() {
+                    vm.heap.push_prin1(el, out);
+                }
+            };
+            let mut out = String::new();
+            if seq.is_cons() || seq.is_nil() {
+                let mut cur = seq;
+                let mut first = true;
+                while let Some(cid) = cur.as_cons() {
+                    if !first && !sep_val.is_nil() {
+                        let _ = vm.heap.with_str(sep_val, |s| out.push_str(s));
+                    }
+                    first = false;
+                    let el = vm.heap.conses.car(cid);
+                    push_elem(vm, el, &mut out);
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                return Ok(vm.heap.alloc_str(&out));
+            }
+
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            for (i, &el) in elems.iter().enumerate() {
+                if i > 0 && !sep_val.is_nil() {
+                    let _ = vm.heap.with_str(sep_val, |s| out.push_str(s));
+                }
+                push_elem(vm, el, &mut out);
+            }
+            Ok(vm.heap.alloc_str(&out))
+        });
+
+        self.def_builtin_in_pkg("SERAPEUM", "FREQUENCIES", |vm, args| {
+            let seq = args.first().copied().unwrap_or(Value::NIL);
+            let ht = vm.heap.alloc_hash_table();
+            let ht_id = vm.heap.hash_table_id(ht).unwrap();
+            if seq.is_cons() || seq.is_nil() {
+                let mut cur = seq;
+                while let Some(cid) = cur.as_cons() {
+                    let el = vm.heap.conses.car(cid);
+                    vm.heap.hash_table_inc(ht_id, el);
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                return Ok(ht);
+            }
+            let mut elems = Vec::new();
+            collect_seq_values(vm, seq, &mut elems)?;
+            for el in elems {
+                vm.heap.hash_table_inc(ht_id, el);
+            }
+            Ok(ht)
+        });
+    }
+}
+
+#[derive(Copy, Clone)]
+enum FastPred {
+    Evenp,
+    Oddp,
+    Plusp,
+    Minusp,
+    Zerop,
+}
+
+fn classify_fast_predicate(vm: &Vm, pred: Value) -> Option<FastPred> {
+    let check_name = |name: &str| match name {
+        "EVENP" => Some(FastPred::Evenp),
+        "ODDP" => Some(FastPred::Oddp),
+        "PLUSP" => Some(FastPred::Plusp),
+        "MINUSP" => Some(FastPred::Minusp),
+        "ZEROP" => Some(FastPred::Zerop),
+        _ => None,
+    };
+    if let Some(sr) = pred.as_symbol_raw() {
+        return check_name(vm.heap.symbols.name(SymbolId(sr)));
+    }
+    if let Some((1, idx)) = pred.as_function() {
+        return check_name(vm.builtins[idx as usize].0);
+    }
+    None
+}
+
+fn lookup_kw(vm: &Vm, kw_args: &[Value], name: &str) -> Option<Value> {
+    for pair in kw_args.as_chunks::<2>().0 {
+        if let Some(sr) = pair[0].as_symbol_raw()
+            && vm.heap.symbols.name(SymbolId(sr)) == name
+        {
+            return Some(pair[1]);
+        }
+    }
+    None
+}
+
+fn parse_start_end(
+    vm: &Vm,
+    kw_args: &[Value],
+    len: usize,
+) -> Result<(usize, usize), ControlSignal> {
+    let start = lookup_kw(vm, kw_args, "START")
+        .and_then(Value::as_fixnum)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let end = lookup_kw(vm, kw_args, "END")
+        .filter(|v| !v.is_nil())
+        .and_then(Value::as_fixnum)
+        .map_or(len, |n| (n.max(0) as usize).min(len));
+    if start > end {
+        return Err(vm.make_error("TYPE-ERROR", "START index exceeds END index", Value::NIL));
+    }
+    Ok((start, end))
+}
+
+#[inline]
+fn eval_partition_pred(
+    vm: &mut Vm,
+    pred: Value,
+    fast_pred: Option<FastPred>,
+    el: Value,
+    env: &mut LexicalEnv,
+) -> Result<bool, ControlSignal> {
+    Ok(match (fast_pred, el.as_fixnum()) {
+        (Some(FastPred::Evenp), Some(n)) => (n & 1) == 0,
+        (Some(FastPred::Oddp), Some(n)) => (n & 1) != 0,
+        (Some(FastPred::Plusp), Some(n)) => n > 0,
+        (Some(FastPred::Minusp), Some(n)) => n < 0,
+        (Some(FastPred::Zerop), Some(n)) => n == 0,
+        _ => vm.apply_function(pred, &[el], env)?.is_truthy(),
+    })
+}
+
+#[inline]
+fn with_str_arg<R>(vm: &Vm, v: Value, f: impl FnOnce(&str) -> R) -> Result<R, ControlSignal> {
+    vm.heap
+        .with_str(v, f)
+        .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", v))
+}
+
+fn compile_cached_regex_val(vm: &Vm, v: Value) -> Result<Rc<CompiledRegex>, ControlSignal> {
+    with_str_arg(vm, v, compile_cached_regex)?.map_err(|m| vm.make_error("SIMPLE-ERROR", &m, v))
+}
+
+#[inline]
+fn num_cmp_fast(vm: &Vm, a: Value, b: Value) -> Result<Ordering, ControlSignal> {
+    if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
+        return Ok(fa.cmp(&fb));
+    }
+    vm.num_cmp(a, b)
+}
+
+#[inline]
+fn int128_to_value(vm: &mut Vm, n: i128) -> Value {
+    if (-(1_i128 << 59)..(1_i128 << 59)).contains(&n) {
+        Value::from_fixnum(n as i64)
+    } else {
+        vm.heap.alloc_int(n)
+    }
+}
+
+fn collect_seq_values(vm: &Vm, seq: Value, out: &mut Vec<Value>) -> Result<(), ControlSignal> {
+    if seq.is_nil() {
+        return Ok(());
+    }
+    if seq.is_cons() {
+        let mut cur = seq;
+        while let Some(cid) = cur.as_cons() {
+            out.push(vm.heap.conses.car(cid));
+            cur = vm.heap.conses.cdr(cid);
+        }
+        return Ok(());
+    }
+    if let Some(s) = vm.heap.get_str(seq) {
+        for ch in s.chars() {
+            out.push(Value::from_char(ch));
+        }
+        return Ok(());
+    }
+    if let Some((_, vec_idx)) = seq.as_vector() {
+        match &vm.heap.vectors[vec_idx as usize] {
+            SpecializedVector::General(items) => out.extend_from_slice(items),
+            SpecializedVector::String(s) => {
+                for ch in s.chars() {
+                    out.push(Value::from_char(ch));
+                }
+            }
+            SpecializedVector::U8(bytes) => {
+                for &b in bytes {
+                    out.push(Value::from_fixnum(b as i64));
+                }
+            }
+            SpecializedVector::I32(ints) => {
+                for &i in ints {
+                    out.push(Value::from_fixnum(i as i64));
+                }
+            }
+            SpecializedVector::F64(_) => {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Direct F64 vector iteration unsupported in sequence helper",
+                    seq,
+                ));
+            }
+        }
+        return Ok(());
+    }
+    Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
+}
+
+fn escape_html_into(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#039;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+#[inline]
+fn push_ascii_lowercase(s: &str, out: &mut String) {
+    for b in s.bytes() {
+        out.push(b.to_ascii_lowercase() as char);
+    }
+}
+
+fn render_who_form(vm: &Vm, form: Value, out: &mut String) -> Result<(), ControlSignal> {
+    if form.is_nil() {
+        return Ok(());
+    }
+    if vm
+        .heap
+        .with_str(form, |s| escape_html_into(s, out))
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Some(head_cid) = form.as_cons() {
+        let head = vm.heap.conses.car(head_cid);
+        let Some(head_sym_raw) = head.as_symbol_raw() else {
+            let mut cur = form;
+            while let Some(cid) = cur.as_cons() {
+                let item = vm.heap.conses.car(cid);
+                render_who_form(vm, item, out)?;
+                cur = vm.heap.conses.cdr(cid);
+            }
+            if !cur.is_nil() {
+                return Err(vm.make_error("PROGRAM-ERROR", "Expected proper list", form));
+            }
+            return Ok(());
+        };
+        let tag_name = vm.heap.symbols.name(SymbolId(head_sym_raw));
+        out.push('<');
+        push_ascii_lowercase(tag_name, out);
+
+        let mut rest = vm.heap.conses.cdr(head_cid);
+        while let Some(attr_cid) = rest.as_cons() {
+            let attr_key = vm.heap.conses.car(attr_cid);
+            let after_key = vm.heap.conses.cdr(attr_cid);
+            let Some(val_cid) = after_key.as_cons() else {
+                break;
+            };
+            let Some(attr_sym_raw) = attr_key.as_symbol_raw() else {
+                break;
+            };
+            if vm.heap.symbols.get(SymbolId(attr_sym_raw)).package != vm.heap.symbols.keyword_pkg {
+                break;
+            }
+            let attr_val = vm.heap.conses.car(val_cid);
+            let attr_name = vm.heap.symbols.name(SymbolId(attr_sym_raw));
+            out.push(' ');
+            push_ascii_lowercase(attr_name, out);
+            out.push_str("=\"");
+            if vm
+                .heap
+                .with_str(attr_val, |s| escape_html_into(s, out))
+                .is_none()
+            {
+                let formatted = vm.heap.prin1(attr_val);
+                escape_html_into(&formatted, out);
+            }
+            out.push('"');
+            rest = vm.heap.conses.cdr(val_cid);
+        }
+
+        out.push('>');
+        while let Some(child_cid) = rest.as_cons() {
+            let child = vm.heap.conses.car(child_cid);
+            render_who_form(vm, child, out)?;
+            rest = vm.heap.conses.cdr(child_cid);
+        }
+        if !rest.is_nil() {
+            return Err(vm.make_error("PROGRAM-ERROR", "Expected proper list", form));
+        }
+        out.push_str("</");
+        push_ascii_lowercase(tag_name, out);
+        out.push('>');
+        return Ok(());
+    }
+    vm.heap.push_prin1(form, out);
+    Ok(())
+}
+
+fn expand_replacement_template<T: RegexText + ?Sized>(
+    tpl: &str,
+    text: &T,
+    m_start: usize,
+    m_end: usize,
+    captures: &[(Option<usize>, Option<usize>)],
+    out: &mut String,
+) {
+    if !tpl.contains('\\') {
+        out.push_str(tpl);
+        return;
+    }
+    let mut it = tpl.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.peek().copied() {
+                Some('&' | '0') => {
+                    it.next();
+                    text.push_range(m_start, m_end, out);
+                }
+                Some(d @ '1'..='9') => {
+                    it.next();
+                    let idx = (d as usize) - ('1' as usize);
+                    if let Some((Some(a), Some(b))) = captures.get(idx).copied() {
+                        text.push_range(a, b, out);
+                    }
+                }
+                Some(esc) => {
+                    it.next();
+                    out.push(esc);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+// ============================================================================
+// Pure Safe-Rust Backtracking PCRE-Compatible Regex Engine
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct CharClass {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+    chars: Vec<char>,
+    shortcut_mask: u8,
+}
+
+impl CharClass {
+    fn matches(&self, ch: char, ci: bool) -> bool {
+        let mut hit = ((self.shortcut_mask & 1) != 0 && ch.is_ascii_digit())
+            || ((self.shortcut_mask & 2) != 0 && (ch.is_ascii_alphanumeric() || ch == '_'))
+            || ((self.shortcut_mask & 4) != 0 && ch.is_ascii_whitespace());
+        if !hit {
+            let c_cmp = if ci { ch.to_ascii_lowercase() } else { ch };
+            hit = self.chars.iter().any(|&x| {
+                let x_cmp = if ci { x.to_ascii_lowercase() } else { x };
+                x_cmp == c_cmp
+            }) || self.ranges.iter().any(|&(lo, hi)| {
+                let lo_c = if ci { lo.to_ascii_lowercase() } else { lo };
+                let hi_c = if ci { hi.to_ascii_lowercase() } else { hi };
+                c_cmp >= lo_c && c_cmp <= hi_c
+            });
+        }
+        if self.negated { !hit } else { hit }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RegexNode {
+    Literal(char),
+    Any,
+    StartAnchor,
+    EndAnchor,
+    WordBoundary(bool),
+    Digit(bool),
+    Space(bool),
+    Word(bool),
+    Class(CharClass),
+    Group {
+        cap_idx: Option<usize>,
+        inner: Vec<RegexNode>,
+    },
+    Alt(Vec<Vec<RegexNode>>),
+    Repeat {
+        inner: Box<RegexNode>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+}
+
+struct CompiledRegex {
+    nodes: Vec<RegexNode>,
+    num_captures: usize,
+    case_insensitive: bool,
+}
+
+struct RegexMatch {
+    start: usize,
+    end: usize,
+    captures: Vec<(Option<usize>, Option<usize>)>,
+}
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<String, Rc<CompiledRegex>>> = RefCell::new(HashMap::new());
+}
+
+fn compile_cached_regex(pattern: &str) -> Result<Rc<CompiledRegex>, String> {
+    REGEX_CACHE.with(|cell| {
+        if let Some(hit) = cell.borrow().get(pattern) {
+            return Ok(Rc::clone(hit));
+        }
+        let compiled = Rc::new(RegexParser::new(pattern).parse()?);
+        let mut map = cell.borrow_mut();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(pattern.to_string(), Rc::clone(&compiled));
+        Ok(compiled)
+    })
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+    num_captures: usize,
+    case_insensitive: bool,
+}
+
+impl RegexParser {
+    fn new(pattern: &str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            num_captures: 0,
+            case_insensitive: false,
+        }
+    }
+
+    fn parse(mut self) -> Result<CompiledRegex, String> {
+        let nodes = self.parse_alt(false)?;
+        Ok(CompiledRegex {
+            nodes,
+            num_captures: self.num_captures,
+            case_insensitive: self.case_insensitive,
+        })
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alt(&mut self, in_group: bool) -> Result<Vec<RegexNode>, String> {
+        let mut branches = Vec::new();
+        branches.push(self.parse_seq(in_group)?);
+        while self.peek() == Some('|') {
+            self.next();
+            branches.push(self.parse_seq(in_group)?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(vec![RegexNode::Alt(branches)])
+        }
+    }
+
+    fn parse_seq(&mut self, in_group: bool) -> Result<Vec<RegexNode>, String> {
+        let mut seq = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || (in_group && c == ')') {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            if let Some(node) = self.parse_quantifier(atom)? {
+                seq.push(node);
+            }
+        }
+        Ok(seq)
+    }
+
+    fn parse_atom(&mut self) -> Result<RegexNode, String> {
+        let c = self
+            .next()
+            .ok_or_else(|| "Unexpected end of regex".to_string())?;
+        match c {
+            '^' => Ok(RegexNode::StartAnchor),
+            '$' => Ok(RegexNode::EndAnchor),
+            '.' => Ok(RegexNode::Any),
+            '[' => self.parse_class(),
+            '(' => {
+                let mut cap_idx = None;
+                if self.peek() == Some('?') {
+                    self.next();
+                    match self.peek() {
+                        Some(':') => {
+                            self.next();
+                        }
+                        Some('i') => {
+                            self.next();
+                            if self.peek() == Some(')') {
+                                self.next();
+                                self.case_insensitive = true;
+                                return Ok(RegexNode::Group {
+                                    cap_idx: None,
+                                    inner: Vec::new(),
+                                });
+                            }
+                            if self.peek() == Some(':') {
+                                self.next();
+                                self.case_insensitive = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    cap_idx = Some(self.num_captures);
+                    self.num_captures += 1;
+                }
+                let inner = self.parse_alt(true)?;
+                if self.next() != Some(')') {
+                    return Err("Unclosed '(' in regex".to_string());
+                }
+                Ok(RegexNode::Group { cap_idx, inner })
+            }
+            '\\' => {
+                let esc = self
+                    .next()
+                    .ok_or_else(|| "Trailing backslash in regex".to_string())?;
+                Ok(match esc {
+                    'd' => RegexNode::Digit(false),
+                    'D' => RegexNode::Digit(true),
+                    's' => RegexNode::Space(false),
+                    'S' => RegexNode::Space(true),
+                    'w' => RegexNode::Word(false),
+                    'W' => RegexNode::Word(true),
+                    'b' => RegexNode::WordBoundary(false),
+                    'B' => RegexNode::WordBoundary(true),
+                    'n' => RegexNode::Literal('\n'),
+                    'r' => RegexNode::Literal('\r'),
+                    't' => RegexNode::Literal('\t'),
+                    other => RegexNode::Literal(other),
+                })
+            }
+            other => Ok(RegexNode::Literal(other)),
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<RegexNode, String> {
+        let mut cls = CharClass {
+            negated: false,
+            ranges: Vec::new(),
+            chars: Vec::new(),
+            shortcut_mask: 0,
+        };
+        if self.peek() == Some('^') {
+            self.next();
+            cls.negated = true;
+        }
+        let mut first = true;
+        while let Some(c) = self.next() {
+            if c == ']' && !first {
+                return Ok(RegexNode::Class(cls));
+            }
+            first = false;
+            if c == '\\' {
+                let esc = self
+                    .next()
+                    .ok_or_else(|| "Trailing backslash in regex class".to_string())?;
+                match esc {
+                    'd' => cls.shortcut_mask |= 1,
+                    'w' => cls.shortcut_mask |= 2,
+                    's' => cls.shortcut_mask |= 4,
+                    'n' => cls.chars.push('\n'),
+                    't' => cls.chars.push('\t'),
+                    'r' => cls.chars.push('\r'),
+                    other => cls.chars.push(other),
+                }
+                continue;
+            }
+            if self.peek() == Some('-')
+                && self
+                    .chars
+                    .get(self.pos + 1)
+                    .copied()
+                    .is_some_and(|hi| hi != ']')
+            {
+                self.next();
+                let hi = self.next().unwrap();
+                cls.ranges.push((c, hi));
+            } else {
+                cls.chars.push(c);
+            }
+        }
+        Err("Unclosed '[' in regex".to_string())
+    }
+
+    fn parse_quantifier(&mut self, atom: RegexNode) -> Result<Option<RegexNode>, String> {
+        let (min, max) = match self.peek() {
+            Some('*') => {
+                self.next();
+                (0, None)
+            }
+            Some('+') => {
+                self.next();
+                (1, None)
+            }
+            Some('?') => {
+                self.next();
+                (0, Some(1))
+            }
+            Some('{') => {
+                let save = self.pos;
+                self.next();
+                if let Some(bounds) = self.parse_brace_bounds() {
+                    bounds
+                } else {
+                    self.pos = save;
+                    return Ok(Some(atom));
+                }
+            }
+            _ => return Ok(Some(atom)),
+        };
+        let mut greedy = true;
+        if self.peek() == Some('?') {
+            self.next();
+            greedy = false;
+        }
+        Ok(Some(RegexNode::Repeat {
+            inner: Box::new(atom),
+            min,
+            max,
+            greedy,
+        }))
+    }
+
+    fn parse_brace_bounds(&mut self) -> Option<(usize, Option<usize>)> {
+        let mut min_s = String::new();
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            min_s.push(self.next().unwrap());
+        }
+        let min: usize = min_s.parse().ok()?;
+        match self.next()? {
+            '}' => Some((min, Some(min))),
+            ',' => {
+                if self.peek() == Some('}') {
+                    self.next();
+                    Some((min, None))
+                } else {
+                    let mut max_s = String::new();
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        max_s.push(self.next().unwrap());
+                    }
+                    if self.next() != Some('}') {
+                        return None;
+                    }
+                    let max: usize = max_s.parse().ok()?;
+                    Some((min, Some(max)))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl CompiledRegex {
+    fn find_in(&self, target: &str, start: usize, end: usize) -> Option<RegexMatch> {
+        if target.is_ascii() {
+            let bytes = target.as_bytes();
+            return self.find_in_slice(&AsciiSlice(bytes), start, end);
+        }
+        let chars: Vec<char> = target.chars().collect();
+        self.find_in_slice(&CharSlice(&chars), start, end)
+    }
+
+    fn find_in_chars(&self, chars: &[char], start: usize, end: usize) -> Option<RegexMatch> {
+        self.find_in_slice(&CharSlice(chars), start, end)
+    }
+
+    fn find_into_slice<T: RegexText + ?Sized>(
+        &self,
+        text: &T,
+        start: usize,
+        end: usize,
+        captures: &mut [(Option<usize>, Option<usize>)],
+    ) -> Option<(usize, usize)> {
+        for try_pos in start..=end {
+            captures.fill((None, None));
+            if let Some(m_end) = self.match_seq(&self.nodes, &[], text, try_pos, end, captures) {
+                return Some((try_pos, m_end));
+            }
+        }
+        None
+    }
+
+    fn find_in_slice<T: RegexText + ?Sized>(
+        &self,
+        text: &T,
+        start: usize,
+        end: usize,
+    ) -> Option<RegexMatch> {
+        let mut captures = vec![(None, None); self.num_captures];
+        self.find_into_slice(text, start, end, &mut captures)
+            .map(|(ms, me)| RegexMatch {
+                start: ms,
+                end: me,
+                captures,
+            })
+    }
+
+    #[inline]
+    fn match_single_char(&self, node: &RegexNode, ch: char) -> Option<bool> {
+        Some(match node {
+            RegexNode::Literal(expected) => {
+                if self.case_insensitive {
+                    ch.eq_ignore_ascii_case(expected)
+                } else {
+                    ch == *expected
+                }
+            }
+            RegexNode::Any => ch != '\n',
+            RegexNode::Digit(neg) => ch.is_ascii_digit() != *neg,
+            RegexNode::Space(neg) => ch.is_ascii_whitespace() != *neg,
+            RegexNode::Word(neg) => (ch.is_ascii_alphanumeric() || ch == '_') != *neg,
+            RegexNode::Class(cls) => cls.matches(ch, self.case_insensitive),
+            _ => return None,
+        })
+    }
+
+    fn match_seq<T: RegexText + ?Sized>(
+        &self,
+        seq: &[RegexNode],
+        rest: &[&[RegexNode]],
+        text: &T,
+        pos: usize,
+        end: usize,
+        caps: &mut [(Option<usize>, Option<usize>)],
+    ) -> Option<usize> {
+        if seq.is_empty() {
+            return if rest.is_empty() {
+                Some(pos)
+            } else {
+                self.match_seq(rest[0], &rest[1..], text, pos, end, caps)
+            };
+        }
+        match &seq[0] {
+            RegexNode::Literal(expected) => {
+                if pos < end {
+                    let ch = text.char_at(pos);
+                    let eq = if self.case_insensitive {
+                        ch.eq_ignore_ascii_case(expected)
+                    } else {
+                        ch == *expected
+                    };
+                    if eq {
+                        return self.match_seq(&seq[1..], rest, text, pos + 1, end, caps);
+                    }
+                }
+                None
+            }
+            RegexNode::Any => {
+                if pos < end && text.char_at(pos) != '\n' {
+                    self.match_seq(&seq[1..], rest, text, pos + 1, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::StartAnchor => {
+                if pos == 0 {
+                    self.match_seq(&seq[1..], rest, text, pos, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::EndAnchor => {
+                if pos == end {
+                    self.match_seq(&seq[1..], rest, text, pos, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::WordBoundary(neg) => {
+                let is_w =
+                    |p: Option<char>| p.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let left = if pos > 0 {
+                    Some(text.char_at(pos - 1))
+                } else {
+                    None
+                };
+                let right = if pos < end {
+                    Some(text.char_at(pos))
+                } else {
+                    None
+                };
+                let is_bound = is_w(left) != is_w(right);
+                if is_bound != *neg {
+                    self.match_seq(&seq[1..], rest, text, pos, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::Digit(neg) => {
+                if pos < end && (text.char_at(pos).is_ascii_digit() != *neg) {
+                    self.match_seq(&seq[1..], rest, text, pos + 1, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::Space(neg) => {
+                if pos < end && (text.char_at(pos).is_ascii_whitespace() != *neg) {
+                    self.match_seq(&seq[1..], rest, text, pos + 1, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::Word(neg) => {
+                if pos < end {
+                    let ch = text.char_at(pos);
+                    let w = ch.is_ascii_alphanumeric() || ch == '_';
+                    if w != *neg {
+                        return self.match_seq(&seq[1..], rest, text, pos + 1, end, caps);
+                    }
+                }
+                None
+            }
+            RegexNode::Class(cls) => {
+                if pos < end && cls.matches(text.char_at(pos), self.case_insensitive) {
+                    self.match_seq(&seq[1..], rest, text, pos + 1, end, caps)
+                } else {
+                    None
+                }
+            }
+            RegexNode::Alt(branches) => {
+                let mut next_rest = Vec::with_capacity(rest.len() + 1);
+                next_rest.push(&seq[1..]);
+                next_rest.extend_from_slice(rest);
+                for br in branches {
+                    let snap = caps.to_vec();
+                    if let Some(m) = self.match_seq(br, &next_rest, text, pos, end, caps) {
+                        return Some(m);
+                    }
+                    caps.copy_from_slice(&snap);
+                }
+                None
+            }
+            RegexNode::Group { cap_idx, inner } => {
+                if let Some(id) = cap_idx {
+                    let saved = caps[*id];
+                    let mut inner_matches = Vec::new();
+                    self.collect_group_ends(inner, text, pos, end, &mut inner_matches);
+                    for g_end in inner_matches {
+                        let snap = caps.to_vec();
+                        caps[*id] = (Some(pos), Some(g_end));
+                        if let Some(m) = self.match_seq(&seq[1..], rest, text, g_end, end, caps) {
+                            return Some(m);
+                        }
+                        caps.copy_from_slice(&snap);
+                    }
+                    caps[*id] = saved;
+                    None
+                } else {
+                    let mut next_rest = Vec::with_capacity(rest.len() + 1);
+                    next_rest.push(&seq[1..]);
+                    next_rest.extend_from_slice(rest);
+                    let snap = caps.to_vec();
+                    if let Some(m) = self.match_seq(inner, &next_rest, text, pos, end, caps) {
+                        return Some(m);
+                    }
+                    caps.copy_from_slice(&snap);
+                    None
+                }
+            }
+            RegexNode::Repeat {
+                inner,
+                min,
+                max,
+                greedy,
+            } => self.match_repeat(
+                inner,
+                *min,
+                *max,
+                *greedy,
+                &seq[1..],
+                rest,
+                text,
+                pos,
+                end,
+                caps,
+            ),
+        }
+    }
+
+    fn collect_group_ends<T: RegexText + ?Sized>(
+        &self,
+        inner: &[RegexNode],
+        text: &T,
+        pos: usize,
+        end: usize,
+        out: &mut Vec<usize>,
+    ) {
+        let mut dummy = vec![(None, None); self.num_captures];
+        if let Some(m) = self.match_seq(inner, &[], text, pos, end, &mut dummy) {
+            out.push(m);
+            // Also try shorter matches if greedy quantifier inside group over-consumed
+            let mut sub = m;
+            while sub > pos {
+                sub -= 1;
+                let mut dummy2 = vec![(None, None); self.num_captures];
+                if let Some(m2) = self.match_seq(inner, &[], text, pos, sub, &mut dummy2)
+                    && m2 <= sub
+                    && !out.contains(&m2)
+                {
+                    out.push(m2);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_repeat<T: RegexText + ?Sized>(
+        &self,
+        atom: &RegexNode,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        tail: &[RegexNode],
+        rest: &[&[RegexNode]],
+        text: &T,
+        pos: usize,
+        end: usize,
+        caps: &mut [(Option<usize>, Option<usize>)],
+    ) -> Option<usize> {
+        // Zero-allocation fast path for single-character leaf atoms (`Literal`, `.`, `\d`, `\s`, `\w`, `[...]`)
+        if self.match_single_char(atom, '\0').is_some() {
+            let mut cur = pos;
+            for _ in 0..min {
+                if cur >= end
+                    || !self
+                        .match_single_char(atom, text.char_at(cur))
+                        .unwrap_or(false)
+                {
+                    return None;
+                }
+                cur += 1;
+            }
+            let extra_limit = max.map_or(usize::MAX, |m| m.saturating_sub(min));
+            let mut max_pos = cur;
+            while max_pos < end
+                && (max_pos - cur) < extra_limit
+                && self
+                    .match_single_char(atom, text.char_at(max_pos))
+                    .unwrap_or(false)
+            {
+                max_pos += 1;
+            }
+            if caps.is_empty() {
+                if greedy {
+                    for p in (cur..=max_pos).rev() {
+                        if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                            return Some(m);
+                        }
+                    }
+                } else {
+                    for p in cur..=max_pos {
+                        if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                            return Some(m);
+                        }
+                    }
+                }
+                return None;
+            }
+            let snap = caps.to_vec();
+            if greedy {
+                for p in (cur..=max_pos).rev() {
+                    if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                        return Some(m);
+                    }
+                    caps.copy_from_slice(&snap);
+                }
+            } else {
+                for p in cur..=max_pos {
+                    if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                        return Some(m);
+                    }
+                    caps.copy_from_slice(&snap);
+                }
+            }
+            return None;
+        }
+
+        let one_atom = std::slice::from_ref(atom);
+        // Satisfy mandatory `min` repetitions iteratively first
+        let mut cur = pos;
+        let mut count = 0usize;
+        if min > 0 {
+            let snap = caps.to_vec();
+            while count < min {
+                let Some(next_pos) = self.match_seq(one_atom, &[], text, cur, end, caps) else {
+                    caps.copy_from_slice(&snap);
+                    return None;
+                };
+                cur = next_pos;
+                count += 1;
+            }
+            return self.match_repeat(
+                atom,
+                0,
+                max.map(|m| m.saturating_sub(min)),
+                greedy,
+                tail,
+                rest,
+                text,
+                cur,
+                end,
+                caps,
+            );
+        }
+
+        // Now min == 0: collect all reachable step positions up to `max`
+        let limit = max.unwrap_or(usize::MAX);
+        let mut positions = vec![pos];
+        let mut cur_pos = pos;
+        while positions.len() - 1 < limit {
+            let mut probe_caps = caps.to_vec();
+            let Some(next_p) = self.match_seq(one_atom, &[], text, cur_pos, end, &mut probe_caps)
+            else {
+                break;
+            };
+            if next_p == cur_pos {
+                break;
+            }
+            cur_pos = next_p;
+            positions.push(cur_pos);
+        }
+
+        if greedy {
+            for &p in positions.iter().rev() {
+                let snap = caps.to_vec();
+                if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                    return Some(m);
+                }
+                caps.copy_from_slice(&snap);
+            }
+        } else {
+            for &p in &positions {
+                let snap = caps.to_vec();
+                if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+                    return Some(m);
+                }
+                caps.copy_from_slice(&snap);
+            }
+        }
+        None
+    }
+}
+
+trait RegexText {
+    fn char_at(&self, idx: usize) -> char;
+    fn push_range(&self, start: usize, end: usize, out: &mut String);
+}
+
+struct AsciiSlice<'a>(&'a [u8]);
+impl RegexText for AsciiSlice<'_> {
+    #[inline(always)]
+    fn char_at(&self, idx: usize) -> char {
+        self.0[idx] as char
+    }
+
+    #[inline]
+    fn push_range(&self, start: usize, end: usize, out: &mut String) {
+        if let Ok(s) = std::str::from_utf8(&self.0[start..end]) {
+            out.push_str(s);
+        }
+    }
+}
+
+struct CharSlice<'a>(&'a [char]);
+impl RegexText for CharSlice<'_> {
+    #[inline(always)]
+    fn char_at(&self, idx: usize) -> char {
+        self.0[idx]
+    }
+
+    #[inline]
+    fn push_range(&self, start: usize, end: usize, out: &mut String) {
+        for &ch in &self.0[start..end] {
+            out.push(ch);
+        }
+    }
+}

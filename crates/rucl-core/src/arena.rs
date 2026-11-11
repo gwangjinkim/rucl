@@ -408,6 +408,64 @@ impl Heap {
         }
     }
 
+    /// Borrow a string `Value` (`ShortStr` or `SpecializedVector::String`) as `&str` without allocating.
+    #[inline]
+    pub fn with_str<R>(&self, val: Value, f: impl FnOnce(&str) -> R) -> Option<R> {
+        match val.tag() {
+            Tag::ShortStr => {
+                let (buf, len) = val.as_short_str_bytes()?;
+                let s = std::str::from_utf8(&buf[..len]).ok()?;
+                Some(f(s))
+            }
+            Tag::Vector => {
+                let (sub, idx) = val.as_vector()?;
+                if sub == 1
+                    && let SpecializedVector::String(s) = &self.vectors[idx as usize]
+                {
+                    return Some(f(s.as_str()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Slice a string `Value` by UTF-8 byte offsets `[byte_start..byte_end]`, returning an
+    /// inline `ShortStr` with zero heap allocation when `byte_end - byte_start <= 6`.
+    pub fn alloc_substr(
+        &mut self,
+        val: Value,
+        byte_start: usize,
+        byte_end: usize,
+    ) -> Option<Value> {
+        let len = byte_end.checked_sub(byte_start)?;
+        if len <= 6 {
+            return self.with_str(val, |s| Value::from_short_str(&s[byte_start..byte_end]))?;
+        }
+        let owned = self.with_str(val, |s| s[byte_start..byte_end].to_string())?;
+        Some(self.alloc_str(&owned))
+    }
+
+    /// Allocate a Lisp list of slices `(byte_start, byte_end)` from a string `Value` in reverse
+    /// so no intermediate `Vec<Value>` or `Vec<String>` is allocated.
+    pub fn alloc_str_ranges_list(
+        &mut self,
+        val: Value,
+        ranges: &[(usize, usize)],
+    ) -> Option<Value> {
+        let mut acc = Value::NIL;
+        for &(start, end) in ranges.iter().rev() {
+            let item = self.alloc_substr(val, start, end)?;
+            acc = self.cons(item, acc);
+        }
+        Some(acc)
+    }
+
+    /// Format any Lisp `Value` using `PRIN1` directly into an existing buffer `out`.
+    pub fn push_prin1(&self, val: Value, out: &mut String) {
+        self.fmt_value(val, out, true, 0);
+    }
+
     /// Allocate a general vector `#(...)`.
     pub fn alloc_vector(&mut self, elems: Vec<Value>) -> Value {
         let idx = self.vectors.len() as u32;
@@ -425,6 +483,84 @@ impl Heap {
     pub fn hash_table_id(&self, val: Value) -> Option<usize> {
         let (sub, idx) = val.as_vector()?;
         if sub == 9 { Some(idx as usize) } else { None }
+    }
+
+    /// True if `val` has canonical bitwise identity semantics for `EQL`/`EQUAL` hash lookup.
+    #[inline]
+    pub fn is_eq_immediate(val: Value) -> bool {
+        matches!(val.tag(), Tag::Fixnum | Tag::Symbol | Tag::Char)
+    }
+
+    /// Find matching `(slot_idx, fallback_prin1_key)` inside `hash_tables[ht_id]`, avoiding
+    /// string allocation completely for immediate (`Fixnum`, `Symbol`, `Char`) and string keys.
+    fn hash_table_find_slot(&self, ht_id: usize, key: Value) -> (Option<usize>, Option<String>) {
+        let bucket = &self.hash_tables[ht_id];
+        if Self::is_eq_immediate(key) {
+            let pos = bucket
+                .iter()
+                .position(|(_, k, _)| Self::is_eq_immediate(*k) && *k == key);
+            return (pos, None);
+        }
+        if let Some(pos) = self.with_str(key, |s| {
+            bucket
+                .iter()
+                .position(|(_, k, _)| *k == key || self.with_str(*k, |es| es == s).unwrap_or(false))
+        }) {
+            return (pos, None);
+        }
+        let ks = self.prin1(key);
+        let pos = bucket
+            .iter()
+            .position(|(s, _, _)| !s.is_empty() && *s == ks);
+        (pos, Some(ks))
+    }
+
+    /// Look up `key` in hash table `ht_id` without heap string allocation for immediates/strings.
+    pub fn hash_table_get(&self, ht_id: usize, key: Value) -> Option<Value> {
+        let (pos, _) = self.hash_table_find_slot(ht_id, key);
+        pos.map(|idx| self.hash_tables[ht_id][idx].2)
+    }
+
+    /// Insert or overwrite `(key, new_val)` in hash table `ht_id`.
+    pub fn hash_table_set(&mut self, ht_id: usize, key: Value, new_val: Value) {
+        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
+        let bucket = &mut self.hash_tables[ht_id];
+        if let Some(idx) = pos {
+            bucket[idx].2 = new_val;
+        } else {
+            bucket.push((fallback_ks.unwrap_or_default(), key, new_val));
+        }
+    }
+
+    /// Insert `(key, val)` into hash table `ht_id` only if `key` is not yet present.
+    pub fn hash_table_insert_if_absent(&mut self, ht_id: usize, key: Value, val: Value) {
+        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
+        if pos.is_none() {
+            self.hash_tables[ht_id].push((fallback_ks.unwrap_or_default(), key, val));
+        }
+    }
+
+    /// Increment integer count stored under `key` in hash table `ht_id`, initializing to `1`.
+    pub fn hash_table_inc(&mut self, ht_id: usize, key: Value) {
+        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
+        let bucket = &mut self.hash_tables[ht_id];
+        if let Some(idx) = pos {
+            let next = bucket[idx].2.as_fixnum().unwrap_or(0) + 1;
+            bucket[idx].2 = Value::from_fixnum(next);
+        } else {
+            bucket.push((fallback_ks.unwrap_or_default(), key, Value::from_fixnum(1)));
+        }
+    }
+
+    /// Remove `key` from hash table `ht_id`, returning `true` if an entry was removed.
+    pub fn hash_table_rem(&mut self, ht_id: usize, key: Value) -> bool {
+        let (pos, _) = self.hash_table_find_slot(ht_id, key);
+        if let Some(idx) = pos {
+            self.hash_tables[ht_id].remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Allocate a zero-copy FFI-ready `f64` vector (`(simple-array double-float (*))`).
