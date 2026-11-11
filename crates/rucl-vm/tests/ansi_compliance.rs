@@ -452,3 +452,59 @@ deftest_ansi!(
        (multiple-value-bind (q r) (ceiling 17 5) (list q r)))",
     "(8 14 6 1024 128 42 -3 9 6 36 (3 2) (-4 3) (-3 -2) (4 -3))"
 );
+
+// ============================================================================
+// Chapter 7: Full CLOS — Inheritance, Accessors, :before/:after/:around,
+// and call-next-method / next-method-p
+// ============================================================================
+
+deftest_ansi!(
+    ansi_clos_inheritance_slot_merging_and_accessors,
+    "(progn
+       (defclass shape ()
+         ((color :initarg :color :initform :black :accessor shape-color)))
+       (defclass colored-circle (shape)
+         ((radius :initarg :radius :initform 5 :accessor circle-radius)))
+       (let ((c (make-instance 'colored-circle :color :blue :radius 10)))
+         (let ((initial-color (shape-color c))
+               (r (circle-radius c)))
+           (setf (shape-color c) :crimson)
+           (list initial-color
+                 (shape-color c)
+                 r
+                 (typep c 'colored-circle)
+                 (typep c 'shape)
+                 (slot-boundp c 'radius)))))",
+    "(:BLUE :CRIMSON 10 T T T)"
+);
+
+deftest_ansi!(
+    ansi_clos_method_combination_before_after_around_and_call_next_method,
+    "(let ((trace nil))
+       (defclass animal () ())
+       (defclass dog (animal) ())
+       (defgeneric greet (x))
+       (defmethod greet ((x animal))
+         (push :primary-animal trace)
+         :animal)
+       (defmethod greet ((x dog))
+         (push (list :primary-dog (next-method-p)) trace)
+         (call-next-method)
+         :dog)
+       (defmethod greet :before ((x animal))
+         (push :before-animal trace))
+       (defmethod greet :before ((x dog))
+         (push :before-dog trace))
+       (defmethod greet :after ((x animal))
+         (push :after-animal trace))
+       (defmethod greet :after ((x dog))
+         (push :after-dog trace))
+       (defmethod greet :around ((x dog))
+         (push :around-enter trace)
+         (let ((res (call-next-method)))
+           (push :around-exit trace)
+           res))
+       (let ((result (greet (make-instance 'dog))))
+         (list result (reverse trace))))",
+    "(:DOG (:AROUND-ENTER :BEFORE-DOG :BEFORE-ANIMAL (:PRIMARY-DOG T) :PRIMARY-ANIMAL :AFTER-ANIMAL :AFTER-DOG :AROUND-EXIT))"
+);
