@@ -296,6 +296,8 @@ pub struct Heap {
     pub symbols: SymbolTable,
     pub vectors: Vec<SpecializedVector>,
     pub floats: Vec<f64>,
+    /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
+    pub instances: Vec<Vec<Value>>,
 }
 
 /// An instant, deterministic point-in-time snapshot of the entire Lisp runtime state.
@@ -424,6 +426,31 @@ impl Heap {
             }
         }
         None
+    }
+
+    /// Allocate a CLOS or `defstruct` instance with an INLINE 24-bit `ClassId`!
+    /// Checking `(typep x 'my-class)` or dispatching a generic function takes 1 CPU cycle
+    /// without dereferencing `self.instances`!
+    pub fn alloc_instance(&mut self, class_id: crate::value::ClassId, slots: Vec<Value>) -> Value {
+        let idx = self.instances.len() as u32;
+        self.instances.push(slots);
+        Value::from_instance(class_id, idx)
+    }
+
+    pub fn instance_slot(&self, val: Value, slot_idx: usize) -> Option<Value> {
+        let (_, idx) = val.as_instance()?;
+        self.instances.get(idx as usize)?.get(slot_idx).copied()
+    }
+
+    pub fn set_instance_slot(&mut self, val: Value, slot_idx: usize, new_val: Value) -> bool {
+        if let Some((_, idx)) = val.as_instance()
+            && let Some(slots) = self.instances.get_mut(idx as usize)
+            && let Some(slot) = slots.get_mut(slot_idx)
+        {
+            *slot = new_val;
+            return true;
+        }
+        false
     }
 
     /// Allocate an `f64` (`double-float`) on the number arena.

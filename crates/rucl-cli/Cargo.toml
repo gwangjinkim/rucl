@@ -12,8 +12,8 @@ path = "src/main.rs"
 rucl-core = { path = "../rucl-core" }
 rucl-reader = { path = "../rucl-reader" }
 rucl-vm = { path = "../rucl-vm" }
-rucl-lint = { path = "../rucl-lint" }
-consit = { path = "../consit" }
+rucll = { path = "../rucll" }
+ruclo = { path = "../ruclo" }
 
 [lints]
 workspace = true

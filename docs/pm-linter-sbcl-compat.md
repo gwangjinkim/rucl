@@ -1,55 +1,56 @@
-# **cons-it** (`consit` Package Manager), **Scout** (Clippy-Grade Linter) & the SBCL Compatibility Layer (`docs/pm-linter-sbcl-compat.md`)
+# **ruclo** (Package Manager), **rucll** (Clippy-Grade Linter) & the SBCL Compatibility Layer (`docs/pm-linter-sbcl-compat.md`)
 
-> **Why `cons-it` (`consit`) and `Scout`?**
-> * **`cons-it` / `consit` (`consit.toml` / `consit.lock` / `consit build`):** Pure Lisp DNA (`CONS` + "cons it together!") — no shipping clichés needed.
-> * **`Scout` (`consit scout` / `rucl scout --fix`):** Our Clippy-grade static analyzer, type-lattice checker, and S-expression auto-fixer that scouts ahead of execution to catch bugs, performance traps, and style issues in `< 5ms`.
+> **The RUCL Tooling Triad:**
+> * **`rucl`:** The Rust Unified Common Lisp compiler, VM, REPL, and MCP server.
+> * **`ruclo` (`ruclo.toml` / `ruclo.lock` / `ruclo build`):** The Cargo-grade package manager & multi-core ASDF `.asd` build engine for Common Lisp.
+> * **`rucll` (`rucl rucll` / `rucll --fix`):** The Clippy-grade static analyzer, type-lattice checker, and deterministic S-expression auto-fixer (`< 5ms`).
 
 ---
 
-## 1. Architectural Overview: How `consit`, `Scout`, and `SB-*` Fit Together
+## 1. Architectural Overview: How `ruclo`, `rucll`, and `SB-*` Fit Together
 
 ```mermaid
 flowchart TD
     subgraph Dev["Developer / AI Agent Workflow"]
-        Manifest["`consit.toml` OR existing `.asd` file"]
-        Cmd["`consit add / check / scout / test / build`"]
+        Manifest["`ruclo.toml` OR existing `.asd` file"]
+        Cmd["`ruclo add / check / test / build` & `rucll --fix`"]
     end
 
-    subgraph Consit["cons-it (`crates/consit` — Package Manager & Build DAG)"]
+    subgraph Ruclo["ruclo (`crates/ruclo` — Package Manager & Build DAG)"]
         AsdParser["Tier-1 Zero-Eval `.asd` Parser (0.2ms) + Tier-2 Full ASDF Fallback"]
-        Lock["PubGrub Resolver + `consit.lock` (Quicklisp / Ultralisp / Git / crates.io)"]
+        Lock["PubGrub Resolver + `ruclo.lock` (Quicklisp / Ultralisp / Git / crates.io)"]
         ParallelDAG["Multi-Core Parallel Builder (`Heap::snapshot` per worker)"]
     end
 
-    subgraph Scout["Scout (`crates/rucl-lint` — Clippy for Common Lisp)"]
+    subgraph Rucll["rucll (`crates/rucll` — Clippy for Common Lisp)"]
         CSTPass["Pass 1: CST Idiom, `FORMAT`, `LOOP`, & `*earmuffs*` Checker"]
         SemanticPass["Pass 2: Macro-Expanded Arity, Keyword, & Type-Lattice Checker"]
         AutoFix["Deterministic S-Exp `--fix` + `rustc` Span Diagnostics + Agent JSON"]
     end
 
     subgraph SBCLCompat["SBCL Compatibility Engine (`crates/rucl-vm` + `crates/rucl-reader`)"]
-        Features["`*features*` (`:RUCL :ANSI-CL :SBCL-COMPAT` + optional `:SBCL` shim)"]
+        Features["`*features*` (`:RUCL :ANSI-CL :SBCL-COMPAT` + `:SBCL` shim)"]
         SBPackages["Native Rust-Backed `SB-EXT`, `SB-THREAD`, `SB-SYS`, `SB-MOP`, `SB-BSD-SOCKETS`, `SB-INTROSPECT`"]
     end
 
     Manifest --> Cmd
-    Cmd --> Consit
-    Consit --> Scout
-    Consit --> SBCLCompat
+    Cmd --> Ruclo
+    Ruclo --> Rucll
+    Ruclo --> SBCLCompat
 ```
 
 ---
 
-## 2. **cons-it (`consit`)**: The Modern Package Manager for Common Lisp
+## 2. **`ruclo`**: The Cargo-Class Package Manager for Common Lisp
 
 ### 2.1 100% Native Compatibility with Existing `.asd` & Quicklisp Packages
-`consit` never forces library authors to rewrite `.asd` files:
+`ruclo` never forces library authors to rewrite `.asd` files:
 1. **Reads Any `.asd` Directly:** Every one of the 4,500+ libraries in Quicklisp/Ultralisp has an ASDF `.asd` definition (`(defsystem "alexandria" :depends-on (...) :components (...))`).
 2. **Tier-1 Declarative `.asd` Extractor (Written in Rust, `0.2 ms`):**
    - Uses `rucl-reader` (with `#+sbcl` / `#+unix` / `#+rucl` feature evaluation!) to extract `:name`, `:version`, `:depends-on`, `:serial`, and `:components` (`:file`, `:module`) into a Rust dependency DAG without executing arbitrary code.
 3. **Tier-2 Self-Hosted ASDF 3.3 + UIOP Fallback:**
-   - For the ~5% of `.asd` files that use custom procedural hooks (`cffi-grovel`, custom `asdf:perform` methods), `consit` automatically evaluates them inside the `rucl` VM.
-4. **Modern `consit.toml` + `consit.lock`:**
+   - For the ~5% of `.asd` files that use custom procedural hooks (`cffi-grovel`, custom `asdf:perform` methods), `ruclo` automatically evaluates them inside the `rucl` VM.
+4. **Modern `ruclo.toml` + `ruclo.lock`:**
    ```toml
    [package]
    name = "hyper-agent"
@@ -67,7 +68,7 @@ flowchart TD
    [rust-dependencies]
    rayon = "1.10"
 
-   [scout]
+   [rucll]
    undef-symbol = "deny"
    format-arity = "deny"
    earmuffs = "warn"
@@ -76,21 +77,21 @@ flowchart TD
 
 ---
 
-## 3. **Scout**: Clippy + Rustc Diagnostics for Common Lisp (`crates/rucl-lint`)
+## 3. **`rucll`**: Clippy + Rustc Diagnostics for Common Lisp (`crates/rucll`)
 
-### 3.1 Dual-Pass Architecture (Why `Scout` Catches What Other CL Linters Miss)
+### 3.1 Dual-Pass Architecture (Why `rucll` Catches What Other CL Linters Miss)
 1. **Pass 1 — Surface S-Expression / CST Pass (Before Macro Expansion):**
    Inspects the exact forms written by the human or AI agent:
-   - **`scout::redundant-progn` (`Warn`):** `(if test (progn a b) nil)` $\rightarrow$ auto-fix: `(when test a b)`.
-   - **`scout::redundant-if-not` (`Warn`):** `(if test nil (progn a b))` $\rightarrow$ auto-fix: `(unless test a b)`.
-   - **`scout::eq-on-number` (`Warn`):** `(eq x 42)` $\rightarrow$ auto-fix: `(eql x 42)` or `(= x 42)` (since `eq` on numbers is undefined behavior in portable ANSI CL).
-   - **`scout::missing-earmuffs` (`Warn`):** `(defvar counter 0)` $\rightarrow$ warns that special (dynamic) variables without `*counter*` earmuffs silently turn inner lexical bindings into dynamic bindings!
-   - **`scout::car-cdr-chain` (`Hint`):** `(car (cdr x))` $\rightarrow$ suggests `(second x)` or `(cadr x)`.
-   - **`scout::format-directive-arity` (`Deny`):** Parses `(format nil "Hello ~A, count=~D" name)` statically and catches missing or extra format arguments at compile time (just like Rust's `println!` checker!).
-   - **`scout::o-n2-append-in-loop` (`Warn`):** Detects `(setq acc (append acc (list x)))` inside `dolist`/`dotimes`/`loop` and suggests $O(N)$ `(push x acc)` + `(nreverse acc)`.
+   - **`rucll::redundant-progn` (`Warn`):** `(if test (progn a b) nil)` $\rightarrow$ auto-fix: `(when test a b)`.
+   - **`rucll::redundant-if-not` (`Warn`):** `(if test nil (progn a b))` $\rightarrow$ auto-fix: `(unless test a b)`.
+   - **`rucll::eq-on-number` (`Warn`):** `(eq x 42)` $\rightarrow$ auto-fix: `(eql x 42)` or `(= x 42)` (since `eq` on numbers is undefined behavior in portable ANSI CL).
+   - **`rucll::missing-earmuffs` (`Warn`):** `(defvar counter 0)` $\rightarrow$ warns that special (dynamic) variables without `*counter*` earmuffs silently turn inner lexical bindings into dynamic bindings!
+   - **`rucll::car-cdr-chain` (`Hint`):** `(car (cdr x))` $\rightarrow$ suggests `(second x)` or `(cadr x)`.
+   - **`rucll::format-directive-arity` (`Deny`):** Parses `(format nil "Hello ~A, count=~D" name)` statically and catches missing or extra format arguments at compile time (just like Rust's `println!` checker!).
+   - **`rucll::o-n2-append-in-loop` (`Warn`):** Detects `(setq acc (append acc (list x)))` inside `dolist`/`dotimes`/`loop` and suggests $O(N)$ `(push x acc)` + `(nreverse acc)`.
 2. **Pass 2 — Semantic & Arity Pass (Across the Workspace Symbol Table):**
-   - **`scout::wrong-arg-count` (`Deny`):** Verifies argument counts against every known builtin and user `defun` lambda-list (`required`, `&optional`, `&rest`, `&key`).
-   - **`scout::unknown-keyword-arg` (`Deny`):** Catches misspelled `:initial-valu` keyword arguments at call sites.
+   - **`rucll::wrong-arg-count` (`Deny`):** Verifies argument counts against every known builtin and user `defun` lambda-list (`required`, `&optional`, `&rest`, `&key`).
+   - **`rucll::unknown-keyword-arg` (`Deny`):** Catches misspelled `:initial-valu` keyword arguments at call sites.
 
 ---
 
@@ -112,4 +113,4 @@ Every `Vm` instance initializes the standard `SB-*` packages out of the box so l
 | **`SB-INTROSPECT`** | `FUNCTION-LAMBDA-LIST`, `FUNCTION-ARGLIST` |
 | **`SB-MOP`** | `CLASS-SLOTS`, `GENERIC-FUNCTION-METHODS`, `SLOT-DEFINITION-NAME` |
 | **`SB-BSD-SOCKETS`** | `INET-SOCKET`, `SOCKET-CONNECT`, `SOCKET-BIND`, `SOCKET-CLOSE` |
-| **`ASDF`** / **`UIOP`** | `DEFSYSTEM`, `LOAD-SYSTEM`, ` TEST-SYSTEM`, `GETENV`, `COMMAND-LINE-ARGUMENTS` |
+| **`ASDF`** / **`UIOP`** | `DEFSYSTEM`, `LOAD-SYSTEM`, `TEST-SYSTEM`, `GETENV`, `COMMAND-LINE-ARGUMENTS` |

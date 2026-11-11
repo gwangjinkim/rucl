@@ -1,9 +1,9 @@
-//! `rucl` CLI: Interactive REPL, `scout` Linter (`--fix`), `consit` `.asd` Inspector,
+//! `rucl` CLI: Interactive REPL, `rucll` Linter (`--fix`), `ruclo` `.asd` Package Manager,
 //! and `--agent-eval` JSON Sandbox Mode.
 
-use consit::ConsitManifest;
-use rucl_lint::Scout;
 use rucl_vm::{ControlSignal, Vm};
+use rucll::Rucll;
+use ruclo::RucloManifest;
 use std::env;
 use std::io::{self, BufRead, Write};
 
@@ -27,7 +27,7 @@ fn main() {
         return;
     }
 
-    if args.len() >= 3 && args[1] == "scout" {
+    if args.len() >= 3 && (args[1] == "rucll" || args[1] == "lint") {
         let fix_mode = args.get(2).is_some_and(|a| a == "--fix");
         let code = if fix_mode {
             args.get(3).map_or("", String::as_str)
@@ -35,7 +35,7 @@ fn main() {
             args[2].as_str()
         };
         if fix_mode {
-            match Scout::fix_str(code) {
+            match Rucll::fix_str(code) {
                 Ok((fixed, diags)) => {
                     for d in &diags {
                         eprint!("{d}");
@@ -48,7 +48,7 @@ fn main() {
                 }
             }
         } else {
-            match Scout::check_str(code) {
+            match Rucll::check_str(code) {
                 Ok(diags) => {
                     for d in &diags {
                         print!("{d}");
@@ -63,13 +63,13 @@ fn main() {
         return;
     }
 
-    if args.len() >= 3 && args[1] == "consit" {
-        match ConsitManifest::from_asd_str(&args[2]) {
+    if args.len() >= 3 && args[1] == "ruclo" {
+        match RucloManifest::from_asd_str(&args[2]) {
             Ok(manifest) => {
-                print!("{}", manifest.to_consit_toml());
+                print!("{}", manifest.to_ruclo_toml());
             }
             Err(e) => {
-                eprintln!("consit error: {e}");
+                eprintln!("ruclo error: {e}");
                 std::process::exit(1);
             }
         }
@@ -90,7 +90,7 @@ fn main() {
         return;
     }
 
-    println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / cons-it / Scout)");
+    println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / ruclo / rucll)");
     println!("Type :q to exit.");
     let stdin = io::stdin();
     let mut stdout = io::stdout();

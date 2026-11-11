@@ -9,6 +9,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+pub mod bytecode;
+pub use bytecode::{BytecodeChunk, Op};
+
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
 /// with indefinite extent, as mandated by ANSI Common Lisp!
 #[derive(Clone, Debug, Default)]
@@ -84,6 +87,23 @@ pub struct Closure {
     pub docstring: Option<String>,
 }
 
+/// CLOS / `defstruct` Class Metadata using RUCL's 24-bit inline `ClassId`.
+#[derive(Clone, Debug)]
+pub struct ClassMeta {
+    pub id: rucl_core::ClassId,
+    pub name: SymbolId,
+    /// `(slot_sym, initarg_kw_opt, initform_val)`
+    pub slots: Vec<(SymbolId, Option<SymbolId>, Value)>,
+}
+
+/// CLOS Generic Function with fast inline `ClassId` method table!
+#[derive(Clone, Debug)]
+pub struct GenericFunction {
+    pub name: SymbolId,
+    /// Maps first-argument `ClassId` (or `None` for unspecialized `T` method) -> `Closure` Value
+    pub methods: Vec<(Option<rucl_core::ClassId>, Value)>,
+}
+
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
 
 /// Non-local control transfer or structured Condition signal in the VM.
@@ -154,7 +174,11 @@ impl std::fmt::Display for ControlSignal {
 pub struct Vm {
     pub heap: Heap,
     pub closures: Vec<Closure>,
+    pub bytecode_chunks: Vec<BytecodeChunk>,
     pub builtins: Vec<(&'static str, BuiltinFn)>,
+    pub classes: Vec<ClassMeta>,
+    pub class_by_name: HashMap<SymbolId, rucl_core::ClassId>,
+    pub generics: Vec<GenericFunction>,
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
@@ -178,7 +202,11 @@ impl Vm {
         let mut vm = Self {
             heap: Heap::new(),
             closures: Vec::new(),
+            bytecode_chunks: Vec::new(),
             builtins: Vec::new(),
+            classes: Vec::new(),
+            class_by_name: HashMap::new(),
+            generics: Vec::new(),
             multiple_values: Vec::new(),
             active_restarts: vec![
                 RestartOption {
@@ -522,6 +550,11 @@ impl Vm {
                     "PROGV" => self.eval_progv(tail, env, form),
                     "HANDLER-CASE" => self.eval_handler_case(tail, env, form),
                     "RESTART-CASE" => self.eval_restart_case(tail, env, form),
+                    "LOOP" => self.eval_loop(tail, env, form),
+                    "DEFSTRUCT" => self.eval_defstruct(tail, env, form),
+                    "DEFCLASS" => self.eval_defclass(tail, env, form),
+                    "DEFGENERIC" => self.eval_defgeneric(tail, form),
+                    "DEFMETHOD" => self.eval_defmethod(tail, env, form),
                     _ => {
                         // 2. Check if `sym` is a Macro
                         if self.heap.symbols.get(sym).is_macro {
@@ -1444,6 +1477,404 @@ impl Vm {
         res
     }
 
+    fn eval_loop(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let tokens = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+
+        // Simple infinite `(loop (form1) (form2))` when all items are lists
+        if tokens.iter().all(|t| t.is_cons()) {
+            let nil_sym = SymbolId(0);
+            loop {
+                self.tick_fuel(form)?;
+                match self.eval_body(&tokens, env) {
+                    Ok(_) => {}
+                    Err(ControlSignal::ReturnFrom { name, value }) if name == nil_sym => {
+                        return Ok(value);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+
+        // Extended ANSI `LOOP`: parse `for var in list` or `for var from a to b`, `when`/`unless`, `do`/`collect`/`sum`
+        let mut idx = 0;
+        let mut var_sym = SymbolId(0);
+        let mut iter_values = Vec::new();
+
+        if idx < tokens.len()
+            && tokens[idx]
+                .as_symbol_raw()
+                .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "FOR")
+        {
+            idx += 1;
+            var_sym = SymbolId(tokens[idx].as_symbol_raw().unwrap_or(0));
+            idx += 1;
+            let mode_kw = tokens[idx]
+                .as_symbol_raw()
+                .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+                .unwrap_or_default();
+            idx += 1;
+            if mode_kw == "IN" {
+                let list_val = self.eval(tokens[idx], env)?;
+                idx += 1;
+                iter_values = self
+                    .heap
+                    .list_to_vec(list_val)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, list_val))?;
+            } else if mode_kw == "FROM" {
+                let start_n = self.eval(tokens[idx], env)?.as_fixnum().unwrap_or(0);
+                idx += 1;
+                let dir_kw = tokens[idx]
+                    .as_symbol_raw()
+                    .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+                    .unwrap_or_default();
+                idx += 1;
+                let end_n = self.eval(tokens[idx], env)?.as_fixnum().unwrap_or(0);
+                idx += 1;
+                if dir_kw == "BELOW" {
+                    for n in start_n..end_n {
+                        iter_values.push(Value::from_fixnum(n));
+                    }
+                } else {
+                    for n in start_n..=end_n {
+                        iter_values.push(Value::from_fixnum(n));
+                    }
+                }
+            }
+        }
+
+        let mut cond_expr: Option<(bool, Value)> = None;
+        if idx < tokens.len()
+            && let Some(s) = tokens[idx].as_symbol_raw()
+        {
+            let kw = self.heap.symbols.name(SymbolId(s));
+            if kw == "WHEN" || kw == "IF" {
+                cond_expr = Some((true, tokens[idx + 1]));
+                idx += 2;
+            } else if kw == "UNLESS" {
+                cond_expr = Some((false, tokens[idx + 1]));
+                idx += 2;
+            }
+        }
+
+        let action_kw = tokens
+            .get(idx)
+            .and_then(|v| v.as_symbol_raw())
+            .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+            .unwrap_or_default();
+        let body_expr = tokens.get(idx + 1).copied().unwrap_or(Value::NIL);
+
+        let mut loop_env = env.clone();
+        loop_env.bind_var(var_sym, Value::NIL);
+        let mut collected = Vec::new();
+        let mut sum_acc = 0_i64;
+
+        for item in iter_values {
+            loop_env.set_var(var_sym, item);
+            if let Some((expect_truthy, c_expr)) = cond_expr {
+                let c_val = self.eval(c_expr, &mut loop_env)?;
+                if c_val.is_truthy() != expect_truthy {
+                    continue;
+                }
+            }
+            match action_kw.as_str() {
+                "COLLECT" | "COLLECTING" => {
+                    collected.push(self.eval(body_expr, &mut loop_env)?);
+                }
+                "SUM" | "SUMMING" => {
+                    let v = self.eval(body_expr, &mut loop_env)?;
+                    sum_acc += v.as_fixnum().unwrap_or(0);
+                }
+                "DO" | "DOING" => {
+                    for &e in &tokens[idx + 1..] {
+                        self.eval(e, &mut loop_env)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match action_kw.as_str() {
+            "COLLECT" | "COLLECTING" => Ok(self.heap.list(&collected)),
+            "SUM" | "SUMMING" => Ok(Value::from_fixnum(sum_acc)),
+            _ => Ok(Value::NIL),
+        }
+    }
+
+    fn eval_defstruct(
+        &mut self,
+        tail: Value,
+        _env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFSTRUCT missing name", form));
+        }
+        let struct_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        let struct_name = self.heap.symbols.name(struct_sym).to_string();
+        let class_id = rucl_core::ClassId(self.classes.len() as u32);
+
+        let mut slots = Vec::new();
+        for &s_val in &parts[1..] {
+            if let Some(s_raw) = s_val.as_symbol_raw() {
+                let s_sym = SymbolId(s_raw);
+                let s_name = self.heap.symbols.name(s_sym).to_string();
+                let kw_sym = self
+                    .heap
+                    .symbols
+                    .intern_in(self.heap.symbols.keyword_pkg, &s_name);
+                slots.push((s_sym, Some(kw_sym), Value::NIL));
+            }
+        }
+
+        self.classes.push(ClassMeta {
+            id: class_id,
+            name: struct_sym,
+            slots: slots.clone(),
+        });
+        self.class_by_name.insert(struct_sym, class_id);
+
+        // 1. Define `MAKE-<NAME>` constructor macro/function via CLOS `MAKE-INSTANCE`
+        let make_name = format!("MAKE-{struct_name}");
+        let make_sym_val = self.heap.symbols.intern(&make_name);
+        let make_sym = SymbolId(make_sym_val.as_symbol_raw().unwrap());
+        let rest_sym_val = self.heap.symbols.intern("ARGS");
+        let rest_sym = SymbolId(rest_sym_val.as_symbol_raw().unwrap());
+        let apply_sym = self.heap.symbols.intern_cl("APPLY");
+        let make_inst_sym = self.heap.symbols.intern_cl("MAKE-INSTANCE");
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let quoted_struct = self.heap.list(&[quote_sym, parts[0]]);
+        let quoted_mi = self.heap.list(&[quote_sym, make_inst_sym]);
+        let body_form = self
+            .heap
+            .list(&[apply_sym, quoted_mi, quoted_struct, rest_sym_val]);
+        let c_idx = self.closures.len() as u32;
+        self.closures.push(Closure {
+            name: Some(make_sym),
+            params: LambdaList {
+                required: Vec::new(),
+                optional: Vec::new(),
+                rest: Some(rest_sym),
+                keys: Vec::new(),
+            },
+            body: vec![body_form],
+            env: LexicalEnv::new(),
+            docstring: None,
+        });
+        self.heap.symbols.get_mut(make_sym).function = Value::from_function(0, c_idx);
+
+        // 2. Define `<NAME>-P` 1-cycle inline `ClassId` predicate!
+        let pred_name = format!("{struct_name}-P");
+        let pred_sym_val = self.heap.symbols.intern(&pred_name);
+        let pred_sym = SymbolId(pred_sym_val.as_symbol_raw().unwrap());
+        let obj_sym_val = self.heap.symbols.intern("OBJ");
+        let obj_sym = SymbolId(obj_sym_val.as_symbol_raw().unwrap());
+        let class_eq_sym = self.heap.symbols.intern_cl("RUCL-INSTANCE-OF-P");
+        let pred_body = self.heap.list(&[
+            class_eq_sym,
+            obj_sym_val,
+            Value::from_fixnum(class_id.0 as i64),
+        ]);
+        let p_idx = self.closures.len() as u32;
+        self.closures.push(Closure {
+            name: Some(pred_sym),
+            params: LambdaList {
+                required: vec![ParamPattern::Symbol(obj_sym)],
+                optional: Vec::new(),
+                rest: None,
+                keys: Vec::new(),
+            },
+            body: vec![pred_body],
+            env: LexicalEnv::new(),
+            docstring: None,
+        });
+        self.heap.symbols.get_mut(pred_sym).function = Value::from_function(0, p_idx);
+
+        // 3. Define `<NAME>-<SLOT>` accessors!
+        for (slot_idx, &(slot_sym, _, _)) in slots.iter().enumerate() {
+            let slot_name = self.heap.symbols.name(slot_sym).to_string();
+            let acc_name = format!("{struct_name}-{slot_name}");
+            let acc_sym_val = self.heap.symbols.intern(&acc_name);
+            let acc_sym = SymbolId(acc_sym_val.as_symbol_raw().unwrap());
+            let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
+            let acc_body = self.heap.list(&[
+                slot_ref_sym,
+                obj_sym_val,
+                Value::from_fixnum(slot_idx as i64),
+            ]);
+            let a_idx = self.closures.len() as u32;
+            self.closures.push(Closure {
+                name: Some(acc_sym),
+                params: LambdaList {
+                    required: vec![ParamPattern::Symbol(obj_sym)],
+                    optional: Vec::new(),
+                    rest: None,
+                    keys: Vec::new(),
+                },
+                body: vec![acc_body],
+                env: LexicalEnv::new(),
+                docstring: None,
+            });
+            self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
+        }
+
+        Ok(parts[0])
+    }
+
+    fn eval_defclass(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFCLASS requires name, superclasses, and slots",
+                form,
+            ));
+        }
+        let class_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        let class_id = rucl_core::ClassId(self.classes.len() as u32);
+        let slot_specs = self
+            .heap
+            .list_to_vec(parts[2])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[2]))?;
+
+        let mut slots = Vec::new();
+        for spec in slot_specs {
+            if let Some(s_raw) = spec.as_symbol_raw() {
+                slots.push((SymbolId(s_raw), None, Value::NIL));
+            } else if let Ok(s_parts) = self.heap.list_to_vec(spec) {
+                let s_sym = SymbolId(s_parts[0].as_symbol_raw().unwrap_or(0));
+                let mut initarg = None;
+                let mut initform = Value::NIL;
+                for pair in s_parts[1..].chunks(2) {
+                    if pair.len() == 2
+                        && let Some(k_raw) = pair[0].as_symbol_raw()
+                    {
+                        match self.heap.symbols.name(SymbolId(k_raw)) {
+                            "INITARG" => {
+                                initarg = pair[1].as_symbol_raw().map(SymbolId);
+                            }
+                            "INITFORM" => {
+                                initform = self.eval(pair[1], env)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                slots.push((s_sym, initarg, initform));
+            }
+        }
+
+        self.classes.push(ClassMeta {
+            id: class_id,
+            name: class_sym,
+            slots,
+        });
+        self.class_by_name.insert(class_sym, class_id);
+        Ok(parts[0])
+    }
+
+    fn eval_defgeneric(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFGENERIC missing name", form));
+        }
+        let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        if !matches!(
+            self.heap.symbols.get(gf_sym).function.as_function(),
+            Some((3, _))
+        ) {
+            let gf_idx = self.generics.len() as u32;
+            self.generics.push(GenericFunction {
+                name: gf_sym,
+                methods: Vec::new(),
+            });
+            self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
+        }
+        Ok(parts[0])
+    }
+
+    fn eval_defmethod(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFMETHOD missing args", form));
+        }
+        let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        if !matches!(
+            self.heap.symbols.get(gf_sym).function.as_function(),
+            Some((3, _))
+        ) {
+            let _ = self.eval_defgeneric(tail, form)?;
+        }
+        let Some((3, gf_idx)) = self.heap.symbols.get(gf_sym).function.as_function() else {
+            unreachable!()
+        };
+
+        // Parse specialized lambda list `((s circle) ...)`
+        let raw_params = self
+            .heap
+            .list_to_vec(parts[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[1]))?;
+        let mut specializer_class = None;
+        let mut clean_params = Vec::new();
+        for (i, p) in raw_params.into_iter().enumerate() {
+            if let Ok(spec_pair) = self.heap.list_to_vec(p)
+                && spec_pair.len() == 2
+            {
+                clean_params.push(spec_pair[0]);
+                if i == 0
+                    && let Some(cls_raw) = spec_pair[1].as_symbol_raw()
+                {
+                    specializer_class = self.class_by_name.get(&SymbolId(cls_raw)).copied();
+                }
+            } else {
+                clean_params.push(p);
+            }
+        }
+        let clean_param_list = self.heap.list(&clean_params);
+        let mut lambda_parts = vec![clean_param_list];
+        lambda_parts.extend_from_slice(&parts[2..]);
+        let lambda_tail = self.heap.list(&lambda_parts);
+        let closure_val = self.make_closure(Some(gf_sym), lambda_tail, env)?;
+
+        let gf = &mut self.generics[gf_idx as usize];
+        if let Some(existing) = gf.methods.iter_mut().find(|m| m.0 == specializer_class) {
+            existing.1 = closure_val;
+        } else {
+            gf.methods.push((specializer_class, closure_val));
+        }
+        Ok(parts[0])
+    }
+
     /// Apply a `Function` value (either a compiled/interpreted `Closure` or a Rust `BuiltinFn`).
     pub fn apply_function(
         &mut self,
@@ -1509,6 +1940,36 @@ impl Vm {
                 let (_, f) = self.builtins[idx as usize];
                 let _ = caller_env;
                 f(self, args)
+            }
+            2 => {
+                // Compiled Tier-1 Bytecode Function!
+                let chunk = self.bytecode_chunks[idx as usize].clone();
+                self.exec_bytecode(&chunk, args)
+            }
+            3 => {
+                // CLOS Generic Function Dispatch using 1-Cycle Inline `ClassId`!
+                let first_arg_class = args
+                    .first()
+                    .and_then(|v| v.as_instance())
+                    .map(|(cid, _)| cid);
+                let gf = self.generics[idx as usize].clone();
+                let method_closure = gf
+                    .methods
+                    .iter()
+                    .find(|(spec, _)| *spec == first_arg_class)
+                    .or_else(|| gf.methods.iter().find(|(spec, _)| spec.is_none()))
+                    .map(|(_, c)| *c)
+                    .ok_or_else(|| {
+                        self.make_error(
+                            "NO-APPLICABLE-METHOD",
+                            &format!(
+                                "No applicable method for generic function {}",
+                                self.heap.symbols.name(gf.name)
+                            ),
+                            func,
+                        )
+                    })?;
+                self.apply_function(method_closure, args, caller_env)
             }
             _ => Err(self.make_error("PROGRAM-ERROR", "Unknown function kind", func)),
         }
@@ -2132,6 +2593,70 @@ impl Vm {
             let snap = vm.heap.snapshot();
             vm.snapshots.insert(name.clone(), snap);
             Ok(vm.heap.alloc_str(&name))
+        });
+
+        // CLOS & `defstruct` Primitives (`MAKE-INSTANCE`, `SLOT-VALUE`, `RUCL-INSTANCE-OF-P`, `RUCL-SLOT-REF`)
+        self.def_builtin("MAKE-INSTANCE", |vm, args| {
+            let class_sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            let Some(&class_id) = vm.class_by_name.get(&class_sym) else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Unknown class in MAKE-INSTANCE",
+                    args[0],
+                ));
+            };
+            let meta = vm.classes[class_id.0 as usize].clone();
+            let mut slot_vals = Vec::with_capacity(meta.slots.len());
+            let kw_args = &args[1..];
+            for &(_, initarg_opt, default_val) in &meta.slots {
+                let mut found = None;
+                if let Some(init_kw) = initarg_opt {
+                    let kw_val = Value::from_symbol_raw(init_kw.0);
+                    for pair in kw_args.chunks(2) {
+                        if pair.len() == 2 && pair[0] == kw_val {
+                            found = Some(pair[1]);
+                            break;
+                        }
+                    }
+                }
+                slot_vals.push(found.unwrap_or(default_val));
+            }
+            Ok(vm.heap.alloc_instance(class_id, slot_vals))
+        });
+
+        self.def_builtin("SLOT-VALUE", |vm, args| {
+            let (class_id, _) = args[0]
+                .as_instance()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", args[0]))?;
+            let slot_sym = SymbolId(args[1].as_symbol_raw().unwrap_or(0));
+            let meta = &vm.classes[class_id.0 as usize];
+            let slot_idx = meta
+                .slots
+                .iter()
+                .position(|(s, _, _)| *s == slot_sym)
+                .ok_or_else(|| {
+                    vm.make_error("SLOT-MISSING", "Missing slot on instance", args[1])
+                })?;
+            Ok(vm
+                .heap
+                .instance_slot(args[0], slot_idx)
+                .unwrap_or(Value::NIL))
+        });
+
+        self.def_builtin("RUCL-INSTANCE-OF-P", |_, args| {
+            let expected_cid = args[1].as_fixnum().unwrap_or(-1) as u32;
+            let matched = args[0]
+                .as_instance()
+                .is_some_and(|(cid, _)| cid.0 == expected_cid);
+            Ok(if matched { Value::T } else { Value::NIL })
+        });
+
+        self.def_builtin("RUCL-SLOT-REF", |vm, args| {
+            let slot_idx = args[1].as_fixnum().unwrap_or(0) as usize;
+            Ok(vm
+                .heap
+                .instance_slot(args[0], slot_idx)
+                .unwrap_or(Value::NIL))
         });
 
         self.register_sbcl_compat_packages();

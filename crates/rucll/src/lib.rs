@@ -1,5 +1,5 @@
-//! `rucl-lint` (**Scout**): Clippy-Grade Static Linter, `FORMAT` Arity Checker,
-//! Performance Analyzer, and Deterministic S-Expression Auto-Fixer (`--fix`) for Common Lisp.
+//! `rucll`: The Clippy-Grade Static Linter, `FORMAT` Arity Checker,
+//! Performance Analyzer, and Deterministic S-Expression Auto-Fixer (`--fix`) for RUCL.
 
 use rucl_core::{Heap, SymbolId, Tag, Value};
 use rucl_reader::Reader;
@@ -22,9 +22,9 @@ impl fmt::Display for Severity {
     }
 }
 
-/// A Clippy-style diagnostic with an optional S-expression auto-fix (`replacement_sexp`)!
+/// A Clippy-style diagnostic with an optional S-expression auto-fix (`suggested_fix`)!
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScoutDiagnostic {
+pub struct RucllDiagnostic {
     pub code: &'static str,
     pub severity: Severity,
     pub message: String,
@@ -32,7 +32,7 @@ pub struct ScoutDiagnostic {
     pub suggested_fix: Option<String>,
 }
 
-impl fmt::Display for ScoutDiagnostic {
+impl fmt::Display for RucllDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}[{}]: {}", self.severity, self.code, self.message)?;
         writeln!(f, "  | {}", self.offending_form)?;
@@ -43,7 +43,7 @@ impl fmt::Display for ScoutDiagnostic {
     }
 }
 
-impl ScoutDiagnostic {
+impl RucllDiagnostic {
     pub fn to_json(&self) -> String {
         let fix = self
             .suggested_fix
@@ -61,11 +61,11 @@ impl ScoutDiagnostic {
     }
 }
 
-pub struct Scout;
+pub struct Rucll;
 
-impl Scout {
-    /// Run all Scout static lints on a Common Lisp source string.
-    pub fn check_str(src: &str) -> Result<Vec<ScoutDiagnostic>, String> {
+impl Rucll {
+    /// Run all `rucll` static lints on a Common Lisp source string.
+    pub fn check_str(src: &str) -> Result<Vec<RucllDiagnostic>, String> {
         let mut heap = Heap::new();
         let forms = Reader::read_all(src, &mut heap).map_err(|e| e.to_string())?;
         let mut diags = Vec::new();
@@ -76,7 +76,7 @@ impl Scout {
     }
 
     /// Recursively inspect S-expressions and return an auto-fixed S-expression string (`--fix`)!
-    pub fn fix_str(src: &str) -> Result<(String, Vec<ScoutDiagnostic>), String> {
+    pub fn fix_str(src: &str) -> Result<(String, Vec<RucllDiagnostic>), String> {
         let mut heap = Heap::new();
         let forms = Reader::read_all(src, &mut heap).map_err(|e| e.to_string())?;
         let mut diags = Vec::new();
@@ -89,7 +89,7 @@ impl Scout {
         Ok((fixed_forms.join("\n"), diags))
     }
 
-    fn lint_form(form: Value, heap: &Heap, inside_loop: bool, diags: &mut Vec<ScoutDiagnostic>) {
+    fn lint_form(form: Value, heap: &Heap, inside_loop: bool, diags: &mut Vec<RucllDiagnostic>) {
         let Ok(items) = heap.list_to_vec(form) else {
             return;
         };
@@ -105,7 +105,7 @@ impl Scout {
         };
         let op = heap.symbols.name(SymbolId(head_raw));
 
-        // 1. `scout::redundant-progn`: `(if test (progn a b) nil)` -> `(when test a b)`
+        // 1. `rucll::redundant-progn`: `(if test (progn a b) nil)` -> `(when test a b)`
         if op == "IF" && (items.len() == 3 || (items.len() == 4 && items[3].is_nil())) {
             if let Ok(then_items) = heap.list_to_vec(items[2]) {
                 if then_items
@@ -116,8 +116,8 @@ impl Scout {
                     let body_strs: Vec<String> =
                         then_items[1..].iter().map(|&v| heap.prin1(v)).collect();
                     let fix = format!("(WHEN {} {})", heap.prin1(items[1]), body_strs.join(" "));
-                    diags.push(ScoutDiagnostic {
-                        code: "scout::redundant-progn",
+                    diags.push(RucllDiagnostic {
+                        code: "rucll::redundant-progn",
                         severity: Severity::Warn,
                         message: "single-branch `IF` wrapping `PROGN` can be simplified to `WHEN`"
                             .to_string(),
@@ -128,14 +128,14 @@ impl Scout {
             }
         }
 
-        // 2. `scout::eq-on-number`: `(eq x 42)` or `(eq 42 x)`
+        // 2. `rucll::eq-on-number`: `(eq x 42)` or `(eq 42 x)`
         if op == "EQ" && items.len() == 3 {
             let is_num =
                 |v: Value| matches!(v.tag(), Tag::Fixnum | Tag::SingleFloat | Tag::HeapNumber);
             if is_num(items[1]) || is_num(items[2]) {
                 let fix = format!("(EQL {} {})", heap.prin1(items[1]), heap.prin1(items[2]));
-                diags.push(ScoutDiagnostic {
-                    code: "scout::eq-on-number",
+                diags.push(RucllDiagnostic {
+                    code: "rucll::eq-on-number",
                     severity: Severity::Warn,
                     message: "`EQ` on numbers has undefined behavior in portable ANSI Common Lisp; use `EQL` or `=`"
                         .to_string(),
@@ -145,14 +145,14 @@ impl Scout {
             }
         }
 
-        // 3. `scout::missing-earmuffs`: `(defvar foo 1)` without `*foo*`
+        // 3. `rucll::missing-earmuffs`: `(defvar foo 1)` without `*foo*`
         if (op == "DEFVAR" || op == "DEFPARAMETER") && items.len() >= 2 {
             if let Some(var_raw) = items[1].as_symbol_raw() {
                 let vname = heap.symbols.name(SymbolId(var_raw));
                 if !(vname.starts_with('*') && vname.ends_with('*') && vname.len() >= 3) {
                     let fix_name = format!("*{vname}*");
-                    diags.push(ScoutDiagnostic {
-                        code: "scout::missing-earmuffs",
+                    diags.push(RucllDiagnostic {
+                        code: "rucll::missing-earmuffs",
                         severity: Severity::Warn,
                         message: format!(
                             "special (dynamic) variable `{vname}` lacks `*earmuffs*`, which risks silently shadowing lexical bindings"
@@ -164,14 +164,14 @@ impl Scout {
             }
         }
 
-        // 4. `scout::format-directive-arity`: Check `(format dest "control" args...)`
+        // 4. `rucll::format-directive-arity`: Check `(format dest "control" args...)`
         if op == "FORMAT" && items.len() >= 3 {
             if let Some(ctrl) = heap.get_str(items[2]) {
                 let expected = Self::count_format_directives(&ctrl);
                 let provided = items.len() - 3;
                 if expected != provided {
-                    diags.push(ScoutDiagnostic {
-                        code: "scout::format-directive-arity",
+                    diags.push(RucllDiagnostic {
+                        code: "rucll::format-directive-arity",
                         severity: Severity::Deny,
                         message: format!(
                             "`FORMAT` control string {:?} expects {expected} argument(s), but {provided} were provided",
@@ -184,7 +184,7 @@ impl Scout {
             }
         }
 
-        // 5. `scout::o-n2-append-in-loop`: `(setq acc (append acc (list x)))` inside a loop!
+        // 5. `rucll::o-n2-append-in-loop`: `(setq acc (append acc (list x)))` inside a loop!
         if inside_loop && op == "SETQ" && items.len() == 3 {
             if let Some(target_sym) = items[1].as_symbol_raw() {
                 if let Ok(rhs_items) = heap.list_to_vec(items[2]) {
@@ -195,8 +195,8 @@ impl Scout {
                         && rhs_items[1].as_symbol_raw() == Some(target_sym)
                     {
                         let vname = heap.symbols.name(SymbolId(target_sym));
-                        diags.push(ScoutDiagnostic {
-                            code: "scout::o-n2-append-in-loop",
+                        diags.push(RucllDiagnostic {
+                            code: "rucll::o-n2-append-in-loop",
                             severity: Severity::Warn,
                             message: format!(
                                 "O(N^2) list allocation `(SETQ {vname} (APPEND {vname} ...))` inside loop; accumulate with `CONS`/`PUSH` and `NREVERSE` at loop exit"
@@ -290,7 +290,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_scout_catches_format_arity_earmuffs_eq_number_and_o_n2_append() {
+    fn test_rucll_catches_format_arity_earmuffs_eq_number_and_o_n2_append() {
         let code = r#"
             (defvar bad-global 10)
             (defun demo (xs)
@@ -301,20 +301,20 @@ mod tests {
                         (format nil "Value ~A and ~D" x)
                         (setq acc (append acc (list x))))))))
         "#;
-        let diags = Scout::check_str(code).unwrap();
+        let diags = Rucll::check_str(code).unwrap();
         let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
 
-        assert!(codes.contains(&"scout::missing-earmuffs"));
-        assert!(codes.contains(&"scout::eq-on-number"));
-        assert!(codes.contains(&"scout::redundant-progn"));
-        assert!(codes.contains(&"scout::format-directive-arity"));
-        assert!(codes.contains(&"scout::o-n2-append-in-loop"));
+        assert!(codes.contains(&"rucll::missing-earmuffs"));
+        assert!(codes.contains(&"rucll::eq-on-number"));
+        assert!(codes.contains(&"rucll::redundant-progn"));
+        assert!(codes.contains(&"rucll::format-directive-arity"));
+        assert!(codes.contains(&"rucll::o-n2-append-in-loop"));
     }
 
     #[test]
-    fn test_scout_deterministic_sexp_autofix() {
+    fn test_rucll_deterministic_sexp_autofix() {
         let code = "(if (> x 0) (progn (print x) (eq x 42)) nil)";
-        let (fixed, diags) = Scout::fix_str(code).unwrap();
+        let (fixed, diags) = Rucll::fix_str(code).unwrap();
         assert_eq!(diags.len(), 2);
         assert_eq!(fixed, "(WHEN (> X 0) (PRINT X) (EQL X 42))");
     }

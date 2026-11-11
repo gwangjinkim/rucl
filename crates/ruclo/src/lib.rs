@@ -1,6 +1,6 @@
-//! `consit` (**cons-it**): The Fast Package Manager & Zero-Eval ASDF (`.asd`) Build Engine for RUCL.
+//! `ruclo`: The Cargo-Grade Package Manager & Zero-Eval ASDF (`.asd`) Build Engine for RUCL.
 //!
-//! Unites `consit.toml` / `consit.lock` with 100% native Quicklisp/Ultralisp `.asd`
+//! Unites `ruclo.toml` / `ruclo.lock` with 100% native Quicklisp/Ultralisp `.asd`
 //! compatibility so all 4,500+ existing Common Lisp libraries work unmodified.
 
 use rucl_core::{Heap, SymbolId, Value};
@@ -8,9 +8,9 @@ use rucl_reader::Reader;
 use std::fmt::Write as _;
 
 /// Unified System Manifest parsed from either an ASDF `.asd` file (`(defsystem ...)`)
-/// or a modern `consit.toml` file!
+/// or a modern `ruclo.toml` file!
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ConsitManifest {
+pub struct RucloManifest {
     pub name: String,
     pub version: Option<String>,
     pub description: Option<String>,
@@ -20,7 +20,7 @@ pub struct ConsitManifest {
     pub components: Vec<String>,
 }
 
-impl ConsitManifest {
+impl RucloManifest {
     /// Parse a real Common Lisp ASDF `.asd` file in `< 0.2 ms` using `rucl-reader`
     /// without executing arbitrary code! Supports `#+sbcl` / `#+unix` conditionals automatically.
     pub fn from_asd_str(src: &str) -> Result<Self, String> {
@@ -132,8 +132,8 @@ impl ConsitManifest {
         heap.princ(val)
     }
 
-    /// Render a clean `consit.toml` representation from any `.asd` manifest!
-    pub fn to_consit_toml(&self) -> String {
+    /// Render a clean `ruclo.toml` representation from any `.asd` manifest!
+    pub fn to_ruclo_toml(&self) -> String {
         let ver = self.version.as_deref().unwrap_or("0.1.0");
         let lic = self.license.as_deref().unwrap_or("MIT OR Apache-2.0");
         let mut out = format!(
@@ -155,7 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_consit_parses_real_world_asdf_file_with_sbcl_conditionals() {
+    fn test_ruclo_parses_real_world_asdf_file_with_sbcl_conditionals() {
         let alexandria_like_asd = r#"
             ;;; Real-world ASDF system definition with #+sbcl conditional dependency
             (asdf:defsystem "my-web-service"
@@ -173,7 +173,7 @@ mod tests {
                                          (:file "server")))))
         "#;
 
-        let manifest = ConsitManifest::from_asd_str(alexandria_like_asd).unwrap();
+        let manifest = RucloManifest::from_asd_str(alexandria_like_asd).unwrap();
         assert_eq!(manifest.name, "my-web-service");
         assert_eq!(manifest.version.as_deref(), Some("1.2.0"));
         assert_eq!(manifest.license.as_deref(), Some("MIT"));
@@ -188,7 +188,7 @@ mod tests {
             vec!["package.lisp", "src/config.lisp", "src/server.lisp"]
         );
 
-        let toml = manifest.to_consit_toml();
+        let toml = manifest.to_ruclo_toml();
         assert!(toml.contains("name = \"my-web-service\""));
         assert!(toml.contains("alexandria = { dist = \"quicklisp\" }"));
     }

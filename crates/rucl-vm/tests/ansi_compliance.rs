@@ -190,6 +190,64 @@ deftest_ansi!(
 );
 
 #[test]
+fn test_bytecode_compiler_and_vm_execution_fib_and_loops() {
+    let mut vm = Vm::new();
+    let res = vm
+        .compile_and_run_bytecode(
+            "(progn
+               (defun fib-bc (n)
+                 (if (<= n 1)
+                     n
+                     (+ (fib-bc (- n 1)) (fib-bc (- n 2)))))
+               (let ((sum 0))
+                 (dotimes (i 10 sum)
+                   (setq sum (+ sum (fib-bc i))))))",
+        )
+        .unwrap();
+    // Sum of fib(0)..fib(9): 0+1+1+2+3+5+8+13+21+34 = 88
+    assert_eq!(vm.heap.prin1(res), "88");
+}
+
+// ============================================================================
+// Chapter 6, 7, 8: LOOP Macro, DEFSTRUCT, and CLOS (1-Cycle Inline ClassId)
+// ============================================================================
+
+deftest_ansi!(
+    ansi_loop_for_in_from_to_when_collect_and_sum,
+    "(list
+       (loop for x in '(1 2 3 4 5 6) when (evenp x) collect (* x 10))
+       (loop for i from 1 to 10 sum i))",
+    "((20 40 60) 55)"
+);
+
+deftest_ansi!(
+    ansi_defstruct_constructor_predicate_and_accessors,
+    "(progn
+       (defstruct point x y)
+       (let ((p (make-point :x 15 :y 27)))
+         (list (point-p p) (point-p 42) (point-x p) (point-y p))))",
+    "(T NIL 15 27)"
+);
+
+deftest_ansi!(
+    ansi_clos_defclass_make_instance_and_polymorphic_defmethod,
+    "(progn
+       (defclass circle ()
+         ((radius :initarg :radius :initform 1)))
+       (defclass rect ()
+         ((w :initarg :w) (h :initarg :h)))
+       (defgeneric area (shape))
+       (defmethod area ((s circle))
+         (* 3 (slot-value s 'radius) (slot-value s 'radius)))
+       (defmethod area ((s rect))
+         (* (slot-value s 'w) (slot-value s 'h)))
+       (let ((c (make-instance 'circle :radius 10))
+             (r (make-instance 'rect :w 6 :h 7)))
+         (list (area c) (area r))))",
+    "(300 42)"
+);
+
+#[test]
 fn test_agentic_structured_json_condition_and_restarts() {
     let mut vm = Vm::new();
     let err = vm
