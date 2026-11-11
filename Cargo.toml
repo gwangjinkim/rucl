@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rucl-core",
+    "crates/rucl-reader",
+    "crates/rucl-vm",
+    "crates/rucl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["RUCL Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+cast_precision_loss = "allow"
+inline_always = "allow"
+collapsible_if = "allow"
+if_not_else = "allow"
+doc_markdown = "allow"
+uninlined_format_args = "allow"
+float_cmp = "allow"
+needless_raw_string_hashes = "allow"
+self_only_used_in_recursion = "allow"
+unnecessary_wraps = "allow"
+items_after_statements = "allow"
+similar_names = "allow"
+too_many_lines = "allow"

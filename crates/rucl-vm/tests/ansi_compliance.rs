@@ -1,0 +1,215 @@
+//! Paul Dietz `ansi-test` style compliance suite & Agentic Speculative Sandbox tests.
+//! Run via `make test-ansi` or `make test`.
+
+use rucl_vm::Vm;
+
+/// Helper macro modeled on Paul Dietz's `ansi-test` `(deftest name form expected)`.
+macro_rules! deftest_ansi {
+    ($test_name:ident, $lisp_code:expr, $expected_prin1:expr) => {
+        #[test]
+        fn $test_name() {
+            let mut vm = Vm::new();
+            let val = vm.eval_str($lisp_code).unwrap_or_else(|e| {
+                panic!("ANSI test `{}` failed with {e}", stringify!($test_name))
+            });
+            let actual = vm.heap.prin1(val);
+            assert_eq!(
+                actual,
+                $expected_prin1,
+                "ANSI compliance mismatch in `{}` for form:\n{}",
+                stringify!($test_name),
+                $lisp_code
+            );
+        }
+    };
+}
+
+// ============================================================================
+// Chapter 3 & 5: Special Operators, Evaluation, Lexical & Dynamic Scope
+// ============================================================================
+
+deftest_ansi!(
+    ansi_quote_and_self_evaluating,
+    "(list 'a 42 \"hi\" #\\x t nil '())",
+    "(A 42 \"hi\" #\\x T NIL NIL)"
+);
+
+deftest_ansi!(
+    ansi_let_parallel_vs_let_star_sequential,
+    "(let ((x 10))
+       (list
+         (let ((x 20) (y x)) y)
+         (let* ((x 20) (y x)) y)))",
+    "(10 20)"
+);
+
+deftest_ansi!(
+    ansi_lexical_closure_indefinite_extent_mutation,
+    "(progn
+       (defun make-counter (init)
+         (let ((n init))
+           (lambda (delta)
+             (setq n (+ n delta))
+             n)))
+       (let ((c1 (make-counter 100))
+             (c2 (make-counter 0)))
+         (list (funcall c1 5)
+               (funcall c1 10)
+               (funcall c2 1)
+               (funcall c1 0))))",
+    "(105 115 1 115)"
+);
+
+deftest_ansi!(
+    ansi_special_dynamic_binding_and_unwind,
+    "(progn
+       (defvar *dyn* 10)
+       (defun read-dyn () *dyn*)
+       (let ((before (read-dyn))
+             (inside (let ((*dyn* 99)) (read-dyn)))
+             (after (read-dyn)))
+         (list before inside after)))",
+    "(10 99 10)"
+);
+
+deftest_ansi!(
+    ansi_flet_vs_labels_mutual_recursion,
+    "(labels ((even-p (n) (if (= n 0) t (odd-p (- n 1))))
+              (odd-p  (n) (if (= n 0) nil (even-p (- n 1)))))
+       (list (even-p 10) (odd-p 10) (odd-p 7)))",
+    "(T NIL T)"
+);
+
+deftest_ansi!(
+    ansi_block_return_from_and_implicit_defun_block,
+    "(progn
+       (defun early-exit (x)
+         (when (< x 0)
+           (return-from early-exit :negative))
+         (* x 2))
+       (list (early-exit -5) (early-exit 21)))",
+    "(:NEGATIVE 42)"
+);
+
+deftest_ansi!(
+    ansi_tagbody_and_go_state_machine,
+    "(let ((acc 0) (i 1))
+       (tagbody
+         top
+         (when (> i 5) (go done))
+         (setq acc (+ acc i))
+         (setq i (1+ i))
+         (go top)
+         done)
+       acc)",
+    "15"
+);
+
+deftest_ansi!(
+    ansi_catch_throw_and_unwind_protect_cleanup,
+    "(let ((cleaned nil))
+       (let ((res (catch 'ball
+                    (unwind-protect
+                        (progn
+                          (throw 'ball :caught)
+                          :unreachable)
+                      (setq cleaned :cleaned-up)))))
+         (list res cleaned)))",
+    "(:CAUGHT :CLEANED-UP)"
+);
+
+deftest_ansi!(
+    ansi_multiple_values_bind_and_call,
+    "(list
+       (multiple-value-bind (q r) (values 42 7)
+         (+ q r))
+       (multiple-value-call #'+ (values 1 2) (values 3 4)))",
+    "(49 10)"
+);
+
+deftest_ansi!(
+    ansi_progv_dynamic_binding,
+    "(progv '(*dyn-a* *dyn-b*) '(30 12)
+       (+ (eval '*dyn-a*) (eval '*dyn-b*)))",
+    "42"
+);
+
+// ============================================================================
+// Chapter 6, 14, 22: Macros, Backquote, Iteration (`dolist`, `dotimes`), `format`
+// ============================================================================
+
+deftest_ansi!(
+    ansi_defmacro_backquote_and_splicing,
+    "(progn
+       (defmacro with-doubled ((var expr) &body body)
+         `(let ((,var (* 2 ,expr)))
+            ,@body))
+       (with-doubled (x 21)
+         (1+ x)))",
+    "43"
+);
+
+deftest_ansi!(
+    ansi_dolist_dotimes_and_higher_order_sequences,
+    "(list
+       (mapcar (lambda (x) (* x x)) '(1 2 3 4 5))
+       (remove-if #'oddp '(1 2 3 4 5 6))
+       (reduce #'+ '(10 20 30) :initial-value 5))",
+    "((1 4 9 16 25) (2 4 6) 65)"
+);
+
+deftest_ansi!(
+    ansi_format_directives,
+    "(format nil \"Hello ~A, list=~S, num=~D!\" \"World\" '(a b) 42)",
+    "\"Hello World, list=(A B), num=42!\""
+);
+
+// ============================================================================
+// Chapter 9 & Agentic Extensions: Conditions, Restarts, Speculative World Forking
+// ============================================================================
+
+deftest_ansi!(
+    ansi_handler_case_catches_division_by_zero,
+    "(handler-case
+       (/ 10 0)
+       (division-by-zero (e) :recovered-from-div-zero))",
+    ":RECOVERED-FROM-DIV-ZERO"
+);
+
+#[test]
+fn test_agentic_structured_json_condition_and_restarts() {
+    let mut vm = Vm::new();
+    let err = vm
+        .eval_sandboxed(
+            "(restart-case (undefined-fn 42) (define-now () :ok))",
+            10_000,
+            false,
+        )
+        .unwrap_err();
+
+    assert_eq!(err.condition_type, "UNDEFINED-FUNCTION");
+    let json = err.to_json();
+    assert!(json.contains(r#""status":"CONDITION_SIGNALED""#));
+    assert!(json.contains(r#""condition_type":"UNDEFINED-FUNCTION""#));
+    assert!(json.contains(r#""id":"DEFINE-NOW""#));
+}
+
+#[test]
+fn test_agentic_fuel_limit_stops_infinite_loop_and_rolls_back_state() {
+    let mut vm = Vm::new();
+    vm.eval_str("(defvar *counter* 100)").unwrap();
+
+    // Agent runs an untrusted form that mutates `*counter*` and enters an infinite loop!
+    let res = vm.eval_sandboxed(
+        "(progn (setq *counter* 9999) (tagbody loop (go loop)))",
+        500, // max 500 VM steps
+        true,
+    );
+
+    let err = res.unwrap_err();
+    assert_eq!(err.condition_type, "RESOURCE-LIMIT-EXCEEDED");
+
+    // Verify `*counter*` was automatically rolled back to `100`!
+    let val = vm.eval_str("*counter*").unwrap();
+    assert_eq!(vm.heap.prin1(val), "100");
+}

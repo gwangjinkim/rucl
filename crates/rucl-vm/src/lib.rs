@@ -1,0 +1,2233 @@
+//! `rucl-vm`: ANSI Common Lisp Evaluators, All 25 Special Operators,
+//! Lexical Closures, Dynamic (`special`) Variables, Multiple Return Values (`VALUES`),
+//! Public-Domain/BSD Bootstrap Stdlib, Structured Agent Condition/Restart Protocol,
+//! and Speculative `fork-world` Sandboxing.
+
+use rucl_core::{Heap, HeapSnapshot, SpecializedVector, SymbolId, Tag, Value};
+use rucl_reader::Reader;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
+/// with indefinite extent, as mandated by ANSI Common Lisp!
+#[derive(Clone, Debug, Default)]
+pub struct LexicalEnv {
+    vars: Vec<(SymbolId, Rc<RefCell<Value>>)>,
+    funcs: Vec<(SymbolId, Value)>,
+}
+
+impl LexicalEnv {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind_var(&mut self, sym: SymbolId, val: Value) {
+        self.vars.push((sym, Rc::new(RefCell::new(val))));
+    }
+
+    pub fn lookup_var(&self, sym: SymbolId) -> Option<Value> {
+        for (s, cell) in self.vars.iter().rev() {
+            if *s == sym {
+                return Some(*cell.borrow());
+            }
+        }
+        None
+    }
+
+    pub fn set_var(&self, sym: SymbolId, val: Value) -> bool {
+        for (s, cell) in self.vars.iter().rev() {
+            if *s == sym {
+                *cell.borrow_mut() = val;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn bind_func(&mut self, sym: SymbolId, func_val: Value) {
+        self.funcs.push((sym, func_val));
+    }
+
+    pub fn lookup_func(&self, sym: SymbolId) -> Option<Value> {
+        for (s, f) in self.funcs.iter().rev() {
+            if *s == sym {
+                return Some(*f);
+            }
+        }
+        None
+    }
+}
+
+/// Parsed Common Lisp Lambda List (`(a b &optional (c 10) &rest r &key (k 1))`),
+/// including nested destructuring patterns for `defmacro` (e.g. `((var expr) &body body)`).
+#[derive(Clone, Debug)]
+pub enum ParamPattern {
+    Symbol(SymbolId),
+    Destructure(Box<LambdaList>),
+}
+
+#[derive(Clone, Debug)]
+pub struct LambdaList {
+    pub required: Vec<ParamPattern>,
+    pub optional: Vec<(SymbolId, Value, Option<SymbolId>)>,
+    pub rest: Option<SymbolId>,
+    pub keys: Vec<(SymbolId, SymbolId, Value)>, // (keyword_sym, var_sym, default_expr)
+}
+
+#[derive(Clone, Debug)]
+pub struct Closure {
+    pub name: Option<SymbolId>,
+    pub params: LambdaList,
+    pub body: Vec<Value>,
+    pub env: LexicalEnv,
+    pub docstring: Option<String>,
+}
+
+pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
+
+/// Non-local control transfer or structured Condition signal in the VM.
+#[derive(Clone, Debug)]
+pub enum ControlSignal {
+    /// `(return-from block-name val)`
+    ReturnFrom { name: SymbolId, value: Value },
+    /// `(go tag)` inside `tagbody`
+    Go { tag: Value },
+    /// `(throw tag val)` inside `catch`
+    Throw { tag: Value, value: Value },
+    /// Structured ANSI Condition with machine-readable Restarts for AI agents!
+    Condition(ConditionReport),
+}
+
+/// Machine-readable ANSI Common Lisp Condition & Restart payload.
+/// Serializes directly to JSON for AI Coding Agents over MCP or `--agent-mode`!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionReport {
+    pub condition_type: String,
+    pub message: String,
+    pub form: String,
+    pub restarts: Vec<RestartOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartOption {
+    pub name: String,
+    pub description: String,
+}
+
+impl ConditionReport {
+    pub fn to_json(&self) -> String {
+        let restarts_json: Vec<String> = self
+            .restarts
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"{{"id":"{}","description":"{}"}}"#,
+                    r.name.replace('"', "\\\""),
+                    r.description.replace('"', "\\\"")
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"status":"CONDITION_SIGNALED","condition_type":"{}","message":"{}","form":"{}","restarts":[{}]}}"#,
+            self.condition_type.replace('"', "\\\""),
+            self.message.replace('"', "\\\""),
+            self.form.replace('"', "\\\""),
+            restarts_json.join(",")
+        )
+    }
+}
+
+impl std::fmt::Display for ControlSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReturnFrom { .. } => write!(f, "Unhandled RETURN-FROM"),
+            Self::Go { .. } => write!(f, "Unhandled GO"),
+            Self::Throw { .. } => write!(f, "Unhandled THROW"),
+            Self::Condition(c) => write!(f, "{}: {}", c.condition_type, c.message),
+        }
+    }
+}
+
+/// The RUCL Virtual Machine & Compiler Environment.
+#[derive(Clone)]
+pub struct Vm {
+    pub heap: Heap,
+    pub closures: Vec<Closure>,
+    pub builtins: Vec<(&'static str, BuiltinFn)>,
+    /// Multiple return values buffer (`(values a b c)`).
+    pub multiple_values: Vec<Value>,
+    /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
+    pub active_restarts: Vec<RestartOption>,
+    /// Deterministic instruction fuel limit (`None` = unlimited, `Some(n)` = agent sandbox!).
+    pub fuel_remaining: Option<u64>,
+    /// Standard output capture buffer (useful for `(format nil ...)` and agent eval).
+    pub stdout_capture: String,
+    /// Named world snapshots for AI agent `fork-world` / `commit` / `rollback`.
+    pub snapshots: HashMap<String, HeapSnapshot>,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        let mut vm = Self {
+            heap: Heap::new(),
+            closures: Vec::new(),
+            builtins: Vec::new(),
+            multiple_values: Vec::new(),
+            active_restarts: vec![
+                RestartOption {
+                    name: "ABORT".to_string(),
+                    description: "Return to top-level RUCL loop".to_string(),
+                },
+                RestartOption {
+                    name: "USE-VALUE".to_string(),
+                    description: "Supply a replacement value and resume execution".to_string(),
+                },
+            ],
+            fuel_remaining: None,
+            stdout_capture: String::new(),
+            snapshots: HashMap::new(),
+        };
+        vm.register_core_primitives();
+        vm.load_bootstrap_stdlib();
+        vm
+    }
+
+    /// Parse & evaluate a string of Common Lisp code, returning the last value.
+    pub fn eval_str(&mut self, src: &str) -> Result<Value, ControlSignal> {
+        let forms = Reader::read_all(src, &mut self.heap)
+            .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?;
+        let mut last = Value::NIL;
+        let mut env = LexicalEnv::new();
+        for form in forms {
+            last = self.eval(form, &mut env)?;
+        }
+        Ok(last)
+    }
+
+    /// Evaluate a string inside an isolated, fuel-bounded Agent Sandbox!
+    /// If an error or fuel exhaustion occurs, the heap is automatically rolled back.
+    pub fn eval_sandboxed(
+        &mut self,
+        src: &str,
+        max_steps: u64,
+        commit_on_success: bool,
+    ) -> Result<Value, ConditionReport> {
+        let snap = self.heap.snapshot();
+        let prev_fuel = self.fuel_remaining;
+        self.fuel_remaining = Some(max_steps);
+        let res = self.eval_str(src);
+        self.fuel_remaining = prev_fuel;
+
+        match res {
+            Ok(val) => {
+                if !commit_on_success {
+                    // Notice: if we rollback, only immediates/symbols remain valid unless promoted,
+                    // so for read-only queries we format or keep immediate.
+                    self.heap.rollback(snap);
+                }
+                Ok(val)
+            }
+            Err(sig) => {
+                self.heap.rollback(snap);
+                match sig {
+                    ControlSignal::Condition(rep) => Err(rep),
+                    other => Err(ConditionReport {
+                        condition_type: "CONTROL-ERROR".to_string(),
+                        message: other.to_string(),
+                        form: src.to_string(),
+                        restarts: self.active_restarts.clone(),
+                    }),
+                }
+            }
+        }
+    }
+
+    pub fn make_error(&self, kind: &str, msg: &str, form: Value) -> ControlSignal {
+        ControlSignal::Condition(ConditionReport {
+            condition_type: kind.to_string(),
+            message: msg.to_string(),
+            form: self.heap.prin1(form),
+            restarts: self.active_restarts.clone(),
+        })
+    }
+
+    #[inline]
+    fn tick_fuel(&mut self, form: Value) -> Result<(), ControlSignal> {
+        if let Some(rem) = &mut self.fuel_remaining {
+            if *rem == 0 {
+                return Err(self.make_error(
+                    "RESOURCE-LIMIT-EXCEEDED",
+                    "Agent sandbox instruction fuel limit exhausted",
+                    form,
+                ));
+            }
+            *rem -= 1;
+        }
+        Ok(())
+    }
+
+    /// Expand macros at top level (`macroexpand-1` loop).
+    pub fn macroexpand(
+        &mut self,
+        mut form: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        while let Some(cid) = form.as_cons() {
+            let head = self.heap.conses.car(cid);
+            if let Some(sym_raw) = head.as_symbol_raw() {
+                let sym = SymbolId(sym_raw);
+                let entry = self.heap.symbols.get(sym);
+                if entry.is_macro && entry.function != Value::UNBOUND {
+                    let macro_fn = entry.function;
+                    let raw_args = self
+                        .heap
+                        .list_to_vec(self.heap.conses.cdr(cid))
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                    form = self.apply_function(macro_fn, &raw_args, env)?;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(form)
+    }
+
+    /// Core evaluator supporting all 25 ANSI Common Lisp Special Operators + Macros + Function Calls.
+    pub fn eval(&mut self, form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
+        self.tick_fuel(form)?;
+        // Default single-value return clears previous `multiple_values` unless a form sets them
+        self.multiple_values.clear();
+
+        match form.tag() {
+            Tag::Fixnum
+            | Tag::Char
+            | Tag::SingleFloat
+            | Tag::ShortStr
+            | Tag::Vector
+            | Tag::Function
+            | Tag::Instance
+            | Tag::HeapNumber => Ok(form),
+
+            Tag::Symbol => {
+                let sym = SymbolId(form.as_symbol_raw().unwrap());
+                if sym.0 == 0 {
+                    return Ok(Value::NIL);
+                }
+                if sym.0 == 1 {
+                    return Ok(Value::T);
+                }
+                let entry = self.heap.symbols.get(sym);
+                if entry.is_constant {
+                    return Ok(entry.value);
+                }
+                // If NOT proclaimed special, check lexical environment first
+                if !entry.is_special {
+                    if let Some(val) = env.lookup_var(sym) {
+                        return Ok(val);
+                    }
+                }
+                let val = self.heap.symbols.get(sym).value;
+                if val == Value::UNBOUND {
+                    Err(self.make_error(
+                        "UNBOUND-VARIABLE",
+                        &format!("The variable {} is unbound.", self.heap.symbols.name(sym)),
+                        form,
+                    ))
+                } else {
+                    Ok(val)
+                }
+            }
+
+            Tag::Cons => {
+                let cid = form.as_cons().unwrap();
+                let head = self.heap.conses.car(cid);
+                let tail = self.heap.conses.cdr(cid);
+
+                // Support `((lambda (x) ...) arg)` lambda forms directly in car position!
+                if let Some(head_cid) = head.as_cons() {
+                    let head_op = self.heap.conses.car(head_cid);
+                    if let Some(s) = head_op.as_symbol_raw() {
+                        if self.heap.symbols.name(SymbolId(s)) == "LAMBDA" {
+                            let closure_val =
+                                self.make_closure(None, self.heap.conses.cdr(head_cid), env)?;
+                            let arg_forms = self
+                                .heap
+                                .list_to_vec(tail)
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                            let mut args = Vec::with_capacity(arg_forms.len());
+                            for a in arg_forms {
+                                args.push(self.eval(a, env)?);
+                            }
+                            return self.apply_function(closure_val, &args, env);
+                        }
+                    }
+                }
+
+                let Some(sym_raw) = head.as_symbol_raw() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Illegal function call head: {}", self.heap.prin1(head)),
+                        form,
+                    ));
+                };
+                let sym = SymbolId(sym_raw);
+                let op_name = self.heap.symbols.name(sym).to_string();
+
+                // 1. Check 25 ANSI Special Operators (+ essential core macros)
+                match op_name.as_str() {
+                    "QUOTE" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() != 1 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "QUOTE requires exactly 1 argument",
+                                form,
+                            ));
+                        }
+                        Ok(args[0])
+                    }
+                    "IF" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() < 2 || args.len() > 3 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "IF requires 2 or 3 arguments",
+                                form,
+                            ));
+                        }
+                        let cond_val = self.eval(args[0], env)?;
+                        if cond_val.is_truthy() {
+                            self.eval(args[1], env)
+                        } else if args.len() == 3 {
+                            self.eval(args[2], env)
+                        } else {
+                            Ok(Value::NIL)
+                        }
+                    }
+                    "PROGN" | "LOCALLY" => self.eval_progn(tail, env),
+                    "EVAL-WHEN" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        self.eval_body(&args[1..], env)
+                    }
+                    "THE" => {
+                        // `(the type-spec expr)`
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() != 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "THE requires 2 arguments",
+                                form,
+                            ));
+                        }
+                        self.eval(args[1], env)
+                    }
+                    "LOAD-TIME-VALUE" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "LOAD-TIME-VALUE requires at least 1 argument",
+                                form,
+                            ));
+                        }
+                        self.eval(args[0], env)
+                    }
+                    "SETQ" => self.eval_setq(tail, env, form),
+                    "LET" => self.eval_let(tail, env, false, form),
+                    "LET*" => self.eval_let(tail, env, true, form),
+                    "LAMBDA" => self.make_closure(None, tail, env),
+                    "FUNCTION" => self.eval_function_special(tail, env, form),
+                    "DEFUN" => self.eval_defun(tail, env, form),
+                    "DEFMACRO" => self.eval_defmacro(tail, env, form),
+                    "DEFVAR" | "DEFPARAMETER" => {
+                        let is_defparameter = op_name == "DEFPARAMETER";
+                        self.eval_defvar(tail, env, is_defparameter, form)
+                    }
+                    "FLET" => self.eval_flet_or_labels(tail, env, false, form),
+                    "LABELS" => self.eval_flet_or_labels(tail, env, true, form),
+                    "MACROLET" => self.eval_macrolet(tail, env, form),
+                    "SYMBOL-MACROLET" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.is_empty() {
+                            return Ok(Value::NIL);
+                        }
+                        self.eval_body(&args[1..], env)
+                    }
+                    "BLOCK" => self.eval_block(tail, env, form),
+                    "RETURN-FROM" => self.eval_return_from(tail, env, form),
+                    "TAGBODY" => self.eval_tagbody(tail, env, form),
+                    "GO" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() != 1 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "GO requires 1 tag",
+                                form,
+                            ));
+                        }
+                        Err(ControlSignal::Go { tag: args[0] })
+                    }
+                    "CATCH" => self.eval_catch(tail, env, form),
+                    "THROW" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        if args.len() != 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "THROW requires 2 arguments (tag value)",
+                                form,
+                            ));
+                        }
+                        let tag = self.eval(args[0], env)?;
+                        let value = self.eval(args[1], env)?;
+                        Err(ControlSignal::Throw { tag, value })
+                    }
+                    "UNWIND-PROTECT" => self.eval_unwind_protect(tail, env, form),
+                    "MULTIPLE-VALUE-CALL" => self.eval_multiple_value_call(tail, env, form),
+                    "MULTIPLE-VALUE-PROG1" => self.eval_multiple_value_prog1(tail, env, form),
+                    "MULTIPLE-VALUE-BIND" => self.eval_multiple_value_bind(tail, env, form),
+                    "PROGV" => self.eval_progv(tail, env, form),
+                    "HANDLER-CASE" => self.eval_handler_case(tail, env, form),
+                    "RESTART-CASE" => self.eval_restart_case(tail, env, form),
+                    _ => {
+                        // 2. Check if `sym` is a Macro
+                        if self.heap.symbols.get(sym).is_macro {
+                            let expanded = self.macroexpand(form, env)?;
+                            return self.eval(expanded, env);
+                        }
+
+                        // 3. Normal function call (check lexical `flet`/`labels` first, then global `SymbolEntry::function`)
+                        let func_val = if let Some(local_fn) = env.lookup_func(sym) {
+                            local_fn
+                        } else {
+                            let g_fn = self.heap.symbols.get(sym).function;
+                            if g_fn == Value::UNBOUND {
+                                return Err(self.make_error(
+                                    "UNDEFINED-FUNCTION",
+                                    &format!("The function {op_name} is undefined."),
+                                    form,
+                                ));
+                            }
+                            g_fn
+                        };
+
+                        let arg_forms = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let mut args = Vec::with_capacity(arg_forms.len());
+                        for a in arg_forms {
+                            args.push(self.eval(a, env)?);
+                        }
+                        self.apply_function(func_val, &args, env)
+                    }
+                }
+            }
+            Tag::Unbound => Err(self.make_error("UNBOUND-VALUE", "Encountered #<UNBOUND>", form)),
+        }
+    }
+
+    pub fn eval_progn(
+        &mut self,
+        list: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        let forms = self
+            .heap
+            .list_to_vec(list)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, list))?;
+        self.eval_body(&forms, env)
+    }
+
+    pub fn eval_body(
+        &mut self,
+        forms: &[Value],
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        let mut last = Value::NIL;
+        for &f in forms {
+            // Skip `(declare ...)` declarations inside function/let bodies
+            if let Some(cid) = f.as_cons() {
+                if let Some(s) = self.heap.conses.car(cid).as_symbol_raw() {
+                    if self.heap.symbols.name(SymbolId(s)) == "DECLARE" {
+                        continue;
+                    }
+                }
+            }
+            last = self.eval(f, env)?;
+        }
+        Ok(last)
+    }
+
+    fn eval_setq(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() % 2 != 0 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "SETQ requires an even number of arguments",
+                form,
+            ));
+        }
+        let mut last = Value::NIL;
+        for pair in args.as_chunks::<2>().0 {
+            let Some(sym_raw) = pair[0].as_symbol_raw() else {
+                return Err(self.make_error("PROGRAM-ERROR", "SETQ target must be a symbol", form));
+            };
+            let sym = SymbolId(sym_raw);
+            if self.heap.symbols.get(sym).is_constant {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Cannot modify constant {}", self.heap.symbols.name(sym)),
+                    form,
+                ));
+            }
+            let val = self.eval(pair[1], env)?;
+            if !self.heap.symbols.get(sym).is_special && env.set_var(sym, val) {
+                // Updated lexical binding cell
+            } else {
+                self.heap.symbols.get_mut(sym).value = val;
+            }
+            last = val;
+        }
+        Ok(last)
+    }
+
+    fn eval_let(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        sequential: bool,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "LET missing bindings list", form));
+        }
+        let bindings = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+
+        let mut new_env = env.clone();
+        let mut dynamic_restores: Vec<(SymbolId, Value)> = Vec::new();
+
+        if sequential {
+            for b in bindings {
+                let (sym, init_expr) = self.parse_let_binding(b, form)?;
+                let val = self.eval(init_expr, &mut new_env)?;
+                if self.heap.symbols.get(sym).is_special {
+                    let old_val = self.heap.symbols.get(sym).value;
+                    dynamic_restores.push((sym, old_val));
+                    self.heap.symbols.get_mut(sym).value = val;
+                } else {
+                    new_env.bind_var(sym, val);
+                }
+            }
+        } else {
+            let mut evaluated = Vec::with_capacity(bindings.len());
+            for b in bindings {
+                let (sym, init_expr) = self.parse_let_binding(b, form)?;
+                let val = self.eval(init_expr, env)?;
+                evaluated.push((sym, val));
+            }
+            for (sym, val) in evaluated {
+                if self.heap.symbols.get(sym).is_special {
+                    let old_val = self.heap.symbols.get(sym).value;
+                    dynamic_restores.push((sym, old_val));
+                    self.heap.symbols.get_mut(sym).value = val;
+                } else {
+                    new_env.bind_var(sym, val);
+                }
+            }
+        }
+
+        let result = self.eval_body(&args[1..], &mut new_env);
+        // Always unwind dynamic (`special`) variable bindings!
+        for (sym, old_val) in dynamic_restores.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+        result
+    }
+
+    fn parse_let_binding(&self, b: Value, form: Value) -> Result<(SymbolId, Value), ControlSignal> {
+        if let Some(s) = b.as_symbol_raw() {
+            Ok((SymbolId(s), Value::NIL))
+        } else if b.is_cons() {
+            let parts = self
+                .heap
+                .list_to_vec(b)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+            if parts.is_empty() || parts.len() > 2 {
+                return Err(self.make_error("PROGRAM-ERROR", "Invalid LET binding", b));
+            }
+            let Some(s) = parts[0].as_symbol_raw() else {
+                return Err(self.make_error("PROGRAM-ERROR", "LET variable must be a symbol", b));
+            };
+            let init = if parts.len() == 2 {
+                parts[1]
+            } else {
+                Value::NIL
+            };
+            Ok((SymbolId(s), init))
+        } else {
+            Err(self.make_error("PROGRAM-ERROR", "Invalid LET binding", b))
+        }
+    }
+
+    fn eval_function_special(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() != 1 {
+            return Err(self.make_error("PROGRAM-ERROR", "FUNCTION requires 1 argument", form));
+        }
+        let target = args[0];
+        if let Some(sym_raw) = target.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            if let Some(local_fn) = env.lookup_func(sym) {
+                return Ok(local_fn);
+            }
+            let g_fn = self.heap.symbols.get(sym).function;
+            if g_fn == Value::UNBOUND {
+                return Err(self.make_error(
+                    "UNDEFINED-FUNCTION",
+                    &format!("The function {} is undefined.", self.heap.symbols.name(sym)),
+                    form,
+                ));
+            }
+            Ok(g_fn)
+        } else if let Some(cid) = target.as_cons() {
+            let head = self.heap.conses.car(cid);
+            if let Some(s) = head.as_symbol_raw() {
+                if self.heap.symbols.name(SymbolId(s)) == "LAMBDA" {
+                    return self.make_closure(None, self.heap.conses.cdr(cid), env);
+                }
+            }
+            Err(self.make_error("PROGRAM-ERROR", "Invalid FUNCTION designator", form))
+        } else {
+            Err(self.make_error("PROGRAM-ERROR", "Invalid FUNCTION designator", form))
+        }
+    }
+
+    fn make_closure(
+        &mut self,
+        name: Option<SymbolId>,
+        lambda_tail: Value,
+        env: &LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(lambda_tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, lambda_tail))?;
+        if parts.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "LAMBDA missing parameter list",
+                lambda_tail,
+            ));
+        }
+        let params = self.parse_lambda_list(parts[0])?;
+        let mut body = parts[1..].to_vec();
+        let mut docstring = None;
+        if body.len() > 1 {
+            if let Some(doc) = self.heap.get_str(body[0]) {
+                docstring = Some(doc);
+                body.remove(0);
+            }
+        }
+        let idx = self.closures.len() as u32;
+        self.closures.push(Closure {
+            name,
+            params,
+            body,
+            env: env.clone(),
+            docstring,
+        });
+        Ok(Value::from_function(0, idx))
+    }
+
+    fn parse_lambda_list(&mut self, list: Value) -> Result<LambdaList, ControlSignal> {
+        let items = self
+            .heap
+            .list_to_vec(list)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, list))?;
+        let mut required = Vec::new();
+        let mut optional = Vec::new();
+        let mut rest = None;
+        let mut keys = Vec::new();
+
+        #[derive(PartialEq)]
+        enum Mode {
+            Req,
+            Opt,
+            Rest,
+            Key,
+        }
+        let mut mode = Mode::Req;
+
+        for item in items {
+            if let Some(s) = item.as_symbol_raw() {
+                let sym = SymbolId(s);
+                match self.heap.symbols.name(sym) {
+                    "&OPTIONAL" => {
+                        mode = Mode::Opt;
+                        continue;
+                    }
+                    "&REST" | "&BODY" => {
+                        mode = Mode::Rest;
+                        continue;
+                    }
+                    "&KEY" => {
+                        mode = Mode::Key;
+                        continue;
+                    }
+                    "&AUX" | "&ALLOW-OTHER-KEYS" => continue,
+                    _ => {}
+                }
+                match mode {
+                    Mode::Req => required.push(ParamPattern::Symbol(sym)),
+                    Mode::Opt => optional.push((sym, Value::NIL, None)),
+                    Mode::Rest => {
+                        rest = Some(sym);
+                        mode = Mode::Key;
+                    }
+                    Mode::Key => {
+                        let kw_name = self.heap.symbols.name(sym).to_string();
+                        let kw_sym = self
+                            .heap
+                            .symbols
+                            .intern_in(self.heap.symbols.keyword_pkg, &kw_name);
+                        keys.push((kw_sym, sym, Value::NIL));
+                    }
+                }
+            } else if item.is_cons() {
+                if mode == Mode::Req {
+                    // Nested macro destructuring pattern: `((var expr) &body body)`
+                    let sub_ll = self.parse_lambda_list(item)?;
+                    required.push(ParamPattern::Destructure(Box::new(sub_ll)));
+                    continue;
+                }
+                let spec = self
+                    .heap
+                    .list_to_vec(item)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
+                let Some(s) = spec[0].as_symbol_raw() else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Invalid parameter spec", item));
+                };
+                let sym = SymbolId(s);
+                let default_expr = if spec.len() >= 2 { spec[1] } else { Value::NIL };
+                let supplied_p = if spec.len() >= 3 {
+                    spec[2].as_symbol_raw().map(SymbolId)
+                } else {
+                    None
+                };
+                if mode == Mode::Opt {
+                    optional.push((sym, default_expr, supplied_p));
+                } else if mode == Mode::Key {
+                    let kw_name = self.heap.symbols.name(sym).to_string();
+                    let kw_sym = self
+                        .heap
+                        .symbols
+                        .intern_in(self.heap.symbols.keyword_pkg, &kw_name);
+                    keys.push((kw_sym, sym, default_expr));
+                }
+            }
+        }
+
+        Ok(LambdaList {
+            required,
+            optional,
+            rest,
+            keys,
+        })
+    }
+
+    fn eval_defun(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFUN requires name and lambda-list",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFUN name must be a symbol", form));
+        };
+        let name_sym = SymbolId(name_raw);
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
+        let entry = self.heap.symbols.get_mut(name_sym);
+        entry.function = closure_val;
+        entry.is_macro = false;
+        Ok(parts[0])
+    }
+
+    fn eval_defmacro(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFMACRO requires name and lambda-list",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFMACRO name must be a symbol", form));
+        };
+        let name_sym = SymbolId(name_raw);
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
+        let entry = self.heap.symbols.get_mut(name_sym);
+        entry.function = closure_val;
+        entry.is_macro = true;
+        Ok(parts[0])
+    }
+
+    fn eval_defvar(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        always_assign: bool,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFVAR requires a variable name", form));
+        }
+        let Some(sym_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFVAR target must be a symbol", form));
+        };
+        let sym = SymbolId(sym_raw);
+        self.heap.symbols.get_mut(sym).is_special = true;
+        if parts.len() >= 2 && (always_assign || self.heap.symbols.get(sym).value == Value::UNBOUND)
+        {
+            let val = self.eval(parts[1], env)?;
+            self.heap.symbols.get_mut(sym).value = val;
+        }
+        Ok(parts[0])
+    }
+
+    fn eval_flet_or_labels(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        is_labels: bool,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        let defs = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+
+        let mut new_env = env.clone();
+        let mut created = Vec::new();
+
+        for def in defs {
+            let def_parts = self
+                .heap
+                .list_to_vec(def)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, def))?;
+            if def_parts.len() < 2 {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Invalid FLET/LABELS definition",
+                    def,
+                ));
+            }
+            let Some(fn_sym_raw) = def_parts[0].as_symbol_raw() else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Function name must be a symbol",
+                    def,
+                ));
+            };
+            let fn_sym = SymbolId(fn_sym_raw);
+            let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
+            let closure_val = self.make_closure(Some(fn_sym), lambda_tail, &new_env)?;
+            if is_labels {
+                new_env.bind_func(fn_sym, closure_val);
+            }
+            created.push((fn_sym, closure_val));
+        }
+
+        if is_labels {
+            // Backpatch closure environments so mutually recursive `labels` functions see each other!
+            for &(_, closure_val) in &created {
+                if let Some((0, idx)) = closure_val.as_function() {
+                    self.closures[idx as usize].env = new_env.clone();
+                }
+            }
+        } else {
+            for (fn_sym, closure_val) in created {
+                new_env.bind_func(fn_sym, closure_val);
+            }
+        }
+
+        self.eval_body(&args[1..], &mut new_env)
+    }
+
+    fn eval_macrolet(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        let defs = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let mut saved = Vec::new();
+        for def in defs {
+            let def_parts = self
+                .heap
+                .list_to_vec(def)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, def))?;
+            let Some(sym_raw) = def_parts[0].as_symbol_raw() else {
+                continue;
+            };
+            let sym = SymbolId(sym_raw);
+            let prev_fn = self.heap.symbols.get(sym).function;
+            let prev_mac = self.heap.symbols.get(sym).is_macro;
+            saved.push((sym, prev_fn, prev_mac));
+            let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
+            let cval = self.make_closure(Some(sym), lambda_tail, env)?;
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.function = cval;
+            entry.is_macro = true;
+        }
+        let res = self.eval_body(&args[1..], env);
+        for (sym, prev_fn, prev_mac) in saved.into_iter().rev() {
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.function = prev_fn;
+            entry.is_macro = prev_mac;
+        }
+        res
+    }
+
+    fn eval_block(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "BLOCK requires a block name", form));
+        }
+        let Some(sym_raw) = args[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "BLOCK name must be a symbol", form));
+        };
+        let block_name = SymbolId(sym_raw);
+        match self.eval_body(&args[1..], env) {
+            Ok(v) => Ok(v),
+            Err(ControlSignal::ReturnFrom { name, value }) if name == block_name => Ok(value),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn eval_return_from(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "RETURN-FROM requires 1 or 2 arguments",
+                form,
+            ));
+        }
+        let Some(sym_raw) = args[0].as_symbol_raw() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "RETURN-FROM block name must be a symbol",
+                form,
+            ));
+        };
+        let value = if args.len() == 2 {
+            self.eval(args[1], env)?
+        } else {
+            Value::NIL
+        };
+        Err(ControlSignal::ReturnFrom {
+            name: SymbolId(sym_raw),
+            value,
+        })
+    }
+
+    fn eval_tagbody(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let items = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let mut tag_positions = HashMap::new();
+        for (idx, &item) in items.iter().enumerate() {
+            if item.is_symbol() || item.is_fixnum() {
+                tag_positions.insert(item, idx);
+            }
+        }
+        let mut pc = 0;
+        while pc < items.len() {
+            let item = items[pc];
+            if item.is_cons() {
+                match self.eval(item, env) {
+                    Ok(_) => pc += 1,
+                    Err(ControlSignal::Go { tag }) => {
+                        if let Some(&target_pc) = tag_positions.get(&tag) {
+                            pc = target_pc + 1;
+                        } else {
+                            return Err(ControlSignal::Go { tag });
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            } else {
+                pc += 1;
+            }
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_catch(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "CATCH requires a tag", form));
+        }
+        let catch_tag = self.eval(args[0], env)?;
+        match self.eval_body(&args[1..], env) {
+            Ok(v) => Ok(v),
+            Err(ControlSignal::Throw { tag, value }) if tag == catch_tag => Ok(value),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn eval_unwind_protect(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        let protected_res = self.eval(args[0], env);
+        let saved_mv = self.multiple_values.clone();
+        // Always run cleanup forms even if `protected_res` triggered `return-from`, `go`, `throw`, or `error`!
+        let _ = self.eval_body(&args[1..], env)?;
+        self.multiple_values = saved_mv;
+        protected_res
+    }
+
+    fn eval_multiple_value_call(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MULTIPLE-VALUE-CALL requires a function argument",
+                form,
+            ));
+        }
+        let func = self.eval(args[0], env)?;
+        let mut all_args = Vec::new();
+        for &arg_form in &args[1..] {
+            let primary = self.eval(arg_form, env)?;
+            if self.multiple_values.is_empty() {
+                all_args.push(primary);
+            } else {
+                all_args.append(&mut self.multiple_values);
+            }
+        }
+        self.apply_function(func, &all_args, env)
+    }
+
+    fn eval_multiple_value_prog1(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        let first = self.eval(args[0], env)?;
+        let saved_mv = self.multiple_values.clone();
+        let _ = self.eval_body(&args[1..], env)?;
+        self.multiple_values = saved_mv;
+        Ok(first)
+    }
+
+    fn eval_multiple_value_bind(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MULTIPLE-VALUE-BIND requires vars and values-form",
+                form,
+            ));
+        }
+        let var_list = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let primary = self.eval(args[1], env)?;
+        let vals = if self.multiple_values.is_empty() {
+            vec![primary]
+        } else {
+            std::mem::take(&mut self.multiple_values)
+        };
+
+        let mut new_env = env.clone();
+        for (i, v_sym) in var_list.iter().enumerate() {
+            if let Some(s) = v_sym.as_symbol_raw() {
+                let bound_val = vals.get(i).copied().unwrap_or(Value::NIL);
+                new_env.bind_var(SymbolId(s), bound_val);
+            }
+        }
+        self.eval_body(&args[2..], &mut new_env)
+    }
+
+    fn eval_progv(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "PROGV requires symbols and values",
+                form,
+            ));
+        }
+        let syms_list = self.eval(args[0], env)?;
+        let vals_list = self.eval(args[1], env)?;
+        let syms = self
+            .heap
+            .list_to_vec(syms_list)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let vals = self
+            .heap
+            .list_to_vec(vals_list)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+
+        let mut saved = Vec::new();
+        for (i, s_val) in syms.iter().enumerate() {
+            if let Some(s_raw) = s_val.as_symbol_raw() {
+                let sym = SymbolId(s_raw);
+                let prev_val = self.heap.symbols.get(sym).value;
+                let prev_spec = self.heap.symbols.get(sym).is_special;
+                saved.push((sym, prev_val, prev_spec));
+                let entry = self.heap.symbols.get_mut(sym);
+                entry.is_special = true;
+                entry.value = vals.get(i).copied().unwrap_or(Value::UNBOUND);
+            }
+        }
+        let res = self.eval_body(&args[2..], env);
+        for (sym, prev_val, prev_spec) in saved.into_iter().rev() {
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.value = prev_val;
+            entry.is_special = prev_spec;
+        }
+        res
+    }
+
+    fn eval_handler_case(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        match self.eval(args[0], env) {
+            Ok(v) => Ok(v),
+            Err(ControlSignal::Condition(rep)) => {
+                for &clause in &args[1..] {
+                    let parts = self
+                        .heap
+                        .list_to_vec(clause)
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let Some(type_raw) = parts[0].as_symbol_raw() else {
+                        continue;
+                    };
+                    let type_name = self.heap.symbols.name(SymbolId(type_raw));
+                    if type_name == "ERROR"
+                        || type_name == "CONDITION"
+                        || type_name == "T"
+                        || type_name == rep.condition_type
+                    {
+                        let mut handler_env = env.clone();
+                        let var_list = self.heap.list_to_vec(parts[1]).unwrap_or_default();
+                        if let Some(first_var) = var_list.first() {
+                            if let Some(vs) = first_var.as_symbol_raw() {
+                                let msg_val = self.heap.alloc_str(&rep.message);
+                                handler_env.bind_var(SymbolId(vs), msg_val);
+                            }
+                        }
+                        return self.eval_body(&parts[2..], &mut handler_env);
+                    }
+                }
+                Err(ControlSignal::Condition(rep))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn eval_restart_case(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Ok(Value::NIL);
+        }
+        let saved_restarts_len = self.active_restarts.len();
+        for &clause in &args[1..] {
+            if let Ok(parts) = self.heap.list_to_vec(clause) {
+                if let Some(s) = parts.first().and_then(|v| v.as_symbol_raw()) {
+                    let rname = self.heap.symbols.name(SymbolId(s)).to_string();
+                    self.active_restarts.push(RestartOption {
+                        name: rname.clone(),
+                        description: format!("Invoke restart {rname}"),
+                    });
+                }
+            }
+        }
+        let res = self.eval(args[0], env);
+        self.active_restarts.truncate(saved_restarts_len);
+        res
+    }
+
+    /// Apply a `Function` value (either a compiled/interpreted `Closure` or a Rust `BuiltinFn`).
+    pub fn apply_function(
+        &mut self,
+        func: Value,
+        args: &[Value],
+        caller_env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        // Also allow symbol function designators (e.g. `(funcall '+ 1 2)`)
+        let resolved_func = if let Some(sym_raw) = func.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            let f = self.heap.symbols.get(sym).function;
+            if f == Value::UNBOUND {
+                return Err(self.make_error(
+                    "UNDEFINED-FUNCTION",
+                    &format!("The function {} is undefined.", self.heap.symbols.name(sym)),
+                    func,
+                ));
+            }
+            f
+        } else {
+            func
+        };
+
+        let Some((kind, idx)) = resolved_func.as_function() else {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                &format!("{} is not a FUNCTION", self.heap.prin1(func)),
+                func,
+            ));
+        };
+
+        match kind {
+            0 => {
+                // Lexical Closure
+                let closure = self.closures[idx as usize].clone();
+                let mut call_env = closure.env;
+                let mut dynamic_restores = Vec::new();
+                self.bind_lambda_list(
+                    &closure.params,
+                    args,
+                    &mut call_env,
+                    &mut dynamic_restores,
+                    func,
+                )?;
+
+                // Execute body inside an implicit `(block fn-name ...)` as required by ANSI CL!
+                let res = self.eval_body(&closure.body, &mut call_env);
+                for (sym, old_val) in dynamic_restores.into_iter().rev() {
+                    self.heap.symbols.get_mut(sym).value = old_val;
+                }
+                match res {
+                    Ok(v) => Ok(v),
+                    Err(ControlSignal::ReturnFrom { name, value })
+                        if closure.name == Some(name) =>
+                    {
+                        Ok(value)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            1 => {
+                // Builtin Rust Primitive
+                let (_, f) = self.builtins[idx as usize];
+                let _ = caller_env;
+                f(self, args)
+            }
+            _ => Err(self.make_error("PROGRAM-ERROR", "Unknown function kind", func)),
+        }
+    }
+
+    fn bind_lambda_list(
+        &mut self,
+        params: &LambdaList,
+        args: &[Value],
+        call_env: &mut LexicalEnv,
+        dynamic_restores: &mut Vec<(SymbolId, Value)>,
+        func: Value,
+    ) -> Result<(), ControlSignal> {
+        let mut arg_idx = 0;
+
+        // 1. Bind required parameters (including recursive destructuring patterns!)
+        if args.len() < params.required.len() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!(
+                    "Too few arguments (expected at least {}, got {})",
+                    params.required.len(),
+                    args.len()
+                ),
+                func,
+            ));
+        }
+        for req_pat in &params.required {
+            let val = args[arg_idx];
+            arg_idx += 1;
+            match req_pat {
+                ParamPattern::Symbol(req_sym) => {
+                    self.bind_param(*req_sym, val, call_env, dynamic_restores);
+                }
+                ParamPattern::Destructure(sub_ll) => {
+                    let sub_args = self
+                        .heap
+                        .list_to_vec(val)
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, val))?;
+                    self.bind_lambda_list(sub_ll, &sub_args, call_env, dynamic_restores, func)?;
+                }
+            }
+        }
+
+        // 2. Bind `&optional` parameters
+        for &(opt_sym, default_expr, supplied_p) in &params.optional {
+            let (val, was_supplied) = if arg_idx < args.len() {
+                let v = args[arg_idx];
+                arg_idx += 1;
+                (v, Value::T)
+            } else {
+                let v = self.eval(default_expr, call_env)?;
+                (v, Value::NIL)
+            };
+            self.bind_param(opt_sym, val, call_env, dynamic_restores);
+            if let Some(sp_sym) = supplied_p {
+                self.bind_param(sp_sym, was_supplied, call_env, dynamic_restores);
+            }
+        }
+
+        // 3. Bind `&rest` parameter
+        if let Some(rest_sym) = params.rest {
+            let rest_list = self.heap.list(&args[arg_idx..]);
+            self.bind_param(rest_sym, rest_list, call_env, dynamic_restores);
+        }
+
+        // 4. Bind `&key` parameters
+        if !params.keys.is_empty() {
+            let key_slice = &args[arg_idx..];
+            for &(kw_sym, var_sym, default_expr) in &params.keys {
+                let kw_val = Value::from_symbol_raw(kw_sym.0);
+                let mut found = None;
+                for pair in key_slice.chunks(2) {
+                    if pair.len() == 2 && pair[0] == kw_val {
+                        found = Some(pair[1]);
+                        break;
+                    }
+                }
+                let val = if let Some(v) = found {
+                    v
+                } else {
+                    self.eval(default_expr, call_env)?
+                };
+                self.bind_param(var_sym, val, call_env, dynamic_restores);
+            }
+        } else if params.rest.is_none() && arg_idx < args.len() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Too many arguments: got {}", args.len()),
+                func,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn bind_param(
+        &mut self,
+        sym: SymbolId,
+        val: Value,
+        env: &mut LexicalEnv,
+        dynamic_restores: &mut Vec<(SymbolId, Value)>,
+    ) {
+        if self.heap.symbols.get(sym).is_special {
+            let old = self.heap.symbols.get(sym).value;
+            dynamic_restores.push((sym, old));
+            self.heap.symbols.get_mut(sym).value = val;
+        } else {
+            env.bind_var(sym, val);
+        }
+    }
+
+    fn def_builtin(&mut self, name: &'static str, func: BuiltinFn) {
+        let idx = self.builtins.len() as u32;
+        self.builtins.push((name, func));
+        let sym_val = self.heap.symbols.intern_cl(name);
+        let sym = SymbolId(sym_val.as_symbol_raw().unwrap());
+        self.heap.symbols.get_mut(sym).function = Value::from_function(1, idx);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn register_core_primitives(&mut self) {
+        // Cons & List Primitives
+        self.def_builtin("CONS", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CONS requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(vm.heap.cons(args[0], args[1]))
+        });
+        self.def_builtin("CAR", |vm, args| {
+            vm.heap
+                .car(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
+        });
+        self.def_builtin("CDR", |vm, args| {
+            vm.heap
+                .cdr(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
+        });
+        self.def_builtin("FIRST", |vm, args| {
+            vm.heap
+                .car(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
+        });
+        self.def_builtin("REST", |vm, args| {
+            vm.heap
+                .cdr(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
+        });
+        self.def_builtin("RPLACA", |vm, args| {
+            let Some(cid) = args[0].as_cons() else {
+                return Err(vm.make_error("TYPE-ERROR", "RPLACA requires a CONS", args[0]));
+            };
+            vm.heap.conses.set_car(cid, args[1]);
+            Ok(args[0])
+        });
+        self.def_builtin("RPLACD", |vm, args| {
+            let Some(cid) = args[0].as_cons() else {
+                return Err(vm.make_error("TYPE-ERROR", "RPLACD requires a CONS", args[0]));
+            };
+            vm.heap.conses.set_cdr(cid, args[1]);
+            Ok(args[0])
+        });
+        self.def_builtin("LIST", |vm, args| Ok(vm.heap.list(args)));
+        self.def_builtin("APPEND", |vm, args| {
+            if args.is_empty() {
+                return Ok(Value::NIL);
+            }
+            let mut prefix = Vec::new();
+            for &list in &args[..args.len() - 1] {
+                let items = vm
+                    .heap
+                    .list_to_vec(list)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, list))?;
+                prefix.extend(items);
+            }
+            let mut acc = args[args.len() - 1];
+            for &item in prefix.iter().rev() {
+                acc = vm.heap.cons(item, acc);
+            }
+            Ok(acc)
+        });
+        self.def_builtin("REVERSE", |vm, args| {
+            let items = vm
+                .heap
+                .list_to_vec(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+            let mut acc = Value::NIL;
+            for item in items {
+                acc = vm.heap.cons(item, acc);
+            }
+            Ok(acc)
+        });
+        self.def_builtin("LENGTH", |vm, args| {
+            let v = args[0];
+            if v.is_list() {
+                let items = vm
+                    .heap
+                    .list_to_vec(v)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, v))?;
+                Ok(Value::from_fixnum(items.len() as i64))
+            } else if let Some(s) = vm.heap.get_str(v) {
+                Ok(Value::from_fixnum(s.chars().count() as i64))
+            } else if let Some((_, idx)) = v.as_vector() {
+                let len = match &vm.heap.vectors[idx as usize] {
+                    SpecializedVector::General(vec) => vec.len(),
+                    SpecializedVector::String(s) => s.len(),
+                    SpecializedVector::F64(vec) => vec.len(),
+                    SpecializedVector::I32(vec) => vec.len(),
+                    SpecializedVector::U8(vec) => vec.len(),
+                };
+                Ok(Value::from_fixnum(len as i64))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "Not a sequence", v))
+            }
+        });
+        self.def_builtin("NTH", |vm, args| {
+            let n = args[0]
+                .as_fixnum()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer index", args[0]))?;
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            Ok(items.get(n as usize).copied().unwrap_or(Value::NIL))
+        });
+
+        // Type Predicates & Equality
+        self.def_builtin("EQ", |_, args| {
+            Ok(if args[0] == args[1] {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("EQL", |vm, args| {
+            let eq = args[0] == args[1]
+                || (vm.heap.get_f64(args[0]).is_some()
+                    && vm.heap.get_f64(args[0]) == vm.heap.get_f64(args[1]));
+            Ok(if eq { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("EQUAL", |vm, args| {
+            Ok(if vm.heap.prin1(args[0]) == vm.heap.prin1(args[1]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("NULL", |_, args| {
+            Ok(if args[0].is_nil() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("NOT", |_, args| {
+            Ok(if args[0].is_nil() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("ATOM", |_, args| {
+            Ok(if args[0].is_atom() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("CONSP", |_, args| {
+            Ok(if args[0].is_cons() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("LISTP", |_, args| {
+            Ok(if args[0].is_list() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("SYMBOLP", |_, args| {
+            Ok(if args[0].is_symbol() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("NUMBERP", |_, args| {
+            let is_num = matches!(
+                args[0].tag(),
+                Tag::Fixnum | Tag::SingleFloat | Tag::HeapNumber
+            );
+            Ok(if is_num { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("INTEGERP", |_, args| {
+            Ok(if args[0].is_fixnum() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("STRINGP", |vm, args| {
+            Ok(if vm.heap.get_str(args[0]).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("FUNCTIONP", |_, args| {
+            Ok(if args[0].tag() == Tag::Function {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+
+        // Fast Fixnum & Float Arithmetic
+        self.def_builtin("+", |vm, args| {
+            let mut int_sum = 0_i64;
+            let mut float_mode = false;
+            let mut float_sum = 0.0_f64;
+            for &a in args {
+                if !float_mode {
+                    if let Some(n) = a.as_fixnum() {
+                        int_sum = int_sum.saturating_add(n);
+                        continue;
+                    }
+                    float_mode = true;
+                    float_sum = int_sum as f64;
+                }
+                let f = a
+                    .as_fixnum()
+                    .map(|n| n as f64)
+                    .or_else(|| vm.heap.get_f64(a))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
+                float_sum += f;
+            }
+            if float_mode {
+                Ok(vm.heap.alloc_f64(float_sum))
+            } else {
+                Ok(Value::from_fixnum(int_sum))
+            }
+        });
+
+        self.def_builtin("-", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "- requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if args.len() == 1 {
+                if let Some(n) = args[0].as_fixnum() {
+                    return Ok(Value::from_fixnum(-n));
+                }
+                if let Some(f) = vm.heap.get_f64(args[0]) {
+                    return Ok(vm.heap.alloc_f64(-f));
+                }
+                return Err(vm.make_error("TYPE-ERROR", "Expected a NUMBER", args[0]));
+            }
+            if args.iter().all(|a| a.is_fixnum()) {
+                let mut acc = args[0].as_fixnum().unwrap();
+                for &a in &args[1..] {
+                    acc -= a.as_fixnum().unwrap();
+                }
+                Ok(Value::from_fixnum(acc))
+            } else {
+                let mut acc = args[0]
+                    .as_fixnum()
+                    .map(|n| n as f64)
+                    .or_else(|| vm.heap.get_f64(args[0]))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", args[0]))?;
+                for &a in &args[1..] {
+                    let f = a
+                        .as_fixnum()
+                        .map(|n| n as f64)
+                        .or_else(|| vm.heap.get_f64(a))
+                        .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
+                    acc -= f;
+                }
+                Ok(vm.heap.alloc_f64(acc))
+            }
+        });
+
+        self.def_builtin("*", |vm, args| {
+            let mut int_prod = 1_i64;
+            let mut float_mode = false;
+            let mut float_prod = 1.0_f64;
+            for &a in args {
+                if !float_mode {
+                    if let Some(n) = a.as_fixnum() {
+                        int_prod = int_prod.saturating_mul(n);
+                        continue;
+                    }
+                    float_mode = true;
+                    float_prod = int_prod as f64;
+                }
+                let f = a
+                    .as_fixnum()
+                    .map(|n| n as f64)
+                    .or_else(|| vm.heap.get_f64(a))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a NUMBER", a))?;
+                float_prod *= f;
+            }
+            if float_mode {
+                Ok(vm.heap.alloc_f64(float_prod))
+            } else {
+                Ok(Value::from_fixnum(int_prod))
+            }
+        });
+
+        self.def_builtin("/", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "/ requires at least 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let num = args[0].as_fixnum().unwrap_or(0);
+            let den = args[1].as_fixnum().unwrap_or(0);
+            if den == 0 {
+                return Err(vm.make_error(
+                    "DIVISION-BY-ZERO",
+                    "Arithmetic error DIVISION-BY-ZERO",
+                    args[1],
+                ));
+            }
+            Ok(Value::from_fixnum(num / den))
+        });
+
+        self.def_builtin("MOD", |vm, args| {
+            let a = args[0].as_fixnum().unwrap_or(0);
+            let b = args[1].as_fixnum().unwrap_or(1);
+            if b == 0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "MOD by zero", args[1]));
+            }
+            Ok(Value::from_fixnum(a.rem_euclid(b)))
+        });
+
+        self.def_builtin("1+", |_, args| {
+            Ok(Value::from_fixnum(args[0].as_fixnum().unwrap_or(0) + 1))
+        });
+        self.def_builtin("1-", |_, args| {
+            Ok(Value::from_fixnum(args[0].as_fixnum().unwrap_or(0) - 1))
+        });
+
+        // Numeric Comparisons
+        self.def_builtin("=", |_, args| {
+            Ok(if args.windows(2).all(|w| w[0] == w[1]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("<", |_, args| {
+            let ok = args
+                .windows(2)
+                .all(|w| w[0].as_fixnum().unwrap_or(0) < w[1].as_fixnum().unwrap_or(0));
+            Ok(if ok { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("<=", |_, args| {
+            let ok = args
+                .windows(2)
+                .all(|w| w[0].as_fixnum().unwrap_or(0) <= w[1].as_fixnum().unwrap_or(0));
+            Ok(if ok { Value::T } else { Value::NIL })
+        });
+        self.def_builtin(">", |_, args| {
+            let ok = args
+                .windows(2)
+                .all(|w| w[0].as_fixnum().unwrap_or(0) > w[1].as_fixnum().unwrap_or(0));
+            Ok(if ok { Value::T } else { Value::NIL })
+        });
+        self.def_builtin(">=", |_, args| {
+            let ok = args
+                .windows(2)
+                .all(|w| w[0].as_fixnum().unwrap_or(0) >= w[1].as_fixnum().unwrap_or(0));
+            Ok(if ok { Value::T } else { Value::NIL })
+        });
+
+        // Higher-Order Functions & Dynamic Evaluation (`FUNCALL`, `APPLY`, `EVAL`, `VALUES`)
+        self.def_builtin("FUNCALL", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FUNCALL requires a function",
+                    Value::NIL,
+                ));
+            }
+            let mut env = LexicalEnv::new();
+            vm.apply_function(args[0], &args[1..], &mut env)
+        });
+        self.def_builtin("APPLY", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "APPLY requires function and argument list",
+                    Value::NIL,
+                ));
+            }
+            let mut call_args = args[1..args.len() - 1].to_vec();
+            let tail_items = vm
+                .heap
+                .list_to_vec(args[args.len() - 1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[args.len() - 1]))?;
+            call_args.extend(tail_items);
+            let mut env = LexicalEnv::new();
+            vm.apply_function(args[0], &call_args, &mut env)
+        });
+        self.def_builtin("EVAL", |vm, args| {
+            let mut env = LexicalEnv::new();
+            vm.eval(args[0], &mut env)
+        });
+        self.def_builtin("VALUES", |vm, args| {
+            vm.multiple_values = args.to_vec();
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin("ERROR", |vm, args| {
+            let msg = if let Some(first) = args.first() {
+                vm.heap.princ(*first)
+            } else {
+                "Error signaled".to_string()
+            };
+            Err(vm.make_error("SIMPLE-ERROR", &msg, Value::NIL))
+        });
+
+        // Fast `FORMAT` (supports `nil` and `t`, `~A`, `~S`, `~D`, `~%`, `~~`)
+        self.def_builtin("FORMAT", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FORMAT requires destination and control-string",
+                    Value::NIL,
+                ));
+            }
+            let dest = args[0];
+            let fmt_str = vm.heap.get_str(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "FORMAT control must be a string", args[1])
+            })?;
+            let mut out = String::new();
+            let mut chars = fmt_str.chars().peekable();
+            let mut arg_idx = 2;
+            while let Some(c) = chars.next() {
+                if c == '~' {
+                    match chars.next() {
+                        Some('a' | 'A' | 'd' | 'D') => {
+                            if let Some(&v) = args.get(arg_idx) {
+                                out.push_str(&vm.heap.princ(v));
+                                arg_idx += 1;
+                            }
+                        }
+                        Some('s' | 'S') => {
+                            if let Some(&v) = args.get(arg_idx) {
+                                out.push_str(&vm.heap.prin1(v));
+                                arg_idx += 1;
+                            }
+                        }
+                        Some('%') => out.push('\n'),
+                        Some('~') => out.push('~'),
+                        Some(other) => out.push(other),
+                        None => {}
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            if dest.is_nil() {
+                Ok(vm.heap.alloc_str(&out))
+            } else {
+                vm.stdout_capture.push_str(&out);
+                Ok(Value::NIL)
+            }
+        });
+
+        // Vector & FFI Array Primitives
+        self.def_builtin("VECTOR", |vm, args| Ok(vm.heap.alloc_vector(args.to_vec())));
+        self.def_builtin("AREF", |vm, args| {
+            let idx = args[1].as_fixnum().unwrap_or(0) as usize;
+            if let Some((_, v_idx)) = args[0].as_vector() {
+                match &vm.heap.vectors[v_idx as usize] {
+                    SpecializedVector::General(vec) => {
+                        Ok(vec.get(idx).copied().unwrap_or(Value::NIL))
+                    }
+                    SpecializedVector::F64(vec) => {
+                        let f = vec.get(idx).copied().unwrap_or(0.0);
+                        Ok(vm.heap.alloc_f64(f))
+                    }
+                    _ => Err(vm.make_error("TYPE-ERROR", "Unsupported AREF vector", args[0])),
+                }
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
+            }
+        });
+
+        // AI-Agent & World-Branching Primitives (`FORK-WORLD`, `ROLLBACK-WORLD`)
+        self.def_builtin("FORK-WORLD", |vm, args| {
+            let name = args
+                .first()
+                .map_or_else(|| "DEFAULT".to_string(), |v| vm.heap.princ(*v));
+            let snap = vm.heap.snapshot();
+            vm.snapshots.insert(name.clone(), snap);
+            Ok(vm.heap.alloc_str(&name))
+        });
+    }
+
+    /// Bootstrap standard ANSI Common Lisp macros & list utilities in Common Lisp itself!
+    /// Provenance: Clean-room ANSI X3.226-1994 / Public Domain CMUCL idioms.
+    fn load_bootstrap_stdlib(&mut self) {
+        let boot_src = r#"
+            (defmacro when (test &rest body)
+              `(if ,test (progn ,@body) nil))
+
+            (defmacro unless (test &rest body)
+              `(if ,test nil (progn ,@body)))
+
+            (defmacro cond (&rest clauses)
+              (if (null clauses)
+                  nil
+                  (let ((clause (car clauses))
+                        (rest-clauses (cdr clauses)))
+                    (if (eq (car clause) t)
+                        `(progn ,@(cdr clause))
+                        `(if ,(car clause)
+                             (progn ,@(cdr clause))
+                             (cond ,@rest-clauses))))))
+
+            (defmacro and (&rest forms)
+              (if (null forms)
+                  t
+                  (if (null (cdr forms))
+                      (car forms)
+                      `(if ,(car forms) (and ,@(cdr forms)) nil))))
+
+            (defmacro or (&rest forms)
+              (if (null forms)
+                  nil
+                  (if (null (cdr forms))
+                      (car forms)
+                      (let ((tmp 'RUCL::__OR_TMP))
+                        `(let ((,tmp ,(car forms)))
+                           (if ,tmp ,tmp (or ,@(cdr forms))))))))
+
+            (defmacro prog1 (first-form &rest body)
+              `(let ((RUCL::__PROG1_VAL ,first-form))
+                 ,@body
+                 RUCL::__PROG1_VAL))
+
+            (defmacro dolist (spec &rest body)
+              (let ((var (car spec))
+                    (list-form (car (cdr spec)))
+                    (result-form (car (cdr (cdr spec)))))
+                `(block nil
+                   (let ((RUCL::__DOLIST_CUR ,list-form)
+                         (,var nil))
+                     (tagbody
+                       RUCL::__LOOP_START
+                       (if (null RUCL::__DOLIST_CUR)
+                           (go RUCL::__LOOP_END))
+                       (setq ,var (car RUCL::__DOLIST_CUR))
+                       (setq RUCL::__DOLIST_CUR (cdr RUCL::__DOLIST_CUR))
+                       ,@body
+                       (go RUCL::__LOOP_START)
+                       RUCL::__LOOP_END)
+                     ,result-form))))
+
+            (defmacro dotimes (spec &rest body)
+              (let ((var (car spec))
+                    (count-form (car (cdr spec)))
+                    (result-form (car (cdr (cdr spec)))))
+                `(block nil
+                   (let ((RUCL::__DOTIMES_LIMIT ,count-form)
+                         (,var 0))
+                     (tagbody
+                       RUCL::__DOTIMES_START
+                       (if (>= ,var RUCL::__DOTIMES_LIMIT)
+                           (go RUCL::__DOTIMES_END))
+                       ,@body
+                       (setq ,var (1+ ,var))
+                       (go RUCL::__DOTIMES_START)
+                       RUCL::__DOTIMES_END)
+                     ,result-form))))
+
+            (defun cadr (x) (car (cdr x)))
+            (defun cddr (x) (cdr (cdr x)))
+            (defun caddr (x) (car (cdr (cdr x))))
+            (defun second (x) (car (cdr x)))
+            (defun third (x) (car (cdr (cdr x))))
+            (defun zerop (n) (= n 0))
+            (defun plusp (n) (> n 0))
+            (defun minusp (n) (< n 0))
+            (defun evenp (n) (= (mod n 2) 0))
+            (defun oddp (n) (= (mod n 2) 1))
+            (defun identity (x) x)
+
+            (defun mapcar (fn xs)
+              (let ((acc nil))
+                (dolist (x xs (reverse acc))
+                  (setq acc (cons (funcall fn x) acc)))))
+
+            (defun remove-if (pred xs)
+              (let ((acc nil))
+                (dolist (x xs (reverse acc))
+                  (unless (funcall pred x)
+                    (setq acc (cons x acc))))))
+
+            (defun reduce (fn xs &key (initial-value 0))
+              (let ((acc initial-value))
+                (dolist (x xs acc)
+                  (setq acc (funcall fn acc x)))))
+        "#;
+        self.eval_str(boot_src)
+            .expect("Bootstrap stdlib must compile and load cleanly");
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "rucl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rucl"
+path = "src/main.rs"
+
+[dependencies]
+rucl-core = { path = "../rucl-core" }
+rucl-reader = { path = "../rucl-reader" }
+rucl-vm = { path = "../rucl-vm" }
+
+[lints]
+workspace = true
