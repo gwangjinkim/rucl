@@ -228,15 +228,25 @@ impl Vm {
     }
 
     /// Parse & evaluate a string of Common Lisp code, returning the last value.
+    /// Reads and evaluates form-by-form so `(in-package ...)` and `defpackage`
+    /// take effect immediately for subsequent forms in the same file/string!
     pub fn eval_str(&mut self, src: &str) -> Result<Value, ControlSignal> {
-        let forms = Reader::read_all(src, &mut self.heap)
-            .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?;
+        let mut reader = Reader::new(src);
         let mut last = Value::NIL;
         let mut env = LexicalEnv::new();
-        for form in forms {
+        while let Some(form) = reader
+            .read_next(&mut self.heap)
+            .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?
+        {
             last = self.eval(form, &mut env)?;
         }
         Ok(last)
+    }
+
+    /// Zero-Boilerplate Rust Embedding: Register any native Rust closure or function directly
+    /// as a callable Common Lisp symbol!
+    pub fn register_rust_fn(&mut self, name: &'static str, func: BuiltinFn) {
+        self.def_builtin(name, func);
     }
 
     /// Evaluate a string inside an isolated, fuel-bounded Agent Sandbox!
@@ -555,6 +565,16 @@ impl Vm {
                     "DEFCLASS" => self.eval_defclass(tail, env, form),
                     "DEFGENERIC" => self.eval_defgeneric(tail, form),
                     "DEFMETHOD" => self.eval_defmethod(tail, env, form),
+                    "SETF" => self.eval_setf(tail, env, form),
+                    "INCF" => self.eval_incf_decf(tail, env, 1, form),
+                    "DECF" => self.eval_incf_decf(tail, env, -1, form),
+                    "PUSH" => self.eval_push(tail, env, form),
+                    "POP" => self.eval_pop(tail, env, form),
+                    "CASE" | "ECASE" => self.eval_case(tail, env, form),
+                    "TYPECASE" | "ETYPECASE" => self.eval_typecase(tail, env, form),
+                    "DESTRUCTURING-BIND" => self.eval_destructuring_bind(tail, env, form),
+                    "DEFPACKAGE" => self.eval_defpackage(tail, form),
+                    "IN-PACKAGE" => self.eval_in_package(tail, form),
                     _ => {
                         // 2. Check if `sym` is a Macro
                         if self.heap.symbols.get(sym).is_macro {
@@ -1875,6 +1895,367 @@ impl Vm {
         Ok(parts[0])
     }
 
+    fn eval_setf(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() % 2 != 0 {
+            return Err(self.make_error("PROGRAM-ERROR", "SETF requires place/value pairs", form));
+        }
+        let mut last = Value::NIL;
+        for pair in args.as_chunks::<2>().0 {
+            let place = pair[0];
+            let new_val = self.eval(pair[1], env)?;
+            if place.is_symbol() {
+                let sym = SymbolId(place.as_symbol_raw().unwrap());
+                if !self.heap.symbols.get(sym).is_special && env.set_var(sym, new_val) {
+                    // updated lexical
+                } else {
+                    self.heap.symbols.get_mut(sym).value = new_val;
+                }
+            } else if let Ok(p_items) = self.heap.list_to_vec(place)
+                && !p_items.is_empty()
+                && let Some(op_raw) = p_items[0].as_symbol_raw()
+            {
+                let op = self.heap.symbols.name(SymbolId(op_raw)).to_string();
+                match op.as_str() {
+                    "CAR" | "FIRST" => {
+                        let target = self.eval(p_items[1], env)?;
+                        let Some(cid) = target.as_cons() else {
+                            return Err(self.make_error(
+                                "TYPE-ERROR",
+                                "SETF CAR expects CONS",
+                                target,
+                            ));
+                        };
+                        self.heap.conses.set_car(cid, new_val);
+                    }
+                    "CDR" | "REST" => {
+                        let target = self.eval(p_items[1], env)?;
+                        let Some(cid) = target.as_cons() else {
+                            return Err(self.make_error(
+                                "TYPE-ERROR",
+                                "SETF CDR expects CONS",
+                                target,
+                            ));
+                        };
+                        self.heap.conses.set_cdr(cid, new_val);
+                    }
+                    "AREF" => {
+                        let arr = self.eval(p_items[1], env)?;
+                        let idx = self.eval(p_items[2], env)?.as_fixnum().unwrap_or(0) as usize;
+                        let f_opt = new_val
+                            .as_fixnum()
+                            .map(|n| n as f64)
+                            .or_else(|| self.heap.get_f64(new_val));
+                        if let Some((_, v_idx)) = arr.as_vector() {
+                            match &mut self.heap.vectors[v_idx as usize] {
+                                SpecializedVector::General(vec) => {
+                                    if idx < vec.len() {
+                                        vec[idx] = new_val;
+                                    }
+                                }
+                                SpecializedVector::F64(vec) => {
+                                    if idx < vec.len() {
+                                        vec[idx] = f_opt.unwrap_or(0.0);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "GETHASH" => {
+                        let key = self.eval(p_items[1], env)?;
+                        let ht = self.eval(p_items[2], env)?;
+                        let Some(ht_id) = self.heap.hash_table_id(ht) else {
+                            return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+                        };
+                        let key_str = self.heap.prin1(key);
+                        let bucket = &mut self.heap.hash_tables[ht_id];
+                        if let Some(entry) = bucket.iter_mut().find(|(ks, _, _)| *ks == key_str) {
+                            entry.2 = new_val;
+                        } else {
+                            bucket.push((key_str, key, new_val));
+                        }
+                    }
+                    "SLOT-VALUE" => {
+                        let inst = self.eval(p_items[1], env)?;
+                        let slot_val = self.eval(p_items[2], env)?;
+                        let (class_id, _) = inst.as_instance().ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "Expected INSTANCE", inst)
+                        })?;
+                        let slot_sym = SymbolId(slot_val.as_symbol_raw().unwrap_or(0));
+                        let meta = &self.classes[class_id.0 as usize];
+                        if let Some(slot_idx) =
+                            meta.slots.iter().position(|(s, _, _)| *s == slot_sym)
+                        {
+                            self.heap.set_instance_slot(inst, slot_idx, new_val);
+                        }
+                    }
+                    _ => {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            &format!("Unsupported SETF place: {op}"),
+                            place,
+                        ));
+                    }
+                }
+            }
+            last = new_val;
+        }
+        Ok(last)
+    }
+
+    fn eval_incf_decf(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        sign: i64,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let place = args[0];
+        let delta = if let Some(&d_expr) = args.get(1) {
+            self.eval(d_expr, env)?.as_fixnum().unwrap_or(1)
+        } else {
+            1
+        };
+        let cur = self.eval(place, env)?.as_fixnum().unwrap_or(0);
+        let next = Value::from_fixnum(cur + sign * delta);
+        let pair = self.heap.list(&[place, next]);
+        self.eval_setf(pair, env, form)
+    }
+
+    fn eval_push(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let item = self.eval(args[0], env)?;
+        let place = args[1];
+        let cur_list = self.eval(place, env)?;
+        let new_list = self.heap.cons(item, cur_list);
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let quoted_new = self.heap.list(&[quote_sym, new_list]);
+        let setf_tail = self.heap.list(&[place, quoted_new]);
+        self.eval_setf(setf_tail, env, form)
+    }
+
+    fn eval_pop(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let place = args[0];
+        let cur_list = self.eval(place, env)?;
+        let first = self.heap.car(cur_list).unwrap_or(Value::NIL);
+        let rest = self.heap.cdr(cur_list).unwrap_or(Value::NIL);
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let quoted_rest = self.heap.list(&[quote_sym, rest]);
+        let setf_tail = self.heap.list(&[place, quoted_rest]);
+        let _ = self.eval_setf(setf_tail, env, form)?;
+        Ok(first)
+    }
+
+    fn eval_case(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let key_val = self.eval(args[0], env)?;
+        for &clause in &args[1..] {
+            let parts = self
+                .heap
+                .list_to_vec(clause)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+            if parts.is_empty() {
+                continue;
+            }
+            let keys = parts[0];
+            let is_otherwise = keys.as_symbol_raw().is_some_and(|s| {
+                let n = self.heap.symbols.name(SymbolId(s));
+                n == "OTHERWISE" || n == "T"
+            });
+            let matched = if is_otherwise {
+                true
+            } else if keys.is_cons() {
+                let klist = self.heap.list_to_vec(keys).unwrap_or_default();
+                klist.contains(&key_val)
+            } else {
+                keys == key_val
+            };
+            if matched {
+                return self.eval_body(&parts[1..], env);
+            }
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_typecase(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let target = self.eval(args[0], env)?;
+        for &clause in &args[1..] {
+            let parts = self
+                .heap
+                .list_to_vec(clause)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+            if parts.is_empty() {
+                continue;
+            }
+            let Some(ty_raw) = parts[0].as_symbol_raw() else {
+                continue;
+            };
+            let ty_name = self.heap.symbols.name(SymbolId(ty_raw));
+            let matched = match ty_name {
+                "T" | "OTHERWISE" => true,
+                "INTEGER" | "FIXNUM" => target.is_fixnum(),
+                "FLOAT" | "DOUBLE-FLOAT" | "SINGLE-FLOAT" => self.heap.get_f64(target).is_some(),
+                "NUMBER" => target.is_fixnum() || self.heap.get_f64(target).is_some(),
+                "STRING" => self.heap.get_str(target).is_some(),
+                "SYMBOL" => target.is_symbol(),
+                "CONS" => target.is_cons(),
+                "LIST" => target.is_list(),
+                "VECTOR" => target.as_vector().is_some(),
+                _ => false,
+            };
+            if matched {
+                return self.eval_body(&parts[1..], env);
+            }
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_destructuring_bind(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DESTRUCTURING-BIND requires pattern and expression",
+                form,
+            ));
+        }
+        let pattern = self.parse_lambda_list(args[0])?;
+        let list_val = self.eval(args[1], env)?;
+        let list_items = self
+            .heap
+            .list_to_vec(list_val)
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, list_val))?;
+
+        let mut new_env = env.clone();
+        let mut dynamic_restores = Vec::new();
+        self.bind_lambda_list(
+            &pattern,
+            &list_items,
+            &mut new_env,
+            &mut dynamic_restores,
+            form,
+        )?;
+        let res = self.eval_body(&args[2..], &mut new_env);
+        for (sym, old_val) in dynamic_restores.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+        res
+    }
+
+    fn eval_defpackage(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFPACKAGE missing name", form));
+        }
+        let pkg_name = self.designator_str(parts[0]);
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let pkg_id = self.heap.symbols.make_package(&pkg_name, &[], &[cl_pkg]);
+
+        for &opt in &parts[1..] {
+            if let Ok(opt_items) = self.heap.list_to_vec(opt)
+                && !opt_items.is_empty()
+            {
+                let head = self.designator_str(opt_items[0]);
+                if head == "EXPORT" {
+                    for &exp in &opt_items[1..] {
+                        let s_name = self.designator_str(exp);
+                        let sym_id = self.heap.symbols.intern_in(pkg_id, &s_name);
+                        self.heap.symbols.export(pkg_id, sym_id);
+                    }
+                }
+            }
+        }
+        Ok(self.heap.alloc_str(&pkg_name))
+    }
+
+    fn eval_in_package(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "IN-PACKAGE missing name", form));
+        }
+        let pkg_name = self.designator_str(parts[0]);
+        if let Some(pkg_id) = self.heap.symbols.find_package(&pkg_name) {
+            self.heap.symbols.current_pkg = pkg_id;
+        }
+        Ok(self.heap.alloc_str(&pkg_name))
+    }
+
+    fn designator_str(&self, val: Value) -> String {
+        if let Some(s) = self.heap.get_str(val) {
+            return s.to_ascii_uppercase();
+        }
+        if let Some(sym_raw) = val.as_symbol_raw() {
+            let raw = self.heap.symbols.name(SymbolId(sym_raw));
+            let stripped = raw
+                .strip_prefix(':')
+                .or_else(|| raw.strip_prefix("GENSYM::"))
+                .unwrap_or(raw);
+            return stripped.to_ascii_uppercase();
+        }
+        self.heap.princ(val).to_ascii_uppercase()
+    }
+
     /// Apply a `Function` value (either a compiled/interpreted `Closure` or a Rust `BuiltinFn`).
     pub fn apply_function(
         &mut self,
@@ -2690,6 +3071,228 @@ impl Vm {
                 .heap
                 .instance_slot(args[0], slot_idx)
                 .unwrap_or(Value::NIL))
+        });
+
+        // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`)
+        self.def_builtin("MAKE-HASH-TABLE", |vm, _| Ok(vm.heap.alloc_hash_table()));
+        self.def_builtin("GETHASH", |vm, args| {
+            let key = args[0];
+            let ht = args[1];
+            let default_val = args.get(2).copied().unwrap_or(Value::NIL);
+            let Some(ht_id) = vm.heap.hash_table_id(ht) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+            };
+            let key_str = vm.heap.prin1(key);
+            if let Some((_, _, v)) = vm.heap.hash_tables[ht_id]
+                .iter()
+                .find(|(ks, _, _)| *ks == key_str)
+            {
+                let val = *v;
+                vm.multiple_values = vec![val, Value::T];
+                Ok(val)
+            } else {
+                vm.multiple_values = vec![default_val, Value::NIL];
+                Ok(default_val)
+            }
+        });
+        self.def_builtin("REMHASH", |vm, args| {
+            let key = args[0];
+            let ht = args[1];
+            let Some(ht_id) = vm.heap.hash_table_id(ht) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+            };
+            let key_str = vm.heap.prin1(key);
+            let bucket = &mut vm.heap.hash_tables[ht_id];
+            let before = bucket.len();
+            bucket.retain(|(ks, _, _)| *ks != key_str);
+            Ok(if bucket.len() < before {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("HASH-TABLE-COUNT", |vm, args| {
+            let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            };
+            Ok(Value::from_fixnum(vm.heap.hash_tables[ht_id].len() as i64))
+        });
+
+        // Sequence & Alist Primitives (`ASSOC`, `MEMBER`, `FIND`, `POSITION`, `COUNT`, `EVERY`, `SOME`, `SORT`)
+        self.def_builtin("ASSOC", |vm, args| {
+            let key = args[0];
+            let alist = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            for pair in alist {
+                if let Ok(car) = vm.heap.car(pair)
+                    && vm.heap.prin1(car) == vm.heap.prin1(key)
+                {
+                    return Ok(pair);
+                }
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("MEMBER", |vm, args| {
+            let item = args[0];
+            let mut cur = args[1];
+            while let Some(cid) = cur.as_cons() {
+                if vm.heap.conses.car(cid) == item {
+                    return Ok(cur);
+                }
+                cur = vm.heap.conses.cdr(cid);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("FIND", |vm, args| {
+            let target = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            Ok(items
+                .into_iter()
+                .find(|&x| x == target)
+                .unwrap_or(Value::NIL))
+        });
+        self.def_builtin("POSITION", |vm, args| {
+            let target = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            Ok(items
+                .iter()
+                .position(|&x| x == target)
+                .map_or(Value::NIL, |i| Value::from_fixnum(i as i64)))
+        });
+        self.def_builtin("COUNT", |vm, args| {
+            let target = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            let cnt = items.iter().filter(|&&x| x == target).count();
+            Ok(Value::from_fixnum(cnt as i64))
+        });
+        self.def_builtin("EVERY", |vm, args| {
+            let pred = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            let mut env = LexicalEnv::new();
+            for item in items {
+                let res = vm.apply_function(pred, &[item], &mut env)?;
+                if res.is_nil() {
+                    return Ok(Value::NIL);
+                }
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("SOME", |vm, args| {
+            let pred = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            let mut env = LexicalEnv::new();
+            for item in items {
+                let res = vm.apply_function(pred, &[item], &mut env)?;
+                if res.is_truthy() {
+                    return Ok(res);
+                }
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("SORT", |vm, args| {
+            let mut items = vm
+                .heap
+                .list_to_vec(args[0])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+            let pred = args[1];
+            let mut env = LexicalEnv::new();
+            for i in 1..items.len() {
+                let mut j = i;
+                while j > 0 {
+                    let cmp = vm.apply_function(pred, &[items[j], items[j - 1]], &mut env)?;
+                    if cmp.is_truthy() {
+                        items.swap(j, j - 1);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Ok(vm.heap.list(&items))
+        });
+
+        // String & Character Primitives (`STRING-UPCASE`, `STRING-DOWNCASE`, `CHAR`, `STRING=`, `SUBSEQ`, `CONCATENATE`)
+        self.def_builtin("STRING-UPCASE", |vm, args| {
+            let s = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
+            Ok(vm.heap.alloc_str(&s.to_uppercase()))
+        });
+        self.def_builtin("STRING-DOWNCASE", |vm, args| {
+            let s = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
+            Ok(vm.heap.alloc_str(&s.to_lowercase()))
+        });
+        self.def_builtin("CHAR", |vm, args| {
+            let s = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
+            let idx = args[1].as_fixnum().unwrap_or(0) as usize;
+            let ch = s.chars().nth(idx).ok_or_else(|| {
+                vm.make_error("INDEX-ERROR", "String index out of bounds", args[1])
+            })?;
+            Ok(Value::from_char(ch))
+        });
+        self.def_builtin("STRING=", |vm, args| {
+            let s1 = vm.heap.get_str(args[0]);
+            let s2 = vm.heap.get_str(args[1]);
+            Ok(if s1.is_some() && s1 == s2 {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("SUBSEQ", |vm, args| {
+            let start = args[1].as_fixnum().unwrap_or(0) as usize;
+            if let Some(s) = vm.heap.get_str(args[0]) {
+                let chars: Vec<char> = s.chars().collect();
+                let end = args
+                    .get(2)
+                    .and_then(|v| v.as_fixnum())
+                    .map_or(chars.len(), |n| n as usize);
+                let sub: String = chars[start..end.min(chars.len())].iter().collect();
+                Ok(vm.heap.alloc_str(&sub))
+            } else {
+                let items = vm
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+                let end = args
+                    .get(2)
+                    .and_then(|v| v.as_fixnum())
+                    .map_or(items.len(), |n| n as usize);
+                Ok(vm.heap.list(&items[start..end.min(items.len())]))
+            }
+        });
+        self.def_builtin("CONCATENATE", |vm, args| {
+            let mut out = String::new();
+            for &a in &args[1..] {
+                if let Some(s) = vm.heap.get_str(a) {
+                    out.push_str(&s);
+                }
+            }
+            Ok(vm.heap.alloc_str(&out))
         });
 
         self.register_sbcl_compat_packages();

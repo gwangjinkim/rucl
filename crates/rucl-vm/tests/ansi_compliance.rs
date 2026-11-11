@@ -255,6 +255,96 @@ deftest_ansi!(
     "300.0"
 );
 
+// ============================================================================
+// Chapter 5, 10, 11, 14, 16, 17, 18: SETF Places, Hash Tables, Packages,
+// Destructuring-Bind, Case/Typecase, Strings, and Sequence Functions
+// ============================================================================
+
+deftest_ansi!(
+    ansi_setf_places_incf_decf_push_and_pop,
+    "(let ((pair (cons 10 20))
+           (vec (vector 1 2 3))
+           (stack nil)
+           (n 5))
+       (setf (car pair) 99)
+       (setf (cdr pair) 88)
+       (setf (aref vec 1) 42)
+       (incf n 10)
+       (decf n 3)
+       (push :a stack)
+       (push :b stack)
+       (let ((popped (pop stack)))
+         (list pair vec n popped stack)))",
+    "((99 . 88) #(1 42 3) 12 :B (:A))"
+);
+
+deftest_ansi!(
+    ansi_hash_tables_gethash_setf_remhash_and_maphash,
+    "(let ((ht (make-hash-table :test 'equal)))
+       (setf (gethash \"alpha\" ht) 100)
+       (setf (gethash \"beta\" ht) 200)
+       (let ((a (gethash \"alpha\" ht))
+             (missing (gethash \"gamma\" ht :not-found))
+             (cnt1 (hash-table-count ht)))
+         (remhash \"beta\" ht)
+         (list a missing cnt1 (hash-table-count ht))))",
+    "(100 :NOT-FOUND 2 1)"
+);
+
+deftest_ansi!(
+    ansi_case_ecase_typecase_and_destructuring_bind,
+    "(list
+       (case :b
+         (:a 1)
+         ((:b :c) 2)
+         (otherwise 3))
+       (typecase \"hello\"
+         (integer :int)
+         (string :str)
+         (t :other))
+       (destructuring-bind (a (b c) &rest r) '(10 (20 30) 40 50)
+         (list a b c r)))",
+    "(2 :STR (10 20 30 (40 50)))"
+);
+
+deftest_ansi!(
+    ansi_sequences_member_assoc_find_position_count_every_some_sort,
+    "(list
+       (cdr (assoc :b '((:a . 1) (:b . 2) (:c . 3))))
+       (find 30 '(10 20 30 40))
+       (position 30 '(10 20 30 40))
+       (count 2 '(1 2 3 2 4 2))
+       (every #'evenp '(2 4 6 8))
+       (some #'oddp '(2 4 5 8))
+       (sort (list 40 10 30 20) #'<))",
+    "(2 30 2 3 T T (10 20 30 40))"
+);
+
+deftest_ansi!(
+    ansi_strings_and_characters_operations,
+    "(list
+       (string-upcase \"Hello Lisp!\")
+       (string-downcase \"RUCL\")
+       (char \"ABC\" 1)
+       (string= \"foo\" \"foo\")
+       (subseq \"abcdef\" 1 4)
+       (concatenate 'string \"ru\" \"cl\" \"-2026\"))",
+    "(\"HELLO LISP!\" \"rucl\" #\\B T \"bcd\" \"rucl-2026\")"
+);
+
+deftest_ansi!(
+    ansi_defpackage_and_in_package_namespace_isolation,
+    "(progn
+       (defpackage :math-utils
+         (:use :cl)
+         (:export #:triple))
+       (in-package :math-utils)
+       (defun triple (x) (* x 3))
+       (in-package :cl-user)
+       (math-utils:triple 14))",
+    "42"
+);
+
 #[test]
 fn test_agentic_structured_json_condition_and_restarts() {
     let mut vm = Vm::new();

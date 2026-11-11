@@ -445,7 +445,149 @@ impl SsaFunction {
     }
 }
 
-/// Zero-Copy Polyglot FFI Bridge for C, C++, Fortran (`BLAS`/`LAPACK`), and Rust!
+/// Supported Foreign Language ABIs in RUCL's Polyglot FFI Binder.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ForeignAbi {
+    /// Standard C / C++ / Zig `extern "C"` ABI (scalars passed by value, arrays by pointer).
+    C,
+    /// Fortran (`gfortran` / `ifort` / `F90` / `F`) ABI:
+    /// ALL scalar arguments (`INTEGER`, `DOUBLE PRECISION`) are passed **by reference** (`*const i64`, `*const f64`),
+    /// arrays are column-major contiguous pointers, and symbol names normalize with trailing `_`.
+    Fortran,
+    /// F# / .NET `NativeAOT` (`[<UnmanagedCallersOnly>]`) C-compatible ABI + `Span<T>` descriptor support.
+    FSharpNativeAot,
+    /// Python `PyO3` & `DLPack` / `NumPy` Zero-Copy Tensor Buffer Protocol!
+    PythonDlPack,
+    /// Julia (`libjulia` `jl_ptr_to_array` column-major zero-copy array bridge).
+    Julia,
+    /// GPU Compute Kernel (`CUDA PTX`, `ROCm HIP`, `Metal MSL`, or `WebGPU WGSL`).
+    GpuKernel,
+    /// WebAssembly Component Model (`WASI` / `WIT` linear memory slice).
+    WasmComponent,
+    /// Apache Arrow C Data Interface (Zero-copy columnar exchange with `R`, `Polars`, `DuckDB`).
+    ApacheArrow,
+    /// Direct zero-overhead Rust function pointer.
+    Rust,
+}
+
+/// Foreign Parameter & Return Type Marshaling Descriptor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FfiType {
+    Void,
+    Int64,
+    Double,
+    /// Fortran pass-by-reference scalar `INTEGER*8` (`*const i64` / `*mut i64`)
+    FortranIntRef,
+    /// Fortran pass-by-reference scalar `DOUBLE PRECISION` (`*const f64` / `*mut f64`)
+    FortranDoubleRef,
+    /// Zero-copy pointer to `(simple-array double-float (*))` (`*mut f64`)
+    F64ArrayPtr,
+    /// UTF-8 String pointer
+    CStr,
+}
+
+/// Signature of a bound foreign function (`defcfun` / `deffortran` / `deffsharp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FfiSignature {
+    pub lisp_name: String,
+    pub symbol_name: String,
+    pub abi: ForeignAbi,
+    pub params: Vec<FfiType>,
+    pub ret: FfiType,
+}
+
+impl FfiSignature {
+    /// Generate the exact C / Fortran / F# header & binding stub so `ruclo build` can link
+    /// any C, C++, Fortran (`.f90`), or F# (`NativeAOT`) module without `cffi-grovel`!
+    pub fn emit_binding_stub(&self) -> String {
+        match self.abi {
+            ForeignAbi::C | ForeignAbi::Rust => {
+                let ret_s = Self::c_type_name(self.ret);
+                let args_s: Vec<&str> = self.params.iter().map(|&t| Self::c_type_name(t)).collect();
+                format!(
+                    "extern \"C\" {ret_s} {}({});",
+                    self.symbol_name,
+                    args_s.join(", ")
+                )
+            }
+            ForeignAbi::Fortran => {
+                // In Fortran ABI, scalars automatically become pointers (`const int64_t*`, `const double*`)!
+                let ret_s = Self::c_type_name(self.ret);
+                let args_s: Vec<&str> = self
+                    .params
+                    .iter()
+                    .map(|&t| match t {
+                        FfiType::Int64 | FfiType::FortranIntRef => "const int64_t*",
+                        FfiType::Double | FfiType::FortranDoubleRef => "const double*",
+                        FfiType::F64ArrayPtr => "double*",
+                        other => Self::c_type_name(other),
+                    })
+                    .collect();
+                let sym = if self.symbol_name.ends_with('_') {
+                    self.symbol_name.clone()
+                } else {
+                    format!("{}_", self.symbol_name.to_ascii_lowercase())
+                };
+                format!(
+                    "// Fortran ABI (pass-by-reference scalars, column-major arrays)\nextern \"C\" {ret_s} {sym}({});",
+                    args_s.join(", ")
+                )
+            }
+            ForeignAbi::FSharpNativeAot => {
+                format!(
+                    "// F# NativeAOT [<UnmanagedCallersOnly(EntryPoint = {:?})>]\nextern \"C\" {} {}({});",
+                    self.symbol_name,
+                    Self::c_type_name(self.ret),
+                    self.symbol_name,
+                    self.params
+                        .iter()
+                        .map(|&t| Self::c_type_name(t))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+            ForeignAbi::PythonDlPack
+            | ForeignAbi::Julia
+            | ForeignAbi::ApacheArrow
+            | ForeignAbi::WasmComponent => {
+                format!(
+                    "// Zero-Copy {:?} Bridge ({})\nextern \"C\" {} {}({});",
+                    self.abi,
+                    self.lisp_name,
+                    Self::c_type_name(self.ret),
+                    self.symbol_name,
+                    self.params
+                        .iter()
+                        .map(|&t| Self::c_type_name(t))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+            ForeignAbi::GpuKernel => {
+                let args_s: Vec<&str> = self.params.iter().map(|&t| Self::c_type_name(t)).collect();
+                format!(
+                    "// GPU Compute Kernel (CUDA / Metal / WGSL)\nextern \"C\" __global__ void {}({});",
+                    self.symbol_name,
+                    args_s.join(", ")
+                )
+            }
+        }
+    }
+
+    fn c_type_name(t: FfiType) -> &'static str {
+        match t {
+            FfiType::Void => "void",
+            FfiType::Int64 => "int64_t",
+            FfiType::Double => "double",
+            FfiType::FortranIntRef => "const int64_t*",
+            FfiType::FortranDoubleRef => "const double*",
+            FfiType::F64ArrayPtr => "double*",
+            FfiType::CStr => "const char*",
+        }
+    }
+}
+
+/// Zero-Copy Polyglot FFI Bridge for C, C++, Fortran (`BLAS`/`LAPACK`), F#, and Rust!
 /// Operates directly on `Heap::as_f64_slice` (`SpecializedVector::F64`) with 0 copying and 0 boxing.
 pub struct PolyglotFfi;
 
@@ -515,5 +657,36 @@ mod tests {
         let mut y_buf = [1.0, 1.0, 1.0, 1.0];
         PolyglotFfi::blas_daxpy(2.5, heap.as_f64_slice(vx).unwrap(), &mut y_buf);
         assert_eq!(y_buf, [3.5, 6.0, 8.5, 11.0]);
+    }
+
+    #[test]
+    fn test_polyglot_ffi_c_fortran_and_fsharp_abi_stub_generation() {
+        let fortran_sig = FfiSignature {
+            lisp_name: "DAXPY".to_string(),
+            symbol_name: "daxpy".to_string(),
+            abi: ForeignAbi::Fortran,
+            params: vec![
+                FfiType::FortranIntRef,
+                FfiType::FortranDoubleRef,
+                FfiType::F64ArrayPtr,
+                FfiType::FortranIntRef,
+                FfiType::F64ArrayPtr,
+                FfiType::FortranIntRef,
+            ],
+            ret: FfiType::Void,
+        };
+        let stub = fortran_sig.emit_binding_stub();
+        assert!(stub.contains("extern \"C\" void daxpy_(const int64_t*, const double*, double*, const int64_t*, double*, const int64_t*);"));
+
+        let fsharp_sig = FfiSignature {
+            lisp_name: "FS-PRICE-OPTION".to_string(),
+            symbol_name: "fs_black_scholes".to_string(),
+            abi: ForeignAbi::FSharpNativeAot,
+            params: vec![FfiType::Double, FfiType::Double, FfiType::Double],
+            ret: FfiType::Double,
+        };
+        let fs_stub = fsharp_sig.emit_binding_stub();
+        assert!(fs_stub.contains("[<UnmanagedCallersOnly(EntryPoint = \"fs_black_scholes\")>]"));
+        assert!(fs_stub.contains("extern \"C\" double fs_black_scholes(double, double, double);"));
     }
 }

@@ -298,6 +298,8 @@ pub struct Heap {
     pub floats: Vec<f64>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
+    /// Hash tables stored on the heap (`(make-hash-table)`), using `Value` (or `String` for `EQUAL`) keys.
+    pub hash_tables: Vec<Vec<(String, Value, Value)>>,
 }
 
 /// An instant, deterministic point-in-time snapshot of the entire Lisp runtime state.
@@ -408,6 +410,18 @@ impl Heap {
         let idx = self.vectors.len() as u32;
         self.vectors.push(SpecializedVector::General(elems));
         Value::from_vector(0, idx)
+    }
+
+    /// Allocate a Common Lisp Hash Table (`(make-hash-table)`), encoded with `Tag::Vector` subtype `9`.
+    pub fn alloc_hash_table(&mut self) -> Value {
+        let idx = self.hash_tables.len() as u32;
+        self.hash_tables.push(Vec::new());
+        Value::from_vector(9, idx)
+    }
+
+    pub fn hash_table_id(&self, val: Value) -> Option<usize> {
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 { Some(idx as usize) } else { None }
     }
 
     /// Allocate a zero-copy FFI-ready `f64` vector (`(simple-array double-float (*))`).
@@ -569,6 +583,14 @@ impl Heap {
                         out.push_str(&s);
                     }
                 } else if let Some((sub, idx)) = val.as_vector() {
+                    if sub == 9 {
+                        let count = self
+                            .hash_tables
+                            .get(idx as usize)
+                            .map_or(0, std::vec::Vec::len);
+                        let _ = write!(out, "#<HASH-TABLE :COUNT {count}>");
+                        return;
+                    }
                     match &self.vectors[idx as usize] {
                         SpecializedVector::General(items) => {
                             out.push_str("#(");
