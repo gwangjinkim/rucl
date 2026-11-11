@@ -49,6 +49,7 @@ name = "rucl-vm"
 version = "0.1.0"
 dependencies = [
  "rucl-core",
+ "rucl-jit",
  "rucl-reader",
 ]
 

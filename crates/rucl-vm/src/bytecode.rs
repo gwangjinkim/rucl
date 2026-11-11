@@ -6,8 +6,10 @@
 
 use crate::{ControlSignal, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{Heap, SymbolId, Tag, Value};
+use rucl_jit::{JitCmp, JitCode, JitOp, JitProgram, compile_jit};
 use rucl_reader::Reader;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Compact Bytecode Instruction Set for RUCL Tier-1 VM.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -64,6 +66,140 @@ pub enum Op {
     TrimLocals(u16),
     /// Truncate stack unconditionally to `frame_base + keep_locals` (for `go` jumps).
     Truncate(u16),
+    /// Tail-recursive self-call: overwrite caller arguments `[0..argc)` and jump to `pc = 0`.
+    TailCallSelf(u8),
+    /// Fused `SetLocal(slot); Pop`.
+    PopSetLocal(u16),
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Add2`.
+    AddLocalLocal {
+        lhs: u16,
+        rhs: u16,
+    },
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Sub2`.
+    SubLocalLocal {
+        lhs: u16,
+        rhs: u16,
+    },
+    /// Fused `GetLocal(slot); Const(const_idx); Add2`.
+    AddLocalConst {
+        slot: u16,
+        const_idx: u32,
+    },
+    /// Fused `GetLocal(slot); Const(const_idx); Sub2`.
+    SubLocalConst {
+        slot: u16,
+        const_idx: u32,
+    },
+    /// Fused `GetLocal(dst); GetLocal(rhs); Add2; SetLocal(dst); Pop`.
+    AddAssignLocal {
+        dst: u16,
+        rhs: u16,
+    },
+    /// Fused `GetLocal(dst); Const(const_idx); Add2; SetLocal(dst); Pop`.
+    AddConstAssignLocal {
+        dst: u16,
+        const_idx: u32,
+    },
+    /// Fused `GetLocal(dst); Const(const_idx); Sub2; SetLocal(dst); Pop`.
+    SubConstAssignLocal {
+        dst: u16,
+        const_idx: u32,
+    },
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Le2; JumpIfNil(target)`.
+    JumpIfNotLeLocal {
+        lhs: u16,
+        rhs: u16,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Lt2; JumpIfNil(target)`.
+    JumpIfNotLtLocal {
+        lhs: u16,
+        rhs: u16,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Ge2; JumpIfNil(target)`.
+    JumpIfNotGeLocal {
+        lhs: u16,
+        rhs: u16,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); GetLocal(rhs); Gt2; JumpIfNil(target)`.
+    JumpIfNotGtLocal {
+        lhs: u16,
+        rhs: u16,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); Const(const_idx); Le2; JumpIfNil(target)`.
+    JumpIfNotLeLocalConst {
+        lhs: u16,
+        const_idx: u32,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); Const(const_idx); Lt2; JumpIfNil(target)`.
+    JumpIfNotLtLocalConst {
+        lhs: u16,
+        const_idx: u32,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); Const(const_idx); Ge2; JumpIfNil(target)`.
+    JumpIfNotGeLocalConst {
+        lhs: u16,
+        const_idx: u32,
+        target: u32,
+    },
+    /// Fused `GetLocal(lhs); Const(const_idx); Gt2; JumpIfNil(target)`.
+    JumpIfNotGtLocalConst {
+        lhs: u16,
+        const_idx: u32,
+        target: u32,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CmpKind {
+    Le,
+    Lt,
+    Ge,
+    Gt,
+}
+
+impl Op {
+    /// Return the branch target PC if this instruction jumps.
+    #[must_use]
+    pub const fn branch_target(&self) -> Option<u32> {
+        match *self {
+            Self::Jump(t)
+            | Self::JumpIfNil(t)
+            | Self::JumpIfTruthy(t)
+            | Self::JumpIfNotLeLocal { target: t, .. }
+            | Self::JumpIfNotLtLocal { target: t, .. }
+            | Self::JumpIfNotGeLocal { target: t, .. }
+            | Self::JumpIfNotGtLocal { target: t, .. }
+            | Self::JumpIfNotLeLocalConst { target: t, .. }
+            | Self::JumpIfNotLtLocalConst { target: t, .. }
+            | Self::JumpIfNotGeLocalConst { target: t, .. }
+            | Self::JumpIfNotGtLocalConst { target: t, .. } => Some(t),
+            _ => None,
+        }
+    }
+
+    fn remap_target(&mut self, map: &[u32]) {
+        let (Self::Jump(slot)
+        | Self::JumpIfNil(slot)
+        | Self::JumpIfTruthy(slot)
+        | Self::JumpIfNotLeLocal { target: slot, .. }
+        | Self::JumpIfNotLtLocal { target: slot, .. }
+        | Self::JumpIfNotGeLocal { target: slot, .. }
+        | Self::JumpIfNotGtLocal { target: slot, .. }
+        | Self::JumpIfNotLeLocalConst { target: slot, .. }
+        | Self::JumpIfNotLtLocalConst { target: slot, .. }
+        | Self::JumpIfNotGeLocalConst { target: slot, .. }
+        | Self::JumpIfNotGtLocalConst { target: slot, .. }) = self
+        else {
+            return;
+        };
+        *slot = map[*slot as usize];
+    }
 }
 
 /// A compiled bytecode chunk (either top-level script or a compiled `defun` function).
@@ -73,6 +209,14 @@ pub struct BytecodeChunk {
     pub arity: u16,
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
+    /// Execution count used for `:auto` and `:compile` Tier-2 native promotion.
+    pub exec_count: u64,
+    /// Cached flag indicating backward jumps or self-tail loops for hot promotion.
+    pub has_loop: bool,
+    /// Set once Tier-2 JIT compilation has been attempted (success or fallback).
+    pub jit_attempted: bool,
+    /// Optional native ARM64 JIT machine code compiled from this chunk.
+    pub jit_code: Option<Arc<JitCode>>,
 }
 
 impl BytecodeChunk {
@@ -341,6 +485,7 @@ impl Vm {
         let mut env = LexicalEnv::new();
         self.compile_expr(form, &mut chunk, &mut scope, &mut env)?;
         chunk.emit(Op::Return);
+        optimize_chunk(&mut chunk);
         Ok(chunk)
     }
 
@@ -355,6 +500,7 @@ impl Vm {
         let mut env = LexicalEnv::new();
         self.compile_expr(form, &mut chunk, &mut scope, &mut env)?;
         chunk.emit(Op::Return);
+        optimize_chunk(&mut chunk);
         Ok(chunk)
     }
 
@@ -1194,6 +1340,14 @@ impl Vm {
         chunk: &BytecodeChunk,
         initial_args: &[Value],
     ) -> Result<Value, ControlSignal> {
+        if self.fuel_remaining.is_none()
+            && chunk.has_loop
+            && let Some(jit) = compile_chunk_to_jit(chunk)
+            && let Some(val) = jit.call(initial_args)
+        {
+            self.clear_stale_mv();
+            return Ok(val);
+        }
         self.exec_bytecode_inner(Some(chunk), None, initial_args)
     }
 
@@ -1203,7 +1357,36 @@ impl Vm {
         bc_idx: u32,
         initial_args: &[Value],
     ) -> Result<Value, ControlSignal> {
+        if let Some(val) = self.maybe_try_jit_idx(bc_idx, initial_args) {
+            return Ok(val);
+        }
         self.exec_bytecode_inner(None, Some(bc_idx), initial_args)
+    }
+
+    #[inline]
+    fn maybe_try_jit_idx(&mut self, bc_idx: u32, args: &[Value]) -> Option<Value> {
+        if self.fuel_remaining.is_some() {
+            return None;
+        }
+        let is_compile_mode = matches!(self.evaluator_mode(), crate::EvaluatorMode::Compile);
+        let chunk = &mut self.bytecode_chunks[bc_idx as usize];
+        chunk.exec_count = chunk.exec_count.saturating_add(1);
+        if chunk.jit_code.is_none() && !chunk.jit_attempted {
+            let threshold = if is_compile_mode { 2 } else { 128 };
+            if chunk.has_loop || chunk.exec_count >= threshold {
+                chunk.jit_attempted = true;
+                if let Some(jit) = compile_chunk_to_jit(chunk) {
+                    chunk.jit_code = Some(jit);
+                }
+            }
+        }
+        if let Some(jit) = self.bytecode_chunks[bc_idx as usize].jit_code.clone()
+            && let Some(val) = jit.call(args)
+        {
+            self.clear_stale_mv();
+            return Some(val);
+        }
+        None
     }
 
     #[inline(always)]
@@ -1242,31 +1425,26 @@ impl Vm {
         stack: &mut Vec<Value>,
         frames: &mut Vec<crate::BcFrame>,
     ) -> Result<Value, ControlSignal> {
+        if self.fuel_remaining.is_some() {
+            self.tick_fuel(Value::NIL)?;
+        }
         let mut cur_slot: Option<u32> = init_slot;
         let mut frame_base: usize = 0;
         let mut pc: usize = 0;
 
         loop {
-            if self.fuel_remaining.is_some() {
-                self.tick_fuel(Value::NIL)?;
-            }
-            let (op, self_sym) = match cur_slot {
+            let op = match cur_slot {
                 None => {
-                    let c = root_chunk.expect("root chunk present when cur_slot is None");
-                    (c.code[pc], c.name)
+                    root_chunk
+                        .expect("root chunk present when cur_slot is None")
+                        .code[pc]
                 }
-                Some(idx) => {
-                    let c = &self.bytecode_chunks[idx as usize];
-                    (c.code[pc], c.name)
-                }
+                Some(idx) => self.bytecode_chunks[idx as usize].code[pc],
             };
             pc += 1;
             match op {
                 Op::Const(idx) => {
-                    let val = match cur_slot {
-                        None => root_chunk.unwrap().consts[idx as usize],
-                        Some(bi) => self.bytecode_chunks[bi as usize].consts[idx as usize],
-                    };
+                    let val = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, idx);
                     stack.push(val);
                 }
                 Op::Nil => stack.push(Value::NIL),
@@ -1284,6 +1462,11 @@ impl Vm {
                 }
                 Op::SetLocal(slot) => {
                     let val = *stack.last().unwrap();
+                    stack[frame_base + slot as usize] = val;
+                }
+                Op::PopSetLocal(slot) => {
+                    self.clear_stale_mv();
+                    let val = stack.pop().unwrap();
                     stack[frame_base + slot as usize] = val;
                 }
                 Op::GetGlobal(sym) => {
@@ -1313,41 +1496,73 @@ impl Vm {
                     stack.push(fn_val);
                 }
                 Op::Jump(target) => {
-                    pc = target as usize;
+                    self.bc_jump_to(target, &mut pc)?;
                 }
                 Op::JumpIfNil(target) => {
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_nil() {
-                        pc = target as usize;
+                        self.bc_jump_to(target, &mut pc)?;
                     }
                 }
                 Op::JumpIfTruthy(target) => {
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_truthy() {
-                        pc = target as usize;
+                        self.bc_jump_to(target, &mut pc)?;
                     }
                 }
                 Op::Add2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    if let Some(fast) = a.add_fixnum_fast(b) {
-                        stack.push(fast);
-                    } else {
-                        let res = self.num_add(a, b)?;
-                        stack.push(res);
-                    }
+                    let res = self.bc_add(a, b)?;
+                    stack.push(res);
+                }
+                Op::AddLocalLocal { lhs, rhs } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    let res = self.bc_add(a, b)?;
+                    stack.push(res);
+                }
+                Op::AddLocalConst { slot, const_idx } => {
+                    let a = stack[frame_base + slot as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    let res = self.bc_add(a, b)?;
+                    stack.push(res);
+                }
+                Op::AddAssignLocal { dst, rhs } => {
+                    let a = stack[frame_base + dst as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    let res = self.bc_add(a, b)?;
+                    stack[frame_base + dst as usize] = res;
+                }
+                Op::AddConstAssignLocal { dst, const_idx } => {
+                    let a = stack[frame_base + dst as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    let res = self.bc_add(a, b)?;
+                    stack[frame_base + dst as usize] = res;
                 }
                 Op::Sub2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    if let Some(fast) = a.sub_fixnum_fast(b) {
-                        stack.push(fast);
-                    } else {
-                        let res = self.num_sub(a, b)?;
-                        stack.push(res);
-                    }
+                    let res = self.bc_sub(a, b)?;
+                    stack.push(res);
+                }
+                Op::SubLocalLocal { lhs, rhs } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    let res = self.bc_sub(a, b)?;
+                    stack.push(res);
+                }
+                Op::SubLocalConst { slot, const_idx } => {
+                    let a = stack[frame_base + slot as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    let res = self.bc_sub(a, b)?;
+                    stack.push(res);
+                }
+                Op::SubConstAssignLocal { dst, const_idx } => {
+                    let a = stack[frame_base + dst as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    let res = self.bc_sub(a, b)?;
+                    stack[frame_base + dst as usize] = res;
                 }
                 Op::Mul2 => {
                     self.clear_stale_mv();
@@ -1376,48 +1591,100 @@ impl Vm {
                     stack.push(if eq { Value::T } else { Value::NIL });
                 }
                 Op::Lt2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    let lt = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
-                        fa < fb
-                    } else {
-                        self.num_cmp(a, b)? < std::cmp::Ordering::Equal
-                    };
+                    let lt = self.bc_cmp(a, b, CmpKind::Lt)?;
                     stack.push(if lt { Value::T } else { Value::NIL });
                 }
                 Op::Gt2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    let gt = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
-                        fa > fb
-                    } else {
-                        self.num_cmp(a, b)? > std::cmp::Ordering::Equal
-                    };
+                    let gt = self.bc_cmp(a, b, CmpKind::Gt)?;
                     stack.push(if gt { Value::T } else { Value::NIL });
                 }
                 Op::Le2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    let le = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
-                        fa <= fb
-                    } else {
-                        self.num_cmp(a, b)? <= std::cmp::Ordering::Equal
-                    };
+                    let le = self.bc_cmp(a, b, CmpKind::Le)?;
                     stack.push(if le { Value::T } else { Value::NIL });
                 }
                 Op::Ge2 => {
-                    self.clear_stale_mv();
                     let b = stack.pop().unwrap();
                     let a = stack.pop().unwrap();
-                    let ge = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
-                        fa >= fb
-                    } else {
-                        self.num_cmp(a, b)? >= std::cmp::Ordering::Equal
-                    };
+                    let ge = self.bc_cmp(a, b, CmpKind::Ge)?;
                     stack.push(if ge { Value::T } else { Value::NIL });
+                }
+                Op::JumpIfNotLeLocal { lhs, rhs, target } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    if !self.bc_cmp(a, b, CmpKind::Le)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotLtLocal { lhs, rhs, target } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    if !self.bc_cmp(a, b, CmpKind::Lt)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotGeLocal { lhs, rhs, target } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    if !self.bc_cmp(a, b, CmpKind::Ge)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotGtLocal { lhs, rhs, target } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = stack[frame_base + rhs as usize];
+                    if !self.bc_cmp(a, b, CmpKind::Gt)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotLeLocalConst {
+                    lhs,
+                    const_idx,
+                    target,
+                } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    if !self.bc_cmp(a, b, CmpKind::Le)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotLtLocalConst {
+                    lhs,
+                    const_idx,
+                    target,
+                } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    if !self.bc_cmp(a, b, CmpKind::Lt)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotGeLocalConst {
+                    lhs,
+                    const_idx,
+                    target,
+                } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    if !self.bc_cmp(a, b, CmpKind::Ge)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
+                }
+                Op::JumpIfNotGtLocalConst {
+                    lhs,
+                    const_idx,
+                    target,
+                } => {
+                    let a = stack[frame_base + lhs as usize];
+                    let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
+                    if !self.bc_cmp(a, b, CmpKind::Gt)? {
+                        self.bc_jump_to(target, &mut pc)?;
+                    }
                 }
                 Op::Eq2 => {
                     self.clear_stale_mv();
@@ -1470,8 +1737,33 @@ impl Vm {
                         }
                     }
                 }
+                Op::TailCallSelf(argc) => {
+                    if self.fuel_remaining.is_some() {
+                        self.tick_fuel(Value::NIL)?;
+                    }
+                    let argc = argc as usize;
+                    let src_start = stack.len() - argc;
+                    stack.copy_within(src_start.., frame_base);
+                    stack.truncate(frame_base + argc);
+                    pc = 0;
+                }
                 Op::CallGlobal { sym, argc } => {
+                    if self.fuel_remaining.is_some() {
+                        self.tick_fuel(Value::NIL)?;
+                    }
+                    let self_sym = match cur_slot {
+                        None => root_chunk.expect("root chunk").name,
+                        Some(idx) => self.bytecode_chunks[idx as usize].name,
+                    };
                     if self_sym == Some(sym) {
+                        if let Some(bi) = cur_slot {
+                            let start = stack.len() - argc as usize;
+                            if let Some(val) = self.maybe_try_jit_idx(bi, &stack[start..]) {
+                                stack.truncate(start);
+                                stack.push(val);
+                                continue;
+                            }
+                        }
                         // Zero-allocation fast path for recursive bytecode calls!
                         frames.push((cur_slot, pc, frame_base));
                         frame_base = stack.len() - argc as usize;
@@ -1512,6 +1804,12 @@ impl Vm {
                                             Value::from_symbol_raw(sym.0),
                                         ));
                                     }
+                                    if let Some(val) = self.maybe_try_jit_idx(idx, &stack[start..])
+                                    {
+                                        stack.truncate(start);
+                                        stack.push(val);
+                                        continue;
+                                    }
                                     frames.push((cur_slot, pc, frame_base));
                                     cur_slot = Some(idx);
                                     frame_base = start;
@@ -1524,6 +1822,13 @@ impl Vm {
                                         if self.bytecode_chunks[bc_idx as usize].arity
                                             == argc as u16
                                         {
+                                            if let Some(val) =
+                                                self.maybe_try_jit_idx(bc_idx, &stack[start..])
+                                            {
+                                                stack.truncate(start);
+                                                stack.push(val);
+                                                continue;
+                                            }
                                             frames.push((cur_slot, pc, frame_base));
                                             cur_slot = Some(bc_idx);
                                             frame_base = start;
@@ -1616,6 +1921,7 @@ impl Vm {
             arity: closure.params.required.len() as u16,
             code: Vec::new(),
             consts: Vec::new(),
+            ..Default::default()
         };
         let mut fn_scope = CompilerScope::new();
         for sym in closure.env.var_syms() {
@@ -1653,6 +1959,7 @@ impl Vm {
             }
         }
         fn_chunk.emit(Op::Return);
+        optimize_chunk(&mut fn_chunk);
 
         let bc_idx = self.bytecode_chunks.len() as u32;
         self.bytecode_chunks.push(fn_chunk);
@@ -1685,6 +1992,483 @@ impl Vm {
         }
         out
     }
+
+    #[inline(always)]
+    fn bc_add(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        self.clear_stale_mv();
+        if let Some(fast) = a.add_fixnum_fast(b) {
+            Ok(fast)
+        } else {
+            self.num_add(a, b)
+        }
+    }
+
+    #[inline(always)]
+    fn bc_sub(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        self.clear_stale_mv();
+        if let Some(fast) = a.sub_fixnum_fast(b) {
+            Ok(fast)
+        } else {
+            self.num_sub(a, b)
+        }
+    }
+
+    #[inline(always)]
+    fn bc_cmp(&mut self, a: Value, b: Value, kind: CmpKind) -> Result<bool, ControlSignal> {
+        self.clear_stale_mv();
+        let ord = if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum()) {
+            fa.cmp(&fb)
+        } else {
+            self.num_cmp(a, b)?
+        };
+        Ok(match kind {
+            CmpKind::Le => ord <= std::cmp::Ordering::Equal,
+            CmpKind::Lt => ord < std::cmp::Ordering::Equal,
+            CmpKind::Ge => ord >= std::cmp::Ordering::Equal,
+            CmpKind::Gt => ord > std::cmp::Ordering::Equal,
+        })
+    }
+
+    #[inline(always)]
+    fn bc_jump_to(&mut self, target: u32, pc: &mut usize) -> Result<(), ControlSignal> {
+        if (target as usize) < *pc && self.fuel_remaining.is_some() {
+            self.tick_fuel(Value::NIL)?;
+        }
+        *pc = target as usize;
+        Ok(())
+    }
+}
+
+impl BytecodeChunk {
+    /// Returns `true` if any instruction in this chunk forms a loop (backward branch or self-tail loop).
+    #[must_use]
+    pub fn has_backward_jump(&self) -> bool {
+        self.code.iter().enumerate().any(|(pc, op)| {
+            op.branch_target().is_some_and(|t| (t as usize) <= pc)
+                || matches!(op, Op::TailCallSelf(_))
+        })
+    }
+}
+
+const fn is_inline_jit_const(v: Value) -> bool {
+    matches!(
+        v.tag(),
+        Tag::Fixnum | Tag::Symbol | Tag::Char | Tag::SingleFloat
+    )
+}
+
+/// Lower a pure Tier-1 `BytecodeChunk` into native executable machine code via `rucl-jit`.
+///
+/// Returns `None` cleanly whenever an opcode or constant requires Tier-1 runtime/heap support.
+#[must_use]
+pub fn compile_chunk_to_jit(chunk: &BytecodeChunk) -> Option<Arc<JitCode>> {
+    if chunk.arity > 8 || chunk.code.is_empty() {
+        return None;
+    }
+    let const_inline = |idx: u32| -> Option<Value> {
+        let v = *chunk.consts.get(idx as usize)?;
+        is_inline_jit_const(v).then_some(v)
+    };
+    let mut ops = Vec::with_capacity(chunk.code.len());
+    for &op in &chunk.code {
+        let jit_op = match op {
+            Op::Const(idx) => JitOp::Const(const_inline(idx)?),
+            Op::Nil => JitOp::Nil,
+            Op::True => JitOp::True,
+            Op::Dup => JitOp::Dup,
+            Op::Pop => JitOp::Pop,
+            Op::GetLocal(s) => JitOp::GetLocal(s),
+            Op::SetLocal(s) => JitOp::SetLocal(s),
+            Op::PopSetLocal(s) => JitOp::PopSetLocal(s),
+            Op::Jump(t) => JitOp::Jump(t),
+            Op::JumpIfNil(t) => JitOp::JumpIfNil(t),
+            Op::JumpIfTruthy(t) => JitOp::JumpIfTruthy(t),
+            Op::Add2 => JitOp::Add2,
+            Op::Sub2 => JitOp::Sub2,
+            Op::Mul2 => JitOp::Mul2,
+            Op::NumEq2 => JitOp::Cmp2(JitCmp::NumEq),
+            Op::Lt2 => JitOp::Cmp2(JitCmp::Lt),
+            Op::Gt2 => JitOp::Cmp2(JitCmp::Gt),
+            Op::Le2 => JitOp::Cmp2(JitCmp::Le),
+            Op::Ge2 => JitOp::Cmp2(JitCmp::Ge),
+            Op::Eq2 => JitOp::Eq2,
+            Op::Not => JitOp::Not,
+            Op::AddLocalLocal { lhs, rhs } => JitOp::AddLocalLocal { lhs, rhs },
+            Op::SubLocalLocal { lhs, rhs } => JitOp::SubLocalLocal { lhs, rhs },
+            Op::AddLocalConst { slot, const_idx } => JitOp::AddLocalConst {
+                slot,
+                imm: const_inline(const_idx)?,
+            },
+            Op::SubLocalConst { slot, const_idx } => JitOp::SubLocalConst {
+                slot,
+                imm: const_inline(const_idx)?,
+            },
+            Op::AddAssignLocal { dst, rhs } => JitOp::AddAssignLocal { dst, rhs },
+            Op::AddConstAssignLocal { dst, const_idx } => JitOp::AddConstAssignLocal {
+                dst,
+                imm: const_inline(const_idx)?,
+            },
+            Op::SubConstAssignLocal { dst, const_idx } => JitOp::SubConstAssignLocal {
+                dst,
+                imm: const_inline(const_idx)?,
+            },
+            Op::JumpIfNotLeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Le,
+                lhs,
+                rhs,
+                target,
+            },
+            Op::JumpIfNotLtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Lt,
+                lhs,
+                rhs,
+                target,
+            },
+            Op::JumpIfNotGeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs,
+                rhs,
+                target,
+            },
+            Op::JumpIfNotGtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Gt,
+                lhs,
+                rhs,
+                target,
+            },
+            Op::JumpIfNotLeLocalConst {
+                lhs,
+                const_idx,
+                target,
+            } => JitOp::JumpIfNotCmpLocalConst {
+                cmp: JitCmp::Le,
+                lhs,
+                imm: const_inline(const_idx)?,
+                target,
+            },
+            Op::JumpIfNotLtLocalConst {
+                lhs,
+                const_idx,
+                target,
+            } => JitOp::JumpIfNotCmpLocalConst {
+                cmp: JitCmp::Lt,
+                lhs,
+                imm: const_inline(const_idx)?,
+                target,
+            },
+            Op::JumpIfNotGeLocalConst {
+                lhs,
+                const_idx,
+                target,
+            } => JitOp::JumpIfNotCmpLocalConst {
+                cmp: JitCmp::Ge,
+                lhs,
+                imm: const_inline(const_idx)?,
+                target,
+            },
+            Op::JumpIfNotGtLocalConst {
+                lhs,
+                const_idx,
+                target,
+            } => JitOp::JumpIfNotCmpLocalConst {
+                cmp: JitCmp::Gt,
+                lhs,
+                imm: const_inline(const_idx)?,
+                target,
+            },
+            Op::CallGlobal { sym, argc }
+                if chunk.name == Some(sym) && u16::from(argc) == chunk.arity =>
+            {
+                JitOp::CallSelf(argc)
+            }
+            Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
+            Op::TrimLocals(k) => JitOp::TrimLocals(k),
+            Op::Truncate(k) => JitOp::Truncate(k),
+            Op::Return => JitOp::Return,
+            _ => return None,
+        };
+        ops.push(jit_op);
+    }
+    compile_jit(&JitProgram {
+        arity: chunk.arity,
+        ops,
+    })
+}
+
+#[inline(always)]
+fn chunk_const(
+    chunks: &[BytecodeChunk],
+    root_chunk: Option<&BytecodeChunk>,
+    cur_slot: Option<u32>,
+    idx: u32,
+) -> Value {
+    match cur_slot {
+        None => root_chunk.expect("root chunk").consts[idx as usize],
+        Some(bi) => chunks[bi as usize].consts[idx as usize],
+    }
+}
+
+fn leads_directly_to_return(code: &[Op], mut pc: usize) -> bool {
+    for _ in 0..8 {
+        match code.get(pc) {
+            Some(Op::Return) => return true,
+            Some(Op::TrimLocals(_)) => pc += 1,
+            Some(Op::Jump(target)) => pc = *target as usize,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn no_mid_targets(is_target: &[bool], start: usize, len: usize) -> bool {
+    ((start + 1)..(start + len)).all(|idx| !is_target[idx])
+}
+
+/// Peephole optimizer pass preserving jump targets while fusing hot instruction sequences.
+pub fn optimize_chunk(chunk: &mut BytecodeChunk) {
+    // Pass 1 (length-preserving): self-tail-call detection, jump threading, jump-to-return.
+    let len = chunk.code.len();
+    for i in 0..len {
+        match chunk.code[i] {
+            Op::CallGlobal { sym, argc }
+                if chunk.name == Some(sym)
+                    && u16::from(argc) == chunk.arity
+                    && leads_directly_to_return(&chunk.code, i + 1) =>
+            {
+                chunk.code[i] = Op::TailCallSelf(argc);
+            }
+            Op::Jump(mut t) => {
+                for _ in 0..8 {
+                    match chunk.code.get(t as usize) {
+                        Some(Op::Jump(next)) if *next != t => t = *next,
+                        Some(Op::Return) => {
+                            chunk.code[i] = Op::Return;
+                            break;
+                        }
+                        _ => {
+                            chunk.code[i] = Op::Jump(t);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: collect all jump targets, then fuse contiguous superinstructions without
+    // swallowing any intermediate branch target.
+    let mut is_target = vec![false; len + 1];
+    for op in &chunk.code {
+        if let Some(t) = op.branch_target()
+            && (t as usize) < is_target.len()
+        {
+            is_target[t as usize] = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(len);
+    let mut old_to_new = vec![0_u32; len + 1];
+    let mut i = 0_usize;
+    let code = &chunk.code;
+    while i < len {
+        let new_pc = out.len() as u32;
+        let fused = if i + 5 <= len && no_mid_targets(&is_target, i, 5) {
+            match &code[i..i + 5] {
+                [
+                    Op::GetLocal(dst),
+                    Op::GetLocal(rhs),
+                    Op::Add2,
+                    Op::SetLocal(dst2),
+                    Op::Pop,
+                ] if dst == dst2 => Some((
+                    Op::AddAssignLocal {
+                        dst: *dst,
+                        rhs: *rhs,
+                    },
+                    5,
+                )),
+                [
+                    Op::GetLocal(dst),
+                    Op::Const(c),
+                    Op::Add2,
+                    Op::SetLocal(dst2),
+                    Op::Pop,
+                ] if dst == dst2 => Some((
+                    Op::AddConstAssignLocal {
+                        dst: *dst,
+                        const_idx: *c,
+                    },
+                    5,
+                )),
+                [
+                    Op::GetLocal(dst),
+                    Op::Const(c),
+                    Op::Sub2,
+                    Op::SetLocal(dst2),
+                    Op::Pop,
+                ] if dst == dst2 => Some((
+                    Op::SubConstAssignLocal {
+                        dst: *dst,
+                        const_idx: *c,
+                    },
+                    5,
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            if i + 4 <= len && no_mid_targets(&is_target, i, 4) {
+                match &code[i..i + 4] {
+                    [
+                        Op::GetLocal(lhs),
+                        Op::GetLocal(rhs),
+                        cmp,
+                        Op::JumpIfNil(target),
+                    ] => match cmp {
+                        Op::Le2 => Some((
+                            Op::JumpIfNotLeLocal {
+                                lhs: *lhs,
+                                rhs: *rhs,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Lt2 => Some((
+                            Op::JumpIfNotLtLocal {
+                                lhs: *lhs,
+                                rhs: *rhs,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Ge2 => Some((
+                            Op::JumpIfNotGeLocal {
+                                lhs: *lhs,
+                                rhs: *rhs,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Gt2 => Some((
+                            Op::JumpIfNotGtLocal {
+                                lhs: *lhs,
+                                rhs: *rhs,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        _ => None,
+                    },
+                    [Op::GetLocal(lhs), Op::Const(c), cmp, Op::JumpIfNil(target)] => match cmp {
+                        Op::Le2 => Some((
+                            Op::JumpIfNotLeLocalConst {
+                                lhs: *lhs,
+                                const_idx: *c,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Lt2 => Some((
+                            Op::JumpIfNotLtLocalConst {
+                                lhs: *lhs,
+                                const_idx: *c,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Ge2 => Some((
+                            Op::JumpIfNotGeLocalConst {
+                                lhs: *lhs,
+                                const_idx: *c,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        Op::Gt2 => Some((
+                            Op::JumpIfNotGtLocalConst {
+                                lhs: *lhs,
+                                const_idx: *c,
+                                target: *target,
+                            },
+                            4,
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if i + 3 <= len && no_mid_targets(&is_target, i, 3) {
+                match &code[i..i + 3] {
+                    [Op::GetLocal(lhs), Op::GetLocal(rhs), Op::Add2] => Some((
+                        Op::AddLocalLocal {
+                            lhs: *lhs,
+                            rhs: *rhs,
+                        },
+                        3,
+                    )),
+                    [Op::GetLocal(lhs), Op::GetLocal(rhs), Op::Sub2] => Some((
+                        Op::SubLocalLocal {
+                            lhs: *lhs,
+                            rhs: *rhs,
+                        },
+                        3,
+                    )),
+                    [Op::GetLocal(slot), Op::Const(c), Op::Add2] => Some((
+                        Op::AddLocalConst {
+                            slot: *slot,
+                            const_idx: *c,
+                        },
+                        3,
+                    )),
+                    [Op::GetLocal(slot), Op::Const(c), Op::Sub2] => Some((
+                        Op::SubLocalConst {
+                            slot: *slot,
+                            const_idx: *c,
+                        },
+                        3,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if i + 2 <= len && no_mid_targets(&is_target, i, 2) {
+                match &code[i..i + 2] {
+                    [Op::SetLocal(slot), Op::Pop] => Some((Op::PopSetLocal(*slot), 2)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+
+        if let Some((op, count)) = fused {
+            for k in 0..count {
+                old_to_new[i + k] = new_pc;
+            }
+            out.push(op);
+            i += count;
+        } else {
+            old_to_new[i] = new_pc;
+            out.push(code[i]);
+            i += 1;
+        }
+    }
+    old_to_new[len] = out.len() as u32;
+    for op in &mut out {
+        op.remap_target(&old_to_new);
+    }
+    chunk.code = out;
+    chunk.has_loop = chunk.has_backward_jump();
 }
 
 #[allow(dead_code)]

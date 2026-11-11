@@ -6307,8 +6307,18 @@ impl Vm {
                 target
             };
             let tier = match fn_val.as_function() {
-                Some((2, _)) => 1,
-                Some((0, c_idx)) if vm.closures[c_idx as usize].compiled_bc.is_some() => 1,
+                Some((2, bc_idx)) => {
+                    if vm.bytecode_chunks[bc_idx as usize].jit_code.is_some() {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                Some((0, c_idx)) => match vm.closures[c_idx as usize].compiled_bc {
+                    Some(bc_idx) if vm.bytecode_chunks[bc_idx as usize].jit_code.is_some() => 2,
+                    Some(_) => 1,
+                    None => 0,
+                },
                 Some((1, _)) => 2,
                 _ => 0,
             };

@@ -58,8 +58,13 @@ fn cli_evaluator_mode_flags() {
     assert!(out_file_interp.status.success());
     assert_eq!(String::from_utf8_lossy(&out_file_interp.stdout).trim(), "0");
     assert!(out_file_compile.status.success());
+    let expected_compile_tier = if cfg!(target_arch = "aarch64") {
+        "2"
+    } else {
+        "1"
+    };
     assert_eq!(
         String::from_utf8_lossy(&out_file_compile.stdout).trim(),
-        "1"
+        expected_compile_tier
     );
 }
