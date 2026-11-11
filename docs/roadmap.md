@@ -57,3 +57,20 @@ Every milestone is developed on its own focused Git branch following TDD (`make 
   - Tier-3 C-ABI AOT native code generator & unboxed SSA register execution engine.
 - [x] **Branch `feat/p5-polyglot-ffi`:**
   - Zero-copy pinned SIMD arrays (`Simple-Array Double-Float`) + C, C++, Fortran (`BLAS-DDOT` / `BLAS-DAXPY`), and Rust FFI bridge.
+
+## Phase 6: Full ANSI Numerical Tower (`crates/rucl-core` & `crates/rucl-vm`)
+- [x] **Branch `feat/p6-numerical-tower`:**
+  - Exact `Ratio` fractions (`1/3`, canonical `gcd` reduction and integer demotion), `Bignum` promotion on fixnum overflow (`(expt 2 100)`), `Complex` numbers (`#C(r i)`, canonical demotion when `imag == 0`), bitwise operations (`logand`, `logior`, `logxor`, `lognot`, `ash`), and rounding multiple values (`floor`, `ceiling`, `truncate`, `mod`, `rem`, `gcd`, `lcm`).
+
+## Phase 7: Full CLOS Class Hierarchy & Standard Method Combination (`crates/rucl-vm`)
+- [x] **Branch `feat/p7-full-clos`:**
+  - Topological Class Precedence List (CPL) inheritance, inherited slot merging, `:accessor` / `:reader` + `(setf (accessor obj) val)`, `:before` / `:after` / `:around` method combinations, `call-next-method`, `next-method-p`, `slot-boundp`, and `typep` across class hierarchies.
+
+## Phase 8: Extended `FORMAT`, `LOOP`, String Streams & Higher-Order Sequences (`crates/rucl-vm`)
+- [x] **Branch `feat/p8-stdlib-sequences-streams-format`:**
+  - Rich `FORMAT` (`~{...~^...~}` iteration, `~:[false~;true~]` / `~[...~]` conditionals, `~X` / `~B` / `~O` radices), extended `LOOP` (`across`, `always`, `never`, `thereis`, `count`, `maximize`, `minimize`), string streams (`with-output-to-string`, `read-from-string`, `prin1-to-string`, `princ-to-string`), and higher-order sequences (`remove-if-not`, `find-if`, `position-if`, `count-if`, `mapcan`, `coerce`, `multiple-value-list`).
+
+## Phase 9: File I/O, `LOAD`/`COMPILE-FILE`, and Multi-File `ruclo` System Builder (`crates/ruclo` & `crates/rucl-vm`)
+- [x] **Branch `feat/p9-ruclo-loader-and-compile-file`:**
+  - `with-open-file`, `probe-file`, `load`, `compile-file`, deterministic `ruclo.lock` generation, and `RucloManifest::build_and_load_system` loading multi-file `.asd` systems into a live `Vm`.
+

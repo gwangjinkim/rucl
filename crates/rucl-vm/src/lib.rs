@@ -624,6 +624,51 @@ impl Vm {
                         };
                         Ok(self.heap.alloc_str(&content))
                     }
+                    "WITH-OPEN-FILE" => {
+                        let args = self
+                            .heap
+                            .list_to_vec(tail)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                        let spec = self
+                            .heap
+                            .list_to_vec(args[0])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                        let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                        let path_val = self.eval(spec[1], env)?;
+                        let path_str = self.heap.get_str(path_val).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "Expected path string", path_val)
+                        })?;
+                        let mut is_output = false;
+                        for pair in spec[2..].chunks(2) {
+                            if pair.len() == 2 && self.designator_str(pair[0]) == "DIRECTION" {
+                                is_output = self.designator_str(pair[1]) == "OUTPUT";
+                            }
+                        }
+                        let initial_buf = if is_output {
+                            String::new()
+                        } else {
+                            std::fs::read_to_string(&path_str)
+                                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), form))?
+                        };
+                        let stream_idx = self.heap.vectors.len() as u32;
+                        self.heap
+                            .vectors
+                            .push(SpecializedVector::String(initial_buf));
+                        let stream_val = Value::from_vector(1, stream_idx);
+                        let mut sub_env = env.clone();
+                        sub_env.bind_var(stream_sym, stream_val);
+                        let res = self.eval_body(&args[1..], &mut sub_env)?;
+                        if is_output {
+                            if let SpecializedVector::String(s) =
+                                &self.heap.vectors[stream_idx as usize]
+                            {
+                                std::fs::write(&path_str, s).map_err(|e| {
+                                    self.make_error("FILE-ERROR", &e.to_string(), form)
+                                })?;
+                            }
+                        }
+                        Ok(res)
+                    }
                     "PROGV" => self.eval_progv(tail, env, form),
                     "HANDLER-CASE" => self.eval_handler_case(tail, env, form),
                     "RESTART-CASE" => self.eval_restart_case(tail, env, form),
@@ -3838,6 +3883,40 @@ impl Vm {
                 .map_err(|e| vm.make_error("READER-ERROR", &e.to_string(), args[0]))?
                 .unwrap_or(Value::NIL);
             Ok(val)
+        });
+        self.def_builtin("PROBE-FILE", |vm, args| {
+            let p = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            if std::path::Path::new(&p).exists() {
+                Ok(vm.heap.alloc_str(&p))
+            } else {
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin("LOAD", |vm, args| {
+            let p = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let src = std::fs::read_to_string(&p)
+                .map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+            vm.eval_str(&src)?;
+            Ok(Value::T)
+        });
+        self.def_builtin("COMPILE-FILE", |vm, args| {
+            let p = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let src = std::fs::read_to_string(&p)
+                .map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+            vm.eval_str(&src)?;
+            let fasl_path = format!("{p}.fasl");
+            let out_val = vm.heap.alloc_str(&fasl_path);
+            vm.multiple_values = vec![out_val, Value::NIL, Value::NIL];
+            Ok(out_val)
         });
 
         // Vector & FFI Array Primitives

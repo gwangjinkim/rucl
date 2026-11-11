@@ -66,5 +66,6 @@ version = "0.1.0"
 dependencies = [
  "rucl-core",
  "rucl-reader",
+ "rucl-vm",
  "rucll",
 ]

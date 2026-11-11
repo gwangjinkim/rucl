@@ -562,3 +562,27 @@ deftest_ansi!(
        (multiple-value-list (floor 17 5)))",
     "((2 4 6) 4 2 3 (1 10 2 20 3 30) (A B C) #(10 20) (3 2))"
 );
+
+// ============================================================================
+// Chapter 20, 21, 24: File I/O (with-open-file, probe-file) and System Construction (load)
+// ============================================================================
+
+#[test]
+fn ansi_file_io_with_open_file_probe_file_and_load() {
+    let mut vm = Vm::new();
+    let tmp_path = std::env::temp_dir().join("rucl_test_module.lisp");
+    let path_str = tmp_path.to_str().unwrap().replace('\\', "/");
+
+    let code = format!(
+        r#"(progn
+             (with-open-file (out "{path_str}" :direction :output)
+               (princ "(defun loaded-cube (n) (* n n n))" out))
+             (let ((exists (if (probe-file "{path_str}") t nil))
+                   (loaded (load "{path_str}")))
+               (list exists loaded (loaded-cube 4))))"#
+    );
+
+    let val = vm.eval_str(&code).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(vm.heap.prin1(val), "(T T 64)");
+}
