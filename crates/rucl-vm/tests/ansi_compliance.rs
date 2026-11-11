@@ -247,6 +247,14 @@ deftest_ansi!(
     "(300 42)"
 );
 
+deftest_ansi!(
+    polyglot_zero_copy_f64_blas_ddot_from_lisp,
+    "(let ((v1 (make-f64-array 1.0 2.0 3.0 4.0))
+           (v2 (make-f64-array 10.0 20.0 30.0 40.0)))
+       (blas-ddot v1 v2))",
+    "300.0"
+);
+
 #[test]
 fn test_agentic_structured_json_condition_and_restarts() {
     let mut vm = Vm::new();

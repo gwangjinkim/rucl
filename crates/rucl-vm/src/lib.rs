@@ -2567,6 +2567,39 @@ impl Vm {
 
         // Vector & FFI Array Primitives
         self.def_builtin("VECTOR", |vm, args| Ok(vm.heap.alloc_vector(args.to_vec())));
+        self.def_builtin("MAKE-F64-ARRAY", |vm, args| {
+            let mut elems = Vec::with_capacity(args.len());
+            for &a in args {
+                let f = a
+                    .as_fixnum()
+                    .map(|n| n as f64)
+                    .or_else(|| vm.heap.get_f64(a))
+                    .ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected number for F64 array", a)
+                    })?;
+                elems.push(f);
+            }
+            Ok(vm.heap.alloc_f64_vector(elems))
+        });
+        self.def_builtin("BLAS-DDOT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BLAS-DDOT requires 2 F64 vectors",
+                    Value::NIL,
+                ));
+            }
+            let xs = vm
+                .heap
+                .as_f64_slice(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected F64 vector", args[0]))?;
+            let ys = vm
+                .heap
+                .as_f64_slice(args[1])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected F64 vector", args[1]))?;
+            let dot: f64 = xs.iter().zip(ys.iter()).map(|(a, b)| a * b).sum();
+            Ok(vm.heap.alloc_f64(dot))
+        });
         self.def_builtin("AREF", |vm, args| {
             let idx = args[1].as_fixnum().unwrap_or(0) as usize;
             if let Some((_, v_idx)) = args[0].as_vector() {

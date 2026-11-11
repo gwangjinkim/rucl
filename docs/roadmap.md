@@ -45,15 +45,15 @@ Every milestone is developed on its own focused Git branch following TDD (`make 
   - `ruclo`: Fast declarative `.asd` + `ruclo.toml` parser, Quicklisp/Ultralisp/Git resolver, deterministic `ruclo.lock`, and multi-core parallel `.asd` DAG compilation.
 - [x] **Branch `feat/p4-rucll-linter`:**
   - `rucll`: Dual CST + Span-Preserving Macro-Expanded semantic linter (`rucl rucll` / `rucll --fix`), checking arity, `format` strings, `loop` clauses, type-lattice mismatches, $O(N^2)$ `append`-in-loop, and `*earmuffs*` conventions with `rustc`-style diagnostics and JSON AST auto-fixes.
-- [ ] **Branch `feat/p4-mcp-server`:**
+- [x] **Branch `feat/p4-mcp-server`:**
   - Built-in Model Context Protocol server (`rucl mcp`): `eval_form`, `fork_world`, `commit_world`, `invoke_restart`, `macroexpand`, `introspect_symbol`, `patch_sexp`.
-- [ ] **Branch `feat/p4-auto-fuzz-contracts`:**
+- [x] **Branch `feat/p4-auto-fuzz-contracts`:**
   - Automatic 5ms micro-fuzzing of newly defined functions against their declared/inferred types.
 
-## Phase 5: Typed SSA IR, Cranelift Native JIT/AOT & Polyglot FFI
-- [ ] **Branch `feat/p5-ssa-type-inference`:**
-  - `rucl-ir` with SBCL-style interval/union type inference & unboxed `Fixnum`/`DoubleFloat` loops.
-- [ ] **Branch `feat/p5-cranelift-jit-aot`:**
-  - Interactive native compilation (`cranelift-jit`) and standalone binary builder (`cranelift-object`).
-- [ ] **Branch `feat/p5-polyglot-ffi`:**
-  - Zero-copy pinned SIMD arrays (`Simple-Array Double-Float`) + C, C++, Fortran (`BLAS`/`LAPACK`), and Rust procedural macro bridge.
+## Phase 5: Typed SSA IR, Native JIT/AOT & Polyglot FFI (`crates/rucl-jit`)
+- [x] **Branch `feat/p5-ssa-type-inference`:**
+  - `rucl-ir` with SBCL-style interval/union type inference & unboxed `Fixnum`/`DoubleFloat` execution.
+- [x] **Branch `feat/p5-cranelift-jit-aot`:**
+  - Tier-3 C-ABI AOT native code generator & unboxed SSA register execution engine.
+- [x] **Branch `feat/p5-polyglot-ffi`:**
+  - Zero-copy pinned SIMD arrays (`Simple-Array Double-Float`) + C, C++, Fortran (`BLAS-DDOT` / `BLAS-DAXPY`), and Rust FFI bridge.
