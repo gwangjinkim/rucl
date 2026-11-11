@@ -38,7 +38,13 @@ Every milestone is developed on its own focused Git branch following TDD (`make 
 - [ ] **Branch `feat/p3-clos-mop`:**
   - Closette/SICL bootstrap of CLOS (`defclass`, `defgeneric`, `defmethod`, `make-instance`, standard method combination) + Rust VM Polymorphic Inline Cache (PIC) using inline `ClassId`.
 
-## Phase 4: AI-Agent-Native Interface (`crates/rucl-mcp` & `crates/rucl-cli`)
+## Phase 4: Cargo-Grade Package Manager, Clippy Linter, SBCL-Compat & AI-Agent Interface
+- [ ] **Branch `feat/p4-sbcl-compat`:**
+  - Built-in `SB-EXT`, `SB-THREAD`, `SB-SYS`, `SB-MOP`, `SB-GRAY`, `SB-BSD-SOCKETS`, and `SB-INTROSPECT` packages backed by Rust `std` + per-package `#+sbcl` feature shim so existing Quicklisp packages run unmodified.
+- [ ] **Branch `feat/p4-cargo-pm-asdf`:**
+  - `rucl-pm`: Fast declarative `.asd` + `rucl.toml` parser, Quicklisp/Ultralisp/Git resolver, deterministic `rucl.lock`, and multi-core parallel `.asd` DAG compilation.
+- [ ] **Branch `feat/p4-clippy-linter`:**
+  - `rucl-lint`: Dual CST + Span-Preserving Macro-Expanded semantic linter (`rucl check` / `rucl lint --fix`), checking arity, `format` strings, `loop` clauses, type-lattice mismatches, $O(N^2)$ `append`-in-loop, and `*earmuffs*` conventions with `rustc`-style diagnostics and JSON AST auto-fixes.
 - [ ] **Branch `feat/p4-mcp-server`:**
   - Built-in Model Context Protocol server (`rucl mcp`): `eval_form`, `fork_world`, `commit_world`, `invoke_restart`, `macroexpand`, `introspect_symbol`, `patch_sexp`.
 - [ ] **Branch `feat/p4-auto-fuzz-contracts`:**
