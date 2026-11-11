@@ -14,6 +14,7 @@ rucl-reader = { path = "../rucl-reader" }
 rucl-vm = { path = "../rucl-vm" }
 rucll = { path = "../rucll" }
 ruclo = { path = "../ruclo" }
+rucl-mcp = { path = "../rucl-mcp" }
 
 [lints]
 workspace = true

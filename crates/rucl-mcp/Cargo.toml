@@ -1,0 +1,14 @@
+[package]
+name = "rucl-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rucl-core = { path = "../rucl-core" }
+rucl-reader = { path = "../rucl-reader" }
+rucl-vm = { path = "../rucl-vm" }
+rucll = { path = "../rucll" }
+
+[lints]
+workspace = true

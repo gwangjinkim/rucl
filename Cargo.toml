@@ -6,6 +6,7 @@ members = [
     "crates/rucl-vm",
     "crates/rucll",
     "crates/ruclo",
+    "crates/rucl-mcp",
     "crates/rucl-cli",
 ]
 

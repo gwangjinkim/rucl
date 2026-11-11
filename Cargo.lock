@@ -7,6 +7,7 @@ name = "rucl-cli"
 version = "0.1.0"
 dependencies = [
  "rucl-core",
+ "rucl-mcp",
  "rucl-reader",
  "rucl-vm",
  "rucll",
@@ -16,6 +17,16 @@ dependencies = [
 [[package]]
 name = "rucl-core"
 version = "0.1.0"
+
+[[package]]
+name = "rucl-mcp"
+version = "0.1.0"
+dependencies = [
+ "rucl-core",
+ "rucl-reader",
+ "rucl-vm",
+ "rucll",
+]
 
 [[package]]
 name = "rucl-reader"

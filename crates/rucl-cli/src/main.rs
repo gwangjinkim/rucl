@@ -1,6 +1,7 @@
 //! `rucl` CLI: Interactive REPL, `rucll` Linter (`--fix`), `ruclo` `.asd` Package Manager,
 //! and `--agent-eval` JSON Sandbox Mode.
 
+use rucl_mcp::McpServer;
 use rucl_vm::{ControlSignal, Vm};
 use rucll::Rucll;
 use ruclo::RucloManifest;
@@ -10,6 +11,12 @@ use std::io::{self, BufRead, Write};
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut vm = Vm::new();
+
+    if args.len() >= 2 && args[1] == "mcp" {
+        let mut mcp = McpServer { vm };
+        mcp.run_stdio_loop();
+        return;
+    }
 
     if args.len() >= 3 && args[1] == "--eval" {
         match vm.eval_str(&args[2]) {
