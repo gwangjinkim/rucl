@@ -736,6 +736,76 @@ deftest_ansi!(
     "(\"HELLO\" T T :BLUE 20 (1 2 3) 50 80 \"line1\" 42 4 T 20 ((:K . 99) (:A . 1)) ((A . 1) (B . 2)) (+ 10 20) (:OK :OK :OK) T T (3 2))"
 );
 
+#[test]
+#[ignore = "benchmark"]
+fn bench_gabriel_vm_bytecode_clos_and_snapshots() {
+    use std::time::Instant;
+
+    let mut vm = Vm::new();
+
+    // 1. Gabriel TAK(18, 12, 6) — 63,609 recursive function calls
+    vm.eval_str(
+        "(defun tak (x y z)
+           (if (<= x y)
+               z
+               (tak (tak (- x 1) y z)
+                    (tak (- y 1) z x)
+                    (tak (- z 1) x y))))
+         (compile 'tak)",
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let tak_res = vm.eval_str("(tak 18 12 6)").unwrap();
+    let tak_elapsed = t0.elapsed();
+    assert_eq!(tak_res.as_fixnum(), Some(7));
+    println!(
+        "[BENCH] Gabriel TAK(18,12,6) [63,609 recursive calls, Tier-1 Bytecode]: {:?} ({:.1} ns/call)",
+        tak_elapsed,
+        tak_elapsed.as_nanos() as f64 / 63_609.0
+    );
+
+    // 2. Tight Loop Summation (1,000,000 iterations in Tier-1 Bytecode)
+    vm.eval_str(
+        "(defun sum-loop (n)
+           (let ((i 0) (acc 0))
+             (tagbody
+               top
+               (if (<= i n)
+                   (progn
+                     (setq acc (+ acc i))
+                     (setq i (+ i 1))
+                     (go top))))
+             acc))
+         (compile 'sum-loop)",
+    )
+    .unwrap();
+    let t1 = Instant::now();
+    let sum_res = vm.eval_str("(sum-loop 1000000)").unwrap();
+    let sum_elapsed = t1.elapsed();
+    assert_eq!(sum_res.as_fixnum(), Some(500_000_500_000));
+    println!(
+        "[BENCH] 1,000,000 Loop Iterations (Tier-1 Bytecode): {:?} ({:.2} ns/iter)",
+        sum_elapsed,
+        sum_elapsed.as_nanos() as f64 / 1_000_000.0
+    );
+
+    // 3. AI-Agent Heap Snapshot & Rollback (10,000 CoW world branches)
+    let t2 = Instant::now();
+    for _ in 0..10_000 {
+        let snap = vm.heap.snapshot();
+        let _ = vm
+            .heap
+            .cons(rucl_core::Value::from_fixnum(1), rucl_core::Value::NIL);
+        vm.heap.rollback(snap);
+    }
+    let snap_elapsed = t2.elapsed();
+    println!(
+        "[BENCH] 10,000 Heap Snapshot + Rollback cycles: {:?} ({:.1} ns/cycle)",
+        snap_elapsed,
+        snap_elapsed.as_nanos() as f64 / 10_000.0
+    );
+}
+
 deftest_ansi!(
     ansi_cxr_sets_trees_byte_specifiers_and_boole,
     "(list
