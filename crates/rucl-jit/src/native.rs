@@ -124,6 +124,7 @@ pub mod host_op {
                 | CALL_BC
                 | CALL_INDIRECT
                 | CALL_SETF_FN
+                | BOX_LOCAL
                 | MAKE_CLOSURE
                 | COLLECT_MV
                 | PUSH_MV
@@ -302,6 +303,10 @@ pub enum JitOp {
     BindMV1,
     SetCar,
     SetCdr,
+    GetCellLocal(u16),
+    SetCellLocal(u16),
+    GetUpval(u16),
+    SetUpval(u16),
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -421,6 +426,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::True
         | JitOp::Dup
         | JitOp::GetLocal(_)
+        | JitOp::GetCellLocal(_)
+        | JitOp::GetUpval(_)
         | JitOp::AddLocalLocal { .. }
         | JitOp::SubLocalLocal { .. }
         | JitOp::AddLocalConst { .. }
@@ -455,6 +462,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_)
         | JitOp::BindMV1
+        | JitOp::SetCellLocal(_)
+        | JitOp::SetUpval(_)
         | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
@@ -581,7 +590,7 @@ fn run_forward_masks(
                 }
                 push_edge(pc + 1, st);
             }
-            JitOp::Nil => {
+            JitOp::Nil | JitOp::GetCellLocal(_) | JitOp::GetUpval(_) => {
                 st.clear_slot(d);
                 push_edge(pc + 1, st);
             }
@@ -664,7 +673,7 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::ClearMV => {
+            JitOp::ClearMV | JitOp::SetCellLocal(_) | JitOp::SetUpval(_) => {
                 push_edge(pc + 1, st);
             }
             JitOp::Length | JitOp::FillPointer => {
@@ -1053,11 +1062,17 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
         max_slots = max_slots.max(d);
         let op = program.ops[pc];
         match op {
-            JitOp::Const(_) | JitOp::Nil | JitOp::True | JitOp::Dup | JitOp::GetLocal(_) => {
+            JitOp::Const(_)
+            | JitOp::Nil
+            | JitOp::True
+            | JitOp::Dup
+            | JitOp::GetLocal(_)
+            | JitOp::GetCellLocal(_)
+            | JitOp::GetUpval(_) => {
                 if matches!(op, JitOp::Dup) && d == 0 {
                     return None;
                 }
-                if let JitOp::GetLocal(s) = op
+                if let JitOp::GetLocal(s) | JitOp::GetCellLocal(s) = op
                     && s >= d
                 {
                     return None;
@@ -1072,7 +1087,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::SetLocal(s) => {
+            JitOp::SetLocal(s) | JitOp::SetCellLocal(s) => {
                 if d == 0 || s >= d {
                     return None;
                 }
@@ -1131,6 +1146,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Minusp
             | JitOp::Plusp
             | JitOp::BindMV1
+            | JitOp::SetUpval(_)
             | JitOp::CallGeneric1 { .. } => {
                 if d == 0 {
                     return None;
@@ -1448,6 +1464,12 @@ pub struct JitRuntimeCtx {
     pub jit_arities_len: u32,
     pub closure_bcs_len: u32,
     pub closure_bcs_ptr: *const u32,
+    pub lexical_cells_ptr: *mut Value,
+    pub lexical_cells_len: u32,
+    pub closure_upvals_meta_len: u32,
+    pub closure_upvals_meta_ptr: *const u64,
+    pub closure_upvals_data_ptr: *const u32,
+    pub closure_upvals_data_len: u32,
 }
 
 impl JitRuntimeCtx {
@@ -1481,7 +1503,30 @@ impl JitRuntimeCtx {
             jit_arities_len: 0,
             closure_bcs_len: 0,
             closure_bcs_ptr: std::ptr::null(),
+            lexical_cells_ptr: std::ptr::null_mut(),
+            lexical_cells_len: 0,
+            closure_upvals_meta_len: 0,
+            closure_upvals_meta_ptr: std::ptr::null(),
+            closure_upvals_data_ptr: std::ptr::null(),
+            closure_upvals_data_len: 0,
         }
+    }
+
+    /// Expose `Vm::lexical_cells` for inline `GetCellLocal`/`SetCellLocal`/`GetUpval`/`SetUpval`.
+    /// Passing an empty slice disables inline access cleanly (forcing bridged AST host fallback).
+    #[inline]
+    pub fn set_lexical_cells(&mut self, cells: &mut [Value]) {
+        self.lexical_cells_len = cells.len().min(u32::MAX as usize) as u32;
+        self.lexical_cells_ptr = cells.as_mut_ptr();
+    }
+
+    /// Expose per-closure upvalue cell spans `(offset << 32) | len` and packed cell indices.
+    #[inline]
+    pub fn set_closure_upvals(&mut self, meta: &[u64], data: &[u32]) {
+        self.closure_upvals_meta_len = meta.len().min(u32::MAX as usize) as u32;
+        self.closure_upvals_meta_ptr = meta.as_ptr();
+        self.closure_upvals_data_len = data.len().min(u32::MAX as usize) as u32;
+        self.closure_upvals_data_ptr = data.as_ptr();
     }
 
     /// Expose packed `(min_arity | (max_arity << 16))` array for direct native `CallIndirect`.
@@ -1845,6 +1890,24 @@ mod tests {
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_len), 132);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_ptr), 136);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, lexical_cells_ptr), 144);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, lexical_cells_len), 152);
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_meta_len),
+            156
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_meta_ptr),
+            160
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_data_ptr),
+            168
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_data_len),
+            176
+        );
     }
 
     #[test]

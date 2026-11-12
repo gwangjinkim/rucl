@@ -7265,6 +7265,22 @@ impl Vm {
             );
         }
         ctx.set_closure_bcs(&self.jit_closure_bcs);
+        if self.jit_closure_upval_meta.len() < self.closures.len() {
+            let start = self.jit_closure_upval_meta.len();
+            for c in &self.closures[start..] {
+                let off = self.jit_closure_upval_data.len() as u64;
+                let len = c.upval_cells.len() as u64;
+                self.jit_closure_upval_data
+                    .extend_from_slice(&c.upval_cells);
+                self.jit_closure_upval_meta.push((off << 32) | len);
+            }
+        }
+        ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
+        if self.env_cell_bridges.is_empty() {
+            ctx.set_lexical_cells(&mut self.lexical_cells);
+        } else {
+            ctx.set_lexical_cells(&mut []);
+        }
     }
 
     fn call_closure_fast(&mut self, c_idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
@@ -9198,6 +9214,13 @@ impl Vm {
                 if c_idx < self.jit_closure_bcs.len() {
                     self.jit_closure_bcs[c_idx] = bc_idx;
                 }
+                if c_idx < self.jit_closure_upval_meta.len() {
+                    let off = self.jit_closure_upval_data.len() as u64;
+                    let len = self.closures[c_idx].upval_cells.len() as u64;
+                    self.jit_closure_upval_data
+                        .extend_from_slice(&self.closures[c_idx].upval_cells);
+                    self.jit_closure_upval_meta[c_idx] = (off << 32) | len;
+                }
                 if let Some(fn_sym) = closure.name
                     && closure.upval_cells.is_empty()
                     && closure.env.is_empty()
@@ -10588,36 +10611,10 @@ impl crate::Vm {
                     });
                     out_ops.push(JitOp::PopSetLocal(slot));
                 }
-                Op::GetCellLocal(slot) => {
-                    out_ops.push(JitOp::GetLocal(slot));
-                    out_ops.push(JitOp::HostCall {
-                        kind: host_op::GET_CELL as u16,
-                        argc: 1,
-                        pushes: 1,
-                        arg: 0,
-                    });
-                }
-                Op::SetCellLocal(slot) => {
-                    out_ops.push(JitOp::GetLocal(slot));
-                    out_ops.push(JitOp::HostCall {
-                        kind: host_op::SET_CELL as u16,
-                        argc: 2,
-                        pushes: 1,
-                        arg: 0,
-                    });
-                }
-                Op::GetUpval(u) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::GET_UPVAL as u16,
-                    argc: 0,
-                    pushes: 1,
-                    arg: u64::from(u),
-                }),
-                Op::SetUpval(u) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_UPVAL as u16,
-                    argc: 1,
-                    pushes: 1,
-                    arg: u64::from(u),
-                }),
+                Op::GetCellLocal(slot) => out_ops.push(JitOp::GetCellLocal(slot)),
+                Op::SetCellLocal(slot) => out_ops.push(JitOp::SetCellLocal(slot)),
+                Op::GetUpval(u) => out_ops.push(JitOp::GetUpval(u)),
+                Op::SetUpval(u) => out_ops.push(JitOp::SetUpval(u)),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
                     let p_bc = proto.bc_idx;

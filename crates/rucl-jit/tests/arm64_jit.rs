@@ -2468,3 +2468,113 @@ fn jit_indirect_closure_dispatch_and_ctx_save_restore() {
     assert_eq!(ctx.cur_closure_idx, 2);
     assert_eq!(host.calls, vec![(host_op::RAISE_TYPE_ERROR, 3)]);
 }
+
+#[test]
+fn inline_lexical_cells_and_upvals() {
+    use rucl_core::Value;
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct UpvalHost {
+        calls: Vec<(u32, u64)>,
+        bridge_val: Value,
+    }
+    impl JitHost for UpvalHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push((op_kind, op_arg));
+            match op_kind {
+                host_op::GET_UPVAL => Some(self.bridge_val),
+                host_op::SET_UPVAL => {
+                    self.bridge_val = args[0];
+                    Some(args[0])
+                }
+                host_op::GET_CELL => Some(Value::from_fixnum(555)),
+                host_op::SET_CELL => Some(args[0]),
+                _ => Some(Value::NIL),
+            }
+        }
+    }
+
+    // Read & mutate boxed local cell directly (`cell_id` fixnum in local 0)
+    let cell_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetCellLocal(0), // old val
+            JitOp::GetLocal(1),     // delta
+            JitOp::Add2,
+            JitOp::SetCellLocal(0), // stores new val, leaves it on stack
+            JitOp::Return,
+        ],
+    })
+    .expect("compile cell_prog");
+
+    // Read upval 0, add arg0, store into upval 1, return sum
+    let upval_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetUpval(0),
+            JitOp::GetLocal(0),
+            JitOp::Add2,
+            JitOp::SetUpval(1),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile upval_prog");
+
+    let mut cells = vec![
+        Value::from_fixnum(10),
+        Value::from_fixnum(100),
+        Value::from_fixnum(0),
+    ];
+    let upval_meta = vec![2_u64]; // closure 0 -> span [0..2)
+    let upval_data = vec![1_u32, 2_u32]; // closure 0 upval[0]=cell 1, upval[1]=cell 2
+
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(Some(0));
+    ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &[]);
+    ctx.set_lexical_cells(&mut cells);
+    ctx.set_closure_upvals(&upval_meta, &upval_data);
+
+    let mut host = UpvalHost {
+        calls: Vec::new(),
+        bridge_val: Value::from_fixnum(900),
+    };
+
+    // Fast path: GetCellLocal + SetCellLocal with 0 host calls!
+    assert_eq!(
+        cell_prog.call_with_ctx(
+            &[Value::from_fixnum(0), Value::from_fixnum(7)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(17))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    // Fast path: GetUpval + SetUpval with 0 host calls!
+    assert_eq!(
+        upval_prog.call_with_ctx(&[Value::from_fixnum(23)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(123))
+    );
+    assert_eq!(host.calls, Vec::new());
+    assert_eq!(cells[0], Value::from_fixnum(17));
+    assert_eq!(cells[2], Value::from_fixnum(123));
+
+    // When lexical_cells_len == 0 (e.g., bridged AST env active), cleanly hits host fallback.
+    ctx.set_lexical_cells(&mut []);
+    assert_eq!(
+        upval_prog.call_with_ctx(&[Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(905))
+    );
+    assert_eq!(
+        host.calls,
+        vec![(host_op::GET_UPVAL, 0), (host_op::SET_UPVAL, 1)]
+    );
+    assert_eq!(host.bridge_val, Value::from_fixnum(905));
+}
