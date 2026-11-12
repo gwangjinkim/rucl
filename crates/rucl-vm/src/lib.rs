@@ -117,6 +117,10 @@ impl LexicalEnv {
         self.vars.iter().map(|(s, _)| *s).collect()
     }
 
+    pub(crate) fn var_entries(&self) -> &[(SymbolId, Rc<RefCell<Value>>)] {
+        &self.vars
+    }
+
     pub fn has_funcs_or_symbol_macros(&self) -> bool {
         !self.funcs.is_empty() || !self.symbol_macros.is_empty()
     }
@@ -631,6 +635,10 @@ pub struct Vm {
     pub(crate) jit_entries: Vec<usize>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
+    /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
+    pub(crate) env_cell_bridges: HashMap<u32, Rc<RefCell<Value>>>,
+    /// Deduplication map from `Rc::as_ptr` to `Vm::lexical_cells` index.
+    pub(crate) rc_to_cell_id: HashMap<usize, u32>,
 }
 
 impl Default for Vm {
@@ -687,6 +695,8 @@ impl Vm {
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
             lexical_cells: Vec::new(),
+            env_cell_bridges: HashMap::new(),
+            rc_to_cell_id: HashMap::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -2126,7 +2136,7 @@ impl Vm {
         self.eval_body(&forms, env)
     }
 
-    fn collect_declared_specials(&self, forms: &[Value]) -> Vec<SymbolId> {
+    pub(crate) fn collect_declared_specials(&self, forms: &[Value]) -> Vec<SymbolId> {
         let mut specials = Vec::new();
         let mut idx = 0;
         if forms.len() > 1 && self.heap.get_str(forms[0]).is_some() {
@@ -2876,7 +2886,7 @@ impl Vm {
         })
     }
 
-    fn eval_defun(
+    pub(crate) fn eval_defun(
         &mut self,
         tail: Value,
         env: &mut LexicalEnv,
@@ -4445,6 +4455,113 @@ impl Vm {
         Ok(())
     }
 
+    /// Read element `idx_val` from a vector, string, or displaced array (`AREF`/`SVREF`).
+    pub(crate) fn read_array_elem(
+        &mut self,
+        arr: Value,
+        idx_val: Value,
+        site: Value,
+    ) -> Result<Value, ControlSignal> {
+        let idx = idx_val.as_fixnum().unwrap_or(0) as usize;
+        let (target_arr, target_idx) = self.heap.resolve_displaced(arr, idx);
+        if let Some((_, v_idx)) = target_arr.as_vector() {
+            match &self.heap.vectors[v_idx as usize] {
+                SpecializedVector::General(vec) => {
+                    Ok(vec.get(target_idx).copied().unwrap_or(Value::NIL))
+                }
+                SpecializedVector::String(_) => {
+                    let ch = self
+                        .heap
+                        .get_char_at(target_arr, target_idx)
+                        .map_err(|m| self.make_error("INDEX-ERROR", &m, site))?;
+                    Ok(Value::from_char(ch))
+                }
+                SpecializedVector::F64(vec) => {
+                    let f = vec.get(target_idx).copied().unwrap_or(0.0);
+                    Ok(self.heap.alloc_f64(f))
+                }
+                SpecializedVector::I32(vec) => Ok(Value::from_fixnum(i64::from(
+                    vec.get(target_idx).copied().unwrap_or(0),
+                ))),
+                SpecializedVector::U8(vec) => Ok(Value::from_fixnum(i64::from(
+                    vec.get(target_idx).copied().unwrap_or(0),
+                ))),
+            }
+        } else if self.heap.get_str(target_arr).is_some() {
+            let ch = self
+                .heap
+                .get_char_at(target_arr, target_idx)
+                .map_err(|m| self.make_error("INDEX-ERROR", &m, site))?;
+            Ok(Value::from_char(ch))
+        } else {
+            Err(self.make_error("TYPE-ERROR", "Expected an ARRAY", arr))
+        }
+    }
+
+    /// Return active length of a proper list or vector/string sequence (`LENGTH`).
+    pub(crate) fn seq_length(&mut self, v: Value) -> Result<Value, ControlSignal> {
+        if v.is_list() {
+            let items = self
+                .heap
+                .list_to_vec(v)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, v))?;
+            Ok(Value::from_fixnum(items.len() as i64))
+        } else if let Some(len) = self.heap.vector_active_len(v) {
+            Ok(Value::from_fixnum(len as i64))
+        } else {
+            Err(self.make_error("TYPE-ERROR", "Not a sequence", v))
+        }
+    }
+
+    /// Mutate an indexed sequence/array element (`kind`: `0`=array/bit, `1`=char/schar, `2`=elt).
+    pub(crate) fn write_elem_place(
+        &mut self,
+        seq: Value,
+        idx_val: Value,
+        new_val: Value,
+        kind: u8,
+        site: Value,
+    ) -> Result<Value, ControlSignal> {
+        let idx =
+            match kind {
+                0 => idx_val.as_fixnum().unwrap_or(0) as usize,
+                _ => idx_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Expected non-negative index", site)
+                })? as usize,
+            };
+        match kind {
+            1 => {
+                let ch = new_val
+                    .as_char()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", new_val))?;
+                self.heap
+                    .set_char_at(seq, idx, ch)
+                    .map_err(|m| self.make_error("INDEX-ERROR", &m, site))?;
+            }
+            2 if seq.is_cons() => {
+                let mut cur = seq;
+                for _ in 0..idx {
+                    let Some(cid) = cur.as_cons() else {
+                        return Err(self.make_error(
+                            "INDEX-ERROR",
+                            "List index out of bounds",
+                            site,
+                        ));
+                    };
+                    cur = self.heap.conses.cdr(cid);
+                }
+                let Some(cid) = cur.as_cons() else {
+                    return Err(self.make_error("INDEX-ERROR", "List index out of bounds", site));
+                };
+                self.heap.conses.set_car(cid, new_val);
+            }
+            _ => {
+                self.write_array_elem(seq, idx, new_val, site)?;
+            }
+        }
+        Ok(new_val)
+    }
+
     fn write_array_elem(
         &mut self,
         arr: Value,
@@ -4460,7 +4577,7 @@ impl Vm {
         Ok(())
     }
 
-    fn parse_list_place(name: &str) -> Option<Vec<bool>> {
+    pub(crate) fn parse_list_place(name: &str) -> Option<Vec<bool>> {
         let ord_cdrs = match name {
             "SECOND" => Some(1),
             "THIRD" => Some(2),
@@ -4837,28 +4954,15 @@ impl Vm {
             }
             "AREF" | "SVREF" | "BIT" | "SBIT" => {
                 let arr = self.eval(p_items[1], env)?;
-                let idx = self.eval(p_items[2], env)?.as_fixnum().unwrap_or(0) as usize;
+                let idx_val = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
-                self.write_array_elem(arr, idx, new_val, p_items[2])?;
-                Ok(new_val)
+                self.write_elem_place(arr, idx_val, new_val, 0, p_items[2])
             }
             "CHAR" | "SCHAR" => {
                 let str_val = self.eval(p_items[1], env)?;
-                let idx = self
-                    .eval(p_items[2], env)?
-                    .as_fixnum()
-                    .filter(|&n| n >= 0)
-                    .ok_or_else(|| {
-                        self.make_error("TYPE-ERROR", "Expected non-negative index", p_items[2])
-                    })? as usize;
+                let idx_val = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
-                let ch = new_val
-                    .as_char()
-                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", new_val))?;
-                self.heap
-                    .set_char_at(str_val, idx, ch)
-                    .map_err(|m| self.make_error("INDEX-ERROR", &m, p_items[2]))?;
-                Ok(new_val)
+                self.write_elem_place(str_val, idx_val, new_val, 1, p_items[2])
             }
             "FILL-POINTER" => {
                 let arr = self.eval(p_items[1], env)?;
@@ -4877,38 +4981,9 @@ impl Vm {
             }
             "ELT" => {
                 let seq = self.eval(p_items[1], env)?;
-                let idx = self
-                    .eval(p_items[2], env)?
-                    .as_fixnum()
-                    .filter(|&n| n >= 0)
-                    .ok_or_else(|| {
-                        self.make_error("TYPE-ERROR", "Expected non-negative index", p_items[2])
-                    })? as usize;
+                let idx_val = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
-                if seq.is_cons() {
-                    let mut cur = seq;
-                    for _ in 0..idx {
-                        let Some(cid) = cur.as_cons() else {
-                            return Err(self.make_error(
-                                "INDEX-ERROR",
-                                "List index out of bounds",
-                                p_items[2],
-                            ));
-                        };
-                        cur = self.heap.conses.cdr(cid);
-                    }
-                    let Some(cid) = cur.as_cons() else {
-                        return Err(self.make_error(
-                            "INDEX-ERROR",
-                            "List index out of bounds",
-                            p_items[2],
-                        ));
-                    };
-                    self.heap.conses.set_car(cid, new_val);
-                } else {
-                    self.write_array_elem(seq, idx, new_val, p_items[2])?;
-                }
-                Ok(new_val)
+                self.write_elem_place(seq, idx_val, new_val, 2, p_items[2])
             }
             "NTH" => {
                 let idx = self
@@ -9085,20 +9160,7 @@ impl Vm {
             }
             Ok(acc)
         });
-        self.def_builtin("LENGTH", |vm, args| {
-            let v = args[0];
-            if v.is_list() {
-                let items = vm
-                    .heap
-                    .list_to_vec(v)
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, v))?;
-                Ok(Value::from_fixnum(items.len() as i64))
-            } else if let Some(len) = vm.heap.vector_active_len(v) {
-                Ok(Value::from_fixnum(len as i64))
-            } else {
-                Err(vm.make_error("TYPE-ERROR", "Not a sequence", v))
-            }
-        });
+        self.def_builtin("LENGTH", |vm, args| vm.seq_length(args[0]));
         self.def_builtin("NTH", |vm, args| {
             let n = args[0]
                 .as_fixnum()
@@ -10696,42 +10758,8 @@ impl Vm {
             let dot: f64 = xs.iter().zip(ys.iter()).map(|(a, b)| a * b).sum();
             Ok(vm.heap.alloc_f64(dot))
         });
-        let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> = |vm, args| {
-            let idx = args[1].as_fixnum().unwrap_or(0) as usize;
-            let (target_arr, target_idx) = vm.heap.resolve_displaced(args[0], idx);
-            if let Some((_, v_idx)) = target_arr.as_vector() {
-                match &vm.heap.vectors[v_idx as usize] {
-                    SpecializedVector::General(vec) => {
-                        Ok(vec.get(target_idx).copied().unwrap_or(Value::NIL))
-                    }
-                    SpecializedVector::String(_) => {
-                        let ch = vm
-                            .heap
-                            .get_char_at(target_arr, target_idx)
-                            .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
-                        Ok(Value::from_char(ch))
-                    }
-                    SpecializedVector::F64(vec) => {
-                        let f = vec.get(target_idx).copied().unwrap_or(0.0);
-                        Ok(vm.heap.alloc_f64(f))
-                    }
-                    SpecializedVector::I32(vec) => Ok(Value::from_fixnum(i64::from(
-                        vec.get(target_idx).copied().unwrap_or(0),
-                    ))),
-                    SpecializedVector::U8(vec) => Ok(Value::from_fixnum(i64::from(
-                        vec.get(target_idx).copied().unwrap_or(0),
-                    ))),
-                }
-            } else if vm.heap.get_str(target_arr).is_some() {
-                let ch = vm
-                    .heap
-                    .get_char_at(target_arr, target_idx)
-                    .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
-                Ok(Value::from_char(ch))
-            } else {
-                Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
-            }
-        };
+        let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> =
+            |vm, args| vm.read_array_elem(args[0], args[1], args[1]);
         self.def_builtin("AREF", read_array_at);
         self.def_builtin("SVREF", read_array_at);
         self.def_builtin("FILL-POINTER", |vm, args| {
