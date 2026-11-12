@@ -7187,7 +7187,9 @@ impl JitHost for Vm {
             self.clear_stale_mv();
         }
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
-        self.refresh_jit_ctx(ctx, 0);
+        if res.is_ok() && host_op::may_reallocate_jit_ctx(op_kind) {
+            self.refresh_jit_ctx(ctx, 0);
+        }
         match res {
             Ok(val) => {
                 if host_op::may_produce_mv(op_kind) {
@@ -11538,6 +11540,63 @@ mod tests {
                 && keep_chunk.code.iter().any(|op| matches!(op, Op::NumEq2)),
             "Expected REMOVE-IF-NOT lambda to inline Mod2 + NumEq2 directly in outer loop, got {:?}",
             keep_chunk.code
+        );
+    }
+
+    #[test]
+    fn read_only_host_calls_skip_refresh_jit_ctx() {
+        let mut vm = Vm::new();
+        let ht = vm.eval_str("(defparameter *p32-ht* (make-hash-table)) (setf (gethash 'k *p32-ht*) 42) *p32-ht*").unwrap();
+        let probe_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "*P32-HT*")
+            .unwrap();
+        let k_sym = Value::from_symbol_raw(
+            vm.heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_user_pkg, "K")
+                .unwrap()
+                .0,
+        );
+
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        vm.refresh_jit_ctx(&mut ctx, 0);
+        let sentinel = 0x1234_5678_u32;
+        ctx.vec_descs_len = sentinel;
+
+        let got_global = <Vm as JitHost>::host_call(
+            &mut vm,
+            &mut ctx,
+            host_op::GET_GLOBAL,
+            probe_sym.0 as u64,
+            &[],
+        );
+        assert_eq!(got_global, Some(ht));
+        assert_eq!(
+            ctx.vec_descs_len, sentinel,
+            "GET_GLOBAL should skip full refresh_jit_ctx"
+        );
+
+        let got_hash =
+            <Vm as JitHost>::host_call(&mut vm, &mut ctx, host_op::GETHASH, 0, &[k_sym, ht]);
+        assert_eq!(got_hash, Some(Value::from_fixnum(42)));
+        assert_eq!(
+            ctx.vec_descs_len, sentinel,
+            "GETHASH should skip full refresh_jit_ctx"
+        );
+
+        let cons_res = <Vm as JitHost>::host_call(
+            &mut vm,
+            &mut ctx,
+            host_op::FALLBACK_CONS,
+            0,
+            &[Value::from_fixnum(1), Value::NIL],
+        );
+        assert!(cons_res.is_some());
+        assert_ne!(
+            ctx.vec_descs_len, sentinel,
+            "FALLBACK_CONS must refresh JitRuntimeCtx"
         );
     }
 }
