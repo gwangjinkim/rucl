@@ -717,8 +717,23 @@ enum CompileOp {
     Zerop,
     Minusp,
     Plusp,
+    ListHof(ListHofKind),
     Bailout,
     Call,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ListHofKind {
+    Mapcar,
+    RemoveIf { keep: bool },
+    Every,
+    Some,
+}
+
+enum ListHofFn {
+    InlineLambda { param_val: Value, body: Vec<Value> },
+    ClDirectSym(SymbolId),
+    Dynamic,
 }
 
 #[inline]
@@ -809,6 +824,11 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "ZEROP" => CompileOp::Zerop,
         "MINUSP" => CompileOp::Minusp,
         "PLUSP" => CompileOp::Plusp,
+        "MAPCAR" => CompileOp::ListHof(ListHofKind::Mapcar),
+        "REMOVE-IF" => CompileOp::ListHof(ListHofKind::RemoveIf { keep: false }),
+        "REMOVE-IF-NOT" => CompileOp::ListHof(ListHofKind::RemoveIf { keep: true }),
+        "EVERY" => CompileOp::ListHof(ListHofKind::Every),
+        "SOME" => CompileOp::ListHof(ListHofKind::Some),
         "DESTRUCTURING-BIND" => CompileOp::DestructuringBind,
         "MULTIPLE-VALUE-SETQ" => CompileOp::MultipleValueSetq,
         "MULTIPLE-VALUE-CALL" => CompileOp::MultipleValueCall,
@@ -3359,7 +3379,14 @@ impl Vm {
                             | CompileOp::Zerop
                             | CompileOp::Minusp
                             | CompileOp::Plusp
+                            | CompileOp::ListHof(_)
                     )
+                {
+                    compile_op = CompileOp::Call;
+                }
+                if matches!(compile_op, CompileOp::ListHof(_))
+                    && (items.len() != 3
+                        || self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg)
                 {
                     compile_op = CompileOp::Call;
                 }
@@ -3391,6 +3418,11 @@ impl Vm {
                         let c = chunk.add_const(items.get(1).copied().unwrap_or(Value::NIL));
                         chunk.emit(Op::Const(c));
                         scope.stack_depth += 1;
+                    }
+                    CompileOp::ListHof(hof_kind) => {
+                        self.compile_list_hof(
+                            hof_kind, sym, items[1], items[2], chunk, scope, macro_env,
+                        )?;
                     }
                     CompileOp::Progn => {
                         self.compile_sequence(&items[1..], chunk, scope, macro_env)?;
@@ -5479,6 +5511,276 @@ impl Vm {
         let _ = var_sym;
         let let_form = self.heap.list(&let_parts);
         let block_form = self.heap.list(&[block_sym, Value::NIL, let_form]);
+        self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    fn is_direct_callable_cl_op(op: CompileOp) -> bool {
+        matches!(
+            op,
+            CompileOp::Funcall
+                | CompileOp::Add
+                | CompileOp::Sub
+                | CompileOp::Mul
+                | CompileOp::Div
+                | CompileOp::Inc1
+                | CompileOp::Dec1
+                | CompileOp::NumEq
+                | CompileOp::Lt
+                | CompileOp::Gt
+                | CompileOp::Le
+                | CompileOp::Ge
+                | CompileOp::Eq
+                | CompileOp::Eql
+                | CompileOp::Member
+                | CompileOp::Typep
+                | CompileOp::Not
+                | CompileOp::Cons
+                | CompileOp::Car
+                | CompileOp::Cdr
+                | CompileOp::Consp
+                | CompileOp::Listp
+                | CompileOp::Aref
+                | CompileOp::Length
+                | CompileOp::Schar
+                | CompileOp::CharCode
+                | CompileOp::CodeChar
+                | CompileOp::CharEq
+                | CompileOp::CharCase { .. }
+                | CompileOp::Position
+                | CompileOp::FillPointer
+                | CompileOp::VectorPush
+                | CompileOp::VectorPushExtend
+                | CompileOp::Gethash
+                | CompileOp::Values
+                | CompileOp::Ash
+                | CompileOp::Logand
+                | CompileOp::Logior
+                | CompileOp::Logxor
+                | CompileOp::Mod
+                | CompileOp::Zerop
+                | CompileOp::Minusp
+                | CompileOp::Plusp
+                | CompileOp::ListHof(_)
+                | CompileOp::Call
+        )
+    }
+
+    fn parse_list_hof_fn(&self, fn_form: Value, scope: &mut CompilerScope) -> ListHofFn {
+        // Peel optional `(function ...)` wrapper produced by `#'`.
+        let mut unwrapped = fn_form;
+        if let Ok(parts) = self.heap.list_to_vec(fn_form)
+            && parts.len() == 2
+            && let Some(head_raw) = parts[0].as_symbol_raw()
+        {
+            let head_sym = SymbolId(head_raw);
+            if self.heap.symbols.name(head_sym) == "FUNCTION"
+                && self.heap.symbols.get(head_sym).package == self.heap.symbols.cl_pkg
+            {
+                if let Some(target_raw) = parts[1].as_symbol_raw() {
+                    let target_sym = SymbolId(target_raw);
+                    let sym_info = self.heap.symbols.get(target_sym);
+                    let op_kind = classify_compile_op(self.heap.symbols.name(target_sym));
+                    if sym_info.package == self.heap.symbols.cl_pkg
+                        && !sym_info.is_macro
+                        && sym_info.function != Value::UNBOUND
+                        && Self::is_direct_callable_cl_op(op_kind)
+                        && matches!(scope.resolve_or_capture(target_sym, false), Ok(None))
+                        && scope.self_fn_sym != Some(target_sym)
+                    {
+                        return ListHofFn::ClDirectSym(target_sym);
+                    }
+                    return ListHofFn::Dynamic;
+                }
+                unwrapped = parts[1];
+            }
+        }
+
+        if let Ok(lambda_parts) = self.heap.list_to_vec(unwrapped)
+            && lambda_parts.len() >= 2
+            && let Some(head_raw) = lambda_parts[0].as_symbol_raw()
+        {
+            let head_sym = SymbolId(head_raw);
+            if self.heap.symbols.name(head_sym) == "LAMBDA"
+                && self.heap.symbols.get(head_sym).package == self.heap.symbols.cl_pkg
+                && let Ok(params) = self.heap.list_to_vec(lambda_parts[1])
+                && params.len() == 1
+                && let Some(p_raw) = params[0].as_symbol_raw()
+            {
+                let p_sym = SymbolId(p_raw);
+                let p_name = self.heap.symbols.name(p_sym);
+                let p_info = self.heap.symbols.get(p_sym);
+                if !p_name.starts_with('&')
+                    && p_info.package != self.heap.symbols.keyword_pkg
+                    && !p_info.is_constant
+                    && params[0] != Value::NIL
+                    && params[0] != Value::T
+                {
+                    return ListHofFn::InlineLambda {
+                        param_val: params[0],
+                        body: lambda_parts[2..].to_vec(),
+                    };
+                }
+            }
+        }
+
+        ListHofFn::Dynamic
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_list_hof(
+        &mut self,
+        kind: ListHofKind,
+        hof_sym: SymbolId,
+        fn_form: Value,
+        seq_form: Value,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let fn_kind = self.parse_list_hof_fn(fn_form, scope);
+
+        let block_sym = self.heap.symbols.intern_cl("BLOCK");
+        let ret_from_sym = self.heap.symbols.intern_cl("RETURN-FROM");
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let if_sym = self.heap.symbols.intern_cl("IF");
+        let progn_sym = self.heap.symbols.intern_cl("PROGN");
+        let when_sym = self.heap.symbols.intern_cl("WHEN");
+        let unless_sym = self.heap.symbols.intern_cl("UNLESS");
+        let setq_sym = self.heap.symbols.intern_cl("SETQ");
+        let tagbody_sym = self.heap.symbols.intern_cl("TAGBODY");
+        let go_sym = self.heap.symbols.intern_cl("GO");
+        let listp_sym = self.heap.symbols.intern_cl("LISTP");
+        let consp_sym = self.heap.symbols.intern_cl("CONSP");
+        let car_sym = self.heap.symbols.intern_cl("CAR");
+        let cdr_sym = self.heap.symbols.intern_cl("CDR");
+        let cons_sym = self.heap.symbols.intern_cl("CONS");
+        let nreverse_sym = self.heap.symbols.intern_cl("NREVERSE");
+        let funcall_sym = self.heap.symbols.intern_cl("FUNCALL");
+        let function_sym = self.heap.symbols.intern_cl("FUNCTION");
+
+        let g_blk = self.gensym_val("HOF-BLK");
+        let g_seq = self.gensym_val("HOF-SEQ");
+        let g_cur = self.gensym_val("HOF-CUR");
+        let g_start = self.gensym_val("HOF-START");
+        let g_done = self.gensym_val("HOF-DONE");
+        let g_fn = self.gensym_val("HOF-FN");
+
+        let make_call = |heap: &mut Heap, elem: Value| -> Value {
+            match &fn_kind {
+                ListHofFn::InlineLambda { param_val, body } => {
+                    let binding = heap.list(&[*param_val, elem]);
+                    let bindings = heap.list(&[binding]);
+                    let mut parts = vec![let_sym, bindings];
+                    parts.extend_from_slice(body);
+                    heap.list(&parts)
+                }
+                ListHofFn::ClDirectSym(target_sym) => {
+                    heap.list(&[Value::from_symbol_raw(target_sym.0), elem])
+                }
+                ListHofFn::Dynamic => heap.list(&[funcall_sym, g_fn, elem]),
+            }
+        };
+
+        let mut bindings = Vec::new();
+        if matches!(fn_kind, ListHofFn::Dynamic) {
+            bindings.push(self.heap.list(&[g_fn, fn_form]));
+        }
+        bindings.push(self.heap.list(&[g_seq, seq_form]));
+        bindings.push(self.heap.list(&[g_cur, Value::NIL]));
+        let uses_acc = matches!(kind, ListHofKind::Mapcar | ListHofKind::RemoveIf { .. });
+        let g_acc = if uses_acc {
+            let acc = self.gensym_val("HOF-ACC");
+            bindings.push(self.heap.list(&[acc, Value::NIL]));
+            acc
+        } else {
+            Value::NIL
+        };
+        let bindings_list = self.heap.list(&bindings);
+
+        let go_start = self.heap.list(&[go_sym, g_start]);
+        let go_done = self.heap.list(&[go_sym, g_done]);
+        let consp_cur = self.heap.list(&[consp_sym, g_cur]);
+        let exit_chk = self.heap.list(&[unless_sym, consp_cur, go_done]);
+        let car_cur = self.heap.list(&[car_sym, g_cur]);
+        let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
+        let step_cur = self.heap.list(&[setq_sym, g_cur, cdr_cur]);
+
+        let body_step = match kind {
+            ListHofKind::Mapcar => {
+                let mapped = make_call(&mut self.heap, car_cur);
+                let pushed = self.heap.list(&[cons_sym, mapped, g_acc]);
+                self.heap.list(&[setq_sym, g_acc, pushed])
+            }
+            ListHofKind::RemoveIf { keep } => {
+                let g_elem = self.gensym_val("HOF-ELEM");
+                let pred_call = make_call(&mut self.heap, g_elem);
+                let pushed = self.heap.list(&[cons_sym, g_elem, g_acc]);
+                let push_acc = self.heap.list(&[setq_sym, g_acc, pushed]);
+                let guard = self.heap.list(&[
+                    if keep { when_sym } else { unless_sym },
+                    pred_call,
+                    push_acc,
+                ]);
+                let elem_bind = self.heap.list(&[g_elem, car_cur]);
+                let eb = self.heap.list(&[elem_bind]);
+                self.heap.list(&[let_sym, eb, guard])
+            }
+            ListHofKind::Every => {
+                let pred_call = make_call(&mut self.heap, car_cur);
+                let ret_nil = self.heap.list(&[ret_from_sym, g_blk, Value::NIL]);
+                self.heap.list(&[unless_sym, pred_call, ret_nil])
+            }
+            ListHofKind::Some => {
+                let g_res = self.gensym_val("HOF-RES");
+                let pred_call = make_call(&mut self.heap, car_cur);
+                let ret_res = self.heap.list(&[ret_from_sym, g_blk, g_res]);
+                let when_res = self.heap.list(&[when_sym, g_res, ret_res]);
+                let res_bind = self.heap.list(&[g_res, pred_call]);
+                let rb = self.heap.list(&[res_bind]);
+                self.heap.list(&[let_sym, rb, when_res])
+            }
+        };
+
+        let tb = self.heap.list(&[
+            tagbody_sym,
+            g_start,
+            exit_chk,
+            body_step,
+            step_cur,
+            go_start,
+            g_done,
+        ]);
+
+        let done_val = match kind {
+            ListHofKind::Mapcar | ListHofKind::RemoveIf { .. } => {
+                self.heap.list(&[nreverse_sym, g_acc])
+            }
+            ListHofKind::Every => Value::T,
+            ListHofKind::Some => Value::NIL,
+        };
+        // Dotted tail preserves ANSI TYPE-ERROR via `(car g_cur)` without extra loops.
+        let tail_check = self.heap.list(&[if_sym, g_cur, car_cur, done_val]);
+        let init_cur = self.heap.list(&[setq_sym, g_cur, g_seq]);
+        let fast_branch = self.heap.list(&[progn_sym, init_cur, tb, tail_check]);
+
+        let fallback_fn = if matches!(fn_kind, ListHofFn::Dynamic) {
+            g_fn
+        } else {
+            fn_form
+        };
+        let hof_fn_ref = self
+            .heap
+            .list(&[function_sym, Value::from_symbol_raw(hof_sym.0)]);
+        let fallback_branch = self
+            .heap
+            .list(&[funcall_sym, hof_fn_ref, fallback_fn, g_seq]);
+
+        let listp_guard = self.heap.list(&[listp_sym, g_seq]);
+        let dispatch = self
+            .heap
+            .list(&[if_sym, listp_guard, fast_branch, fallback_branch]);
+        let let_form = self.heap.list(&[let_sym, bindings_list, dispatch]);
+        let block_form = self.heap.list(&[block_sym, g_blk, let_form]);
         self.compile_expr(block_form, chunk, scope, macro_env)
     }
 
@@ -11179,6 +11481,63 @@ mod tests {
         assert!(
             lowered.callees.contains(&(rev_sym, rev_fn)),
             "Expected REVERSE recorded in jit_callees for invalidation"
+        );
+    }
+
+    #[test]
+    fn list_hofs_inline_without_hof_host_calls() {
+        let mut vm = Vm::new();
+        vm.eval_str(
+            "(progn
+               (defun hof-every-plus (xs) (every #'plusp xs))
+               (defun hof-keep-mod (xs m) (remove-if-not (lambda (x) (= (mod x m) 0)) xs))
+               (hof-every-plus '(1 2 3))
+               (hof-keep-mod '(1 2 3 4) 2))",
+        )
+        .unwrap();
+        let ev_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "HOF-EVERY-PLUS")
+            .unwrap();
+        let ev_bc = match vm.heap.symbols.get(ev_sym).function.as_function().unwrap() {
+            (2, bc) => bc,
+            (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+            (k, i) => panic!("Unexpected fn {k}:{i}"),
+        };
+        let chunk = vm.bytecode_chunks[ev_bc as usize].clone();
+        // Fast path should use Consp/Car/Cdr/Plusp directly (not Op::CallGlobal { sym: EVERY })
+        // except on the non-listp sequence fallback branch; and MUST NOT allocate MakeClosure!
+        assert!(
+            chunk.code.iter().any(|op| matches!(op, Op::Plusp))
+                && chunk.code.iter().any(|op| matches!(op, Op::Consp)),
+            "Expected EVERY #'PLUSP to inline Plusp + Consp list traversal, got {:?}",
+            chunk.code
+        );
+
+        let keep_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "HOF-KEEP-MOD")
+            .unwrap();
+        let keep_bc = match vm
+            .heap
+            .symbols
+            .get(keep_sym)
+            .function
+            .as_function()
+            .unwrap()
+        {
+            (2, bc) => bc,
+            (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+            (k, i) => panic!("Unexpected fn {k}:{i}"),
+        };
+        let keep_chunk = &vm.bytecode_chunks[keep_bc as usize];
+        assert!(
+            keep_chunk.code.iter().any(|op| matches!(op, Op::Mod2))
+                && keep_chunk.code.iter().any(|op| matches!(op, Op::NumEq2)),
+            "Expected REMOVE-IF-NOT lambda to inline Mod2 + NumEq2 directly in outer loop, got {:?}",
+            keep_chunk.code
         );
     }
 }

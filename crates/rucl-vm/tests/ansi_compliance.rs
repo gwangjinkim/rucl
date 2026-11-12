@@ -3454,3 +3454,57 @@ fn ansi_p32_native_closure_fast_and_fused_predicates() {
         format!("(17 46 28 344 {expected_tier} {expected_tier})")
     );
 }
+
+#[test]
+fn ansi_p32_inline_list_hof_transforms() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p32-map-bias (bias xs)
+                 (incf bias 5)
+                 (mapcar (lambda (x) (+ x bias)) xs))
+               (defun p32-keep-eq (item seq)
+                 (remove-if-not (lambda (x) (eql x item)) seq))
+               (defun p32-drop-even (seq)
+                 (remove-if #'evenp seq))
+               (defun p32-all-pos (seq)
+                 (every #'plusp seq))
+               (defun p32-any-big (xs)
+                 (some (lambda (x) (and (> x 10) (* x 2))) xs))
+               (let ((order nil))
+                 (let ((m-res (p32-map-bias 5 '(1 2 3)))
+                       (m-nil (mapcar #'1+ nil))
+                       (k-list (p32-keep-eq 2 '(1 2 3 2 4)))
+                       (k-vec (p32-keep-eq 2 #(1 2 3 2)))
+                       (d-list (p32-drop-even '(1 2 3 4 5)))
+                       (d-str (remove-if (lambda (c) (digit-char-p c)) \"a1b2\"))
+                       (e1 (p32-all-pos '(1 2 3)))
+                       (e2 (p32-all-pos '(1 0 3)))
+                       (e3 (p32-all-pos nil))
+                       (e4 (every #'plusp #(1 2 3)))
+                       (s1 (p32-any-big '(1 5 12 20)))
+                       (s2 (some #'evenp #(1 3 4 5)))
+                       (dotted-err (handler-case (mapcar #'1+ '(1 . 2))
+                                     (type-error () :dotted-err)))
+                       (ord-res (mapcar (progn (push :fn order) #'1+)
+                                        (progn (push :seq order) '(10 20))))
+                       (shadow-res (flet ((mapcar (f s) (list :shadow (funcall f (car s)))))
+                                     (mapcar #'1+ '(9)))))
+                   (dotimes (i 200)
+                     (p32-keep-eq 2 '(1 2 3 2 4))
+                     (p32-all-pos '(1 2 3)))
+                   (list m-res m-nil k-list k-vec d-list d-str e1 e2 e3 e4 s1 s2
+                         dotted-err ord-res (nreverse order) shadow-res
+                         (sb-ext:function-tier #'p32-keep-eq)
+                         (sb-ext:function-tier #'p32-all-pos)))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!(
+            "((11 12 13) NIL (2 2) #(2 2) (1 3 5) \"ab\" T NIL T T 24 T :DOTTED-ERR (11 21) (:FN :SEQ) (:SHADOW 10) {expected_tier} {expected_tier})"
+        )
+    );
+}
