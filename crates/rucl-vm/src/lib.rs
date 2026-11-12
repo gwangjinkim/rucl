@@ -13273,34 +13273,7 @@ impl Vm {
             }
         });
         self.def_builtin("CONCATENATE", |vm, args| {
-            let mut total_bytes = 0usize;
-            for &a in &args[1..] {
-                if let Some(len) = vm.heap.with_str(a, str::len) {
-                    total_bytes += len;
-                }
-            }
-            if total_bytes <= 6 {
-                let mut buf = [0u8; 6];
-                let mut pos = 0usize;
-                for &a in &args[1..] {
-                    let _ = vm.heap.with_str(a, |s| {
-                        let end = (pos + s.len()).min(6);
-                        buf[pos..end].copy_from_slice(&s.as_bytes()[..(end - pos)]);
-                        pos = end;
-                    });
-                }
-                if let Some(short) = std::str::from_utf8(&buf[..pos])
-                    .ok()
-                    .and_then(Value::from_short_str)
-                {
-                    return Ok(short);
-                }
-            }
-            let mut out = String::with_capacity(total_bytes);
-            for &a in &args[1..] {
-                let _ = vm.heap.with_str(a, |s| out.push_str(s));
-            }
-            Ok(vm.heap.alloc_owned_str(out))
+            concat_str_values(vm, args.get(1..).unwrap_or(&[]))
         });
 
         self.register_sbcl_compat_packages();
@@ -13838,4 +13811,69 @@ pub(crate) fn real_div_rem<const MODE: u8>(
         Value::from_f32(rf as f32)
     };
     Ok((vm.heap.alloc_int(qf as i128), rv))
+}
+
+/// Single-pass string concatenation across `ShortStr`, heap strings, and character sequences.
+#[inline]
+pub(crate) fn concat_str_values(vm: &mut Vm, args: &[Value]) -> Result<Value, ControlSignal> {
+    let mut stack_buf = [0u8; 64];
+    let mut stack_len = 0usize;
+    let mut spill: Option<String> = None;
+
+    #[inline(always)]
+    fn push_str(
+        stack_buf: &mut [u8; 64],
+        stack_len: &mut usize,
+        spill: &mut Option<String>,
+        s: &str,
+    ) {
+        if let Some(out) = spill.as_mut() {
+            out.push_str(s);
+            return;
+        }
+        let next = *stack_len + s.len();
+        if next <= stack_buf.len() {
+            stack_buf[*stack_len..next].copy_from_slice(s.as_bytes());
+            *stack_len = next;
+        } else {
+            let mut out = String::with_capacity(next);
+            out.push_str(std::str::from_utf8(&stack_buf[..*stack_len]).expect("valid utf8 prefix"));
+            out.push_str(s);
+            *spill = Some(out);
+        }
+    }
+
+    for &arg in args {
+        if let Some((buf, len)) = arg.as_short_str_bytes() {
+            let s = std::str::from_utf8(&buf[..len]).expect("valid short str utf8");
+            push_str(&mut stack_buf, &mut stack_len, &mut spill, s);
+        } else if vm
+            .heap
+            .with_str(arg, |s| {
+                push_str(&mut stack_buf, &mut stack_len, &mut spill, s);
+            })
+            .is_some()
+        {
+        } else {
+            let elems = vm.sequence_elements(arg)?;
+            for ch_val in elems {
+                let Some(ch) = ch_val.as_char() else {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected CHARACTER", ch_val));
+                };
+                let mut tmp = [0u8; 4];
+                let s = ch.encode_utf8(&mut tmp);
+                push_str(&mut stack_buf, &mut stack_len, &mut spill, s);
+            }
+        }
+    }
+
+    if let Some(owned) = spill {
+        Ok(vm.heap.alloc_owned_str(owned))
+    } else if stack_len <= 6 {
+        let s = std::str::from_utf8(&stack_buf[..stack_len]).expect("valid utf8");
+        Ok(Value::from_short_str(s).expect("<= 6 bytes"))
+    } else {
+        let s = std::str::from_utf8(&stack_buf[..stack_len]).expect("valid utf8");
+        Ok(vm.heap.alloc_owned_str(s.to_owned()))
+    }
 }

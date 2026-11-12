@@ -57,6 +57,7 @@ pub mod host_op {
     pub const GETHASH: u32 = 47;
     pub const VECTOR_PUSH_EXTEND: u32 = 48;
     pub const VALUES: u32 = 49;
+    pub const CONCAT_STR: u32 = 50;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -1321,7 +1322,7 @@ impl JitVecDesc {
     pub const KIND_I32: u32 = 4;
 
     #[inline]
-    fn from_sv(sv: &mut SpecializedVector) -> Self {
+    pub fn from_sv(sv: &mut SpecializedVector) -> Self {
         match sv {
             SpecializedVector::General(vec) => Self {
                 ptr: vec.as_mut_ptr().cast::<u8>(),
@@ -1968,6 +1969,7 @@ mod tests {
         assert!(!host_op::may_reallocate_jit_ctx(host_op::SET_GETHASH));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_CELL));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::AREF));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::CONCAT_STR));
         assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_GLOBAL));
         assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_INDIRECT));
         assert!(host_op::may_reallocate_jit_ctx(host_op::FALLBACK_CONS));

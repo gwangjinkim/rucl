@@ -3650,3 +3650,31 @@ fn ansi_p34_jit_maphash_batch_and_inline_string_eq() {
         format!("(300 1 \"k-12\" T {expected_tier})")
     );
 }
+
+#[test]
+fn ansi_p34_concat_str_fast_path_and_edge_cases() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p34-concat-mix (a b c)
+                 (list (concatenate 'string)
+                       (concatenate 'string a b)
+                       (concatenate 'simple-string a b c)
+                       (concatenate 'base-string \"x\" '(#\\y #\\z))
+                       (concatenate 'string \"0123456789\" \"abcdef\" \"ghijkl\" \"mnopqr\"
+                                    \"stuvwx\" \"yz0123\" \"456789\" \"ABCDEF\" \"GHIJKL\" \"extra-spill\")))
+               (dotimes (_ 135)
+                 (p34-concat-mix \"ab\" \"cd\" \"efg\"))
+               (list (p34-concat-mix \"ab\" \"cd\" \"efg\")
+                     (sb-ext:function-tier #'p34-concat-mix)))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!(
+            "((\"\" \"abcd\" \"abcdefg\" \"xyz\" \"0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLextra-spill\") {expected_tier})"
+        )
+    );
+}

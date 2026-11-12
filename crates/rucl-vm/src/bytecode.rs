@@ -267,6 +267,8 @@ pub enum Op {
     Gethash(bool),
     /// Fast `(values v0 .. v{n-1})`: pops `n` values, populates MV and pushes `v0`.
     Values(u8),
+    /// Fast `(concatenate 'string s0 .. s{n-1})`: pops `n` sequence args, pushes concatenated string.
+    ConcatStr(u8),
     /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
     CharCase {
         up: bool,
@@ -712,6 +714,7 @@ enum CompileOp {
     VectorPushExtend,
     Gethash,
     Values,
+    ConcatStr,
     Ash,
     Logand,
     Logior,
@@ -821,6 +824,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "VECTOR-PUSH-EXTEND" => CompileOp::VectorPushExtend,
         "GETHASH" => CompileOp::Gethash,
         "VALUES" => CompileOp::Values,
+        "CONCATENATE" => CompileOp::ConcatStr,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -2316,6 +2320,16 @@ impl Vm {
             .then_some(self.heap.conses.car(arg_cid))
     }
 
+    fn is_string_type_spec(&self, val: Value) -> bool {
+        let Some(sid) = val.as_symbol_raw() else {
+            return false;
+        };
+        let sym = SymbolId(sid);
+        let name = self.heap.symbols.name(sym);
+        matches!(name, "STRING" | "SIMPLE-STRING" | "BASE-STRING")
+            && self.heap.symbols.find_in(self.heap.symbols.cl_pkg, name) == Some(sym)
+    }
+
     fn quoted_member_tails(&self, list_expr: Value) -> Option<Vec<(Value, Value)>> {
         let list_val = self.quoted_const_arg(list_expr)?;
         if list_val.is_nil() {
@@ -3378,6 +3392,7 @@ impl Vm {
                             | CompileOp::VectorPushExtend
                             | CompileOp::Gethash
                             | CompileOp::Values
+                            | CompileOp::ConcatStr
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -5081,6 +5096,27 @@ impl Vm {
                         chunk.emit(Op::Values(argc));
                         scope.stack_depth -= u16::from(argc) - 1;
                     }
+                    CompileOp::ConcatStr
+                        if items.len() >= 2
+                            && items.len() <= 18
+                            && self
+                                .quoted_const_arg(items[1])
+                                .is_some_and(|spec| self.is_string_type_spec(spec)) =>
+                    {
+                        let n = items.len() - 2;
+                        if n == 0 {
+                            let empty = self.heap.alloc_str("");
+                            let c = chunk.add_const(empty);
+                            chunk.emit(Op::Const(c));
+                            scope.stack_depth += 1;
+                        } else {
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                            }
+                            chunk.emit(Op::ConcatStr(n as u8));
+                            scope.stack_depth -= n as u16 - 1;
+                        }
+                    }
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
@@ -5584,6 +5620,7 @@ impl Vm {
                 | CompileOp::VectorPushExtend
                 | CompileOp::Gethash
                 | CompileOp::Values
+                | CompileOp::ConcatStr
                 | CompileOp::Ash
                 | CompileOp::Logand
                 | CompileOp::Logior
@@ -7302,6 +7339,31 @@ impl Vm {
                 self.multiple_values.extend_from_slice(args);
                 Ok(args.first().copied().unwrap_or(Value::NIL))
             }
+            host_op::CONCAT_STR => {
+                let val = crate::concat_str_values(self, args)?;
+                if let Some((1, idx)) = val.as_vector() {
+                    if self.jit_vec_descs.len() == idx as usize
+                        && self.jit_vec_fps.len() == idx as usize
+                    {
+                        let (items, _) = self.heap.vectors.items_and_dirty_mut();
+                        self.jit_vec_descs
+                            .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
+                        self.jit_vec_fps.push(-1);
+                    } else {
+                        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                        sync_jit_vec_descs(
+                            &mut self.jit_vec_descs,
+                            &mut self.jit_vec_fps,
+                            items,
+                            dirty,
+                            &self.heap.vector_meta,
+                        );
+                    }
+                    ctx.set_vec_descs(&self.jit_vec_descs);
+                    ctx.set_vec_fps(&self.jit_vec_fps);
+                }
+                Ok(val)
+            }
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
                 let matched = args[0].as_instance().is_some_and(|(cid, _)| {
@@ -8862,6 +8924,13 @@ impl Vm {
                     stack.truncate(start);
                     stack.push(res);
                 }
+                Op::ConcatStr(argc) => {
+                    self.clear_stale_mv();
+                    let start = stack.len().saturating_sub(argc as usize);
+                    let res = bc_try_call!(crate::concat_str_values(self, &stack[start..]));
+                    stack.truncate(start);
+                    stack.push(res);
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -9839,7 +9908,10 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, d, &mut depths, &mut work)?;
                 visit(target as usize, d, &mut depths, &mut work)?;
             }
-            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) | Op::Values(argc) => {
+            Op::CallGlobal { argc, .. }
+            | Op::CallSelf(argc)
+            | Op::Values(argc)
+            | Op::ConcatStr(argc) => {
                 let nd = d.checked_sub(u16::from(argc))? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
@@ -11000,6 +11072,17 @@ impl crate::Vm {
                     }
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::VALUES as u16,
+                        argc,
+                        pushes: 1,
+                        arg: 0,
+                    });
+                }
+                Op::ConcatStr(argc) => {
+                    if argc > 16 {
+                        return None;
+                    }
+                    out_ops.push(JitOp::HostCall {
+                        kind: host_op::CONCAT_STR as u16,
                         argc,
                         pushes: 1,
                         arg: 0,
