@@ -2589,3 +2589,527 @@ deftest_ansi!(
        (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"no-digits-here\"))",
     "((7 13 #(7 10) #(10 13)) (4 9 #(4 7) #(7 9)) (0 6 #(0 5) #(5 6)) (NIL) (0 6 #(0 3) #(3 6)) (0 7 #(0) #(6)) (2 12 #(2 3 4 5 6 7 8 9 10 11) #(3 4 5 6 7 8 9 10 11 12)) (2 8 #(2 5) #(5 8)) (0 2 #(0) #(1)) (3 8 #(3 6) #(6 8)) (0 0 #() #()) (5 10 #(5 8) #(8 10)) NIL)"
 );
+
+#[test]
+fn ansi_p29_inline_non_escaping_flet_and_labels() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-flet-shadow ()
+                 (let ((x 10))
+                   (flet ((add-x (y &optional (z (+ y 1) z-p))
+                            (list (+ x y z) z-p)))
+                     (let ((x 99))
+                       (list (add-x 5) (add-x 5 10))))))
+               (defun p29-block-scope ()
+                 (block b
+                   (flet ((exit-b (v) (return-from b (+ v 100))))
+                     (block b
+                       (exit-b 7)
+                       999))))
+               (defun p29-labels-mut (n)
+                 (let ((acc 0))
+                   (labels ((bump (k)
+                              (when (= k 3) (return-from bump 100))
+                              (incf acc k)
+                              acc)
+                            (twice (k)
+                              (bump k)
+                              (bump k)))
+                     (dotimes (i n)
+                       (twice i))
+                     acc)))
+               (defun p29-escaping-and-rec (n)
+                 (labels ((fact (k) (if (<= k 1) 1 (* k (fact (1- k))))))
+                   (let ((fn #'fact))
+                     (funcall fn n))))
+               (list (p29-flet-shadow)
+                     (p29-block-scope)
+                     (p29-labels-mut 5)
+                     (p29-escaping-and-rec 5)
+                     (sb-ext:function-tier #'p29-labels-mut)))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert_eq!(printed, "(((21 NIL) (25 T)) 107 14 120 2)");
+
+    for fname in ["P29-FLET-SHADOW", "P29-BLOCK-SCOPE", "P29-LABELS-MUT"] {
+        let sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, fname)
+            .expect("symbol exists");
+        let fn_val = vm.heap.symbols.get(sym).function;
+        let bc_idx = match fn_val.as_function() {
+            Some((2, i)) => i as usize,
+            Some((0, ci)) => vm.closures[ci as usize].compiled_bc.unwrap() as usize,
+            other => panic!("{fname} unexpected fn kind {other:?}"),
+        };
+        let chunk = &vm.bytecode_chunks[bc_idx];
+        assert!(
+            chunk.closure_protos.is_empty(),
+            "{fname} should inline non-escaping local functions without allocating closures, got {} closure_protos",
+            chunk.closure_protos.len()
+        );
+        let asm = vm.disassemble_chunk(chunk);
+        assert!(
+            !asm.contains("BoxLocal") && !asm.contains("CallIndirect"),
+            "{fname} should unbox locals & eliminate indirect calls:\n{asm}"
+        );
+    }
+}
+
+#[test]
+fn ansi_p29_jit_aref_and_set_elem() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-str-xor (s key)
+                 (let* ((n (length s))
+                        (out (make-string n)))
+                   (dotimes (i n out)
+                     (let ((c (code-char (logxor (char-code (schar s i)) key))))
+                       (setf (schar out i) c)))))
+               (defun p29-vec-sum-and-bump (v)
+                 (let ((n (length v))
+                       (sum 0))
+                   (dotimes (i n)
+                     (let ((x (aref v i)))
+                       (incf sum x)
+                       (setf (aref v i) (+ x 1))))
+                   sum))
+               (defun p29-edge-cases ()
+                 (let* ((sv (vector 10 20 30))
+                        (hs (make-string 10 :initial-element #\\a))
+                        (bv (make-array 4 :element-type 'bit :initial-contents '(1 0 1 0)))
+                        (fp (make-array 4 :fill-pointer 2 :initial-contents '(7 8 9 10)))
+                        (disp (make-array 2 :displaced-to sv :displaced-index-offset 1))
+                        (res nil))
+                   ;; Mutate heap string with ASCII in fast path then Unicode via fallback
+                   (setf (schar hs 1) #\\B)
+                   (setf (aref hs 2) (code-char #x03BB))
+                   (let ((s1 (char hs 1))
+                         (s2 (schar hs 2))
+                         (s3 (schar hs 3))
+                         (hlen (length hs))
+                         (fp-len (length fp))
+                         (fp-3 (aref fp 3))
+                         (disp-0 (aref disp 0))
+                         (bv-0 (aref bv 0))
+                         (bv-1 (aref bv 1)))
+                     (setf (aref disp 1) 99)
+                     (list (p29-str-xor \"hello-world!\" 1)
+                           (p29-vec-sum-and-bump sv)
+                           (aref sv 0) (aref sv 2)
+                           s1 s2 s3 hlen fp-len fp-3 disp-0 bv-0 bv-1))))
+               (defun p29-oob ()
+                 (handler-case (schar \"abc\" 5) (condition () :caught)))
+               (dotimes (k 130) (p29-edge-cases))
+               (list (p29-edge-cases)
+                     (p29-oob)
+                     (sb-ext:function-tier #'p29-str-xor)
+                     (sb-ext:function-tier #'p29-vec-sum-and-bump)
+                     (sb-ext:function-tier #'p29-edge-cases)))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert_eq!(
+        printed,
+        "((\"idmmn,vnsme \" 129 11 100 #\\B #\\λ #\\a 10 2 10 20 1 0) :CAUGHT 2 2 2)"
+    );
+}
+
+#[test]
+fn ansi_p29_nth_value_zero_cons() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-nv-const (a b ht &optional (k 1))
+                 (list (nth-value 0 (truncate a b))
+                       (multiple-value-list (nth-value 0 (truncate a b)))
+                       (nth-value 1 (truncate a b))
+                       (multiple-value-list (nth-value 1 (truncate a b)))
+                       (nth-value 1 (gethash 'missing ht))
+                       (nth-value 1 (gethash 'nil-val ht))
+                       (nth-value 4 (values 1 2))
+                       (nth-value 1 42)
+                       (nth-value k (truncate a b))))
+               (defun p29-nv-loop (n ht)
+                 (let ((hits 0))
+                   (dotimes (i n hits)
+                     (when (nth-value 1 (gethash (logand i 3) ht))
+                       (incf hits)))))
+               (let ((ht (make-hash-table :test #'eq)))
+                 (setf (gethash 'nil-val ht) nil)
+                 (setf (gethash 0 ht) :zero)
+                 (setf (gethash 2 ht) nil)
+                 (dotimes (i 135) (p29-nv-const 17 5 ht))
+                 (list (p29-nv-const 17 5 ht)
+                       (p29-nv-const 17 5 ht 0)
+                       (p29-nv-loop 200 ht)
+                       (sb-ext:function-tier #'p29-nv-const)
+                       (sb-ext:function-tier #'p29-nv-loop)
+                       (disassemble #'p29-nv-loop))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed
+            .starts_with("((3 (3) 2 (2) NIL T NIL NIL 2) (3 (3) 2 (2) NIL T NIL NIL 3) 100 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    assert!(
+        printed.contains("NthValueConst(1)"),
+        "expected NthValueConst(1) in disassembly, got:\n{printed}"
+    );
+    assert!(
+        !printed.contains("CollectMV"),
+        "expected zero-cons nth-value without CollectMV, got:\n{printed}"
+    );
+}
+
+#[test]
+fn ansi_p29_jit_defstruct_slot_ref_and_set() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-box tag val (ro 7 :read-only t))
+               (defstruct (p29-subbox (:include p29-box)) extra)
+               (defstruct p29-other val)
+               (defun p29-box-bump (b n)
+                 (dotimes (i n (+ (p29-box-val b) (p29-box-ro b)))
+                   (when (p29-box-p b)
+                     (setf (p29-box-val b) (+ (p29-box-val b) (p29-box-tag b))))))
+               (let ((b (make-p29-box :tag 3 :val 10))
+                     (sub (make-p29-subbox :tag 2 :val 5 :extra 99))
+                     (oth (make-p29-other :val 42)))
+                 (dotimes (i 135)
+                   (p29-box-bump (make-p29-box :tag 1 :val 0) 2)
+                   (funcall #'p29-box-val b)
+                   (funcall #'p29-box-p b))
+                 (let ((r1 (p29-box-bump b 4))
+                       (r-sub (p29-box-bump sub 3))
+                       (is-oth (p29-box-p oth))
+                       (oth-v (p29-other-val oth))
+                       (ro-err (handler-case
+                                   (funcall (lambda (x) (setf (p29-box-ro x) 99)) b)
+                                 (error () :caught))))
+                   (list r1 r-sub (p29-subbox-extra sub) is-oth oth-v ro-err
+                         (sb-ext:function-tier #'p29-box-val)
+                         (sb-ext:function-tier #'p29-box-p)
+                         (sb-ext:function-tier #'p29-box-bump)
+                         (disassemble #'p29-box-val)
+                         (disassemble #'p29-box-p)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with("(29 18 99 NIL 42 :CAUGHT 2 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    assert!(
+        printed.contains("InstanceSlotGet(1)"),
+        "expected InstanceSlotGet(1) in accessor disassembly, got:\n{printed}"
+    );
+    assert!(
+        printed.contains("InstanceOfP("),
+        "expected InstanceOfP in predicate disassembly, got:\n{printed}"
+    );
+}
+
+#[test]
+fn ansi_p29_eql_char_case_position_fill_pointer() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-c3a-kern (s i)
+                 (let ((ch (schar s i)))
+                   (list (eql i 3)
+                         (eql ch #\\B)
+                         (char-downcase ch)
+                         (char-upcase ch)
+                         (position (char-downcase ch) \"0123456789abcdef\"))))
+               (defun p29-c3a-vec (v x)
+                 (let ((idx (vector-push x v)))
+                   (+ idx (fill-pointer v))))
+               (let ((s \"0aBcDe\")
+                     (v (make-array 5 :fill-pointer 0 :initial-element 0))
+                     (plain (make-array 4 :initial-element 0)))
+                 (dotimes (i 135)
+                   (p29-c3a-kern s 3)
+                   (setf (fill-pointer v) 0)
+                   (p29-c3a-vec v i))
+                 (setf (fill-pointer v) 1)
+                 (list (p29-c3a-kern s 2)
+                       (p29-c3a-kern s 3)
+                       (p29-c3a-vec v 99)
+                       (handler-case (p29-c3a-vec plain 1) (error () :no-fp))
+                       (flet ((eql (a b) (+ a b))) (eql 4 5))
+                       (sb-ext:function-tier #'p29-c3a-kern)
+                       (sb-ext:function-tier #'p29-c3a-vec)
+                       (disassemble #'p29-c3a-kern)
+                       (disassemble #'p29-c3a-vec))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with("((NIL T #\\b #\\B 11) (T NIL #\\c #\\C 12) 3 :NO-FP 9 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    for expected_op in [
+        "Eql2",
+        "CharCase { up: false }",
+        "CharCase { up: true }",
+        "Position2",
+    ] {
+        assert!(
+            printed.contains(expected_op),
+            "expected {expected_op} in disassembly, got:\n{printed}"
+        );
+    }
+    for expected_vec_op in ["VectorPush2", "FillPointer"] {
+        assert!(
+            printed.contains(expected_vec_op),
+            "expected {expected_vec_op} in disassembly, got:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn ansi_p29_member_typep_seq_search_and_parse_int() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-ws-p (ch)
+                 (member ch '(#\\Space #\\Tab #\\Newline)))
+               (defun p29-str-check (x)
+                 (and (typep x 'simple-base-string)
+                      (typep x 'string)
+                      (not (typep x 'fixnum))))
+               (defun p29-parse-ws (s)
+                 (let ((start (or (position-if-not #'p29-ws-p s) (length s)))
+                       (end (1+ (or (position-if-not #'p29-ws-p s :from-end t) -1))))
+                   (parse-integer s :start start :end end)))
+               (dotimes (i 135)
+                 (p29-ws-p #\\Tab)
+                 (p29-str-check \"hello-world\"))
+               (let ((side 0))
+                 (list (p29-ws-p #\\Tab)
+                       (p29-ws-p #\\a)
+                       (member (progn (incf side) 1) '())
+                       side
+                       (flet ((member (x l) (declare (ignore x l)) :shadow-mem))
+                         (member 1 '(1)))
+                       (p29-str-check \"hello-world\")
+                       (p29-str-check 42)
+                       (flet ((typep (x y) (declare (ignore x y)) :shadow-typ))
+                         (typep 1 'fixnum))
+                       (position-if #'evenp #(1 3 4 6 5) :from-end t :end 4)
+                       (position-if (lambda (c) (char= c (code-char 955))) \"αβλγ\" :from-end t)
+                       (multiple-value-list (p29-parse-ws \"  -4209  \"))
+                       (multiple-value-list (parse-integer \"1010\" :radix 2))
+                       (multiple-value-list (parse-integer \"77\" :radix 16))
+                       (multiple-value-list (parse-integer \"123xyz\" :junk-allowed t))
+                       (multiple-value-list (parse-integer \"abc\" :junk-allowed t))
+                       (parse-integer \"123456789012345678901234567890\")
+                       (disassemble #'p29-ws-p)
+                       (disassemble #'p29-str-check))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "((#\\Tab #\\Newline) NIL NIL 1 :SHADOW-MEM T NIL :SHADOW-TYP 3 2 (-4209 7) (10 4) (119 2) (123 3) (NIL 0) 123456789012345678901234567890 "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    // Split off disassembly strings cleanly by searching for expected opcodes
+    assert!(
+        printed.contains("Eql2"),
+        "expected inline Eql2 for literal MEMBER in disassembly, got:\n{printed}"
+    );
+    assert!(
+        !printed.contains("CallGlobal { sym: SymbolId(") || !printed.contains("MEMBER"),
+        "expected literal MEMBER not to emit CallGlobal(MEMBER), got:\n{printed}"
+    );
+    assert!(
+        printed.contains("TypepConst("),
+        "expected TypepConst for literal TYPEP in disassembly, got:\n{printed}"
+    );
+}
+
+#[test]
+fn ansi_p29_struct_reader_gethash_values_push_extend() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-box tag ht arr)
+               (defun p29-read-tag (b) (p29-box-tag b))
+               (defun p29-is-box (x) (p29-box-p x))
+               (defun p29-in-ht (b k) (nth-value 1 (gethash k (p29-box-ht b))))
+               (defun p29-ht-def (b k) (gethash k (p29-box-ht b) :missing))
+               (defun p29-push (b x) (vector-push-extend x (p29-box-arr b)))
+               (defun p29-pair (a b) (values a b))
+               (let* ((ht (make-hash-table))
+                      (arr (make-array 2 :fill-pointer 0 :adjustable t))
+                      (box (make-p29-box :tag :hello :ht ht :arr arr)))
+                 (setf (gethash :k ht) 99)
+                 (dotimes (i 300)
+                   (p29-in-ht box :k)
+                   (p29-ht-def box :absent)
+                   (p29-push box i)
+                   (p29-pair i (+ i 1)))
+                 (let ((before-redef (p29-read-tag box))
+                       (is-box-t (p29-is-box box))
+                       (is-box-f (p29-is-box 42))
+                       (in-ht-t (p29-in-ht box :k))
+                       (in-ht-f (p29-in-ht box :nope))
+                       (ht-def-k (p29-ht-def box :k))
+                       (ht-def-miss (p29-ht-def box :nope))
+                       (arr-len (length arr))
+                       (arr-last (aref arr 299))
+                       (pair-mv (multiple-value-list (p29-pair 10 20)))
+                       (val1-mv (multiple-value-list (values 42)))
+                       (d-read (disassemble #'p29-read-tag))
+                       (d-pred (disassemble #'p29-is-box))
+                       (d-ht (disassemble #'p29-in-ht))
+                       (d-push (disassemble #'p29-push))
+                       (d-pair (disassemble #'p29-pair)))
+                   (defun p29-box-tag (x) (declare (ignore x)) :redefined)
+                   (defun p29-after-redef (x) (p29-box-tag x))
+                   (list before-redef
+                         is-box-t
+                         is-box-f
+                         in-ht-t
+                         in-ht-f
+                         ht-def-k
+                         ht-def-miss
+                         arr-len
+                         arr-last
+                         pair-mv
+                         val1-mv
+                         (p29-after-redef box)
+                         (flet ((gethash (k h &optional d)
+                                  (declare (ignore k h d))
+                                  :shadow-ht))
+                           (gethash :k ht))
+                         d-read d-pred d-ht d-push d-pair))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "(:HELLO T NIL T NIL 99 :MISSING 300 299 (10 20) (42) :REDEFINED :SHADOW-HT "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    let items = vm.heap.list_to_vec(res).unwrap();
+    let d_read = vm.heap.get_str(items[items.len() - 5]).unwrap();
+    let d_pred = vm.heap.get_str(items[items.len() - 4]).unwrap();
+    let d_ht = vm.heap.get_str(items[items.len() - 3]).unwrap();
+    let d_push = vm.heap.get_str(items[items.len() - 2]).unwrap();
+    let d_pair = vm.heap.get_str(items[items.len() - 1]).unwrap();
+    assert!(
+        d_read.contains("InstanceSlotGet(0)") && !d_read.contains("CallGlobal"),
+        "expected direct InstanceSlotGet(0) in p29-read-tag:\n{d_read}"
+    );
+    assert!(
+        d_pred.contains("InstanceOfP(") && !d_pred.contains("CallGlobal"),
+        "expected direct InstanceOfP in p29-is-box:\n{d_pred}"
+    );
+    assert!(
+        d_ht.contains("Gethash(false)")
+            && d_ht.contains("InstanceSlotGet(1)")
+            && !d_ht.contains("CallGlobal"),
+        "expected direct Gethash + InstanceSlotGet in p29-in-ht:\n{d_ht}"
+    );
+    assert!(
+        d_push.contains("VectorPushExtend(false)")
+            && d_push.contains("InstanceSlotGet(2)")
+            && !d_push.contains("CallGlobal"),
+        "expected direct VectorPushExtend + InstanceSlotGet in p29-push:\n{d_push}"
+    );
+    assert!(
+        d_pair.contains("Values(2)") && !d_pair.contains("CallGlobal"),
+        "expected direct Values(2) in p29-pair:\n{d_pair}"
+    );
+}
+
+#[test]
+fn ansi_p29_place_read_and_seq_search_fast_paths() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-c5 n)
+               (defun p29-incf-slot (s) (incf (p29-c5-n s)))
+               (defun p29-incf-ht (k h) (incf (gethash k h 0)))
+               (defun p29-swap-schar (s i) (rotatef (schar s i) (schar s (1+ i))) s)
+               (defun p29-push-fp (v ch) (vector-push ch v) (fill-pointer v))
+               (let ((s (make-p29-c5 :n 10))
+                     (ht (make-hash-table))
+                     (str (make-string 4 :initial-element #\\a))
+                     (arr (make-array 400 :element-type 'character :fill-pointer 0)))
+                 (setf (schar str 0) #\\A (schar str 1) #\\B)
+                 (p29-swap-schar str 0)
+                 (dotimes (i 300)
+                   (p29-incf-slot s)
+                   (p29-incf-ht :hits ht)
+                   (p29-push-fp arr (code-char (+ 97 (mod i 26)))))
+                 (let ((fp-after-push (fill-pointer arr))
+                       (popped (vector-pop arr))
+                       (fp-after-pop (fill-pointer arr)))
+                   (setf (fill-pointer arr) 12)
+                   (list (p29-c5-n s)
+                         (gethash :hits ht)
+                         str
+                         fp-after-push
+                         popped
+                         fp-after-pop
+                         (fill-pointer arr)
+                         (find #\\Tab '(#\\Space #\\Tab #\\Newline))
+                         (find #\\x '(#\\Space #\\Tab))
+                         (position-if #'evenp '(1 3 5 6 7))
+                         (position-if #'evenp nil)
+                         (count 2 '(1 2 3 2 1))
+                         (multiple-value-list (floor 17 5))
+                         (multiple-value-list (truncate -17 5))
+                         (multiple-value-list (ceiling 17 5))
+                         (disassemble #'p29-incf-slot)
+                         (disassemble #'p29-incf-ht)
+                         (disassemble #'p29-swap-schar)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "(310 300 \"BAaa\" 300 #\\n 299 12 #\\Tab NIL 3 NIL 2 (3 2) (-3 -2) (4 -3) "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    let items = vm.heap.list_to_vec(res).unwrap();
+    let d_slot = vm.heap.get_str(items[items.len() - 3]).unwrap();
+    let d_ht = vm.heap.get_str(items[items.len() - 2]).unwrap();
+    let d_schar = vm.heap.get_str(items[items.len() - 1]).unwrap();
+    assert!(
+        d_slot.contains("InstanceSlotGet(0)")
+            && d_slot.contains("InstanceSlotSet")
+            && !d_slot.contains("CallGlobal"),
+        "expected direct InstanceSlotGet in incf place:\n{d_slot}"
+    );
+    assert!(
+        d_ht.contains("Gethash(true)") && !d_ht.contains("CallGlobal"),
+        "expected direct Gethash(true) in incf place:\n{d_ht}"
+    );
+    assert!(
+        d_schar.contains("Schar") && !d_schar.contains("CallGlobal"),
+        "expected direct Schar in rotatef place:\n{d_schar}"
+    );
+}

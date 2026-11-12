@@ -705,6 +705,16 @@ pub struct Vm {
     pub(crate) jit_mv_stash: Vec<Value>,
     /// Short-lived second-return stash bridging `PUSH_MV` / `SET_SUBSEQ` -> `TAKE_MV_PAIR`.
     pub(crate) jit_mv_pair_stash: Value,
+    /// Incremental flat vector/string descriptor cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_vec_descs: Vec<rucl_jit::JitVecDesc>,
+    /// Incremental flat vector fill-pointer cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_vec_fps: Vec<i32>,
+    /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
+    /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
+    pub(crate) struct_accessors: HashMap<SymbolId, (rucl_core::ClassId, u16, bool)>,
+    /// Direct struct predicate metadata: `pred_sym -> ClassId.0`.
+    pub(crate) struct_predicates: HashMap<SymbolId, u32>,
 }
 
 impl Default for Vm {
@@ -777,6 +787,11 @@ impl Vm {
             jit_last_signal: None,
             jit_mv_stash: Vec::new(),
             jit_mv_pair_stash: Value::NIL,
+            jit_vec_descs: Vec::new(),
+            jit_vec_fps: Vec::new(),
+            jit_inst_descs: Vec::new(),
+            struct_accessors: HashMap::new(),
+            struct_predicates: HashMap::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1213,11 +1228,15 @@ impl Vm {
                     // Notice: if we rollback, only immediates/symbols remain valid unless promoted,
                     // so for read-only queries we format or keep immediate.
                     self.heap.rollback(snap);
+                    self.jit_vec_descs.clear();
+                    self.jit_inst_descs.clear();
                 }
                 Ok(val)
             }
             Err(sig) => {
                 self.heap.rollback(snap);
+                self.jit_vec_descs.clear();
+                self.jit_inst_descs.clear();
                 match sig {
                     ControlSignal::Condition(rep) => Err(rep),
                     other => Err(ConditionReport {
@@ -2996,6 +3015,7 @@ impl Vm {
         if self.is_protected_intrinsic(name_sym) {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(name_sym);
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
@@ -3025,6 +3045,7 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMACRO name must be a symbol", form));
         };
         let name_sym = SymbolId(name_raw);
+        self.invalidate_struct_fn(name_sym);
         let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
         let closure_val = self.make_macro_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
@@ -4025,6 +4046,50 @@ impl Vm {
         self.eval(expanded, env)
     }
 
+    #[inline]
+    fn invalidate_struct_fn(&mut self, sym: SymbolId) {
+        self.struct_accessors.remove(&sym);
+        self.struct_predicates.remove(&sym);
+    }
+
+    pub(crate) fn fast_gethash(
+        &mut self,
+        key: Value,
+        ht: Value,
+        default_val: Value,
+    ) -> Result<Value, ControlSignal> {
+        let Some(ht_id) = self.heap.hash_table_id(ht) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+        };
+        if let Some(val) = self.heap.hash_table_get(ht_id, key) {
+            self.multiple_values.clear();
+            self.multiple_values.push(val);
+            self.multiple_values.push(Value::T);
+            Ok(val)
+        } else {
+            self.multiple_values.clear();
+            self.multiple_values.push(default_val);
+            self.multiple_values.push(Value::NIL);
+            Ok(default_val)
+        }
+    }
+
+    pub(crate) fn fast_vector_push_extend(
+        &mut self,
+        elt: Value,
+        arr: Value,
+        ext_val: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        let ext = ext_val
+            .and_then(rucl_core::Value::as_fixnum)
+            .map_or(1usize, |n| n.max(1) as usize);
+        match self.heap.vector_push(elt, arr, Some(ext)) {
+            Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+            Ok(None) => Ok(Value::NIL),
+            Err(m) => Err(self.make_error("TYPE-ERROR", &m, arr)),
+        }
+    }
+
     fn register_struct_closure(
         &mut self,
         fn_sym: SymbolId,
@@ -4043,7 +4108,9 @@ impl Vm {
             compiled_bc: None,
             upval_cells: Vec::new(),
         });
-        self.heap.symbols.get_mut(fn_sym).function = Value::from_function(0, idx);
+        let fn_val = Value::from_function(0, idx);
+        self.heap.symbols.get_mut(fn_sym).function = fn_val;
+        self.maybe_compile_closure_eager(fn_val);
     }
 
     fn parse_defstruct_slot_spec(
@@ -4487,6 +4554,8 @@ impl Vm {
 
         // 2. Predicate `<NAME>-P` or custom `:predicate` (or omitted when `:predicate nil`)
         if let Some(pred_sym) = predicate {
+            self.struct_accessors.remove(&pred_sym);
+            self.struct_predicates.insert(pred_sym, class_id.0);
             let class_eq_sym = self.heap.symbols.intern_cl("RUCL-INSTANCE-OF-P");
             let pred_body = self.heap.list(&[
                 class_eq_sym,
@@ -4498,6 +4567,7 @@ impl Vm {
 
         // 3. Copier `COPY-<NAME>` or custom `:copier` (or omitted when `:copier nil`)
         if let Some(copier_sym) = copier {
+            self.invalidate_struct_fn(copier_sym);
             let copy_fn_sym = self.heap.symbols.intern_cl("COPY-STRUCTURE");
             let copy_body = self.heap.list(&[copy_fn_sym, obj_sym_val]);
             self.register_struct_closure(copier_sym, single_obj_ll.clone(), copy_body, env);
@@ -4505,11 +4575,14 @@ impl Vm {
 
         // 4. Accessors `<CONC-NAME><SLOT>` (and SETF registration for mutable slots)
         let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
-        for (slot_idx, &(slot_sym, _, _)) in parsed_slots.iter().enumerate() {
+        for (slot_idx, &(slot_sym, _, read_only)) in parsed_slots.iter().enumerate() {
             let slot_name = self.heap.symbols.name(slot_sym).to_string();
             let acc_name = format!("{conc_name}{slot_name}");
             let acc_sym = intern_sym_id(self, &acc_name);
             self.accessor_slots.insert(acc_sym, slot_sym);
+            self.struct_predicates.remove(&acc_sym);
+            self.struct_accessors
+                .insert(acc_sym, (class_id, slot_idx as u16, read_only));
             let acc_body = self.heap.list(&[
                 slot_ref_sym,
                 obj_sym_val,
@@ -4650,6 +4723,7 @@ impl Vm {
                 let reader_body = self.heap.list(&[sv_sym, obj_sym_val, quoted_slot]);
                 for acc_sym in accessors {
                     self.accessor_slots.insert(acc_sym, s_sym);
+                    self.invalidate_struct_fn(acc_sym);
                     let a_idx = self.closures.len() as u32;
                     self.closures.push(Closure {
                         name: Some(acc_sym),
@@ -4809,6 +4883,7 @@ impl Vm {
         {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(gf_sym);
         let _ = self.ensure_generic_function(gf_sym);
         for &opt in parts.iter().skip(2) {
             if let Ok(clause) = self.heap.list_to_vec(opt)
@@ -4843,6 +4918,7 @@ impl Vm {
         {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(gf_sym);
         let gf_idx = self.ensure_generic_function(gf_sym);
 
         // Check for optional method qualifier (`:BEFORE`, `:AFTER`, `:AROUND`)
@@ -5752,6 +5828,7 @@ impl Vm {
                 let sym_val = self.eval(p_items[1], env)?;
                 let new_val = self.eval(val_expr, env)?;
                 let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                self.invalidate_struct_fn(sym);
                 let entry = self.heap.symbols.get_mut(sym);
                 entry.function = new_val;
                 entry.is_macro = false;
@@ -5770,6 +5847,7 @@ impl Vm {
                 if is_setf {
                     self.setf_functions.insert(base_sym, new_val);
                 } else {
+                    self.invalidate_struct_fn(base_sym);
                     let entry = self.heap.symbols.get_mut(base_sym);
                     entry.function = new_val;
                     entry.is_macro = false;
@@ -6630,6 +6708,9 @@ impl Vm {
     }
 
     fn expand_type_spec(&mut self, mut spec: Value) -> Result<Value, ControlSignal> {
+        if self.deftypes.is_empty() {
+            return Ok(spec);
+        }
         let mut env = LexicalEnv::new();
         for _ in 0..32 {
             if let Some(s) = spec.as_symbol_raw() {
@@ -6801,7 +6882,7 @@ impl Vm {
                     .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s))),
                 "BOOLEAN" => val.is_nil() || val == Value::T,
                 "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
-                    self.heap.get_str(val).is_some()
+                    self.heap.is_str(val)
                 }
                 "BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| sub == 5),
                 "SIMPLE-BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| {
@@ -9730,37 +9811,193 @@ impl Vm {
         }
     }
 
+    pub(crate) fn fast_position2(
+        &mut self,
+        item: Value,
+        seq: Value,
+    ) -> Result<Value, ControlSignal> {
+        let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
+            self.heap
+                .vector_meta
+                .get(&idx)
+                .is_none_or(|m| m.displaced_to.is_none())
+        });
+        if not_displaced
+            && let Some(found) = self.heap.with_str(seq, |s| {
+                let ch = item.as_char()?;
+                if s.is_ascii() && ch.is_ascii() {
+                    s.as_bytes().iter().position(|&b| b == ch as u8)
+                } else {
+                    s.chars().position(|c| c == ch)
+                }
+            })
+        {
+            return Ok(found.map_or(Value::NIL, |idx| Value::from_fixnum(idx as i64)));
+        }
+        self.eval_seq_search_common::<true, false, false>(&[item, seq], false)
+    }
+
+    fn eval_seq_fast_len(&self, seq: Value) -> Option<usize> {
+        let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
+            self.heap
+                .vector_meta
+                .get(&idx)
+                .is_none_or(|m| m.displaced_to.is_none())
+        });
+        if !not_displaced {
+            return None;
+        }
+        match seq.tag() {
+            Tag::ShortStr => self
+                .heap
+                .with_str(seq, |s| if s.is_ascii() { Some(s.len()) } else { None })
+                .flatten(),
+            Tag::Vector => {
+                let (sub, v_idx) = seq.as_vector()?;
+                if sub == 9 {
+                    return None;
+                }
+                match &self.heap.vectors[v_idx as usize] {
+                    SpecializedVector::String(s) => {
+                        if s.is_ascii() {
+                            Some(self.heap.vector_active_len(seq).unwrap_or(s.len()))
+                        } else {
+                            None
+                        }
+                    }
+                    SpecializedVector::General(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::U8(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::I32(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::F64(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_seq_elem_at(&self, seq: Value, idx: usize) -> Option<Value> {
+        match seq.tag() {
+            Tag::ShortStr => self
+                .heap
+                .with_str(seq, |s| {
+                    s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
+                })
+                .flatten(),
+            Tag::Vector => {
+                let (_, v_idx) = seq.as_vector()?;
+                match &self.heap.vectors[v_idx as usize] {
+                    SpecializedVector::String(s) => {
+                        s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
+                    }
+                    SpecializedVector::General(v) => v.get(idx).copied(),
+                    SpecializedVector::U8(v) => {
+                        v.get(idx).map(|&b| Value::from_fixnum(i64::from(b)))
+                    }
+                    SpecializedVector::I32(v) => {
+                        v.get(idx).map(|&n| Value::from_fixnum(i64::from(n)))
+                    }
+                    SpecializedVector::F64(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn seq_kw_kind(&self, val: Value) -> Option<u8> {
+        if let Some(sym_raw) = val.as_symbol_raw() {
+            let raw = self.heap.symbols.name(SymbolId(sym_raw));
+            let s = raw
+                .strip_prefix(':')
+                .or_else(|| raw.strip_prefix("GENSYM::"))
+                .unwrap_or(raw);
+            return if s.eq_ignore_ascii_case("FROM-END") {
+                Some(0)
+            } else if s.eq_ignore_ascii_case("START") {
+                Some(1)
+            } else if s.eq_ignore_ascii_case("END") {
+                Some(2)
+            } else if s.eq_ignore_ascii_case("KEY") {
+                Some(3)
+            } else if s.eq_ignore_ascii_case("TEST") {
+                Some(4)
+            } else if s.eq_ignore_ascii_case("TEST-NOT") {
+                Some(5)
+            } else {
+                None
+            };
+        }
+        match self.designator_str(val).as_str() {
+            "FROM-END" => Some(0),
+            "START" => Some(1),
+            "END" => Some(2),
+            "KEY" => Some(3),
+            "TEST" => Some(4),
+            "TEST-NOT" => Some(5),
+            _ => None,
+        }
+    }
+
+    fn seq_item_matches<const NEGATE: bool>(
+        &mut self,
+        query: Value,
+        item: Value,
+        pred: Option<Value>,
+        key_fn: Option<Value>,
+        test_fn: Option<(Value, bool)>,
+        env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        let target = if let Some(kf) = key_fn {
+            self.apply_function(kf, &[item], env)?
+        } else {
+            item
+        };
+        let matched = if let Some(p) = pred {
+            self.apply_function(p, &[target], env)?.is_truthy()
+        } else if let Some((tf, inv)) = test_fn {
+            let raw = self.apply_function(tf, &[query, target], env)?.is_truthy();
+            if inv { !raw } else { raw }
+        } else {
+            self.values_eql(query, target)
+        };
+        Ok(if NEGATE { !matched } else { matched })
+    }
+
     fn eval_seq_search_common<const WANT_POS: bool, const COUNT_ONLY: bool, const NEGATE: bool>(
         &mut self,
         args: &[Value],
         by_predicate: bool,
     ) -> Result<Value, ControlSignal> {
-        let items = self.sequence_elements(args[1])?;
         let mut from_end = false;
         let mut start_opt: Option<usize> = None;
         let mut end_opt: Option<usize> = None;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
         for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
-            match self.designator_str(pair[0]).as_str() {
-                "FROM-END" => from_end = pair[1].is_truthy(),
-                "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
-                "END" => {
+            match self.seq_kw_kind(pair[0]) {
+                Some(0) => from_end = pair[1].is_truthy(),
+                Some(1) => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
+                Some(2) => {
                     if !pair[1].is_nil() {
                         end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
                     }
                 }
-                "KEY" => {
+                Some(3) => {
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                "TEST" => {
+                Some(4) => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                "TEST-NOT" => {
+                Some(5) => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -9773,34 +10010,73 @@ impl Vm {
         } else {
             None
         };
-        let start = start_opt.unwrap_or(0).min(items.len());
-        let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
         let mut env = LexicalEnv::new();
         let mut count = 0_i64;
-        let indices: Box<dyn Iterator<Item = usize>> = if from_end {
-            Box::new((start..end).rev())
+        let fast_len = self.eval_seq_fast_len(args[1]);
+        if fast_len.is_none() && !from_end && args[1].is_cons() {
+            let start = start_opt.unwrap_or(0);
+            let end = end_opt.unwrap_or(usize::MAX);
+            if start < end {
+                let mut cur = args[1];
+                let mut idx = 0_usize;
+                while idx < start
+                    && let Some(cid) = cur.as_cons()
+                {
+                    cur = self.heap.conses.cdr(cid);
+                    idx += 1;
+                }
+                while idx < end
+                    && let Some(cid) = cur.as_cons()
+                {
+                    let item = self.heap.conses.car(cid);
+                    cur = self.heap.conses.cdr(cid);
+                    if self.seq_item_matches::<NEGATE>(
+                        args[0], item, pred, key_fn, test_fn, &mut env,
+                    )? {
+                        if COUNT_ONLY {
+                            count += 1;
+                        } else if WANT_POS {
+                            return Ok(Value::from_fixnum(idx as i64));
+                        } else {
+                            return Ok(item);
+                        }
+                    }
+                    idx += 1;
+                }
+                if idx < end && !cur.is_nil() && !cur.is_cons() {
+                    return Err(self.make_error("TYPE-ERROR", "Proper list expected", args[1]));
+                }
+            }
+            return Ok(if COUNT_ONLY {
+                Value::from_fixnum(count)
+            } else {
+                Value::NIL
+            });
+        }
+        let items_vec;
+        let items: &[Value] = if fast_len.is_some() {
+            &[]
         } else {
-            Box::new(start..end)
+            items_vec = self.sequence_elements(args[1])?;
+            &items_vec
         };
-        for idx in indices {
-            let item = items[idx];
-            let target = if let Some(kf) = key_fn {
-                self.apply_function(kf, &[item], &mut env)?
+        let total_len = fast_len.unwrap_or(items.len());
+        let start = start_opt.unwrap_or(0).min(total_len);
+        let end = end_opt.unwrap_or(total_len).min(total_len).max(start);
+        let steps = end - start;
+        for step in 0..steps {
+            let idx = if from_end {
+                end - 1 - step
             } else {
-                item
+                start + step
             };
-            let matched = if let Some(p) = pred {
-                self.apply_function(p, &[target], &mut env)?.is_truthy()
-            } else if let Some((tf, inv)) = test_fn {
-                let raw = self
-                    .apply_function(tf, &[args[0], target], &mut env)?
-                    .is_truthy();
-                if inv { !raw } else { raw }
+            let item = if fast_len.is_some() {
+                self.eval_seq_elem_at(args[1], idx)
+                    .ok_or_else(|| self.make_error("INDEX-ERROR", "Index out of bounds", args[1]))?
             } else {
-                self.values_eql(args[0], target)
+                items[idx]
             };
-            let ok = if NEGATE { !matched } else { matched };
-            if ok {
+            if self.seq_item_matches::<NEGATE>(args[0], item, pred, key_fn, test_fn, &mut env)? {
                 if COUNT_ONLY {
                     count += 1;
                 } else if WANT_POS {
@@ -10487,7 +10763,9 @@ impl Vm {
                 .copied()
                 .unwrap_or_else(|| Value::from_fixnum(1));
             let (qv, rv) = real_div_rem::<MODE>(vm, args[0], b)?;
-            vm.multiple_values = vec![qv, rv];
+            vm.multiple_values.clear();
+            vm.multiple_values.push(qv);
+            vm.multiple_values.push(rv);
             Ok(qv)
         }
 
@@ -10695,7 +10973,8 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES", |vm, args| {
-            vm.multiple_values = args.to_vec();
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(args);
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
@@ -11920,15 +12199,7 @@ impl Vm {
             }
         });
         self.def_builtin("VECTOR-PUSH-EXTEND", |vm, args| {
-            let ext = args
-                .get(2)
-                .and_then(|v| v.as_fixnum())
-                .map_or(1usize, |n| n.max(1) as usize);
-            match vm.heap.vector_push(args[0], args[1], Some(ext)) {
-                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
-                Ok(None) => Ok(Value::NIL),
-                Err(m) => Err(vm.make_error("TYPE-ERROR", &m, args[1])),
-            }
+            vm.fast_vector_push_extend(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("VECTOR-POP", |vm, args| {
             vm.heap
@@ -12089,23 +12360,7 @@ impl Vm {
         // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`)
         self.def_builtin("MAKE-HASH-TABLE", |vm, _| Ok(vm.heap.alloc_hash_table()));
         self.def_builtin("GETHASH", |vm, args| {
-            let key = args[0];
-            let ht = args[1];
-            let default_val = args.get(2).copied().unwrap_or(Value::NIL);
-            let Some(ht_id) = vm.heap.hash_table_id(ht) else {
-                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
-            };
-            if let Some(val) = vm.heap.hash_table_get(ht_id, key) {
-                vm.multiple_values.clear();
-                vm.multiple_values.push(val);
-                vm.multiple_values.push(Value::T);
-                Ok(val)
-            } else {
-                vm.multiple_values.clear();
-                vm.multiple_values.push(default_val);
-                vm.multiple_values.push(Value::NIL);
-                Ok(default_val)
-            }
+            vm.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("REMHASH", |vm, args| {
             let key = args[0];
@@ -12186,6 +12441,9 @@ impl Vm {
             vm.eval_seq_search_common::<false, false, false>(args, false)
         });
         self.def_builtin("POSITION", |vm, args| {
+            if args.len() == 2 {
+                return vm.fast_position2(args[0], args[1]);
+            }
             vm.eval_seq_search_common::<true, false, false>(args, false)
         });
         self.def_builtin("COUNT", |vm, args| {

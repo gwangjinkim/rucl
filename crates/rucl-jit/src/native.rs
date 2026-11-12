@@ -1,4 +1,5 @@
-use rucl_core::{Cons, Value};
+use rucl_core::{Cons, SpecializedVector, Value, VectorMeta};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -49,6 +50,13 @@ pub mod host_op {
     pub const GET_CONST: u32 = 40;
     pub const SET_SUBSEQ: u32 = 41;
     pub const TAKE_MV_PAIR: u32 = 42;
+    pub const NTH_VALUE_CONST: u32 = 43;
+    pub const RUCL_INSTANCE_OF_P: u32 = 44;
+    pub const FILL_POINTER: u32 = 45;
+    pub const VECTOR_PUSH2: u32 = 46;
+    pub const GETHASH: u32 = 47;
+    pub const VECTOR_PUSH_EXTEND: u32 = 48;
+    pub const VALUES: u32 = 49;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -76,6 +84,9 @@ pub mod host_op {
     pub const FALLBACK_CONS: u32 = 0x8018;
     pub const FALLBACK_SCHAR: u32 = 0x8019;
     pub const FALLBACK_LENGTH: u32 = 0x801A;
+    pub const FALLBACK_CHAR_DOWNCASE: u32 = 0x801B;
+    pub const FALLBACK_CHAR_UPCASE: u32 = 0x801C;
+    pub const FALLBACK_POSITION2: u32 = 0x801D;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -90,7 +101,15 @@ pub mod host_op {
                 | APPLY_COLLECTED_MV
                 | POP_MV
                 | SIGNAL_CONDITION
+                | GETHASH
+                | VALUES
         )
+    }
+
+    /// Returns `true` if `kind` is a scope-cleanup / binding op that preserves active `multiple_values`.
+    #[must_use]
+    pub const fn preserves_mv(kind: u32) -> bool {
+        matches!(kind, UNBIND_DYNAMIC)
     }
 }
 
@@ -159,6 +178,10 @@ pub enum JitOp {
     CharCode,
     CodeChar,
     CharEq2,
+    CharCase {
+        up: bool,
+    },
+    Position2,
     Schar,
     Length,
     Zerop,
@@ -220,6 +243,16 @@ pub enum JitOp {
     Cdr,
     Consp,
     Listp,
+    Aref,
+    SetElem(u8),
+    FillPointer,
+    InstanceSlotGet(u16),
+    InstanceSlotSet {
+        slot_idx: u16,
+        expected_cid: u32,
+        slot_sym_raw: u32,
+    },
+    InstanceOfP(u32),
     HostCall {
         kind: u16,
         argc: u8,
@@ -363,7 +396,9 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Not
         | JitOp::CharCode
         | JitOp::CodeChar
+        | JitOp::CharCase { .. }
         | JitOp::Length
+        | JitOp::FillPointer
         | JitOp::Zerop
         | JitOp::Minusp
         | JitOp::Plusp
@@ -371,6 +406,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Cdr
         | JitOp::Consp
         | JitOp::Listp
+        | JitOp::InstanceSlotGet(_)
+        | JitOp::InstanceOfP(_)
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_) => d.saturating_sub(1),
         JitOp::Add2
@@ -383,11 +420,15 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::CharEq2
+        | JitOp::Position2
         | JitOp::Schar
+        | JitOp::Aref
+        | JitOp::InstanceSlotSet { .. }
         | JitOp::Cmp2(_)
         | JitOp::Eq2
         | JitOp::Eql2
         | JitOp::Cons => d.saturating_sub(2),
+        JitOp::SetElem(_) => d.saturating_sub(3),
         JitOp::CallSelf(argc)
         | JitOp::TailCallSelf(argc)
         | JitOp::CallExtern { argc, .. }
@@ -548,7 +589,12 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Eql2 | JitOp::CharEq2 => {
+            JitOp::Cmp2(_)
+            | JitOp::Eq2
+            | JitOp::Eql2
+            | JitOp::CharEq2
+            | JitOp::Position2
+            | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
@@ -559,14 +605,26 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Length => {
+            JitOp::SetElem(_) | JitOp::InstanceSlotSet { .. } => {
+                let dst = if matches!(op, JitOp::SetElem(_)) {
+                    d - 3
+                } else {
+                    d - 2
+                };
+                st.copy_slot(d - 1, dst);
+                st.truncate(dst + 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Length | JitOp::FillPointer => {
                 st.clear_slot(d - 1);
                 st.fixnum |= TypeMasks::bit(d - 1);
                 st.non_nil |= TypeMasks::bit(d - 1);
                 st.truncate(d);
                 push_edge(pc + 1, st);
             }
-            JitOp::Not
+            JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
+            | JitOp::Not
             | JitOp::Consp
             | JitOp::Listp
             | JitOp::Zerop
@@ -582,7 +640,7 @@ fn run_forward_masks(
                 st.non_nil |= b;
                 push_edge(pc + 1, st);
             }
-            JitOp::CodeChar => {
+            JitOp::CodeChar | JitOp::CharCase { .. } => {
                 let b = TypeMasks::bit(d - 1);
                 st.clear_slot(d - 1);
                 st.non_nil |= b;
@@ -970,7 +1028,10 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::CharEq2
+            | JitOp::Position2
             | JitOp::Schar
+            | JitOp::Aref
+            | JitOp::InstanceSlotSet { .. }
             | JitOp::Cmp2(_)
             | JitOp::Eq2
             | JitOp::Eql2
@@ -980,6 +1041,12 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
+            JitOp::SetElem(_) => {
+                if d < 3 {
+                    return None;
+                }
+                visit_edge(pc + 1, d - 2, &mut depths, &mut work)?;
+            }
             JitOp::Not
             | JitOp::Car
             | JitOp::Cdr
@@ -987,7 +1054,11 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Listp
             | JitOp::CharCode
             | JitOp::CodeChar
+            | JitOp::CharCase { .. }
             | JitOp::Length
+            | JitOp::FillPointer
+            | JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp => {
@@ -1133,6 +1204,144 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
 
 /// Shared execution context passed in `x28` across native JIT frames for L2 nursery
 /// allocation, cons inspection, direct cross-chunk calls, and host callbacks.
+/// Flat `#[repr(C)]` descriptor for direct ARM64 JIT read/write of simple vectors and ASCII strings.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JitVecDesc {
+    pub ptr: *mut u8,
+    pub len: u32,
+    pub kind: u32,
+}
+
+impl JitVecDesc {
+    pub const KIND_INELIGIBLE: u32 = 0;
+    pub const KIND_GENERAL: u32 = 1;
+    pub const KIND_ASCII_STR: u32 = 2;
+    pub const KIND_U8: u32 = 3;
+    pub const KIND_I32: u32 = 4;
+
+    #[inline]
+    fn from_sv(sv: &mut SpecializedVector) -> Self {
+        match sv {
+            SpecializedVector::General(vec) => Self {
+                ptr: vec.as_mut_ptr().cast::<u8>(),
+                len: vec.len().min(u32::MAX as usize) as u32,
+                kind: Self::KIND_GENERAL,
+            },
+            SpecializedVector::String(s) => {
+                if s.is_ascii() {
+                    // SAFETY: Verified ASCII-only UTF-8 string; ARM64 JIT only writes bytes < 0x80.
+                    let ptr = unsafe { s.as_mut_vec().as_mut_ptr() };
+                    Self {
+                        ptr,
+                        len: s.len().min(u32::MAX as usize) as u32,
+                        kind: Self::KIND_ASCII_STR,
+                    }
+                } else {
+                    Self::default()
+                }
+            }
+            SpecializedVector::U8(vec) => Self {
+                ptr: vec.as_mut_ptr(),
+                len: vec.len().min(u32::MAX as usize) as u32,
+                kind: Self::KIND_U8,
+            },
+            SpecializedVector::I32(vec) => Self {
+                ptr: vec.as_mut_ptr().cast::<u8>(),
+                len: vec.len().min(u32::MAX as usize) as u32,
+                kind: Self::KIND_I32,
+            },
+            SpecializedVector::F64(_) => Self::default(),
+        }
+    }
+}
+
+/// Incrementally synchronize `descs` and `fps` against `items` in `O(new + dirty)` time.
+pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
+    descs: &mut Vec<JitVecDesc>,
+    fps: &mut Vec<i32>,
+    items: &mut [SpecializedVector],
+    dirty: &mut Vec<u32>,
+    meta_map: &HashMap<u32, VectorMeta, S>,
+) {
+    if descs.len() > items.len() {
+        descs.clear();
+        fps.clear();
+    }
+    if fps.len() != descs.len() {
+        fps.clear();
+        descs.clear();
+    }
+    let start = descs.len();
+    for (offset, sv) in items[start..].iter_mut().enumerate() {
+        let idx = (start + offset) as u32;
+        let meta = meta_map.get(&idx);
+        let fp_i32 = meta.map_or(-1, |m| {
+            if m.displaced_to.is_some() {
+                -1
+            } else {
+                m.fill_pointer
+                    .and_then(|fp| i32::try_from(fp).ok())
+                    .unwrap_or(-1)
+            }
+        });
+        fps.push(fp_i32);
+        let ineligible = meta.is_some_and(|m| {
+            m.displaced_to.is_some() || m.fill_pointer.is_some() || m.string_chars.is_some()
+        });
+        descs.push(if ineligible {
+            JitVecDesc::default()
+        } else {
+            JitVecDesc::from_sv(sv)
+        });
+    }
+    for idx in dirty.drain(..) {
+        let i = idx as usize;
+        if i >= items.len() {
+            continue;
+        }
+        let meta = meta_map.get(&idx);
+        fps[i] = meta.map_or(-1, |m| {
+            if m.displaced_to.is_some() {
+                -1
+            } else {
+                m.fill_pointer
+                    .and_then(|fp| i32::try_from(fp).ok())
+                    .unwrap_or(-1)
+            }
+        });
+        let ineligible = meta.is_some_and(|m| {
+            m.displaced_to.is_some() || m.fill_pointer.is_some() || m.string_chars.is_some()
+        });
+        descs[i] = if ineligible {
+            JitVecDesc::default()
+        } else {
+            JitVecDesc::from_sv(&mut items[i])
+        };
+    }
+}
+
+/// Flat 16-byte instance storage descriptor exposed to Tier-2 ARM64 JIT (`InstanceSlotGet`/`Set`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct JitInstDesc {
+    pub ptr: *mut Value,
+    pub len: u64,
+}
+
+/// Incrementally synchronize instance descriptors against `instances` in `O(new)` time.
+pub fn sync_jit_inst_descs(descs: &mut Vec<JitInstDesc>, instances: &mut [Vec<Value>]) {
+    if descs.len() > instances.len() {
+        descs.clear();
+    }
+    for inst in &mut instances[descs.len()..] {
+        descs.push(JitInstDesc {
+            ptr: inst.as_mut_ptr(),
+            len: inst.len() as u64,
+        });
+    }
+}
+
 #[repr(C)]
 pub struct JitRuntimeCtx {
     pub nursery_ptr: *mut Cons,
@@ -1150,7 +1359,12 @@ pub struct JitRuntimeCtx {
     pub host_status: u32,
     pub mv_active: u32,
     pub cur_closure_idx: u32,
-    pub pad: u32,
+    pub vec_descs_len: u32,
+    pub vec_descs_ptr: *const JitVecDesc,
+    pub inst_descs_ptr: *const JitInstDesc,
+    pub inst_descs_len: u32,
+    pub vec_fps_len: u32,
+    pub vec_fps_ptr: *const i32,
 }
 
 impl JitRuntimeCtx {
@@ -1174,8 +1388,34 @@ impl JitRuntimeCtx {
             host_status: 0,
             mv_active: 0,
             cur_closure_idx: closure_idx.unwrap_or(u32::MAX),
-            pad: 0,
+            vec_descs_len: 0,
+            vec_descs_ptr: std::ptr::null(),
+            inst_descs_ptr: std::ptr::null(),
+            inst_descs_len: 0,
+            vec_fps_len: 0,
+            vec_fps_ptr: std::ptr::null(),
         }
+    }
+
+    /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).
+    #[inline]
+    pub fn set_vec_descs(&mut self, descs: &[JitVecDesc]) {
+        self.vec_descs_len = descs.len().min(u32::MAX as usize) as u32;
+        self.vec_descs_ptr = descs.as_ptr();
+    }
+
+    /// Expose flat fill-pointer `i32` slice (`-1` if absent) to Tier-2 ARM64 JIT (`FillPointer`).
+    #[inline]
+    pub fn set_vec_fps(&mut self, fps: &[i32]) {
+        self.vec_fps_len = fps.len().min(u32::MAX as usize) as u32;
+        self.vec_fps_ptr = fps.as_ptr();
+    }
+
+    /// Expose flat `JitInstDesc` slice to Tier-2 ARM64 JIT (`InstanceSlotGet`, `InstanceSlotSet`).
+    #[inline]
+    pub fn set_inst_descs(&mut self, descs: &[JitInstDesc]) {
+        self.inst_descs_len = descs.len().min(u32::MAX as usize) as u32;
+        self.inst_descs_ptr = descs.as_ptr();
     }
 
     /// Flush any native JIT bump-allocated conses and floats back into VM heap vectors.
@@ -1295,24 +1535,7 @@ impl JitCode {
     #[inline]
     #[must_use]
     pub fn call(&self, args: &[Value]) -> Option<Value> {
-        let mut ctx = JitRuntimeCtx {
-            nursery_ptr: std::ptr::null_mut(),
-            nursery_len: 0,
-            nursery_cap: 0,
-            old_ptr: std::ptr::null(),
-            old_len: 0,
-            jit_entries_len: 0,
-            jit_entries_ptr: std::ptr::null(),
-            floats_ptr: std::ptr::null_mut(),
-            floats_len: 0,
-            floats_cap: 0,
-            host_ptr: std::ptr::null_mut(),
-            host_fn: 0,
-            host_status: 0,
-            mv_active: 0,
-            cur_closure_idx: u32::MAX,
-            pad: 0,
-        };
+        let mut ctx = JitRuntimeCtx::new_empty(None);
         self.call_raw(args, &mut ctx)
     }
 
@@ -1353,24 +1576,7 @@ impl JitCode {
         if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
-        let mut ctx = JitRuntimeCtx {
-            nursery_ptr: std::ptr::null_mut(),
-            nursery_len: 0,
-            nursery_cap: 0,
-            old_ptr: std::ptr::null(),
-            old_len: 0,
-            jit_entries_len: 0,
-            jit_entries_ptr: std::ptr::null(),
-            floats_ptr: std::ptr::null_mut(),
-            floats_len: 0,
-            floats_cap: 0,
-            host_ptr: std::ptr::null_mut(),
-            host_fn: 0,
-            host_status: 0,
-            mv_active: 0,
-            cur_closure_idx: u32::MAX,
-            pad: 0,
-        };
+        let mut ctx = JitRuntimeCtx::new_empty(None);
         ctx.refresh_from_vecs(nursery, old, floats, jit_entries);
         let val = self.call_raw(args, &mut ctx)?;
         ctx.sync_to_vecs(nursery, total_cons_allocated, floats);

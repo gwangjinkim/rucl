@@ -43,6 +43,80 @@ pub enum SpecializedVector {
     U8(Vec<u8>),
 }
 
+/// Contiguous storage for [`SpecializedVector`]s with dirty-index tracking so native JIT can
+/// synchronize fast flat vector/string descriptors in `O(dirty)` time without scanning the heap.
+#[derive(Debug, Default)]
+pub struct VectorSlab {
+    items: Vec<SpecializedVector>,
+    dirty: Vec<u32>,
+}
+
+impl Clone for VectorSlab {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            dirty: Vec::new(),
+        }
+    }
+}
+
+impl VectorSlab {
+    #[inline]
+    pub fn push(&mut self, val: SpecializedVector) {
+        self.items.push(val);
+    }
+
+    #[inline]
+    pub fn mark_dirty(&mut self, idx: u32) {
+        if self.dirty.last().copied() != Some(idx) {
+            self.dirty.push(idx);
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut SpecializedVector> {
+        if let Ok(u) = u32::try_from(idx)
+            && idx < self.items.len()
+        {
+            self.mark_dirty(u);
+        }
+        self.items.get_mut(idx)
+    }
+
+    #[inline]
+    pub fn items_and_dirty_mut(&mut self) -> (&mut [SpecializedVector], &mut Vec<u32>) {
+        (&mut self.items, &mut self.dirty)
+    }
+}
+
+impl std::ops::Deref for VectorSlab {
+    type Target = [SpecializedVector];
+
+    #[inline]
+    fn deref(&self) -> &[SpecializedVector] {
+        &self.items
+    }
+}
+
+impl std::ops::Index<usize> for VectorSlab {
+    type Output = SpecializedVector;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &SpecializedVector {
+        &self.items[idx]
+    }
+}
+
+impl std::ops::IndexMut<usize> for VectorSlab {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut SpecializedVector {
+        if let Ok(u) = u32::try_from(idx) {
+            self.mark_dirty(u);
+        }
+        &mut self.items[idx]
+    }
+}
+
 /// Two-generation contiguous Cons Arena:
 /// 1. `nursery`: 2 MB L2-cache bump arena (`131,072` cells). `cons` is an unconditional `Vec::push`.
 /// 2. `old`: Long-lived cons cells with a `marked: Vec<u64>` bitset and `free_list` for recycling.
@@ -325,7 +399,7 @@ impl ConsArena {
 pub struct Heap {
     pub conses: ConsArena,
     pub symbols: SymbolTable,
-    pub vectors: Vec<SpecializedVector>,
+    pub vectors: VectorSlab,
     pub vector_meta: HashMap<u32, VectorMeta>,
     pub floats: Vec<f64>,
     pub bignums: Vec<BigInt>,
@@ -537,6 +611,7 @@ impl Heap {
                     ..VectorMeta::default()
                 },
             );
+            self.vectors.mark_dirty(idx);
         }
         Value::from_vector(5, idx)
     }
@@ -582,6 +657,7 @@ impl Heap {
                 displaced_to: None,
             },
         );
+        self.vectors.mark_dirty(idx);
         Value::from_vector(1, idx)
     }
 
@@ -605,6 +681,7 @@ impl Heap {
                 ..VectorMeta::default()
             },
         );
+        self.vectors.mark_dirty(idx);
         Value::from_vector(0, idx)
     }
 
@@ -701,6 +778,7 @@ impl Heap {
             ));
         }
         meta.fill_pointer = Some(new_fp);
+        self.vectors.mark_dirty(idx);
         self.sync_char_prefix(idx);
         Ok(new_fp)
     }
@@ -793,6 +871,7 @@ impl Heap {
         if let Some(meta) = self.vector_meta.get_mut(&idx) {
             meta.fill_pointer = Some(fp + 1);
         }
+        self.vectors.mark_dirty(idx);
         self.sync_char_prefix(idx);
         Ok(Some(fp))
     }
@@ -831,6 +910,7 @@ impl Heap {
         if let Some(meta) = self.vector_meta.get_mut(&idx) {
             meta.fill_pointer = Some(new_fp);
         }
+        self.vectors.mark_dirty(idx);
         self.sync_char_prefix(idx);
         Ok(popped)
     }
@@ -976,6 +1056,7 @@ impl Heap {
                     ..VectorMeta::default()
                 },
             );
+            self.vectors.mark_dirty(target_idx);
         }
         Ok(if is_adjustable {
             arr
@@ -998,6 +1079,7 @@ impl Heap {
             ..VectorMeta::default()
         });
         meta.displaced_to = Some((target, offset));
+        self.vectors.mark_dirty(idx);
     }
 
     /// Resolve `(arr, idx)` through `:displaced-to` chains to `(root_arr, root_idx)`.

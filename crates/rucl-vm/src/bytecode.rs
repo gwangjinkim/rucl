@@ -8,7 +8,7 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    compile_jit_with_min_arity, host_op,
+    compile_jit_with_min_arity, host_op, sync_jit_inst_descs, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -211,6 +211,16 @@ pub enum Op {
     SetGethash,
     /// Mutate CLOS/struct slot by name: pops `[inst, val]`, pushes `val`.
     SlotSet(SymbolId),
+    /// Direct struct slot read (`RUCL-SLOT-REF obj const_idx`): pops `inst`, pushes slot or `NIL`.
+    InstanceSlotGet(u16),
+    /// Monomorphic struct slot write: pops `[inst, val]`, pushes `val`, falling back on subclass/mismatch.
+    InstanceSlotSet {
+        cid: u32,
+        slot_idx: u16,
+        slot_sym: SymbolId,
+    },
+    /// Struct/CLOS instance predicate (`RUCL-INSTANCE-OF-P obj const_cid`): pops `val`, pushes `T`/`NIL`.
+    InstanceOfP(u32),
     /// Call `(setf sym)` writer function on `[new_val, arg0..arg{argc-1}]` (`argc` excludes `new_val`).
     CallSetfFn {
         sym: SymbolId,
@@ -218,6 +228,8 @@ pub enum Op {
     },
     /// Collect primary value + `multiple_values` into a list: pops `primary`, pushes list.
     CollectMV,
+    /// Extract `idx`-th value from `(primary, multiple_values...)` without consing, clearing `multiple_values`: pops `primary`, pushes value.
+    NthValueConst(u16),
     /// Check `(typep val consts[type_const])`: pops `val`, pushes `T`/`NIL`.
     TypepConst(u32),
     /// Raise assertion failure `"The assertion <form> failed."` for `consts[form_const]`.
@@ -244,6 +256,22 @@ pub enum Op {
     SetSubseq(bool),
     /// Mutate `(fill-pointer arr)`: pops `[arr, fp]`, pushes `fp`.
     SetFillPointer,
+    /// Fast `(fill-pointer arr)`: pops `arr`, pushes fill-pointer fixnum.
+    FillPointer,
+    /// Fast `(vector-push elt arr)`: pops `[elt, arr]`, pushes index or `NIL`.
+    VectorPush2,
+    /// Fast `(vector-push-extend elt arr [ext])`: pops `[elt, arr, (ext)]`, pushes index or `NIL`.
+    VectorPushExtend(bool),
+    /// Fast `(gethash key ht [default])`: pops `[key, ht, (default)]`, populates MV and pushes value.
+    Gethash(bool),
+    /// Fast `(values v0 .. v{n-1})`: pops `n` values, populates MV and pushes `v0`.
+    Values(u8),
+    /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
+    CharCase {
+        up: bool,
+    },
+    /// Fast `(position item seq)`: pops `[item, seq]`, pushes index or `NIL`.
+    Position2,
     /// Mutate `(symbol-value sym)`: pops `[sym, val]`, pushes `val`.
     SetSymbolValue,
 }
@@ -394,11 +422,29 @@ impl BytecodeChunk {
 
 type TagbodyTagEntry = (Value, Option<u32>, Vec<usize>, u16, u16);
 
+#[derive(Clone)]
+struct LocalInlineFn {
+    sym: SymbolId,
+    params: LambdaList,
+    body: Vec<Value>,
+    env_locals: Vec<(SymbolId, u16, bool)>,
+    env_var_shadows: Vec<(SymbolId, bool)>,
+    env_local_fns: Vec<(SymbolId, LocalFnBinding)>,
+    def_blocks_len: usize,
+    def_tags_len: usize,
+}
+
+#[derive(Clone)]
+enum LocalFnBinding {
+    Closure { slot: u16, boxed: bool },
+    Inline(Box<LocalInlineFn>),
+}
+
 struct CompilerScope {
     /// Active lexical variables mapped to `(sym, frame_base_slot, is_boxed_cell)`.
     locals: Vec<(SymbolId, u16, bool)>,
-    /// Active local `FLET`/`LABELS` functions mapped to `(fn_sym, frame_base_slot, is_boxed_cell)`.
-    local_fns: Vec<(SymbolId, u16, bool)>,
+    /// Active local `FLET`/`LABELS` functions (either closure slot or inline body).
+    local_fns: Vec<(SymbolId, LocalFnBinding)>,
     /// Captured upvalues from enclosing bytecode scopes: `(sym, is_fn, upval_idx)`.
     upvalues: Vec<(SymbolId, bool, u16)>,
     /// Capture recipes aligned by `upval_idx` (`MakeClosure` populates `upval_cells` in order).
@@ -415,6 +461,8 @@ struct CompilerScope {
     stack_depth: u16,
     /// Current dynamic special binding nesting depth in this function.
     dyn_depth: u16,
+    /// Nesting depth of inlined local `FLET`/`LABELS` call expansions.
+    inline_call_depth: u8,
     /// Active `(tagbody ...)` labels -> `(label_val, target_pc_opt, pending_jumps, stack_depth, dyn_depth)`
     tagbody_tags: Vec<TagbodyTagEntry>,
     /// Active `(block name ...)` -> `(block_sym, pending_exit_jumps, stack_depth, dyn_depth)`
@@ -445,6 +493,7 @@ impl CompilerScope {
             is_fixed_arity: true,
             stack_depth: 0,
             dyn_depth: 0,
+            inline_call_depth: 0,
             tagbody_tags: Vec::new(),
             blocks: Vec::new(),
             var_shadows: Vec::new(),
@@ -481,12 +530,12 @@ impl CompilerScope {
             .map(|&(_, slot, boxed)| (slot, boxed))
     }
 
-    fn resolve_local_fn(&self, sym: SymbolId) -> Option<(u16, bool)> {
+    fn resolve_local_fn(&self, sym: SymbolId) -> Option<&LocalFnBinding> {
         self.local_fns
             .iter()
             .rev()
-            .find(|&&(s, _, _)| s == sym)
-            .map(|&(_, slot, boxed)| (slot, boxed))
+            .find(|(s, _)| *s == sym)
+            .map(|(_, b)| b)
     }
 
     fn has_outer_local_fn(&self, sym: SymbolId) -> bool {
@@ -535,7 +584,11 @@ impl CompilerScope {
     /// scope holds `sym` unboxed (so caller cleanly bails out to Tier-0).
     fn resolve_or_capture(&mut self, sym: SymbolId, is_fn: bool) -> Result<Option<VarLoc>, ()> {
         let local_opt = if is_fn {
-            self.resolve_local_fn(sym)
+            match self.resolve_local_fn(sym) {
+                Some(LocalFnBinding::Closure { slot, boxed }) => Some((*slot, *boxed)),
+                Some(LocalFnBinding::Inline(_)) => return Err(()),
+                None => None,
+            }
         } else {
             self.resolve_local(sym)
         };
@@ -632,6 +685,9 @@ enum CompileOp {
     Le,
     Ge,
     Eq,
+    Eql,
+    Member,
+    Typep,
     Not,
     Cons,
     Car,
@@ -644,6 +700,13 @@ enum CompileOp {
     CharCode,
     CodeChar,
     CharEq,
+    CharCase { up: bool },
+    Position,
+    FillPointer,
+    VectorPush,
+    VectorPushExtend,
+    Gethash,
+    Values,
     Ash,
     Logand,
     Logior,
@@ -713,6 +776,9 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "<=" => CompileOp::Le,
         ">=" => CompileOp::Ge,
         "EQ" => CompileOp::Eq,
+        "EQL" => CompileOp::Eql,
+        "MEMBER" => CompileOp::Member,
+        "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
         "CAR" => CompileOp::Car,
@@ -725,6 +791,14 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CHAR-CODE" => CompileOp::CharCode,
         "CODE-CHAR" => CompileOp::CodeChar,
         "CHAR=" => CompileOp::CharEq,
+        "CHAR-DOWNCASE" => CompileOp::CharCase { up: false },
+        "CHAR-UPCASE" => CompileOp::CharCase { up: true },
+        "POSITION" => CompileOp::Position,
+        "FILL-POINTER" => CompileOp::FillPointer,
+        "VECTOR-PUSH" => CompileOp::VectorPush,
+        "VECTOR-PUSH-EXTEND" => CompileOp::VectorPushExtend,
+        "GETHASH" => CompileOp::Gethash,
+        "VALUES" => CompileOp::Values,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -1122,6 +1196,386 @@ impl<'a> CaptureScan<'a> {
             _ => {}
         }
     }
+}
+
+fn ast_has_special_or_closure(forms: &[Value], heap: &Heap, max_nodes: usize) -> bool {
+    let mut stack: Vec<Value> = forms.to_vec();
+    let mut seen = 0_usize;
+    while let Some(v) = stack.pop() {
+        seen += 1;
+        if seen > max_nodes {
+            return true;
+        }
+        let Some(cid) = v.as_cons() else {
+            continue;
+        };
+        let head = heap.conses.car(cid);
+        if let Some(sr) = head.as_symbol_raw() {
+            match heap.symbols.name(SymbolId(sr)) {
+                "QUOTE" => continue,
+                "LAMBDA" | "FLET" | "LABELS" | "DEFUN" | "DECLAIM" => return true,
+                "DECLARE" => {
+                    if let Ok(items) = heap.list_to_vec(v) {
+                        for &clause in &items[1..] {
+                            if let Ok(parts) = heap.list_to_vec(clause)
+                                && let Some(cs) = parts.first().and_then(|x| x.as_symbol_raw())
+                                && heap.symbols.name(SymbolId(cs)) == "SPECIAL"
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let mut cur = v;
+        while let Some(c) = cur.as_cons() {
+            stack.push(heap.conses.car(c));
+            cur = heap.conses.cdr(c);
+        }
+    }
+    false
+}
+
+fn can_inline_local_def(params: &LambdaList, body: &[Value], heap: &Heap) -> bool {
+    if params.whole.is_some()
+        || params.environment.is_some()
+        || params.rest.is_some()
+        || params.has_keys
+        || !params.keys.is_empty()
+        || params.allow_other_keys
+        || !params.aux.is_empty()
+        || !params
+            .required
+            .iter()
+            .all(|p| matches!(p, ParamPattern::Symbol(_)))
+        || !params
+            .optional
+            .iter()
+            .all(|o| matches!(o.pattern, ParamPattern::Symbol(_)))
+    {
+        return false;
+    }
+    let mut all_forms = body.to_vec();
+    for opt in &params.optional {
+        all_forms.push(opt.default);
+    }
+    !ast_has_special_or_closure(&all_forms, heap, 256)
+}
+
+struct LocalDefSpec<'a> {
+    sym: SymbolId,
+    min_arity: usize,
+    max_arity: usize,
+    defaults: Vec<Value>,
+    body: &'a [Value],
+    eligible: bool,
+}
+
+fn scan_local_uses_form(
+    form: Value,
+    owner: Option<usize>,
+    in_nested_closure: bool,
+    heap: &Heap,
+    defs: &[LocalDefSpec<'_>],
+    escapes: &mut [bool],
+    edges: &mut [Vec<bool>],
+) {
+    let Some(cid) = form.as_cons() else {
+        return;
+    };
+    let head = heap.conses.car(cid);
+    if let Some(sr) = head.as_symbol_raw() {
+        let head_sym = SymbolId(sr);
+        let name = heap.symbols.name(head_sym);
+        match name {
+            "QUOTE" | "DECLARE" => return,
+            "FUNCTION" => {
+                let tail = heap.conses.cdr(cid);
+                if let Some(tcid) = tail.as_cons() {
+                    let arg = heap.conses.car(tcid);
+                    if let Some(asr) = arg.as_symbol_raw() {
+                        let target = SymbolId(asr);
+                        for (i, d) in defs.iter().enumerate() {
+                            if d.sym == target {
+                                escapes[i] = true;
+                            }
+                        }
+                    } else {
+                        scan_local_uses_form(arg, owner, true, heap, defs, escapes, edges);
+                    }
+                }
+                return;
+            }
+            "LAMBDA" | "DEFUN" => {
+                let mut cur = heap.conses.cdr(cid);
+                while let Some(c) = cur.as_cons() {
+                    scan_local_uses_form(
+                        heap.conses.car(c),
+                        owner,
+                        true,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                    cur = heap.conses.cdr(c);
+                }
+                return;
+            }
+            "FLET" | "LABELS" => {
+                if let Ok(items) = heap.list_to_vec(form)
+                    && items.len() >= 2
+                {
+                    let mut shadowed = Vec::new();
+                    if let Ok(inner_defs) = heap.list_to_vec(items[1]) {
+                        for &d in &inner_defs {
+                            if let Ok(dparts) = heap.list_to_vec(d)
+                                && let Some(s) = dparts.first().and_then(|x| x.as_symbol_raw())
+                            {
+                                shadowed.push(SymbolId(s));
+                            }
+                            scan_local_uses_form(d, owner, true, heap, defs, escapes, edges);
+                        }
+                    }
+                    // If an inner FLET/LABELS shadows none of our targets, recurse on its body normally.
+                    if !shadowed.iter().any(|s| defs.iter().any(|d| d.sym == *s)) {
+                        for &b in &items[2..] {
+                            scan_local_uses_form(
+                                b,
+                                owner,
+                                in_nested_closure,
+                                heap,
+                                defs,
+                                escapes,
+                                edges,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {
+                // Count call arguments in case `head_sym` matches a target local function.
+                let mut argc = 0_usize;
+                let mut cur = heap.conses.cdr(cid);
+                let mut proper = true;
+                while let Some(c) = cur.as_cons() {
+                    argc += 1;
+                    cur = heap.conses.cdr(c);
+                }
+                if cur != Value::NIL {
+                    proper = false;
+                }
+                for (i, d) in defs.iter().enumerate() {
+                    if d.sym == head_sym {
+                        if in_nested_closure || !proper || argc < d.min_arity || argc > d.max_arity
+                        {
+                            escapes[i] = true;
+                        }
+                        if let Some(caller) = owner {
+                            edges[caller][i] = true;
+                        }
+                    }
+                }
+                let mut arg_cur = heap.conses.cdr(cid);
+                while let Some(c) = arg_cur.as_cons() {
+                    scan_local_uses_form(
+                        heap.conses.car(c),
+                        owner,
+                        in_nested_closure,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                    arg_cur = heap.conses.cdr(c);
+                }
+                if arg_cur != Value::NIL {
+                    scan_local_uses_form(
+                        arg_cur,
+                        owner,
+                        in_nested_closure,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let mut cur = form;
+    while let Some(c) = cur.as_cons() {
+        scan_local_uses_form(
+            heap.conses.car(c),
+            owner,
+            in_nested_closure,
+            heap,
+            defs,
+            escapes,
+            edges,
+        );
+        cur = heap.conses.cdr(c);
+    }
+    if cur != Value::NIL {
+        scan_local_uses_form(cur, owner, in_nested_closure, heap, defs, escapes, edges);
+    }
+}
+
+/// Partition `FLET`/`LABELS` defs into `(must_close, leaf_first_inline_order)`.
+fn plan_local_fn_inlining(
+    defs: &[LocalDefSpec<'_>],
+    main_body: &[Value],
+    is_labels: bool,
+    heap: &Heap,
+) -> (Vec<bool>, Vec<usize>) {
+    let n = defs.len();
+    let mut must_close = vec![false; n];
+    let mut escapes = vec![false; n];
+    let mut edges = vec![vec![false; n]; n];
+
+    for (i, d) in defs.iter().enumerate() {
+        let owner = if is_labels { Some(i) } else { None };
+        for &df in &d.defaults {
+            scan_local_uses_form(df, owner, false, heap, defs, &mut escapes, &mut edges);
+        }
+        for &bf in d.body {
+            scan_local_uses_form(bf, owner, false, heap, defs, &mut escapes, &mut edges);
+        }
+    }
+    for &mf in main_body {
+        scan_local_uses_form(mf, None, false, heap, defs, &mut escapes, &mut edges);
+    }
+
+    for i in 0..n {
+        if !defs[i].eligible || escapes[i] {
+            must_close[i] = true;
+        }
+    }
+
+    if is_labels {
+        // Any recursive cycle or callee called by a `must_close` sibling cannot be inlined.
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if must_close[i] {
+                    for j in 0..n {
+                        if edges[i][j] && !must_close[j] {
+                            must_close[j] = true;
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                // Check if `i` can reach itself via >= 1 step through `!must_close` nodes.
+                let mut reach = vec![false; n];
+                let mut work = Vec::new();
+                for j in 0..n {
+                    if edges[i][j] && !must_close[j] {
+                        reach[j] = true;
+                        work.push(j);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    if u == i {
+                        must_close[i] = true;
+                        changed = true;
+                        break;
+                    }
+                    for v in 0..n {
+                        if edges[u][v] && !must_close[v] && !reach[v] {
+                            reach[v] = true;
+                            work.push(v);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Topological leaf-first order of `!must_close` definitions.
+    let mut visited = vec![false; n];
+    let mut inline_order = Vec::with_capacity(n);
+    fn dfs_topo(
+        u: usize,
+        must_close: &[bool],
+        edges: &[Vec<bool>],
+        visited: &mut [bool],
+        out: &mut Vec<usize>,
+    ) {
+        if visited[u] || must_close[u] {
+            return;
+        }
+        visited[u] = true;
+        for v in 0..must_close.len() {
+            if edges[u][v] && !must_close[v] {
+                dfs_topo(v, must_close, edges, visited, out);
+            }
+        }
+        out.push(u);
+    }
+    for i in 0..n {
+        dfs_topo(i, &must_close, &edges, &mut visited, &mut inline_order);
+    }
+    (must_close, inline_order)
+}
+
+/// Unbox local slots that are never captured as `LocalCell(slot)` in any emitted `closure_protos`.
+fn unbox_unreferenced_local_cells(chunk: &mut BytecodeChunk) {
+    let has_any_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
+    if !has_any_box {
+        return;
+    }
+    let mut captured_slots = Vec::new();
+    for proto in &chunk.closure_protos {
+        for &cap in &proto.captures {
+            if let CaptureSrc::LocalCell(s) = cap
+                && !captured_slots.contains(&s)
+            {
+                captured_slots.push(s);
+            }
+        }
+    }
+
+    let len = chunk.code.len();
+    let mut out = Vec::with_capacity(len);
+    let mut old_to_new = vec![0_u32; len + 1];
+    let mut changed = false;
+
+    for (i, &op) in chunk.code.iter().enumerate() {
+        old_to_new[i] = out.len() as u32;
+        match op {
+            Op::BoxLocal(s) if !captured_slots.contains(&s) => {
+                changed = true;
+            }
+            Op::GetCellLocal(s) if !captured_slots.contains(&s) => {
+                out.push(Op::GetLocal(s));
+                changed = true;
+            }
+            Op::SetCellLocal(s) if !captured_slots.contains(&s) => {
+                out.push(Op::SetLocal(s));
+                changed = true;
+            }
+            other => out.push(other),
+        }
+    }
+    if !changed {
+        return;
+    }
+    old_to_new[len] = out.len() as u32;
+    for op in &mut out {
+        op.remap_target(&old_to_new);
+    }
+    remap_block_exits(&mut chunk.block_exits, &old_to_new);
+    chunk.code = out;
+    chunk.has_prologue_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
 }
 
 fn collect_free_captures(forms: &[Value], heap: &Heap) -> (Vec<SymbolId>, Vec<SymbolId>) {
@@ -1697,6 +2151,7 @@ impl Vm {
             fn_chunk.emit(Op::TrimLocals(total_param_slots));
         }
         fn_chunk.emit(Op::Return);
+        unbox_unreferenced_local_cells(fn_chunk);
         optimize_chunk_with(fn_chunk, allow_self_call);
         let cnm_sym = self
             .heap
@@ -1777,6 +2232,45 @@ impl Vm {
                 | "INTEGERP"
                 | "STRING="
         )
+    }
+
+    fn quoted_const_arg(&self, expr: Value) -> Option<Value> {
+        if expr.is_nil()
+            || expr == Value::T
+            || expr
+                .as_symbol_raw()
+                .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s)))
+        {
+            return Some(expr);
+        }
+        let cid = expr.as_cons()?;
+        let head = self.heap.conses.car(cid).as_symbol_raw()?;
+        if self.heap.symbols.name(SymbolId(head)) != "QUOTE" {
+            return None;
+        }
+        let arg_cid = self.heap.conses.cdr(cid).as_cons()?;
+        self.heap
+            .conses
+            .cdr(arg_cid)
+            .is_nil()
+            .then_some(self.heap.conses.car(arg_cid))
+    }
+
+    fn quoted_member_tails(&self, list_expr: Value) -> Option<Vec<(Value, Value)>> {
+        let list_val = self.quoted_const_arg(list_expr)?;
+        if list_val.is_nil() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cur = list_val;
+        while let Some(cid) = cur.as_cons() {
+            if out.len() >= 8 {
+                return None;
+            }
+            out.push((self.heap.conses.car(cid), cur));
+            cur = self.heap.conses.cdr(cid);
+        }
+        cur.is_nil().then_some(out)
     }
 
     fn try_eval_pure_const(
@@ -1913,7 +2407,6 @@ enum PlacePlan {
         key_expr: Value,
         ht_expr: Value,
         def_expr: Option<Value>,
-        gethash_sym: SymbolId,
     },
     SlotAcc {
         inst_expr: Value,
@@ -1933,7 +2426,6 @@ enum PlacePlan {
     },
     FillPointer {
         arr_expr: Value,
-        reader_sym: SymbolId,
     },
     SymbolValue {
         sym_expr: Value,
@@ -2041,7 +2533,6 @@ impl Vm {
                         key_expr: p_items[1],
                         ht_expr: p_items[2],
                         def_expr: p_items.get(3).copied(),
-                        gethash_sym: op_sym,
                     });
                 }
                 "SLOT-VALUE" if p_items.len() == 3 => {
@@ -2062,7 +2553,6 @@ impl Vm {
                 "FILL-POINTER" if p_items.len() == 2 => {
                     return Ok(PlacePlan::FillPointer {
                         arr_expr: p_items[1],
-                        reader_sym: op_sym,
                     });
                 }
                 "SYMBOL-VALUE" if p_items.len() == 2 => {
@@ -2122,6 +2612,7 @@ impl Vm {
     }
 
     fn emit_read_planned_place(
+        &self,
         plan: &PlacePlan,
         sub_slots: &[u16],
         chunk: &mut BytecodeChunk,
@@ -2140,6 +2631,8 @@ impl Vm {
                 chunk.emit(Op::GetLocal(sub_slots[1]));
                 if *kind == 0 {
                     chunk.emit(Op::Aref);
+                } else if *kind == 1 {
+                    chunk.emit(Op::Schar);
                 } else {
                     chunk.emit(Op::CallGlobal {
                         sym: *reader_sym,
@@ -2147,21 +2640,22 @@ impl Vm {
                     });
                 }
             }
-            PlacePlan::Gethash { gethash_sym, .. } => {
+            PlacePlan::Gethash { def_expr, .. } => {
                 for &slot in sub_slots {
                     chunk.emit(Op::GetLocal(slot));
                 }
-                chunk.emit(Op::CallGlobal {
-                    sym: *gethash_sym,
-                    argc: sub_slots.len() as u8,
-                });
+                chunk.emit(Op::Gethash(def_expr.is_some()));
             }
             PlacePlan::SlotAcc { acc_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
-                chunk.emit(Op::CallGlobal {
-                    sym: *acc_sym,
-                    argc: 1,
-                });
+                if let Some(&(_cid, slot_idx, _)) = self.struct_accessors.get(acc_sym) {
+                    chunk.emit(Op::InstanceSlotGet(slot_idx));
+                } else {
+                    chunk.emit(Op::CallGlobal {
+                        sym: *acc_sym,
+                        argc: 1,
+                    });
+                }
             }
             PlacePlan::SlotValue { sv_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -2180,9 +2674,11 @@ impl Vm {
                     argc: sub_slots.len() as u8,
                 });
             }
-            PlacePlan::FillPointer { reader_sym, .. }
-            | PlacePlan::SymbolValue { reader_sym, .. }
-            | PlacePlan::ListChain { reader_sym, .. } => {
+            PlacePlan::FillPointer { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::FillPointer);
+            }
+            PlacePlan::SymbolValue { reader_sym, .. } | PlacePlan::ListChain { reader_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::CallGlobal {
                     sym: *reader_sym,
@@ -2235,10 +2731,20 @@ impl Vm {
                 chunk.emit(Op::GetLocal(val_slot));
                 chunk.emit(Op::SetGethash);
             }
-            PlacePlan::SlotAcc { slot_sym, .. } => {
+            PlacePlan::SlotAcc {
+                acc_sym, slot_sym, ..
+            } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::GetLocal(val_slot));
-                chunk.emit(Op::SlotSet(*slot_sym));
+                if let Some(&(cid, slot_idx, false)) = self.struct_accessors.get(acc_sym) {
+                    chunk.emit(Op::InstanceSlotSet {
+                        cid: cid.0,
+                        slot_idx,
+                        slot_sym: *slot_sym,
+                    });
+                } else {
+                    chunk.emit(Op::SlotSet(*slot_sym));
+                }
             }
             PlacePlan::SlotValue { .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -2502,7 +3008,7 @@ impl Vm {
                 scope.stack_depth = base_depth + 1;
             }
             RmwOp::Add(delta_opt) => {
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
                 chunk.emit(Op::Add2);
                 scope.stack_depth -= 1;
@@ -2512,7 +3018,7 @@ impl Vm {
                 scope.stack_depth = base_depth + 1;
             }
             RmwOp::Sub(delta_opt) => {
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
                 chunk.emit(Op::Sub2);
                 scope.stack_depth -= 1;
@@ -2523,7 +3029,7 @@ impl Vm {
             }
             RmwOp::Push(item_expr) => {
                 self.compile_expr(item_expr, chunk, scope, macro_env)?;
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 chunk.emit(Op::Cons);
                 scope.stack_depth -= 1;
                 let val_slot = scope.stack_depth - 1;
@@ -2533,7 +3039,7 @@ impl Vm {
             }
             RmwOp::Pop => {
                 let old_slot = scope.stack_depth;
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 chunk.emit(Op::Dup);
                 chunk.emit(Op::Cdr);
                 scope.stack_depth += 1;
@@ -2713,6 +3219,66 @@ impl Vm {
                 let local_fn_shadowed = scope.resolve_local_fn(sym).is_some()
                     || scope.self_fn_sym == Some(sym)
                     || scope.has_outer_local_fn(sym);
+                if !local_fn_shadowed
+                    && self.heap.symbols.name(sym) == "NTH"
+                    && items.len() == 3
+                    && let Some(idx) = items[1].as_fixnum()
+                    && (0..=i64::from(u16::MAX)).contains(&idx)
+                    && let Ok(mvl_items) = self.heap.list_to_vec(items[2])
+                    && mvl_items.len() == 2
+                    && let Some(mvl_raw) = mvl_items[0].as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(mvl_raw)) == "MULTIPLE-VALUE-LIST"
+                    && scope.resolve_local_fn(SymbolId(mvl_raw)).is_none()
+                    && scope.self_fn_sym != Some(SymbolId(mvl_raw))
+                    && !scope.has_outer_local_fn(SymbolId(mvl_raw))
+                {
+                    let mv_form = mvl_items[1];
+                    let base_depth = scope.stack_depth;
+                    let single_val = is_obviously_single_value(mv_form, &self.heap);
+                    if !single_val {
+                        chunk.emit(Op::ClearMV);
+                    }
+                    self.compile_expr(mv_form, chunk, scope, macro_env)?;
+                    if idx == 0 {
+                        chunk.emit(Op::ClearMV);
+                    } else {
+                        if single_val {
+                            chunk.emit(Op::ClearMV);
+                        }
+                        chunk.emit(Op::NthValueConst(idx as u16));
+                    }
+                    scope.stack_depth = base_depth + 1;
+                    return Ok(());
+                }
+                if !local_fn_shadowed && items.len() == 3 {
+                    match self.heap.symbols.name(sym) {
+                        "RUCL-SLOT-REF" => {
+                            if let Some(slot_idx) = items[2]
+                                .as_fixnum()
+                                .filter(|&n| (0..=i64::from(u16::MAX)).contains(&n))
+                            {
+                                let base_depth = scope.stack_depth;
+                                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                                chunk.emit(Op::InstanceSlotGet(slot_idx as u16));
+                                scope.stack_depth = base_depth + 1;
+                                return Ok(());
+                            }
+                        }
+                        "RUCL-INSTANCE-OF-P" => {
+                            if let Some(cid) = items[2]
+                                .as_fixnum()
+                                .filter(|&n| (0..=0x00FF_FFFF).contains(&n))
+                            {
+                                let base_depth = scope.stack_depth;
+                                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                                chunk.emit(Op::InstanceOfP(cid as u32));
+                                scope.stack_depth = base_depth + 1;
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if local_fn_shadowed
                     && matches!(
                         compile_op,
@@ -2728,6 +3294,9 @@ impl Vm {
                             | CompileOp::Le
                             | CompileOp::Ge
                             | CompileOp::Eq
+                            | CompileOp::Eql
+                            | CompileOp::Member
+                            | CompileOp::Typep
                             | CompileOp::Not
                             | CompileOp::Cons
                             | CompileOp::Car
@@ -2740,6 +3309,13 @@ impl Vm {
                             | CompileOp::CharCode
                             | CompileOp::CodeChar
                             | CompileOp::CharEq
+                            | CompileOp::CharCase { .. }
+                            | CompileOp::Position
+                            | CompileOp::FillPointer
+                            | CompileOp::VectorPush
+                            | CompileOp::VectorPushExtend
+                            | CompileOp::Gethash
+                            | CompileOp::Values
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -2760,6 +3336,19 @@ impl Vm {
                     chunk.emit(Op::Const(c));
                     scope.stack_depth += 1;
                     return Ok(());
+                }
+
+                if !local_fn_shadowed && items.len() == 2 && matches!(compile_op, CompileOp::Call) {
+                    if let Some(&(_cid, slot_idx, _)) = self.struct_accessors.get(&sym) {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::InstanceSlotGet(slot_idx));
+                        return Ok(());
+                    }
+                    if let Some(&cid) = self.struct_predicates.get(&sym) {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::InstanceOfP(cid));
+                        return Ok(());
+                    }
                 }
 
                 match compile_op {
@@ -3985,21 +4574,42 @@ impl Vm {
                         let saved_depth = scope.stack_depth;
                         let cap_env = scope.captured_env_vars.clone();
 
+                        let specs: Vec<LocalDefSpec<'_>> = defs
+                            .iter()
+                            .map(|(sym, params, body)| LocalDefSpec {
+                                sym: *sym,
+                                min_arity: params.required.len(),
+                                max_arity: params.required.len() + params.optional.len(),
+                                defaults: params.optional.iter().map(|o| o.default).collect(),
+                                body: body.as_slice(),
+                                eligible: can_inline_local_def(params, body, &self.heap),
+                            })
+                            .collect();
+                        let (must_close, inline_order) =
+                            plan_local_fn_inlining(&specs, &items[2..], is_labels, &self.heap);
+                        drop(specs);
+
                         if is_labels {
-                            let mut slots = Vec::with_capacity(defs.len());
-                            for &(fn_sym, _, _) in &defs {
+                            let mut slots: Vec<(usize, u16)> = Vec::new();
+                            for (i, &(fn_sym, _, _)) in defs.iter().enumerate() {
+                                if !must_close[i] {
+                                    continue;
+                                }
                                 chunk.emit(Op::Nil);
                                 let slot = scope.stack_depth;
                                 scope.stack_depth += 1;
                                 chunk.emit(Op::BoxLocal(slot));
-                                scope.local_fns.push((fn_sym, slot, true));
-                                slots.push(slot);
+                                scope
+                                    .local_fns
+                                    .push((fn_sym, LocalFnBinding::Closure { slot, boxed: true }));
+                                slots.push((i, slot));
                             }
-                            for ((fn_sym, params, fn_body), slot) in defs.into_iter().zip(slots) {
+                            for (i, slot) in slots {
+                                let (fn_sym, ref params, ref fn_body) = defs[i];
                                 let compiled = self.compile_lambda_chunk(
                                     Some(fn_sym),
-                                    &params,
-                                    &fn_body,
+                                    params,
+                                    fn_body,
                                     macro_env,
                                     Some(scope),
                                     &cap_env,
@@ -4011,10 +4621,50 @@ impl Vm {
                                 chunk.emit(Op::Pop);
                                 scope.stack_depth -= 1;
                             }
+                            for idx in inline_order {
+                                let (fn_sym, ref params, ref fn_body) = defs[idx];
+                                let inline_entry = LocalInlineFn {
+                                    sym: fn_sym,
+                                    params: params.clone(),
+                                    body: fn_body.clone(),
+                                    env_locals: scope.locals.clone(),
+                                    env_var_shadows: scope.var_shadows.clone(),
+                                    env_local_fns: scope.local_fns.clone(),
+                                    def_blocks_len: scope.blocks.len(),
+                                    def_tags_len: scope.tagbody_tags.len(),
+                                };
+                                scope
+                                    .local_fns
+                                    .push((fn_sym, LocalFnBinding::Inline(Box::new(inline_entry))));
+                            }
                         } else {
                             let (_, cap_fns) = collect_free_captures(&items[2..], &self.heap);
-                            let mut pending_fns = Vec::with_capacity(defs.len());
-                            for (fn_sym, params, fn_body) in defs {
+                            let mut pending_fns: Vec<(SymbolId, LocalFnBinding)> =
+                                Vec::with_capacity(defs.len());
+                            let def_locals = scope.locals.clone();
+                            let def_var_shadows = scope.var_shadows.clone();
+                            let def_local_fns = scope.local_fns.clone();
+                            let def_blocks_len = scope.blocks.len();
+                            let def_tags_len = scope.tagbody_tags.len();
+
+                            for (i, (fn_sym, params, fn_body)) in defs.into_iter().enumerate() {
+                                if !must_close[i] {
+                                    let inline_entry = LocalInlineFn {
+                                        sym: fn_sym,
+                                        params,
+                                        body: fn_body,
+                                        env_locals: def_locals.clone(),
+                                        env_var_shadows: def_var_shadows.clone(),
+                                        env_local_fns: def_local_fns.clone(),
+                                        def_blocks_len,
+                                        def_tags_len,
+                                    };
+                                    pending_fns.push((
+                                        fn_sym,
+                                        LocalFnBinding::Inline(Box::new(inline_entry)),
+                                    ));
+                                    continue;
+                                }
                                 let compiled = self.compile_lambda_chunk(
                                     Some(fn_sym),
                                     &params,
@@ -4031,14 +4681,14 @@ impl Vm {
                                 if boxed {
                                     chunk.emit(Op::BoxLocal(slot));
                                 }
-                                pending_fns.push((fn_sym, slot, boxed));
+                                pending_fns.push((fn_sym, LocalFnBinding::Closure { slot, boxed }));
                             }
                             scope.local_fns.extend(pending_fns);
                         }
 
                         self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
                         scope.local_fns.truncate(saved_local_fns_len);
-                        if !defs_vals.is_empty() {
+                        if scope.stack_depth > saved_depth + 1 {
                             chunk.emit(Op::TrimLocals(saved_depth));
                         }
                         scope.stack_depth = saved_depth + 1;
@@ -4228,6 +4878,12 @@ impl Vm {
                         chunk.emit(Op::Eq2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::Eql if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Eql2);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::Not if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Not);
@@ -4283,6 +4939,50 @@ impl Vm {
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
                         chunk.emit(Op::CharEq2);
                         scope.stack_depth -= 1;
+                    }
+                    CompileOp::CharCase { up } if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharCase { up });
+                    }
+                    CompileOp::Position if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Position2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::FillPointer if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::FillPointer);
+                    }
+                    CompileOp::VectorPush if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::VectorPush2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::VectorPushExtend if matches!(items.len(), 3 | 4) => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        let has_ext = items.len() == 4;
+                        chunk.emit(Op::VectorPushExtend(has_ext));
+                        scope.stack_depth -= if has_ext { 2 } else { 1 };
+                    }
+                    CompileOp::Gethash if matches!(items.len(), 3 | 4) => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        let has_default = items.len() == 4;
+                        chunk.emit(Op::Gethash(has_default));
+                        scope.stack_depth -= if has_default { 2 } else { 1 };
+                    }
+                    CompileOp::Values if (2..=17).contains(&items.len()) => {
+                        let argc = (items.len() - 1) as u8;
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        chunk.emit(Op::Values(argc));
+                        scope.stack_depth -= u16::from(argc) - 1;
                     }
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -4362,6 +5062,49 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Plusp);
                     }
+                    CompileOp::Typep
+                        if items.len() == 3 && self.quoted_const_arg(items[2]).is_some() =>
+                    {
+                        let ty_spec = self.quoted_const_arg(items[2]).expect("checked above");
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        let tc = chunk.add_const(ty_spec);
+                        chunk.emit(Op::TypepConst(tc));
+                    }
+                    CompileOp::Member
+                        if items.len() == 3 && self.quoted_member_tails(items[2]).is_some() =>
+                    {
+                        let pairs = self.quoted_member_tails(items[2]).expect("checked above");
+                        let saved_depth = scope.stack_depth;
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        if pairs.is_empty() {
+                            chunk.emit(Op::Pop);
+                            chunk.emit(Op::Nil);
+                            scope.stack_depth = saved_depth + 1;
+                        } else {
+                            let val_slot = saved_depth;
+                            let mut hit_jumps = Vec::with_capacity(pairs.len());
+                            for (elem, tail) in pairs {
+                                chunk.emit(Op::GetLocal(val_slot));
+                                let ec = chunk.add_const(elem);
+                                chunk.emit(Op::Const(ec));
+                                chunk.emit(Op::Eql2);
+                                let j_miss = chunk.emit(Op::JumpIfNil(0));
+                                chunk.emit(Op::Pop);
+                                let tc = chunk.add_const(tail);
+                                chunk.emit(Op::Const(tc));
+                                hit_jumps.push(chunk.emit(Op::Jump(0)));
+                                let next_pc = chunk.code.len() as u32;
+                                chunk.code[j_miss] = Op::JumpIfNil(next_pc);
+                            }
+                            chunk.emit(Op::Pop);
+                            chunk.emit(Op::Nil);
+                            let end_pc = chunk.code.len() as u32;
+                            for j in hit_jumps {
+                                chunk.code[j] = Op::Jump(end_pc);
+                            }
+                            scope.stack_depth = saved_depth + 1;
+                        }
+                    }
                     CompileOp::Funcall => {
                         if items.len() < 2 {
                             return Err(self.make_error(
@@ -4388,17 +5131,48 @@ impl Vm {
                     _ => {
                         let base_depth = scope.stack_depth;
                         let argc = (items.len() - 1) as u8;
-                        if let Some((slot, boxed)) = scope.resolve_local_fn(sym) {
-                            chunk.emit(if boxed {
-                                Op::GetCellLocal(slot)
-                            } else {
-                                Op::GetLocal(slot)
-                            });
-                            scope.stack_depth += 1;
-                            for &arg in &items[1..] {
-                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                        if let Some(binding) = scope.resolve_local_fn(sym).cloned() {
+                            match binding {
+                                LocalFnBinding::Closure { slot, boxed } => {
+                                    chunk.emit(if boxed {
+                                        Op::GetCellLocal(slot)
+                                    } else {
+                                        Op::GetLocal(slot)
+                                    });
+                                    scope.stack_depth += 1;
+                                    for &arg in &items[1..] {
+                                        self.compile_expr(arg, chunk, scope, macro_env)?;
+                                    }
+                                    chunk.emit(Op::CallIndirect(argc));
+                                }
+                                LocalFnBinding::Inline(inline_fn) => {
+                                    let min_a = inline_fn.params.required.len();
+                                    let max_a = min_a + inline_fn.params.optional.len();
+                                    let n_args = items.len() - 1;
+                                    if n_args < min_a || n_args > max_a {
+                                        return Err(self.make_error(
+                                            "PROGRAM-ERROR",
+                                            "Invalid argument count for local FLET/LABELS function",
+                                            form,
+                                        ));
+                                    }
+                                    if scope.inline_call_depth >= 8 {
+                                        return Err(self.make_error(
+                                            "COMPILE-BAILOUT",
+                                            "Deeply nested local inline call stays in Tier-0",
+                                            form,
+                                        ));
+                                    }
+                                    self.compile_inline_local_call(
+                                        *inline_fn,
+                                        &items[1..],
+                                        chunk,
+                                        scope,
+                                        macro_env,
+                                    )?;
+                                    return Ok(());
+                                }
                             }
-                            chunk.emit(Op::CallIndirect(argc));
                         } else if scope.self_fn_sym == Some(sym) {
                             for &arg in &items[1..] {
                                 self.compile_expr(arg, chunk, scope, macro_env)?;
@@ -4448,6 +5222,107 @@ impl Vm {
             }
             Tag::Unbound => Err(self.make_error("UNBOUND-VALUE", "Unbound value", form)),
         }
+    }
+
+    fn bind_inline_param_slot(
+        &self,
+        sym: SymbolId,
+        slot: u16,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+    ) {
+        if scope.is_special(self, sym) {
+            chunk.emit(Op::GetLocal(slot));
+            chunk.emit(Op::BindDynamic(sym));
+            scope.dyn_depth += 1;
+            scope.mark_special(sym);
+        } else {
+            scope.bind_local(sym, slot, false);
+        }
+    }
+
+    fn compile_inline_local_call(
+        &mut self,
+        inline_fn: LocalInlineFn,
+        arg_forms: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let saved_depth = scope.stack_depth;
+        for &arg in arg_forms {
+            self.compile_expr(arg, chunk, scope, macro_env)?;
+        }
+
+        scope.inline_call_depth += 1;
+        let orig_locals = std::mem::replace(&mut scope.locals, inline_fn.env_locals);
+        let orig_var_shadows = std::mem::replace(&mut scope.var_shadows, inline_fn.env_var_shadows);
+        let orig_local_fns = std::mem::replace(&mut scope.local_fns, inline_fn.env_local_fns);
+        let orig_self_fn = scope.self_fn_sym.take();
+        let split_b = inline_fn.def_blocks_len.min(scope.blocks.len());
+        let tail_blocks = scope.blocks.split_off(split_b);
+        let split_t = inline_fn.def_tags_len.min(scope.tagbody_tags.len());
+        let tail_tags = scope.tagbody_tags.split_off(split_t);
+        let saved_dyn = scope.dyn_depth;
+
+        let req_count = inline_fn.params.required.len();
+        for (i, pat) in inline_fn.params.required.iter().enumerate() {
+            if let ParamPattern::Symbol(p_sym) = *pat {
+                let slot = saved_depth + i as u16;
+                self.bind_inline_param_slot(p_sym, slot, chunk, scope);
+            }
+        }
+        let argc = arg_forms.len();
+        for (i, opt) in inline_fn.params.optional.iter().enumerate() {
+            let ParamPattern::Symbol(opt_sym) = opt.pattern else {
+                continue;
+            };
+            if req_count + i < argc {
+                let slot = saved_depth + (req_count + i) as u16;
+                self.bind_inline_param_slot(opt_sym, slot, chunk, scope);
+                if let Some(sp_sym) = opt.supplied_p {
+                    let sp_slot = scope.stack_depth;
+                    chunk.emit(Op::True);
+                    scope.stack_depth += 1;
+                    self.bind_inline_param_slot(sp_sym, sp_slot, chunk, scope);
+                }
+            } else {
+                self.compile_expr(opt.default, chunk, scope, macro_env)?;
+                let slot = scope.stack_depth - 1;
+                self.bind_inline_param_slot(opt_sym, slot, chunk, scope);
+                if let Some(sp_sym) = opt.supplied_p {
+                    let sp_slot = scope.stack_depth;
+                    chunk.emit(Op::Nil);
+                    scope.stack_depth += 1;
+                    self.bind_inline_param_slot(sp_sym, sp_slot, chunk, scope);
+                }
+            }
+        }
+
+        scope
+            .blocks
+            .push((inline_fn.sym, Vec::new(), saved_depth, saved_dyn));
+        self.compile_sequence(&inline_fn.body, chunk, scope, macro_env)?;
+        let (_, exit_jumps, _, _) = scope.blocks.pop().unwrap();
+        Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
+        if scope.stack_depth > saved_depth + 1 {
+            chunk.emit(Op::TrimLocals(saved_depth));
+        }
+        let end_pc = chunk.code.len() as u32;
+        for j in exit_jumps {
+            chunk.code[j] = Op::Jump(end_pc);
+        }
+
+        scope.dyn_depth = saved_dyn;
+        scope.stack_depth = saved_depth + 1;
+        scope.locals = orig_locals;
+        scope.var_shadows = orig_var_shadows;
+        scope.local_fns = orig_local_fns;
+        scope.self_fn_sym = orig_self_fn;
+        scope.blocks.extend(tail_blocks);
+        scope.tagbody_tags.extend(tail_tags);
+        scope.inline_call_depth -= 1;
+        Ok(())
     }
 
     fn compile_return_from_sym(
@@ -4845,7 +5720,7 @@ impl Vm {
             if let PlacePlan::Var(sym) = plan {
                 self.emit_load_var(*sym, chunk, scope)?;
             } else {
-                Self::emit_read_planned_place(plan, sub_slots, chunk, scope);
+                self.emit_read_planned_place(plan, sub_slots, chunk, scope);
             }
             read_slots.push(slot);
         }
@@ -5206,10 +6081,7 @@ impl Vm {
             self.heap.floats.reserve(min_float_spare);
         }
         let mut ctx = JitRuntimeCtx::new_empty(closure_idx);
-        {
-            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare);
-            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
-        }
+        self.refresh_jit_ctx(&mut ctx, min_spare);
         let dyn_mark = self.jit_dyn_saves.len();
         let outcome = jit.call_with_ctx(args, &mut ctx, self);
         {
@@ -5297,16 +6169,18 @@ impl Vm {
             let uses_floats = chunk.jit_uses_floats;
             let has_loop = chunk.has_loop;
             if needs_prep {
-                let mut prep = Vec::with_capacity(eff_arity as usize);
-                prep.extend_from_slice(args);
-                if let Err(sig) =
-                    self.enter_chunk_frame(&mut prep, 0, args.len(), bc_idx, Value::NIL)
-                {
+                let mut prep_buf = [Value::UNBOUND; 64];
+                if let Err(sig) = self.prepare_chunk_slots(
+                    args,
+                    &mut prep_buf[..eff_arity as usize],
+                    bc_idx,
+                    Value::NIL,
+                ) {
                     return Some(Err(sig));
                 }
                 return self.call_jit_with_vm(
                     &jit,
-                    &prep,
+                    &prep_buf[..eff_arity as usize],
                     closure_idx,
                     uses_cons,
                     uses_floats,
@@ -5534,6 +6408,15 @@ impl Vm {
                     let mvs = std::mem::take(&mut self.multiple_values);
                     self.heap.list(&mvs)
                 })
+            }
+            host_op::NTH_VALUE_CONST => {
+                let idx = op_arg as usize;
+                if self.multiple_values.is_empty() {
+                    Ok(if idx == 0 { args[0] } else { Value::NIL })
+                } else {
+                    let mvs = std::mem::take(&mut self.multiple_values);
+                    Ok(mvs.get(idx).copied().unwrap_or(Value::NIL))
+                }
             }
             host_op::BIND_MV_1 => {
                 let primary = args[0];
@@ -5902,6 +6785,50 @@ impl Vm {
                 Ok(Value::from_char(ch))
             }
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
+            host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
+                let c = args[0]
+                    .as_char()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+                let out = if op_kind == host_op::FALLBACK_CHAR_UPCASE {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                Ok(Value::from_char(out))
+            }
+            host_op::FALLBACK_POSITION2 => self.fast_position2(args[0], args[1]),
+            host_op::FILL_POINTER => self
+                .heap
+                .vector_fill_pointer(args[0])
+                .map(|fp| Value::from_fixnum(fp as i64))
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Vector does not have a fill pointer", args[0])
+                }),
+            host_op::VECTOR_PUSH2 => match self.heap.vector_push(args[0], args[1], None) {
+                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+                Ok(None) => Ok(Value::NIL),
+                Err(m) => Err(self.make_error("TYPE-ERROR", &m, args[1])),
+            },
+            host_op::VECTOR_PUSH_EXTEND => {
+                self.fast_vector_push_extend(args[0], args[1], args.get(2).copied())
+            }
+            host_op::GETHASH => {
+                self.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
+            }
+            host_op::VALUES => {
+                self.multiple_values.clear();
+                self.multiple_values.extend_from_slice(args);
+                Ok(args.first().copied().unwrap_or(Value::NIL))
+            }
+            host_op::RUCL_INSTANCE_OF_P => {
+                let expected_cid = rucl_core::ClassId(op_arg as u32);
+                let matched = args[0].as_instance().is_some_and(|(cid, _)| {
+                    self.classes
+                        .get(cid.0 as usize)
+                        .is_some_and(|meta| meta.cpl.contains(&expected_cid))
+                });
+                Ok(if matched { Value::T } else { Value::NIL })
+            }
             other => Err(self.make_error(
                 "SIMPLE-ERROR",
                 &format!("Unsupported JIT host operation kind {other}"),
@@ -5927,15 +6854,12 @@ impl JitHost for Vm {
             self.clear_stale_mv();
         }
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
-        {
-            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
-            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
-        }
+        self.refresh_jit_ctx(ctx, 0);
         match res {
             Ok(val) => {
                 if host_op::may_produce_mv(op_kind) {
                     ctx.mv_active = u32::from(!self.multiple_values.is_empty());
-                } else {
+                } else if !host_op::preserves_mv(op_kind) {
                     self.clear_stale_mv();
                     ctx.mv_active = 0;
                 }
@@ -5950,11 +6874,165 @@ impl JitHost for Vm {
 }
 
 impl Vm {
+    #[inline]
+    fn refresh_jit_ctx(&mut self, ctx: &mut JitRuntimeCtx, min_spare: usize) {
+        {
+            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare);
+            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
+        }
+        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+        if self.jit_vec_descs.len() != items.len()
+            || self.jit_vec_fps.len() != items.len()
+            || !dirty.is_empty()
+        {
+            sync_jit_vec_descs(
+                &mut self.jit_vec_descs,
+                &mut self.jit_vec_fps,
+                items,
+                dirty,
+                &self.heap.vector_meta,
+            );
+        }
+        ctx.set_vec_descs(&self.jit_vec_descs);
+        ctx.set_vec_fps(&self.jit_vec_fps);
+        if self.jit_inst_descs.len() != self.heap.instances.len() {
+            sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
+        }
+        ctx.set_inst_descs(&self.jit_inst_descs);
+    }
+
     #[inline(always)]
     fn clear_stale_mv(&mut self) {
         if !self.multiple_values.is_empty() {
             self.multiple_values.clear();
         }
+    }
+
+    /// Fill `out` (`len == eff_arity`) from raw call `args` according to `bytecode_chunks[bc_idx]`'s lambda list.
+    fn prepare_chunk_slots(
+        &mut self,
+        args: &[Value],
+        out: &mut [Value],
+        bc_idx: u32,
+        callee_sym_val: Value,
+    ) -> Result<(), ControlSignal> {
+        let argc = args.len();
+        let Some(ref spec) = self.bytecode_chunks[bc_idx as usize].param_spec else {
+            let expected = self.bytecode_chunks[bc_idx as usize].arity;
+            if argc != expected as usize {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Expected {expected} arguments, got {argc}"),
+                    callee_sym_val,
+                ));
+            }
+            out[..argc].copy_from_slice(args);
+            return Ok(());
+        };
+        let min_a = spec.min_arity as usize;
+        if argc < min_a {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Expected at least {min_a} arguments, got {argc}"),
+                callee_sym_val,
+            ));
+        }
+        let has_rest = spec.has_rest;
+        let has_keys = spec.has_keys;
+        let allow_other_keys = spec.allow_other_keys;
+        let opt_len = spec.opt_supplied_p.len();
+        let key_len = spec.keys.len();
+        if !has_rest
+            && !has_keys
+            && let Some(max_a) = spec.max_arity
+            && argc > max_a as usize
+        {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Expected at most {max_a} arguments, got {argc}"),
+                callee_sym_val,
+            ));
+        }
+        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+            out[..argc].copy_from_slice(args);
+            out[argc..].fill(Value::UNBOUND);
+            return Ok(());
+        }
+        let mut arg_idx = min_a;
+        out[..min_a].copy_from_slice(&args[..min_a]);
+        let mut out_idx = min_a;
+        for i in 0..opt_len {
+            let has_sp = self.bytecode_chunks[bc_idx as usize]
+                .param_spec
+                .as_ref()
+                .unwrap()
+                .opt_supplied_p[i];
+            if arg_idx < args.len() {
+                out[out_idx] = args[arg_idx];
+                out_idx += 1;
+                arg_idx += 1;
+                if has_sp {
+                    out[out_idx] = Value::T;
+                    out_idx += 1;
+                }
+            } else {
+                out[out_idx] = Value::UNBOUND;
+                out_idx += 1;
+                if has_sp {
+                    out[out_idx] = Value::NIL;
+                    out_idx += 1;
+                }
+            }
+        }
+        if has_rest {
+            out[out_idx] = if arg_idx < args.len() {
+                self.heap.list(&args[arg_idx..])
+            } else {
+                Value::NIL
+            };
+            out_idx += 1;
+        }
+        if has_keys {
+            let key_slice = &args[arg_idx..];
+            let spec_keys = &self.bytecode_chunks[bc_idx as usize]
+                .param_spec
+                .as_ref()
+                .unwrap()
+                .keys;
+            Self::check_keyword_pairs(
+                &self.heap,
+                self.kw_allow_other_keys,
+                key_slice,
+                spec_keys,
+                allow_other_keys,
+                callee_sym_val,
+            )?;
+            for i in 0..key_len {
+                let spec_ref = self.bytecode_chunks[bc_idx as usize]
+                    .param_spec
+                    .as_ref()
+                    .unwrap();
+                let kw_sym = spec_ref.keys[i];
+                let has_sp = spec_ref.key_supplied_p[i];
+                let kw_val = Value::from_symbol_raw(kw_sym.0);
+                if let Some(v) = Self::lookup_keyword_pair(key_slice, kw_val) {
+                    out[out_idx] = v;
+                    out_idx += 1;
+                    if has_sp {
+                        out[out_idx] = Value::T;
+                        out_idx += 1;
+                    }
+                } else {
+                    out[out_idx] = Value::UNBOUND;
+                    out_idx += 1;
+                    if has_sp {
+                        out[out_idx] = Value::NIL;
+                        out_idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Prepare frame slots at `stack[frame_base..]` for `bytecode_chunks[bc_idx]`
@@ -5986,24 +7064,18 @@ impl Vm {
                 callee_sym_val,
             ));
         }
-        let has_rest = spec.has_rest;
-        let has_keys = spec.has_keys;
-        let allow_other_keys = spec.allow_other_keys;
-        let opt_len = spec.opt_supplied_p.len();
-        let key_len = spec.keys.len();
-        if !has_rest
-            && !has_keys
-            && let Some(max_a) = spec.max_arity
-            && argc > max_a as usize
-        {
-            return Err(self.make_error(
-                "PROGRAM-ERROR",
-                &format!("Expected at most {max_a} arguments, got {argc}"),
-                callee_sym_val,
-            ));
-        }
-        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
-            stack.resize(frame_base + spec.total_param_slots as usize, Value::UNBOUND);
+        let total_slots = spec.total_param_slots as usize;
+        if !spec.has_rest && !spec.has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+            if let Some(max_a) = spec.max_arity
+                && argc > max_a as usize
+            {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Expected at most {max_a} arguments, got {argc}"),
+                    callee_sym_val,
+                ));
+            }
+            stack.resize(frame_base + total_slots, Value::UNBOUND);
             return Ok(());
         }
         let mut buf = [Value::NIL; 16];
@@ -6015,77 +7087,13 @@ impl Vm {
             heap_buf.extend_from_slice(&stack[frame_base..frame_base + argc]);
             &heap_buf
         };
-        stack.truncate(frame_base);
-        let mut arg_idx = 0usize;
-        for _ in 0..min_a {
-            stack.push(args[arg_idx]);
-            arg_idx += 1;
-        }
-        for i in 0..opt_len {
-            let has_sp = self.bytecode_chunks[bc_idx as usize]
-                .param_spec
-                .as_ref()
-                .unwrap()
-                .opt_supplied_p[i];
-            if arg_idx < args.len() {
-                stack.push(args[arg_idx]);
-                arg_idx += 1;
-                if has_sp {
-                    stack.push(Value::T);
-                }
-            } else {
-                stack.push(Value::UNBOUND);
-                if has_sp {
-                    stack.push(Value::NIL);
-                }
-            }
-        }
-        if has_rest {
-            let rest_list = if arg_idx < args.len() {
-                self.heap.list(&args[arg_idx..])
-            } else {
-                Value::NIL
-            };
-            stack.push(rest_list);
-        }
-        if has_keys {
-            let key_slice = &args[arg_idx..];
-            let spec_keys = &self.bytecode_chunks[bc_idx as usize]
-                .param_spec
-                .as_ref()
-                .unwrap()
-                .keys;
-            Self::check_keyword_pairs(
-                &self.heap,
-                self.kw_allow_other_keys,
-                key_slice,
-                spec_keys,
-                allow_other_keys,
-                callee_sym_val,
-            )?;
-            for i in 0..key_len {
-                let spec_ref = self.bytecode_chunks[bc_idx as usize]
-                    .param_spec
-                    .as_ref()
-                    .unwrap();
-                let kw_sym = spec_ref.keys[i];
-                let has_sp = spec_ref.key_supplied_p[i];
-                let kw_val = Value::from_symbol_raw(kw_sym.0);
-                let found = Self::lookup_keyword_pair(key_slice, kw_val);
-                if let Some(v) = found {
-                    stack.push(v);
-                    if has_sp {
-                        stack.push(Value::T);
-                    }
-                } else {
-                    stack.push(Value::UNBOUND);
-                    if has_sp {
-                        stack.push(Value::NIL);
-                    }
-                }
-            }
-        }
-        Ok(())
+        stack.resize(frame_base + total_slots, Value::UNBOUND);
+        self.prepare_chunk_slots(
+            args,
+            &mut stack[frame_base..frame_base + total_slots],
+            bc_idx,
+            callee_sym_val,
+        )
     }
 
     fn exec_bytecode_inner(
@@ -7206,6 +8214,74 @@ impl Vm {
                         }
                     });
                 }
+                Op::CharCase { up } => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let c = v
+                        .as_char()
+                        .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", v))?;
+                    let out = if up {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    };
+                    stack.push(Value::from_char(out));
+                }
+                Op::Position2 => {
+                    self.clear_stale_mv();
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let item = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(self.fast_position2(item, seq)));
+                }
+                Op::FillPointer => {
+                    self.clear_stale_mv();
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let fp = self.heap.vector_fill_pointer(arr).ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Vector does not have a fill pointer", arr)
+                    })?;
+                    stack.push(Value::from_fixnum(fp as i64));
+                }
+                Op::VectorPush2 => {
+                    self.clear_stale_mv();
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let elt = stack.pop().unwrap_or(Value::NIL);
+                    match self.heap.vector_push(elt, arr, None) {
+                        Ok(Some(idx)) => stack.push(Value::from_fixnum(idx as i64)),
+                        Ok(None) => stack.push(Value::NIL),
+                        Err(m) => return Err(self.make_error("TYPE-ERROR", &m, arr)),
+                    }
+                }
+                Op::VectorPushExtend(has_ext) => {
+                    self.clear_stale_mv();
+                    let ext_val = if has_ext {
+                        Some(stack.pop().unwrap_or(Value::NIL))
+                    } else {
+                        None
+                    };
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let elt = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(
+                        self.fast_vector_push_extend(elt, arr, ext_val)
+                    ));
+                }
+                Op::Gethash(has_default) => {
+                    let default_val = if has_default {
+                        stack.pop().unwrap_or(Value::NIL)
+                    } else {
+                        Value::NIL
+                    };
+                    let ht = stack.pop().unwrap_or(Value::NIL);
+                    let key = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(self.fast_gethash(key, ht, default_val)));
+                }
+                Op::Values(argc) => {
+                    let start = stack.len().saturating_sub(argc as usize);
+                    self.multiple_values.clear();
+                    self.multiple_values.extend_from_slice(&stack[start..]);
+                    let res = stack.get(start).copied().unwrap_or(Value::NIL);
+                    stack.truncate(start);
+                    stack.push(res);
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -7382,6 +8458,42 @@ impl Vm {
                     self.write_instance_slot(inst, slot_sym, new_val, new_val)?;
                     stack.push(new_val);
                 }
+                Op::InstanceSlotGet(slot_idx) => {
+                    let inst = stack.pop().unwrap_or(Value::NIL);
+                    let val = self
+                        .heap
+                        .instance_slot(inst, slot_idx as usize)
+                        .unwrap_or(Value::NIL);
+                    stack.push(val);
+                }
+                Op::InstanceSlotSet {
+                    cid,
+                    slot_idx,
+                    slot_sym,
+                } => {
+                    let new_val = stack.pop().unwrap_or(Value::NIL);
+                    let inst = stack.pop().unwrap_or(Value::NIL);
+                    if let Some((actual_cid, inst_idx)) = inst.as_instance()
+                        && actual_cid.0 == cid
+                        && let Some(slots) = self.heap.instances.get_mut(inst_idx as usize)
+                        && let Some(slot) = slots.get_mut(slot_idx as usize)
+                    {
+                        *slot = new_val;
+                    } else {
+                        self.write_instance_slot(inst, slot_sym, new_val, new_val)?;
+                    }
+                    stack.push(new_val);
+                }
+                Op::InstanceOfP(expected_cid) => {
+                    let val = stack.pop().unwrap_or(Value::NIL);
+                    let matched = val.as_instance().is_some_and(|(cid, _)| {
+                        cid.0 == expected_cid
+                            || self.classes.get(cid.0 as usize).is_some_and(|meta| {
+                                meta.cpl.contains(&rucl_core::ClassId(expected_cid))
+                            })
+                    });
+                    stack.push(if matched { Value::T } else { Value::NIL });
+                }
                 Op::CallSetfFn { sym, argc } => {
                     let total = argc as usize + 1;
                     let start = stack.len() - total;
@@ -7406,6 +8518,16 @@ impl Vm {
                         self.heap.list(&mvs)
                     };
                     stack.push(list_val);
+                }
+                Op::NthValueConst(idx) => {
+                    let primary = stack.pop().unwrap_or(Value::NIL);
+                    let val = if self.multiple_values.is_empty() {
+                        if idx == 0 { primary } else { Value::NIL }
+                    } else {
+                        let mvs = std::mem::take(&mut self.multiple_values);
+                        mvs.get(idx as usize).copied().unwrap_or(Value::NIL)
+                    };
+                    stack.push(val);
                 }
                 Op::TypepConst(type_const_idx) => {
                     self.clear_stale_mv();
@@ -7830,10 +8952,14 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Consp => JitOp::Consp,
         Op::Listp => JitOp::Listp,
         Op::Schar => JitOp::Schar,
+        Op::Aref => JitOp::Aref,
+        Op::SetElem(k) => JitOp::SetElem(k),
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
         Op::CharEq2 => JitOp::CharEq2,
+        Op::CharCase { up } => JitOp::CharCase { up },
+        Op::Position2 => JitOp::Position2,
         Op::Ash => JitOp::Ash,
         Op::Logand2 => JitOp::Logand2,
         Op::Logior2 => JitOp::Logior2,
@@ -8001,6 +9127,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Listp
             | Op::CharCode
             | Op::CodeChar
+            | Op::CharCase { .. }
             | Op::Zerop
             | Op::Minusp
             | Op::Plusp
@@ -8011,7 +9138,11 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetUpval(_)
             | Op::TypepConst(_)
             | Op::Length
-            | Op::CollectMV => {
+            | Op::FillPointer
+            | Op::InstanceSlotGet(_)
+            | Op::InstanceOfP(_)
+            | Op::CollectMV
+            | Op::NthValueConst(_) => {
                 if d == 0 {
                     return None;
                 }
@@ -8027,6 +9158,10 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logxor2
             | Op::Mod2
             | Op::CharEq2
+            | Op::Position2
+            | Op::VectorPush2
+            | Op::VectorPushExtend(false)
+            | Op::Gethash(false)
             | Op::NumEq2
             | Op::Lt2
             | Op::Gt2
@@ -8040,6 +9175,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetCar
             | Op::SetCdr
             | Op::SlotSet(_)
+            | Op::InstanceSlotSet { .. }
             | Op::SetFillPointer
             | Op::SetSymbolValue
             | Op::PopMV => {
@@ -8066,7 +9202,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, d, &mut depths, &mut work)?;
                 visit(target as usize, d, &mut depths, &mut work)?;
             }
-            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) => {
+            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) | Op::Values(argc) => {
                 let nd = d.checked_sub(u16::from(argc))? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
@@ -8120,7 +9256,11 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 }
                 visit(pc + 1, d + 1, &mut depths, &mut work)?;
             }
-            Op::SetElem(_) | Op::SetGethash | Op::SetSlotDynamic => {
+            Op::SetElem(_)
+            | Op::SetGethash
+            | Op::SetSlotDynamic
+            | Op::VectorPushExtend(true)
+            | Op::Gethash(true) => {
                 if d < 3 {
                     return None;
                 }
@@ -8422,7 +9562,8 @@ impl crate::Vm {
                                     | Op::MakeClosure(_)
                             )
                         });
-                    let can_inline = inline_depth < 2
+                    let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
+                    let can_inline = inline_depth < max_inline_depth
                         && u16::from(argc) == c_max
                         && !visiting.contains(&callee_bc)
                         && callee_len <= 32
@@ -8636,12 +9777,6 @@ impl crate::Vm {
                     out_ops.push(JitOp::Nil);
                     out_ops.push(JitOp::Return);
                 }
-                Op::Aref => out_ops.push(JitOp::HostCall {
-                    kind: host_op::AREF as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
                 Op::SetCar => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_CAR as u16,
                     argc: 2,
@@ -8653,12 +9788,6 @@ impl crate::Vm {
                     argc: 2,
                     pushes: 1,
                     arg: 0,
-                }),
-                Op::SetElem(k) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_ELEM as u16,
-                    argc: 3,
-                    pushes: 1,
-                    arg: u64::from(k),
                 }),
                 Op::SetGethash => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_GETHASH as u16,
@@ -8672,6 +9801,17 @@ impl crate::Vm {
                     pushes: 1,
                     arg: u64::from(sym.0),
                 }),
+                Op::InstanceSlotGet(slot_idx) => out_ops.push(JitOp::InstanceSlotGet(slot_idx)),
+                Op::InstanceSlotSet {
+                    cid,
+                    slot_idx,
+                    slot_sym,
+                } => out_ops.push(JitOp::InstanceSlotSet {
+                    slot_idx,
+                    expected_cid: cid,
+                    slot_sym_raw: slot_sym.0,
+                }),
+                Op::InstanceOfP(cid) => out_ops.push(JitOp::InstanceOfP(cid)),
                 Op::CallSetfFn { sym, argc } => {
                     if argc >= 16 {
                         return None;
@@ -8688,6 +9828,12 @@ impl crate::Vm {
                     argc: 1,
                     pushes: 1,
                     arg: 0,
+                }),
+                Op::NthValueConst(idx) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::NTH_VALUE_CONST as u16,
+                    argc: 1,
+                    pushes: 1,
+                    arg: u64::from(idx),
                 }),
                 Op::TypepConst(idx) => out_ops.push(JitOp::HostCall {
                     kind: host_op::TYPEP_CONST as u16,
@@ -8798,6 +9944,36 @@ impl crate::Vm {
                     pushes: 1,
                     arg: 0,
                 }),
+                Op::FillPointer => out_ops.push(JitOp::FillPointer),
+                Op::VectorPush2 => out_ops.push(JitOp::HostCall {
+                    kind: host_op::VECTOR_PUSH2 as u16,
+                    argc: 2,
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::VectorPushExtend(has_ext) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::VECTOR_PUSH_EXTEND as u16,
+                    argc: if has_ext { 3 } else { 2 },
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::Gethash(has_default) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::GETHASH as u16,
+                    argc: if has_default { 3 } else { 2 },
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::Values(argc) => {
+                    if argc > 16 {
+                        return None;
+                    }
+                    out_ops.push(JitOp::HostCall {
+                        kind: host_op::VALUES as u16,
+                        argc,
+                        pushes: 1,
+                        arg: 0,
+                    });
+                }
                 Op::SetSymbolValue => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_SYMBOL_VALUE as u16,
                     argc: 2,
