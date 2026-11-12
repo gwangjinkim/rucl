@@ -537,3 +537,147 @@ fn p20b_optional_key_rest_closures_flet_labels_case_do_and_funcall() {
         other => panic!("expected TYPE-ERROR for ecase, got {other:?}"),
     }
 }
+
+#[test]
+fn p24_compiles_loop_setf_places_specials_and_let_over_defun() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defvar *p24-dyn* 100)
+               (defstruct p24-box (val 0))
+               (let ((k 10))
+                 (defun p24-add-k (x) (+ x k)))
+               (defun p24-loop-sum (n)
+                 (loop for i from 1 to n
+                       sum (* i 2) into total
+                       collect i into items
+                       finally (return (list total items))))
+               (defun p24-mutate-places (s ht pair b)
+                 (setf (schar s 0) #\\Z)
+                 (setf (aref s 1) #\\Y)
+                 (setf (gethash :k ht) 42)
+                 (incf (gethash :k ht) 8)
+                 (setf (car pair) :head)
+                 (setf (cdr pair) :tail)
+                 (incf (p24-box-val b) 7)
+                 (push 99 (cdr pair))
+                 (list s (gethash :k ht) pair (p24-box-val b)))
+               (defun p24-special-forms (x &key ((:dyn *p24-dyn*) *p24-dyn*))
+                 (prog2
+                   (assert (>= x 0))
+                   (list
+                     (typecase x
+                       (fixnum :fix)
+                       (string :str)
+                       (otherwise :other))
+                     (etypecase x
+                       (integer (+ x *p24-dyn*))
+                       (string (length x)))
+                     (multiple-value-list (floor 17 5))
+                     (let ((*p24-dyn* 200))
+                       (list *p24-dyn* (p24-read-dyn))))
+                   (setf x (1+ x))))
+               (defun p24-read-dyn () *p24-dyn*)
+               (let ((s (copy-seq \"abcd\"))
+                     (ht (make-hash-table :test #'eq))
+                     (pair (cons 1 (list 2)))
+                     (b (make-p24-box :val 3)))
+                 (list
+                   (compiled-function-p #'p24-add-k)
+                   (compiled-function-p #'p24-loop-sum)
+                   (compiled-function-p #'p24-mutate-places)
+                   (compiled-function-p #'p24-special-forms)
+                   (p24-add-k 5)
+                   (p24-loop-sum 4)
+                   (p24-mutate-places s ht pair b)
+                   (p24-special-forms 7 :dyn 300)
+                   (p24-read-dyn))))",
+        )
+        .expect("p24 eval failed");
+
+    let items = vm.heap.list_to_vec(res).expect("list");
+    assert_eq!(vm.heap.prin1(items[0]), "T");
+    assert_eq!(vm.heap.prin1(items[1]), "T");
+    assert_eq!(vm.heap.prin1(items[2]), "T");
+    assert_eq!(vm.heap.prin1(items[3]), "T");
+    assert_eq!(vm.heap.prin1(items[4]), "15");
+    assert_eq!(vm.heap.prin1(items[5]), "(20 (1 2 3 4))");
+    assert_eq!(
+        vm.heap.prin1(items[6]),
+        "(\"ZYcd\" 50 (:HEAD 99 . :TAIL) 10)"
+    );
+    assert_eq!(vm.heap.prin1(items[7]), "(:FIX 307 (3 2) (200 200))");
+    assert_eq!(vm.heap.prin1(items[8]), "100");
+
+    // Verify dynamic binding unwinds cleanly on error inside compiled SPECIAL binding
+    let err = vm
+        .eval_str(
+            "(progn
+               (defun p24-unwind-test ()
+                 (let ((*p24-dyn* 999))
+                   (error \"boom\")))
+               (list (compiled-function-p #'p24-unwind-test)
+                     (ignore-errors (p24-unwind-test))
+                     (p24-read-dyn)))",
+        )
+        .expect("unwind test failed");
+    let err_items = vm.heap.list_to_vec(err).expect("list");
+    assert_eq!(vm.heap.prin1(err_items[0]), "T");
+    assert_eq!(vm.heap.prin1(err_items[1]), "NIL");
+    assert_eq!(vm.heap.prin1(err_items[2]), "100");
+
+    // Verify inner lexical shadows outer free (declare (special ...)) and vice versa
+    let shadow = vm
+        .eval_str(
+            "(progn
+               (defstruct p24-box s)
+               (defun p24-free-special-shadow (x)
+                 (declare (special p24-free-sp))
+                 (let* ((s (p24-box-s x))
+                        (ch (if (zerop (length s)) (return-from p24-free-special-shadow 0) (schar s 0)))
+                        (p24-free-sp (and p24-free-sp (p24-box-s p24-free-sp)))
+                        (es-len (if p24-free-sp (length p24-free-sp) nil)))
+                   (lambda () (list ch p24-free-sp es-len))))
+               (let ((p24-free-sp (make-p24-box :s \"ab\")))
+                 (declare (special p24-free-sp))
+                 (list (compiled-function-p #'p24-free-special-shadow)
+                       (funcall (p24-free-special-shadow p24-free-sp))
+                       (let ((p24-free-sp 77))
+                         (+ p24-free-sp
+                            (let () (declare (special p24-free-sp)) (if (p24-box-p p24-free-sp) 1 0)))))))",
+        )
+        .expect("free special shadow failed");
+    let sh_items = vm.heap.list_to_vec(shadow).expect("list");
+    assert_eq!(vm.heap.prin1(sh_items[0]), "T");
+    assert_eq!(vm.heap.prin1(sh_items[1]), "(#\\a \"ab\" 2)");
+    assert_eq!(vm.heap.prin1(sh_items[2]), "78");
+
+    // Verify (incf (the fixnum ...)) and lexical non-local RETURN-FROM from LABELS with dynamic unwind
+    let nl = vm
+        .eval_str(
+            "(progn
+               (defvar *p24-nl-dyn* :outer)
+               (defun p24-nonlocal-scan (limit)
+                 (block scan
+                   (labels ((adv (pos)
+                              (let ((*p24-nl-dyn* :inner))
+                                (when (< pos 0)
+                                  (return-from scan (values :neg 99)))
+                                (the fixnum pos))))
+                     (let ((p (adv limit)))
+                       (incf (the fixnum p))
+                       (list p *p24-nl-dyn*)))))
+               (list (compiled-function-p #'p24-nonlocal-scan)
+                     (p24-nonlocal-scan 10)
+                     (multiple-value-list (p24-nonlocal-scan -1))
+                     *p24-nl-dyn*))",
+        )
+        .expect("nonlocal return-from test failed");
+    let nl_items = vm.heap.list_to_vec(nl).expect("list");
+    assert_eq!(vm.heap.prin1(nl_items[0]), "T");
+    assert_eq!(vm.heap.prin1(nl_items[1]), "(11 :OUTER)");
+    assert_eq!(vm.heap.prin1(nl_items[2]), "(:NEG 99)");
+    assert_eq!(vm.heap.prin1(nl_items[3]), ":OUTER");
+}
