@@ -2589,3 +2589,73 @@ deftest_ansi!(
        (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"no-digits-here\"))",
     "((7 13 #(7 10) #(10 13)) (4 9 #(4 7) #(7 9)) (0 6 #(0 5) #(5 6)) (NIL) (0 6 #(0 3) #(3 6)) (0 7 #(0) #(6)) (2 12 #(2 3 4 5 6 7 8 9 10 11) #(3 4 5 6 7 8 9 10 11 12)) (2 8 #(2 5) #(5 8)) (0 2 #(0) #(1)) (3 8 #(3 6) #(6 8)) (0 0 #() #()) (5 10 #(5 8) #(8 10)) NIL)"
 );
+
+#[test]
+fn ansi_p29_inline_non_escaping_flet_and_labels() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-flet-shadow ()
+                 (let ((x 10))
+                   (flet ((add-x (y &optional (z (+ y 1) z-p))
+                            (list (+ x y z) z-p)))
+                     (let ((x 99))
+                       (list (add-x 5) (add-x 5 10))))))
+               (defun p29-block-scope ()
+                 (block b
+                   (flet ((exit-b (v) (return-from b (+ v 100))))
+                     (block b
+                       (exit-b 7)
+                       999))))
+               (defun p29-labels-mut (n)
+                 (let ((acc 0))
+                   (labels ((bump (k)
+                              (when (= k 3) (return-from bump 100))
+                              (incf acc k)
+                              acc)
+                            (twice (k)
+                              (bump k)
+                              (bump k)))
+                     (dotimes (i n)
+                       (twice i))
+                     acc)))
+               (defun p29-escaping-and-rec (n)
+                 (labels ((fact (k) (if (<= k 1) 1 (* k (fact (1- k))))))
+                   (let ((fn #'fact))
+                     (funcall fn n))))
+               (list (p29-flet-shadow)
+                     (p29-block-scope)
+                     (p29-labels-mut 5)
+                     (p29-escaping-and-rec 5)
+                     (sb-ext:function-tier #'p29-labels-mut)))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert_eq!(printed, "(((21 NIL) (25 T)) 107 14 120 2)");
+
+    for fname in ["P29-FLET-SHADOW", "P29-BLOCK-SCOPE", "P29-LABELS-MUT"] {
+        let sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, fname)
+            .expect("symbol exists");
+        let fn_val = vm.heap.symbols.get(sym).function;
+        let bc_idx = match fn_val.as_function() {
+            Some((2, i)) => i as usize,
+            Some((0, ci)) => vm.closures[ci as usize].compiled_bc.unwrap() as usize,
+            other => panic!("{fname} unexpected fn kind {other:?}"),
+        };
+        let chunk = &vm.bytecode_chunks[bc_idx];
+        assert!(
+            chunk.closure_protos.is_empty(),
+            "{fname} should inline non-escaping local functions without allocating closures, got {} closure_protos",
+            chunk.closure_protos.len()
+        );
+        let asm = vm.disassemble_chunk(chunk);
+        assert!(
+            !asm.contains("BoxLocal") && !asm.contains("CallIndirect"),
+            "{fname} should unbox locals & eliminate indirect calls:\n{asm}"
+        );
+    }
+}

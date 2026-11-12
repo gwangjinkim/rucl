@@ -92,6 +92,12 @@ pub mod host_op {
                 | SIGNAL_CONDITION
         )
     }
+
+    /// Returns `true` if `kind` is a scope-cleanup / binding op that preserves active `multiple_values`.
+    #[must_use]
+    pub const fn preserves_mv(kind: u32) -> bool {
+        matches!(kind, UNBIND_DYNAMIC)
+    }
 }
 
 /// Safe callback trait implemented by `Vm` for host-assisted Tier-2 JIT operations.

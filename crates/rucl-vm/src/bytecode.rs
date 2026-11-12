@@ -394,11 +394,29 @@ impl BytecodeChunk {
 
 type TagbodyTagEntry = (Value, Option<u32>, Vec<usize>, u16, u16);
 
+#[derive(Clone)]
+struct LocalInlineFn {
+    sym: SymbolId,
+    params: LambdaList,
+    body: Vec<Value>,
+    env_locals: Vec<(SymbolId, u16, bool)>,
+    env_var_shadows: Vec<(SymbolId, bool)>,
+    env_local_fns: Vec<(SymbolId, LocalFnBinding)>,
+    def_blocks_len: usize,
+    def_tags_len: usize,
+}
+
+#[derive(Clone)]
+enum LocalFnBinding {
+    Closure { slot: u16, boxed: bool },
+    Inline(Box<LocalInlineFn>),
+}
+
 struct CompilerScope {
     /// Active lexical variables mapped to `(sym, frame_base_slot, is_boxed_cell)`.
     locals: Vec<(SymbolId, u16, bool)>,
-    /// Active local `FLET`/`LABELS` functions mapped to `(fn_sym, frame_base_slot, is_boxed_cell)`.
-    local_fns: Vec<(SymbolId, u16, bool)>,
+    /// Active local `FLET`/`LABELS` functions (either closure slot or inline body).
+    local_fns: Vec<(SymbolId, LocalFnBinding)>,
     /// Captured upvalues from enclosing bytecode scopes: `(sym, is_fn, upval_idx)`.
     upvalues: Vec<(SymbolId, bool, u16)>,
     /// Capture recipes aligned by `upval_idx` (`MakeClosure` populates `upval_cells` in order).
@@ -415,6 +433,8 @@ struct CompilerScope {
     stack_depth: u16,
     /// Current dynamic special binding nesting depth in this function.
     dyn_depth: u16,
+    /// Nesting depth of inlined local `FLET`/`LABELS` call expansions.
+    inline_call_depth: u8,
     /// Active `(tagbody ...)` labels -> `(label_val, target_pc_opt, pending_jumps, stack_depth, dyn_depth)`
     tagbody_tags: Vec<TagbodyTagEntry>,
     /// Active `(block name ...)` -> `(block_sym, pending_exit_jumps, stack_depth, dyn_depth)`
@@ -445,6 +465,7 @@ impl CompilerScope {
             is_fixed_arity: true,
             stack_depth: 0,
             dyn_depth: 0,
+            inline_call_depth: 0,
             tagbody_tags: Vec::new(),
             blocks: Vec::new(),
             var_shadows: Vec::new(),
@@ -481,12 +502,12 @@ impl CompilerScope {
             .map(|&(_, slot, boxed)| (slot, boxed))
     }
 
-    fn resolve_local_fn(&self, sym: SymbolId) -> Option<(u16, bool)> {
+    fn resolve_local_fn(&self, sym: SymbolId) -> Option<&LocalFnBinding> {
         self.local_fns
             .iter()
             .rev()
-            .find(|&&(s, _, _)| s == sym)
-            .map(|&(_, slot, boxed)| (slot, boxed))
+            .find(|(s, _)| *s == sym)
+            .map(|(_, b)| b)
     }
 
     fn has_outer_local_fn(&self, sym: SymbolId) -> bool {
@@ -535,7 +556,11 @@ impl CompilerScope {
     /// scope holds `sym` unboxed (so caller cleanly bails out to Tier-0).
     fn resolve_or_capture(&mut self, sym: SymbolId, is_fn: bool) -> Result<Option<VarLoc>, ()> {
         let local_opt = if is_fn {
-            self.resolve_local_fn(sym)
+            match self.resolve_local_fn(sym) {
+                Some(LocalFnBinding::Closure { slot, boxed }) => Some((*slot, *boxed)),
+                Some(LocalFnBinding::Inline(_)) => return Err(()),
+                None => None,
+            }
         } else {
             self.resolve_local(sym)
         };
@@ -1124,6 +1149,386 @@ impl<'a> CaptureScan<'a> {
     }
 }
 
+fn ast_has_special_or_closure(forms: &[Value], heap: &Heap, max_nodes: usize) -> bool {
+    let mut stack: Vec<Value> = forms.to_vec();
+    let mut seen = 0_usize;
+    while let Some(v) = stack.pop() {
+        seen += 1;
+        if seen > max_nodes {
+            return true;
+        }
+        let Some(cid) = v.as_cons() else {
+            continue;
+        };
+        let head = heap.conses.car(cid);
+        if let Some(sr) = head.as_symbol_raw() {
+            match heap.symbols.name(SymbolId(sr)) {
+                "QUOTE" => continue,
+                "LAMBDA" | "FLET" | "LABELS" | "DEFUN" | "DECLAIM" => return true,
+                "DECLARE" => {
+                    if let Ok(items) = heap.list_to_vec(v) {
+                        for &clause in &items[1..] {
+                            if let Ok(parts) = heap.list_to_vec(clause)
+                                && let Some(cs) = parts.first().and_then(|x| x.as_symbol_raw())
+                                && heap.symbols.name(SymbolId(cs)) == "SPECIAL"
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let mut cur = v;
+        while let Some(c) = cur.as_cons() {
+            stack.push(heap.conses.car(c));
+            cur = heap.conses.cdr(c);
+        }
+    }
+    false
+}
+
+fn can_inline_local_def(params: &LambdaList, body: &[Value], heap: &Heap) -> bool {
+    if params.whole.is_some()
+        || params.environment.is_some()
+        || params.rest.is_some()
+        || params.has_keys
+        || !params.keys.is_empty()
+        || params.allow_other_keys
+        || !params.aux.is_empty()
+        || !params
+            .required
+            .iter()
+            .all(|p| matches!(p, ParamPattern::Symbol(_)))
+        || !params
+            .optional
+            .iter()
+            .all(|o| matches!(o.pattern, ParamPattern::Symbol(_)))
+    {
+        return false;
+    }
+    let mut all_forms = body.to_vec();
+    for opt in &params.optional {
+        all_forms.push(opt.default);
+    }
+    !ast_has_special_or_closure(&all_forms, heap, 256)
+}
+
+struct LocalDefSpec<'a> {
+    sym: SymbolId,
+    min_arity: usize,
+    max_arity: usize,
+    defaults: Vec<Value>,
+    body: &'a [Value],
+    eligible: bool,
+}
+
+fn scan_local_uses_form(
+    form: Value,
+    owner: Option<usize>,
+    in_nested_closure: bool,
+    heap: &Heap,
+    defs: &[LocalDefSpec<'_>],
+    escapes: &mut [bool],
+    edges: &mut [Vec<bool>],
+) {
+    let Some(cid) = form.as_cons() else {
+        return;
+    };
+    let head = heap.conses.car(cid);
+    if let Some(sr) = head.as_symbol_raw() {
+        let head_sym = SymbolId(sr);
+        let name = heap.symbols.name(head_sym);
+        match name {
+            "QUOTE" | "DECLARE" => return,
+            "FUNCTION" => {
+                let tail = heap.conses.cdr(cid);
+                if let Some(tcid) = tail.as_cons() {
+                    let arg = heap.conses.car(tcid);
+                    if let Some(asr) = arg.as_symbol_raw() {
+                        let target = SymbolId(asr);
+                        for (i, d) in defs.iter().enumerate() {
+                            if d.sym == target {
+                                escapes[i] = true;
+                            }
+                        }
+                    } else {
+                        scan_local_uses_form(arg, owner, true, heap, defs, escapes, edges);
+                    }
+                }
+                return;
+            }
+            "LAMBDA" | "DEFUN" => {
+                let mut cur = heap.conses.cdr(cid);
+                while let Some(c) = cur.as_cons() {
+                    scan_local_uses_form(
+                        heap.conses.car(c),
+                        owner,
+                        true,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                    cur = heap.conses.cdr(c);
+                }
+                return;
+            }
+            "FLET" | "LABELS" => {
+                if let Ok(items) = heap.list_to_vec(form)
+                    && items.len() >= 2
+                {
+                    let mut shadowed = Vec::new();
+                    if let Ok(inner_defs) = heap.list_to_vec(items[1]) {
+                        for &d in &inner_defs {
+                            if let Ok(dparts) = heap.list_to_vec(d)
+                                && let Some(s) = dparts.first().and_then(|x| x.as_symbol_raw())
+                            {
+                                shadowed.push(SymbolId(s));
+                            }
+                            scan_local_uses_form(d, owner, true, heap, defs, escapes, edges);
+                        }
+                    }
+                    // If an inner FLET/LABELS shadows none of our targets, recurse on its body normally.
+                    if !shadowed.iter().any(|s| defs.iter().any(|d| d.sym == *s)) {
+                        for &b in &items[2..] {
+                            scan_local_uses_form(
+                                b,
+                                owner,
+                                in_nested_closure,
+                                heap,
+                                defs,
+                                escapes,
+                                edges,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {
+                // Count call arguments in case `head_sym` matches a target local function.
+                let mut argc = 0_usize;
+                let mut cur = heap.conses.cdr(cid);
+                let mut proper = true;
+                while let Some(c) = cur.as_cons() {
+                    argc += 1;
+                    cur = heap.conses.cdr(c);
+                }
+                if cur != Value::NIL {
+                    proper = false;
+                }
+                for (i, d) in defs.iter().enumerate() {
+                    if d.sym == head_sym {
+                        if in_nested_closure || !proper || argc < d.min_arity || argc > d.max_arity
+                        {
+                            escapes[i] = true;
+                        }
+                        if let Some(caller) = owner {
+                            edges[caller][i] = true;
+                        }
+                    }
+                }
+                let mut arg_cur = heap.conses.cdr(cid);
+                while let Some(c) = arg_cur.as_cons() {
+                    scan_local_uses_form(
+                        heap.conses.car(c),
+                        owner,
+                        in_nested_closure,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                    arg_cur = heap.conses.cdr(c);
+                }
+                if arg_cur != Value::NIL {
+                    scan_local_uses_form(
+                        arg_cur,
+                        owner,
+                        in_nested_closure,
+                        heap,
+                        defs,
+                        escapes,
+                        edges,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let mut cur = form;
+    while let Some(c) = cur.as_cons() {
+        scan_local_uses_form(
+            heap.conses.car(c),
+            owner,
+            in_nested_closure,
+            heap,
+            defs,
+            escapes,
+            edges,
+        );
+        cur = heap.conses.cdr(c);
+    }
+    if cur != Value::NIL {
+        scan_local_uses_form(cur, owner, in_nested_closure, heap, defs, escapes, edges);
+    }
+}
+
+/// Partition `FLET`/`LABELS` defs into `(must_close, leaf_first_inline_order)`.
+fn plan_local_fn_inlining(
+    defs: &[LocalDefSpec<'_>],
+    main_body: &[Value],
+    is_labels: bool,
+    heap: &Heap,
+) -> (Vec<bool>, Vec<usize>) {
+    let n = defs.len();
+    let mut must_close = vec![false; n];
+    let mut escapes = vec![false; n];
+    let mut edges = vec![vec![false; n]; n];
+
+    for (i, d) in defs.iter().enumerate() {
+        let owner = if is_labels { Some(i) } else { None };
+        for &df in &d.defaults {
+            scan_local_uses_form(df, owner, false, heap, defs, &mut escapes, &mut edges);
+        }
+        for &bf in d.body {
+            scan_local_uses_form(bf, owner, false, heap, defs, &mut escapes, &mut edges);
+        }
+    }
+    for &mf in main_body {
+        scan_local_uses_form(mf, None, false, heap, defs, &mut escapes, &mut edges);
+    }
+
+    for i in 0..n {
+        if !defs[i].eligible || escapes[i] {
+            must_close[i] = true;
+        }
+    }
+
+    if is_labels {
+        // Any recursive cycle or callee called by a `must_close` sibling cannot be inlined.
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if must_close[i] {
+                    for j in 0..n {
+                        if edges[i][j] && !must_close[j] {
+                            must_close[j] = true;
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                // Check if `i` can reach itself via >= 1 step through `!must_close` nodes.
+                let mut reach = vec![false; n];
+                let mut work = Vec::new();
+                for j in 0..n {
+                    if edges[i][j] && !must_close[j] {
+                        reach[j] = true;
+                        work.push(j);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    if u == i {
+                        must_close[i] = true;
+                        changed = true;
+                        break;
+                    }
+                    for v in 0..n {
+                        if edges[u][v] && !must_close[v] && !reach[v] {
+                            reach[v] = true;
+                            work.push(v);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // Topological leaf-first order of `!must_close` definitions.
+    let mut visited = vec![false; n];
+    let mut inline_order = Vec::with_capacity(n);
+    fn dfs_topo(
+        u: usize,
+        must_close: &[bool],
+        edges: &[Vec<bool>],
+        visited: &mut [bool],
+        out: &mut Vec<usize>,
+    ) {
+        if visited[u] || must_close[u] {
+            return;
+        }
+        visited[u] = true;
+        for v in 0..must_close.len() {
+            if edges[u][v] && !must_close[v] {
+                dfs_topo(v, must_close, edges, visited, out);
+            }
+        }
+        out.push(u);
+    }
+    for i in 0..n {
+        dfs_topo(i, &must_close, &edges, &mut visited, &mut inline_order);
+    }
+    (must_close, inline_order)
+}
+
+/// Unbox local slots that are never captured as `LocalCell(slot)` in any emitted `closure_protos`.
+fn unbox_unreferenced_local_cells(chunk: &mut BytecodeChunk) {
+    let has_any_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
+    if !has_any_box {
+        return;
+    }
+    let mut captured_slots = Vec::new();
+    for proto in &chunk.closure_protos {
+        for &cap in &proto.captures {
+            if let CaptureSrc::LocalCell(s) = cap
+                && !captured_slots.contains(&s)
+            {
+                captured_slots.push(s);
+            }
+        }
+    }
+
+    let len = chunk.code.len();
+    let mut out = Vec::with_capacity(len);
+    let mut old_to_new = vec![0_u32; len + 1];
+    let mut changed = false;
+
+    for (i, &op) in chunk.code.iter().enumerate() {
+        old_to_new[i] = out.len() as u32;
+        match op {
+            Op::BoxLocal(s) if !captured_slots.contains(&s) => {
+                changed = true;
+            }
+            Op::GetCellLocal(s) if !captured_slots.contains(&s) => {
+                out.push(Op::GetLocal(s));
+                changed = true;
+            }
+            Op::SetCellLocal(s) if !captured_slots.contains(&s) => {
+                out.push(Op::SetLocal(s));
+                changed = true;
+            }
+            other => out.push(other),
+        }
+    }
+    if !changed {
+        return;
+    }
+    old_to_new[len] = out.len() as u32;
+    for op in &mut out {
+        op.remap_target(&old_to_new);
+    }
+    remap_block_exits(&mut chunk.block_exits, &old_to_new);
+    chunk.code = out;
+    chunk.has_prologue_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
+}
+
 fn collect_free_captures(forms: &[Value], heap: &Heap) -> (Vec<SymbolId>, Vec<SymbolId>) {
     let mut scan = CaptureScan::new(heap);
     for &f in forms {
@@ -1697,6 +2102,7 @@ impl Vm {
             fn_chunk.emit(Op::TrimLocals(total_param_slots));
         }
         fn_chunk.emit(Op::Return);
+        unbox_unreferenced_local_cells(fn_chunk);
         optimize_chunk_with(fn_chunk, allow_self_call);
         let cnm_sym = self
             .heap
@@ -3985,21 +4391,43 @@ impl Vm {
                         let saved_depth = scope.stack_depth;
                         let cap_env = scope.captured_env_vars.clone();
 
+                        let specs: Vec<LocalDefSpec<'_>> = defs
+                            .iter()
+                            .map(|(sym, params, body)| LocalDefSpec {
+                                sym: *sym,
+                                min_arity: params.required.len(),
+                                max_arity: params.required.len() + params.optional.len(),
+                                defaults: params.optional.iter().map(|o| o.default).collect(),
+                                body: body.as_slice(),
+                                eligible: can_inline_local_def(params, body, &self.heap),
+                            })
+                            .collect();
+                        let (must_close, inline_order) =
+                            plan_local_fn_inlining(&specs, &items[2..], is_labels, &self.heap);
+                        drop(specs);
+
                         if is_labels {
-                            let mut slots = Vec::with_capacity(defs.len());
-                            for &(fn_sym, _, _) in &defs {
+                            let mut slots: Vec<(usize, u16)> = Vec::new();
+                            for (i, &(fn_sym, _, _)) in defs.iter().enumerate() {
+                                if !must_close[i] {
+                                    continue;
+                                }
                                 chunk.emit(Op::Nil);
                                 let slot = scope.stack_depth;
                                 scope.stack_depth += 1;
                                 chunk.emit(Op::BoxLocal(slot));
-                                scope.local_fns.push((fn_sym, slot, true));
-                                slots.push(slot);
+                                scope.local_fns.push((
+                                    fn_sym,
+                                    LocalFnBinding::Closure { slot, boxed: true },
+                                ));
+                                slots.push((i, slot));
                             }
-                            for ((fn_sym, params, fn_body), slot) in defs.into_iter().zip(slots) {
+                            for (i, slot) in slots {
+                                let (fn_sym, ref params, ref fn_body) = defs[i];
                                 let compiled = self.compile_lambda_chunk(
                                     Some(fn_sym),
-                                    &params,
-                                    &fn_body,
+                                    params,
+                                    fn_body,
                                     macro_env,
                                     Some(scope),
                                     &cap_env,
@@ -4011,10 +4439,50 @@ impl Vm {
                                 chunk.emit(Op::Pop);
                                 scope.stack_depth -= 1;
                             }
+                            for idx in inline_order {
+                                let (fn_sym, ref params, ref fn_body) = defs[idx];
+                                let inline_entry = LocalInlineFn {
+                                    sym: fn_sym,
+                                    params: params.clone(),
+                                    body: fn_body.clone(),
+                                    env_locals: scope.locals.clone(),
+                                    env_var_shadows: scope.var_shadows.clone(),
+                                    env_local_fns: scope.local_fns.clone(),
+                                    def_blocks_len: scope.blocks.len(),
+                                    def_tags_len: scope.tagbody_tags.len(),
+                                };
+                                scope
+                                    .local_fns
+                                    .push((fn_sym, LocalFnBinding::Inline(Box::new(inline_entry))));
+                            }
                         } else {
                             let (_, cap_fns) = collect_free_captures(&items[2..], &self.heap);
-                            let mut pending_fns = Vec::with_capacity(defs.len());
-                            for (fn_sym, params, fn_body) in defs {
+                            let mut pending_fns: Vec<(SymbolId, LocalFnBinding)> =
+                                Vec::with_capacity(defs.len());
+                            let def_locals = scope.locals.clone();
+                            let def_var_shadows = scope.var_shadows.clone();
+                            let def_local_fns = scope.local_fns.clone();
+                            let def_blocks_len = scope.blocks.len();
+                            let def_tags_len = scope.tagbody_tags.len();
+
+                            for (i, (fn_sym, params, fn_body)) in defs.into_iter().enumerate() {
+                                if !must_close[i] {
+                                    let inline_entry = LocalInlineFn {
+                                        sym: fn_sym,
+                                        params,
+                                        body: fn_body,
+                                        env_locals: def_locals.clone(),
+                                        env_var_shadows: def_var_shadows.clone(),
+                                        env_local_fns: def_local_fns.clone(),
+                                        def_blocks_len,
+                                        def_tags_len,
+                                    };
+                                    pending_fns.push((
+                                        fn_sym,
+                                        LocalFnBinding::Inline(Box::new(inline_entry)),
+                                    ));
+                                    continue;
+                                }
                                 let compiled = self.compile_lambda_chunk(
                                     Some(fn_sym),
                                     &params,
@@ -4031,14 +4499,15 @@ impl Vm {
                                 if boxed {
                                     chunk.emit(Op::BoxLocal(slot));
                                 }
-                                pending_fns.push((fn_sym, slot, boxed));
+                                pending_fns
+                                    .push((fn_sym, LocalFnBinding::Closure { slot, boxed }));
                             }
                             scope.local_fns.extend(pending_fns);
                         }
 
                         self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
                         scope.local_fns.truncate(saved_local_fns_len);
-                        if !defs_vals.is_empty() {
+                        if scope.stack_depth > saved_depth + 1 {
                             chunk.emit(Op::TrimLocals(saved_depth));
                         }
                         scope.stack_depth = saved_depth + 1;
@@ -4388,17 +4857,48 @@ impl Vm {
                     _ => {
                         let base_depth = scope.stack_depth;
                         let argc = (items.len() - 1) as u8;
-                        if let Some((slot, boxed)) = scope.resolve_local_fn(sym) {
-                            chunk.emit(if boxed {
-                                Op::GetCellLocal(slot)
-                            } else {
-                                Op::GetLocal(slot)
-                            });
-                            scope.stack_depth += 1;
-                            for &arg in &items[1..] {
-                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                        if let Some(binding) = scope.resolve_local_fn(sym).cloned() {
+                            match binding {
+                                LocalFnBinding::Closure { slot, boxed } => {
+                                    chunk.emit(if boxed {
+                                        Op::GetCellLocal(slot)
+                                    } else {
+                                        Op::GetLocal(slot)
+                                    });
+                                    scope.stack_depth += 1;
+                                    for &arg in &items[1..] {
+                                        self.compile_expr(arg, chunk, scope, macro_env)?;
+                                    }
+                                    chunk.emit(Op::CallIndirect(argc));
+                                }
+                                LocalFnBinding::Inline(inline_fn) => {
+                                    let min_a = inline_fn.params.required.len();
+                                    let max_a = min_a + inline_fn.params.optional.len();
+                                    let n_args = items.len() - 1;
+                                    if n_args < min_a || n_args > max_a {
+                                        return Err(self.make_error(
+                                            "PROGRAM-ERROR",
+                                            "Invalid argument count for local FLET/LABELS function",
+                                            form,
+                                        ));
+                                    }
+                                    if scope.inline_call_depth >= 8 {
+                                        return Err(self.make_error(
+                                            "COMPILE-BAILOUT",
+                                            "Deeply nested local inline call stays in Tier-0",
+                                            form,
+                                        ));
+                                    }
+                                    self.compile_inline_local_call(
+                                        *inline_fn,
+                                        &items[1..],
+                                        chunk,
+                                        scope,
+                                        macro_env,
+                                    )?;
+                                    return Ok(());
+                                }
                             }
-                            chunk.emit(Op::CallIndirect(argc));
                         } else if scope.self_fn_sym == Some(sym) {
                             for &arg in &items[1..] {
                                 self.compile_expr(arg, chunk, scope, macro_env)?;
@@ -4448,6 +4948,107 @@ impl Vm {
             }
             Tag::Unbound => Err(self.make_error("UNBOUND-VALUE", "Unbound value", form)),
         }
+    }
+
+    fn bind_inline_param_slot(
+        &self,
+        sym: SymbolId,
+        slot: u16,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+    ) {
+        if scope.is_special(self, sym) {
+            chunk.emit(Op::GetLocal(slot));
+            chunk.emit(Op::BindDynamic(sym));
+            scope.dyn_depth += 1;
+            scope.mark_special(sym);
+        } else {
+            scope.bind_local(sym, slot, false);
+        }
+    }
+
+    fn compile_inline_local_call(
+        &mut self,
+        inline_fn: LocalInlineFn,
+        arg_forms: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let saved_depth = scope.stack_depth;
+        for &arg in arg_forms {
+            self.compile_expr(arg, chunk, scope, macro_env)?;
+        }
+
+        scope.inline_call_depth += 1;
+        let orig_locals = std::mem::replace(&mut scope.locals, inline_fn.env_locals);
+        let orig_var_shadows = std::mem::replace(&mut scope.var_shadows, inline_fn.env_var_shadows);
+        let orig_local_fns = std::mem::replace(&mut scope.local_fns, inline_fn.env_local_fns);
+        let orig_self_fn = scope.self_fn_sym.take();
+        let split_b = inline_fn.def_blocks_len.min(scope.blocks.len());
+        let tail_blocks = scope.blocks.split_off(split_b);
+        let split_t = inline_fn.def_tags_len.min(scope.tagbody_tags.len());
+        let tail_tags = scope.tagbody_tags.split_off(split_t);
+        let saved_dyn = scope.dyn_depth;
+
+        let req_count = inline_fn.params.required.len();
+        for (i, pat) in inline_fn.params.required.iter().enumerate() {
+            if let ParamPattern::Symbol(p_sym) = *pat {
+                let slot = saved_depth + i as u16;
+                self.bind_inline_param_slot(p_sym, slot, chunk, scope);
+            }
+        }
+        let argc = arg_forms.len();
+        for (i, opt) in inline_fn.params.optional.iter().enumerate() {
+            let ParamPattern::Symbol(opt_sym) = opt.pattern else {
+                continue;
+            };
+            if req_count + i < argc {
+                let slot = saved_depth + (req_count + i) as u16;
+                self.bind_inline_param_slot(opt_sym, slot, chunk, scope);
+                if let Some(sp_sym) = opt.supplied_p {
+                    let sp_slot = scope.stack_depth;
+                    chunk.emit(Op::True);
+                    scope.stack_depth += 1;
+                    self.bind_inline_param_slot(sp_sym, sp_slot, chunk, scope);
+                }
+            } else {
+                self.compile_expr(opt.default, chunk, scope, macro_env)?;
+                let slot = scope.stack_depth - 1;
+                self.bind_inline_param_slot(opt_sym, slot, chunk, scope);
+                if let Some(sp_sym) = opt.supplied_p {
+                    let sp_slot = scope.stack_depth;
+                    chunk.emit(Op::Nil);
+                    scope.stack_depth += 1;
+                    self.bind_inline_param_slot(sp_sym, sp_slot, chunk, scope);
+                }
+            }
+        }
+
+        scope
+            .blocks
+            .push((inline_fn.sym, Vec::new(), saved_depth, saved_dyn));
+        self.compile_sequence(&inline_fn.body, chunk, scope, macro_env)?;
+        let (_, exit_jumps, _, _) = scope.blocks.pop().unwrap();
+        Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
+        if scope.stack_depth > saved_depth + 1 {
+            chunk.emit(Op::TrimLocals(saved_depth));
+        }
+        let end_pc = chunk.code.len() as u32;
+        for j in exit_jumps {
+            chunk.code[j] = Op::Jump(end_pc);
+        }
+
+        scope.dyn_depth = saved_dyn;
+        scope.stack_depth = saved_depth + 1;
+        scope.locals = orig_locals;
+        scope.var_shadows = orig_var_shadows;
+        scope.local_fns = orig_local_fns;
+        scope.self_fn_sym = orig_self_fn;
+        scope.blocks.extend(tail_blocks);
+        scope.tagbody_tags.extend(tail_tags);
+        scope.inline_call_depth -= 1;
+        Ok(())
     }
 
     fn compile_return_from_sym(
@@ -5935,7 +6536,7 @@ impl JitHost for Vm {
             Ok(val) => {
                 if host_op::may_produce_mv(op_kind) {
                     ctx.mv_active = u32::from(!self.multiple_values.is_empty());
-                } else {
+                } else if !host_op::preserves_mv(op_kind) {
                     self.clear_stale_mv();
                     ctx.mv_active = 0;
                 }
