@@ -697,6 +697,14 @@ pub struct Vm {
     pub(crate) env_cell_bridges: HashMap<u32, Rc<RefCell<Value>>>,
     /// Deduplication map from `Rc::as_ptr` to `Vm::lexical_cells` index.
     pub(crate) rc_to_cell_id: HashMap<usize, u32>,
+    /// Active `(sym, saved_val)` stack for dynamic bindings inside Tier-2 JIT frames.
+    pub(crate) jit_dyn_saves: Vec<(SymbolId, Value)>,
+    /// Pending `ControlSignal` recorded by a failing `JitHost::host_call`.
+    pub(crate) jit_last_signal: Option<ControlSignal>,
+    /// Short-lived MV stash bridging `BIND_MV_STASH` -> `BIND_MV_SLOT` inside a JIT frame.
+    pub(crate) jit_mv_stash: Vec<Value>,
+    /// Short-lived second-return stash bridging `PUSH_MV` / `SET_SUBSEQ` -> `TAKE_MV_PAIR`.
+    pub(crate) jit_mv_pair_stash: Value,
 }
 
 impl Default for Vm {
@@ -765,6 +773,10 @@ impl Vm {
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),
+            jit_dyn_saves: Vec::new(),
+            jit_last_signal: None,
+            jit_mv_stash: Vec::new(),
+            jit_mv_pair_stash: Value::NIL,
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -5044,7 +5056,7 @@ impl Vm {
                     vec.get(target_idx).copied().unwrap_or(0),
                 ))),
             }
-        } else if self.heap.get_str(target_arr).is_some() {
+        } else if self.heap.is_str(target_arr) {
             let ch = self
                 .heap
                 .get_char_at(target_arr, target_idx)
@@ -5058,11 +5070,20 @@ impl Vm {
     /// Return active length of a proper list or vector/string sequence (`LENGTH`).
     pub(crate) fn seq_length(&mut self, v: Value) -> Result<Value, ControlSignal> {
         if v.is_list() {
-            let items = self
-                .heap
-                .list_to_vec(v)
-                .map_err(|m| self.make_error("TYPE-ERROR", &m, v))?;
-            Ok(Value::from_fixnum(items.len() as i64))
+            let mut cur = v;
+            let mut count = 0_i64;
+            while let Some(id) = cur.as_cons() {
+                count += 1;
+                cur = self.heap.conses.cdr(id);
+            }
+            if !cur.is_nil() {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    &format!("Expected proper list, found dotted tail: {cur:?}"),
+                    v,
+                ));
+            }
+            Ok(Value::from_fixnum(count))
         } else if let Some(len) = self.heap.vector_active_len(v) {
             Ok(Value::from_fixnum(len as i64))
         } else {

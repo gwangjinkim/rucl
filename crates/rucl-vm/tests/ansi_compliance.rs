@@ -2351,3 +2351,198 @@ fn ansi_p26_jit_widened() {
         );
     }
 }
+
+#[test]
+fn ansi_p27_jit_strings_vectors_closures_dyn() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (defvar *p27-dyn* 10)
+               (defvar *p27-hits* 0)
+
+               ;; 1. Strings (short & heap), vectors, schar, setf schar, aref, length, eql
+               (defun p27-str-scan (s v)
+                 (declare (optimize (speed 3)))
+                 (let ((n (length s))
+                       (sum 0))
+                   (dotimes (i n)
+                     (let ((ch (schar s i)))
+                       (incf sum (char-code ch))
+                       (when (eql ch #\\a)
+                         (setf (schar s i) #\\Z))))
+                   (setf (aref v 1) (+ (aref v 0) (length v)))
+                   (+ sum (aref v 1))))
+
+               ;; 2. Global + dynamic binding + error unwind
+               (defun p27-dyn-global (failp)
+                 (declare (optimize (speed 3)))
+                 (let ((*p27-dyn* (+ *p27-dyn* 100)))
+                   (when failp
+                     (error \"p27-boom\"))
+                   *p27-dyn*))
+
+               ;; 3. Closures (BoxLocal/GetCellLocal/SetCellLocal/GetUpval/SetUpval/MakeClosure/CallIndirect)
+               (defun p27-make-acc (init)
+                 (declare (optimize (speed 3)))
+                 (let ((acc init))
+                   (lambda (delta)
+                     (setf acc (+ acc delta))
+                     acc)))
+
+               (defun p27-use-acc (fn n)
+                 (declare (optimize (speed 3)))
+                 (let ((last 0))
+                   (dotimes (i n last)
+                     (setf last (funcall fn i)))))
+
+               ;; 4. Multiple values preservation & clearing
+               (defun p27-mv-tail (a b)
+                 (declare (optimize (speed 3)))
+                 (floor a b))
+
+               (defun p27-mv-bind (a b)
+                 (declare (optimize (speed 3)))
+                 (multiple-value-bind (q r) (p27-mv-tail a b)
+                   (+ (* q 100) r)))
+
+               (defun p27-mv-discard (a b)
+                 (declare (optimize (speed 3)))
+                 (p27-mv-tail a b)
+                 42)
+
+               ;; 5. Side-effect before fixnum->bignum overflow must NEVER replay!
+               (defun p27-side-effect-overflow (x)
+                 (declare (optimize (speed 3)))
+                 (incf *p27-hits*)
+                 (+ x 10))
+
+               ;; 6. Large frame > 60 locals
+               (defun p27-big-frame (base)
+                 (declare (optimize (speed 3)))
+                 (let* ((a00 (+ base 0)) (a01 (+ a00 1)) (a02 (+ a01 1)) (a03 (+ a02 1))
+                        (a04 (+ a03 1)) (a05 (+ a04 1)) (a06 (+ a05 1)) (a07 (+ a06 1))
+                        (a08 (+ a07 1)) (a09 (+ a08 1)) (a10 (+ a09 1)) (a11 (+ a10 1))
+                        (a12 (+ a11 1)) (a13 (+ a12 1)) (a14 (+ a13 1)) (a15 (+ a14 1))
+                        (a16 (+ a15 1)) (a17 (+ a16 1)) (a18 (+ a17 1)) (a19 (+ a18 1))
+                        (a20 (+ a19 1)) (a21 (+ a20 1)) (a22 (+ a21 1)) (a23 (+ a22 1))
+                        (a24 (+ a23 1)) (a25 (+ a24 1)) (a26 (+ a25 1)) (a27 (+ a26 1))
+                        (a28 (+ a27 1)) (a29 (+ a28 1)) (a30 (+ a29 1)) (a31 (+ a30 1))
+                        (a32 (+ a31 1)) (a33 (+ a32 1)) (a34 (+ a33 1)) (a35 (+ a34 1))
+                        (a36 (+ a35 1)) (a37 (+ a36 1)) (a38 (+ a37 1)) (a39 (+ a38 1))
+                        (a40 (+ a39 1)) (a41 (+ a40 1)) (a42 (+ a41 1)) (a43 (+ a42 1))
+                        (a44 (+ a43 1)) (a45 (+ a44 1)) (a46 (+ a45 1)) (a47 (+ a46 1))
+                        (a48 (+ a47 1)) (a49 (+ a48 1)) (a50 (+ a49 1)) (a51 (+ a50 1))
+                        (a52 (+ a51 1)) (a53 (+ a52 1)) (a54 (+ a53 1)) (a55 (+ a54 1))
+                        (a56 (+ a55 1)) (a57 (+ a56 1)) (a58 (+ a57 1)) (a59 (+ a58 1))
+                        (a60 (+ a59 1)) (a61 (+ a60 1)) (a62 (+ a61 1)) (a63 (+ a62 1))
+                        (a64 (+ a63 1)))
+                   (+ a00 a10 a20 a30 a40 a50 a60 a64)))
+
+               ;; 7. &optional supplied-p + &key + &rest + >8 args
+               (defun p27-key-opt (x &optional (y 5 yp) &key (k 1 kp) &allow-other-keys)
+                 (declare (optimize (speed 3)))
+                 (let ((acc (+ x y k)))
+                   (when yp (incf acc 100))
+                   (when kp (incf acc 1000))
+                   acc))
+
+               (defun p27-ten-args (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 &rest more)
+                 (declare (optimize (speed 3)))
+                 (+ a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 (length more)))
+
+               ;; Warm everything well past JIT promotion threshold:
+               (let ((acc nil)
+                     (s-long (copy-seq \"abracadabra!\"))
+                     (v-vec (vector 7 0 9))
+                     (str-res nil)
+                     (dyn-res nil)
+                     (unwind-ok nil)
+                     (mv-t nil)
+                     (mv-b nil)
+                     (mv-d nil)
+                     (ovf-res nil)
+                     (big-res nil))
+                 (dotimes (k 130)
+                   (setf str-res (p27-str-scan (copy-seq \"aba\") v-vec))
+                   (setf dyn-res (p27-dyn-global nil))
+                   (setf acc (p27-make-acc 100))
+                   (p27-use-acc acc 5)
+                   (setf mv-t (multiple-value-list (p27-mv-tail 17 5)))
+                   (setf mv-b (p27-mv-bind 17 5))
+                   (setf mv-d (multiple-value-list (p27-mv-discard 17 5)))
+                   (setf ovf-res (p27-side-effect-overflow k))
+                   (setf big-res (p27-big-frame k))
+                   (p27-key-opt 10 20 :k 2)
+                   (p27-ten-args 1 2 3 4 5 6 7 8 9 10 11 12))
+                 ;; Now run after JIT promotion:
+                 (let ((long-sum (p27-str-scan s-long v-vec)))
+                   (multiple-value-bind (ev err) (ignore-errors (p27-dyn-global t))
+                     (setf unwind-ok (and (null ev) (not (null err)) (= *p27-dyn* 10))))
+                   (setf *p27-hits* 0)
+                   (setf ovf-res (p27-side-effect-overflow most-positive-fixnum))
+                   (setf big-res (p27-big-frame 10))
+                   (list str-res long-sum s-long (aref v-vec 1)
+                         dyn-res unwind-ok
+                         (funcall (let ((f (p27-make-acc 10))) (p27-use-acc f 4) f) 1)
+                         mv-t mv-b mv-d
+                         ovf-res *p27-hits* big-res
+                         (list (p27-key-opt 10)
+                               (p27-key-opt 10 20 :k 3 :ignored 99))
+                         (p27-ten-args 1 2 3 4 5 6 7 8 9 10 11 12 13)))))",
+        )
+        .expect("Extended Tier-2 JIT test should evaluate cleanly");
+
+    let items = vm.heap.list_to_vec(val).unwrap();
+    // "aba" char codes = 97+98+97 = 292; aref v-vec 1 = 7 + 3 = 10 -> 302
+    assert_eq!(vm.heap.prin1(items[0]), "302");
+    // "abracadabra!" char codes = 5*97 + 2*98 + 2*114 + 99 + 100 + 33 = 1141; + 10 = 1151
+    assert_eq!(vm.heap.prin1(items[1]), "1151");
+    assert_eq!(vm.heap.prin1(items[2]), "\"ZbrZcZdZbrZ!\"");
+    assert_eq!(vm.heap.prin1(items[3]), "10");
+    assert_eq!(vm.heap.prin1(items[4]), "110");
+    assert_eq!(vm.heap.prin1(items[5]), "T");
+    // 10 + 0 + 1 + 2 + 3 + 1 = 17
+    assert_eq!(vm.heap.prin1(items[6]), "17");
+    assert_eq!(vm.heap.prin1(items[7]), "(3 2)");
+    assert_eq!(vm.heap.prin1(items[8]), "302");
+    assert_eq!(vm.heap.prin1(items[9]), "(42)");
+    // most-positive-fixnum (2^60 - 1) + 10 = 1152921504606846985
+    assert_eq!(vm.heap.prin1(items[10]), "1152921504606846985");
+    // *p27-hits* incremented ONCE (no deopt replay!)
+    assert_eq!(vm.heap.prin1(items[11]), "1");
+    // (10+0) + (10+10) + (10+20) + (10+30) + (10+40) + (10+50) + (10+60) + (10+64) = 80 + 274 = 354
+    assert_eq!(vm.heap.prin1(items[12]), "354");
+    assert_eq!(vm.heap.prin1(items[13]), "(16 1133)");
+    assert_eq!(vm.heap.prin1(items[14]), "58");
+
+    for fname in [
+        "P27-STR-SCAN",
+        "P27-DYN-GLOBAL",
+        "P27-MAKE-ACC",
+        "P27-USE-ACC",
+        "P27-MV-TAIL",
+        "P27-MV-BIND",
+        "P27-MV-DISCARD",
+        "P27-SIDE-EFFECT-OVERFLOW",
+        "P27-BIG-FRAME",
+        "P27-KEY-OPT",
+        "P27-TEN-ARGS",
+    ] {
+        let sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, fname)
+            .expect("symbol exists");
+        let fn_val = vm.heap.symbols.get(sym).function;
+        let bc_idx = match fn_val.as_function() {
+            Some((2, i)) => i as usize,
+            Some((0, ci)) => vm.closures[ci as usize].compiled_bc.unwrap() as usize,
+            other => panic!("{fname} unexpected fn kind {other:?}"),
+        };
+        assert!(
+            vm.bytecode_chunks[bc_idx].jit_code.is_some(),
+            "{fname} MUST compile to Tier-2 native ARM64 JIT"
+        );
+    }
+}
