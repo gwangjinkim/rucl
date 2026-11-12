@@ -54,6 +54,9 @@ pub mod host_op {
     pub const RUCL_INSTANCE_OF_P: u32 = 44;
     pub const FILL_POINTER: u32 = 45;
     pub const VECTOR_PUSH2: u32 = 46;
+    pub const GETHASH: u32 = 47;
+    pub const VECTOR_PUSH_EXTEND: u32 = 48;
+    pub const VALUES: u32 = 49;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -98,6 +101,8 @@ pub mod host_op {
                 | APPLY_COLLECTED_MV
                 | POP_MV
                 | SIGNAL_CONDITION
+                | GETHASH
+                | VALUES
         )
     }
 
@@ -1210,6 +1215,7 @@ impl JitVecDesc {
     pub const KIND_GENERAL: u32 = 1;
     pub const KIND_ASCII_STR: u32 = 2;
     pub const KIND_U8: u32 = 3;
+    pub const KIND_I32: u32 = 4;
 
     #[inline]
     fn from_sv(sv: &mut SpecializedVector) -> Self {
@@ -1237,7 +1243,12 @@ impl JitVecDesc {
                 len: vec.len().min(u32::MAX as usize) as u32,
                 kind: Self::KIND_U8,
             },
-            SpecializedVector::F64(_) | SpecializedVector::I32(_) => Self::default(),
+            SpecializedVector::I32(vec) => Self {
+                ptr: vec.as_mut_ptr().cast::<u8>(),
+                len: vec.len().min(u32::MAX as usize) as u32,
+                kind: Self::KIND_I32,
+            },
+            SpecializedVector::F64(_) => Self::default(),
         }
     }
 }

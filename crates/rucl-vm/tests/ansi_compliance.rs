@@ -2943,3 +2943,101 @@ fn ansi_p29_member_typep_seq_search_and_parse_int() {
         "expected TypepConst for literal TYPEP in disassembly, got:\n{printed}"
     );
 }
+
+#[test]
+fn ansi_p29_struct_reader_gethash_values_push_extend() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-box tag ht arr)
+               (defun p29-read-tag (b) (p29-box-tag b))
+               (defun p29-is-box (x) (p29-box-p x))
+               (defun p29-in-ht (b k) (nth-value 1 (gethash k (p29-box-ht b))))
+               (defun p29-ht-def (b k) (gethash k (p29-box-ht b) :missing))
+               (defun p29-push (b x) (vector-push-extend x (p29-box-arr b)))
+               (defun p29-pair (a b) (values a b))
+               (let* ((ht (make-hash-table))
+                      (arr (make-array 2 :fill-pointer 0 :adjustable t))
+                      (box (make-p29-box :tag :hello :ht ht :arr arr)))
+                 (setf (gethash :k ht) 99)
+                 (dotimes (i 300)
+                   (p29-in-ht box :k)
+                   (p29-ht-def box :absent)
+                   (p29-push box i)
+                   (p29-pair i (+ i 1)))
+                 (let ((before-redef (p29-read-tag box))
+                       (is-box-t (p29-is-box box))
+                       (is-box-f (p29-is-box 42))
+                       (in-ht-t (p29-in-ht box :k))
+                       (in-ht-f (p29-in-ht box :nope))
+                       (ht-def-k (p29-ht-def box :k))
+                       (ht-def-miss (p29-ht-def box :nope))
+                       (arr-len (length arr))
+                       (arr-last (aref arr 299))
+                       (pair-mv (multiple-value-list (p29-pair 10 20)))
+                       (val1-mv (multiple-value-list (values 42)))
+                       (d-read (disassemble #'p29-read-tag))
+                       (d-pred (disassemble #'p29-is-box))
+                       (d-ht (disassemble #'p29-in-ht))
+                       (d-push (disassemble #'p29-push))
+                       (d-pair (disassemble #'p29-pair)))
+                   (defun p29-box-tag (x) (declare (ignore x)) :redefined)
+                   (defun p29-after-redef (x) (p29-box-tag x))
+                   (list before-redef
+                         is-box-t
+                         is-box-f
+                         in-ht-t
+                         in-ht-f
+                         ht-def-k
+                         ht-def-miss
+                         arr-len
+                         arr-last
+                         pair-mv
+                         val1-mv
+                         (p29-after-redef box)
+                         (flet ((gethash (k h &optional d)
+                                  (declare (ignore k h d))
+                                  :shadow-ht))
+                           (gethash :k ht))
+                         d-read d-pred d-ht d-push d-pair))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "(:HELLO T NIL T NIL 99 :MISSING 300 299 (10 20) (42) :REDEFINED :SHADOW-HT "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    let items = vm.heap.list_to_vec(res).unwrap();
+    let d_read = vm.heap.get_str(items[items.len() - 5]).unwrap();
+    let d_pred = vm.heap.get_str(items[items.len() - 4]).unwrap();
+    let d_ht = vm.heap.get_str(items[items.len() - 3]).unwrap();
+    let d_push = vm.heap.get_str(items[items.len() - 2]).unwrap();
+    let d_pair = vm.heap.get_str(items[items.len() - 1]).unwrap();
+    assert!(
+        d_read.contains("InstanceSlotGet(0)") && !d_read.contains("CallGlobal"),
+        "expected direct InstanceSlotGet(0) in p29-read-tag:\n{d_read}"
+    );
+    assert!(
+        d_pred.contains("InstanceOfP(") && !d_pred.contains("CallGlobal"),
+        "expected direct InstanceOfP in p29-is-box:\n{d_pred}"
+    );
+    assert!(
+        d_ht.contains("Gethash(false)")
+            && d_ht.contains("InstanceSlotGet(1)")
+            && !d_ht.contains("CallGlobal"),
+        "expected direct Gethash + InstanceSlotGet in p29-in-ht:\n{d_ht}"
+    );
+    assert!(
+        d_push.contains("VectorPushExtend(false)")
+            && d_push.contains("InstanceSlotGet(2)")
+            && !d_push.contains("CallGlobal"),
+        "expected direct VectorPushExtend + InstanceSlotGet in p29-push:\n{d_push}"
+    );
+    assert!(
+        d_pair.contains("Values(2)") && !d_pair.contains("CallGlobal"),
+        "expected direct Values(2) in p29-pair:\n{d_pair}"
+    );
+}

@@ -260,6 +260,12 @@ pub enum Op {
     FillPointer,
     /// Fast `(vector-push elt arr)`: pops `[elt, arr]`, pushes index or `NIL`.
     VectorPush2,
+    /// Fast `(vector-push-extend elt arr [ext])`: pops `[elt, arr, (ext)]`, pushes index or `NIL`.
+    VectorPushExtend(bool),
+    /// Fast `(gethash key ht [default])`: pops `[key, ht, (default)]`, populates MV and pushes value.
+    Gethash(bool),
+    /// Fast `(values v0 .. v{n-1})`: pops `n` values, populates MV and pushes `v0`.
+    Values(u8),
     /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
     CharCase {
         up: bool,
@@ -698,6 +704,9 @@ enum CompileOp {
     Position,
     FillPointer,
     VectorPush,
+    VectorPushExtend,
+    Gethash,
+    Values,
     Ash,
     Logand,
     Logior,
@@ -787,6 +796,9 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "POSITION" => CompileOp::Position,
         "FILL-POINTER" => CompileOp::FillPointer,
         "VECTOR-PUSH" => CompileOp::VectorPush,
+        "VECTOR-PUSH-EXTEND" => CompileOp::VectorPushExtend,
+        "GETHASH" => CompileOp::Gethash,
+        "VALUES" => CompileOp::Values,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -3299,6 +3311,9 @@ impl Vm {
                             | CompileOp::Position
                             | CompileOp::FillPointer
                             | CompileOp::VectorPush
+                            | CompileOp::VectorPushExtend
+                            | CompileOp::Gethash
+                            | CompileOp::Values
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -3319,6 +3334,22 @@ impl Vm {
                     chunk.emit(Op::Const(c));
                     scope.stack_depth += 1;
                     return Ok(());
+                }
+
+                if !local_fn_shadowed
+                    && items.len() == 2
+                    && matches!(compile_op, CompileOp::Call)
+                {
+                    if let Some(&(_cid, slot_idx, _)) = self.struct_accessors.get(&sym) {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::InstanceSlotGet(slot_idx));
+                        return Ok(());
+                    }
+                    if let Some(&cid) = self.struct_predicates.get(&sym) {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::InstanceOfP(cid));
+                        return Ok(());
+                    }
                 }
 
                 match compile_op {
@@ -4931,6 +4962,30 @@ impl Vm {
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
                         chunk.emit(Op::VectorPush2);
                         scope.stack_depth -= 1;
+                    }
+                    CompileOp::VectorPushExtend if matches!(items.len(), 3 | 4) => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        let has_ext = items.len() == 4;
+                        chunk.emit(Op::VectorPushExtend(has_ext));
+                        scope.stack_depth -= if has_ext { 2 } else { 1 };
+                    }
+                    CompileOp::Gethash if matches!(items.len(), 3 | 4) => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        let has_default = items.len() == 4;
+                        chunk.emit(Op::Gethash(has_default));
+                        scope.stack_depth -= if has_default { 2 } else { 1 };
+                    }
+                    CompileOp::Values if (2..=17).contains(&items.len()) => {
+                        let argc = (items.len() - 1) as u8;
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        chunk.emit(Op::Values(argc));
+                        scope.stack_depth -= u16::from(argc) - 1;
                     }
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -6757,6 +6812,17 @@ impl Vm {
                 Ok(None) => Ok(Value::NIL),
                 Err(m) => Err(self.make_error("TYPE-ERROR", &m, args[1])),
             },
+            host_op::VECTOR_PUSH_EXTEND => {
+                self.fast_vector_push_extend(args[0], args[1], args.get(2).copied())
+            }
+            host_op::GETHASH => {
+                self.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
+            }
+            host_op::VALUES => {
+                self.multiple_values.clear();
+                self.multiple_values.extend_from_slice(args);
+                Ok(args.first().copied().unwrap_or(Value::NIL))
+            }
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
                 let matched = args[0].as_instance().is_some_and(|(cid, _)| {
@@ -8174,6 +8240,35 @@ impl Vm {
                         Err(m) => return Err(self.make_error("TYPE-ERROR", &m, arr)),
                     }
                 }
+                Op::VectorPushExtend(has_ext) => {
+                    self.clear_stale_mv();
+                    let ext_val = if has_ext {
+                        Some(stack.pop().unwrap_or(Value::NIL))
+                    } else {
+                        None
+                    };
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let elt = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(self.fast_vector_push_extend(elt, arr, ext_val)));
+                }
+                Op::Gethash(has_default) => {
+                    let default_val = if has_default {
+                        stack.pop().unwrap_or(Value::NIL)
+                    } else {
+                        Value::NIL
+                    };
+                    let ht = stack.pop().unwrap_or(Value::NIL);
+                    let key = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(self.fast_gethash(key, ht, default_val)));
+                }
+                Op::Values(argc) => {
+                    let start = stack.len().saturating_sub(argc as usize);
+                    self.multiple_values.clear();
+                    self.multiple_values.extend_from_slice(&stack[start..]);
+                    let res = stack.get(start).copied().unwrap_or(Value::NIL);
+                    stack.truncate(start);
+                    stack.push(res);
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -9052,6 +9147,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::CharEq2
             | Op::Position2
             | Op::VectorPush2
+            | Op::VectorPushExtend(false)
+            | Op::Gethash(false)
             | Op::NumEq2
             | Op::Lt2
             | Op::Gt2
@@ -9092,7 +9189,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, d, &mut depths, &mut work)?;
                 visit(target as usize, d, &mut depths, &mut work)?;
             }
-            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) => {
+            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) | Op::Values(argc) => {
                 let nd = d.checked_sub(u16::from(argc))? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
@@ -9146,7 +9243,11 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 }
                 visit(pc + 1, d + 1, &mut depths, &mut work)?;
             }
-            Op::SetElem(_) | Op::SetGethash | Op::SetSlotDynamic => {
+            Op::SetElem(_)
+            | Op::SetGethash
+            | Op::SetSlotDynamic
+            | Op::VectorPushExtend(true)
+            | Op::Gethash(true) => {
                 if d < 3 {
                     return None;
                 }
@@ -9842,6 +9943,29 @@ impl crate::Vm {
                     pushes: 1,
                     arg: 0,
                 }),
+                Op::VectorPushExtend(has_ext) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::VECTOR_PUSH_EXTEND as u16,
+                    argc: if has_ext { 3 } else { 2 },
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::Gethash(has_default) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::GETHASH as u16,
+                    argc: if has_default { 3 } else { 2 },
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::Values(argc) => {
+                    if argc > 16 {
+                        return None;
+                    }
+                    out_ops.push(JitOp::HostCall {
+                        kind: host_op::VALUES as u16,
+                        argc,
+                        pushes: 1,
+                        arg: 0,
+                    });
+                }
                 Op::SetSymbolValue => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_SYMBOL_VALUE as u16,
                     argc: 2,

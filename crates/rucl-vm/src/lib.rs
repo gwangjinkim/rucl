@@ -711,6 +711,8 @@ pub struct Vm {
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
     /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
     pub(crate) struct_accessors: HashMap<SymbolId, (rucl_core::ClassId, u16, bool)>,
+    /// Direct struct predicate metadata: `pred_sym -> ClassId.0`.
+    pub(crate) struct_predicates: HashMap<SymbolId, u32>,
 }
 
 impl Default for Vm {
@@ -786,6 +788,7 @@ impl Vm {
             jit_vec_descs: Vec::new(),
             jit_inst_descs: Vec::new(),
             struct_accessors: HashMap::new(),
+            struct_predicates: HashMap::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -3009,6 +3012,7 @@ impl Vm {
         if self.is_protected_intrinsic(name_sym) {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(name_sym);
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
@@ -3038,6 +3042,7 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMACRO name must be a symbol", form));
         };
         let name_sym = SymbolId(name_raw);
+        self.invalidate_struct_fn(name_sym);
         let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
         let closure_val = self.make_macro_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
@@ -4038,6 +4043,50 @@ impl Vm {
         self.eval(expanded, env)
     }
 
+    #[inline]
+    fn invalidate_struct_fn(&mut self, sym: SymbolId) {
+        self.struct_accessors.remove(&sym);
+        self.struct_predicates.remove(&sym);
+    }
+
+    pub(crate) fn fast_gethash(
+        &mut self,
+        key: Value,
+        ht: Value,
+        default_val: Value,
+    ) -> Result<Value, ControlSignal> {
+        let Some(ht_id) = self.heap.hash_table_id(ht) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+        };
+        if let Some(val) = self.heap.hash_table_get(ht_id, key) {
+            self.multiple_values.clear();
+            self.multiple_values.push(val);
+            self.multiple_values.push(Value::T);
+            Ok(val)
+        } else {
+            self.multiple_values.clear();
+            self.multiple_values.push(default_val);
+            self.multiple_values.push(Value::NIL);
+            Ok(default_val)
+        }
+    }
+
+    pub(crate) fn fast_vector_push_extend(
+        &mut self,
+        elt: Value,
+        arr: Value,
+        ext_val: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        let ext = ext_val
+            .and_then(rucl_core::Value::as_fixnum)
+            .map_or(1usize, |n| n.max(1) as usize);
+        match self.heap.vector_push(elt, arr, Some(ext)) {
+            Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+            Ok(None) => Ok(Value::NIL),
+            Err(m) => Err(self.make_error("TYPE-ERROR", &m, arr)),
+        }
+    }
+
     fn register_struct_closure(
         &mut self,
         fn_sym: SymbolId,
@@ -4056,7 +4105,9 @@ impl Vm {
             compiled_bc: None,
             upval_cells: Vec::new(),
         });
-        self.heap.symbols.get_mut(fn_sym).function = Value::from_function(0, idx);
+        let fn_val = Value::from_function(0, idx);
+        self.heap.symbols.get_mut(fn_sym).function = fn_val;
+        self.maybe_compile_closure_eager(fn_val);
     }
 
     fn parse_defstruct_slot_spec(
@@ -4500,6 +4551,8 @@ impl Vm {
 
         // 2. Predicate `<NAME>-P` or custom `:predicate` (or omitted when `:predicate nil`)
         if let Some(pred_sym) = predicate {
+            self.struct_accessors.remove(&pred_sym);
+            self.struct_predicates.insert(pred_sym, class_id.0);
             let class_eq_sym = self.heap.symbols.intern_cl("RUCL-INSTANCE-OF-P");
             let pred_body = self.heap.list(&[
                 class_eq_sym,
@@ -4511,6 +4564,7 @@ impl Vm {
 
         // 3. Copier `COPY-<NAME>` or custom `:copier` (or omitted when `:copier nil`)
         if let Some(copier_sym) = copier {
+            self.invalidate_struct_fn(copier_sym);
             let copy_fn_sym = self.heap.symbols.intern_cl("COPY-STRUCTURE");
             let copy_body = self.heap.list(&[copy_fn_sym, obj_sym_val]);
             self.register_struct_closure(copier_sym, single_obj_ll.clone(), copy_body, env);
@@ -4523,6 +4577,7 @@ impl Vm {
             let acc_name = format!("{conc_name}{slot_name}");
             let acc_sym = intern_sym_id(self, &acc_name);
             self.accessor_slots.insert(acc_sym, slot_sym);
+            self.struct_predicates.remove(&acc_sym);
             self.struct_accessors
                 .insert(acc_sym, (class_id, slot_idx as u16, read_only));
             let acc_body = self.heap.list(&[
@@ -4665,7 +4720,7 @@ impl Vm {
                 let reader_body = self.heap.list(&[sv_sym, obj_sym_val, quoted_slot]);
                 for acc_sym in accessors {
                     self.accessor_slots.insert(acc_sym, s_sym);
-                    self.struct_accessors.remove(&acc_sym);
+                    self.invalidate_struct_fn(acc_sym);
                     let a_idx = self.closures.len() as u32;
                     self.closures.push(Closure {
                         name: Some(acc_sym),
@@ -4825,6 +4880,7 @@ impl Vm {
         {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(gf_sym);
         let _ = self.ensure_generic_function(gf_sym);
         for &opt in parts.iter().skip(2) {
             if let Ok(clause) = self.heap.list_to_vec(opt)
@@ -4859,6 +4915,7 @@ impl Vm {
         {
             return Ok(parts[0]);
         }
+        self.invalidate_struct_fn(gf_sym);
         let gf_idx = self.ensure_generic_function(gf_sym);
 
         // Check for optional method qualifier (`:BEFORE`, `:AFTER`, `:AROUND`)
@@ -5768,6 +5825,7 @@ impl Vm {
                 let sym_val = self.eval(p_items[1], env)?;
                 let new_val = self.eval(val_expr, env)?;
                 let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                self.invalidate_struct_fn(sym);
                 let entry = self.heap.symbols.get_mut(sym);
                 entry.function = new_val;
                 entry.is_macro = false;
@@ -5786,6 +5844,7 @@ impl Vm {
                 if is_setf {
                     self.setf_functions.insert(base_sym, new_val);
                 } else {
+                    self.invalidate_struct_fn(base_sym);
                     let entry = self.heap.symbols.get_mut(base_sym);
                     entry.function = new_val;
                     entry.is_macro = false;
@@ -10816,7 +10875,8 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES", |vm, args| {
-            vm.multiple_values = args.to_vec();
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(args);
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
@@ -12041,15 +12101,7 @@ impl Vm {
             }
         });
         self.def_builtin("VECTOR-PUSH-EXTEND", |vm, args| {
-            let ext = args
-                .get(2)
-                .and_then(|v| v.as_fixnum())
-                .map_or(1usize, |n| n.max(1) as usize);
-            match vm.heap.vector_push(args[0], args[1], Some(ext)) {
-                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
-                Ok(None) => Ok(Value::NIL),
-                Err(m) => Err(vm.make_error("TYPE-ERROR", &m, args[1])),
-            }
+            vm.fast_vector_push_extend(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("VECTOR-POP", |vm, args| {
             vm.heap
@@ -12210,23 +12262,7 @@ impl Vm {
         // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`)
         self.def_builtin("MAKE-HASH-TABLE", |vm, _| Ok(vm.heap.alloc_hash_table()));
         self.def_builtin("GETHASH", |vm, args| {
-            let key = args[0];
-            let ht = args[1];
-            let default_val = args.get(2).copied().unwrap_or(Value::NIL);
-            let Some(ht_id) = vm.heap.hash_table_id(ht) else {
-                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
-            };
-            if let Some(val) = vm.heap.hash_table_get(ht_id, key) {
-                vm.multiple_values.clear();
-                vm.multiple_values.push(val);
-                vm.multiple_values.push(Value::T);
-                Ok(val)
-            } else {
-                vm.multiple_values.clear();
-                vm.multiple_values.push(default_val);
-                vm.multiple_values.push(Value::NIL);
-                Ok(default_val)
-            }
+            vm.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("REMHASH", |vm, args| {
             let key = args[0];

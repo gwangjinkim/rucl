@@ -1509,3 +1509,126 @@ fn jit_inline_char_case_and_ascii_position() {
         ]
     );
 }
+
+#[test]
+fn jit_inline_i32_aref_and_set_elem() {
+    use rucl_core::{SpecializedVector, Value, VectorMeta};
+    use rucl_jit::{
+        JitHost, JitHostCallResult, JitRuntimeCtx, JitVecDesc, host_op, sync_jit_vec_descs,
+    };
+    use std::collections::HashMap;
+
+    struct I32Host {
+        fallbacks: Vec<(u32, u64)>,
+    }
+    impl JitHost for I32Host {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push((op_kind, op_arg));
+            match op_kind {
+                host_op::AREF => Some(Value::from_fixnum(-999)),
+                host_op::SET_ELEM => Some(Value::from_fixnum(777)),
+                _ => None,
+            }
+        }
+    }
+
+    let get_fn = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Aref,
+            JitOp::Return,
+        ],
+    })
+    .unwrap();
+    let set_fn = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::GetLocal(2),
+            JitOp::SetElem(0),
+            JitOp::Return,
+        ],
+    })
+    .unwrap();
+
+    let mut vectors = vec![SpecializedVector::I32(vec![
+        -1,
+        -2,
+        -128,
+        0,
+        63,
+        i32::MIN,
+        i32::MAX,
+    ])];
+    let mut dirty = vec![0];
+    let mut descs: Vec<JitVecDesc> = Vec::new();
+    let meta: HashMap<u32, VectorMeta> = HashMap::new();
+    sync_jit_vec_descs(&mut descs, &mut vectors, &mut dirty, &meta);
+
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.set_vec_descs(&descs);
+    let mut host = I32Host {
+        fallbacks: Vec::new(),
+    };
+    let vec_val = Value::from_vector(3, 0);
+
+    for (idx, expected) in [-1_i64, -2, -128, 0, 63, i64::from(i32::MIN), i64::from(i32::MAX)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            get_fn.call_with_ctx(
+                &[vec_val, Value::from_fixnum(idx as i64)],
+                &mut ctx,
+                &mut host
+            ),
+            JitHostCallResult::Value(Value::from_fixnum(expected))
+        );
+    }
+
+    // Mutate inline and read back without host fallbacks.
+    assert_eq!(
+        set_fn.call_with_ctx(
+            &[vec_val, Value::from_fixnum(2), Value::from_fixnum(-42)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        get_fn.call_with_ctx(&[vec_val, Value::from_fixnum(2)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert!(
+        host.fallbacks.is_empty(),
+        "expected zero fallbacks on KIND_I32 fast paths, got {:?}",
+        host.fallbacks
+    );
+
+    // Out-of-i32-range fixnum and OOB index must trigger cold fallback cleanly.
+    assert_eq!(
+        set_fn.call_with_ctx(
+            &[vec_val, Value::from_fixnum(2), Value::from_fixnum(1_i64 << 40)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(777))
+    );
+    assert_eq!(
+        get_fn.call_with_ctx(&[vec_val, Value::from_fixnum(99)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-999))
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![(host_op::SET_ELEM, 0), (host_op::AREF, 0)]
+    );
+}

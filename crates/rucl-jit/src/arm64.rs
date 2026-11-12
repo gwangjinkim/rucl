@@ -305,6 +305,12 @@ mod enc {
     }
 
     #[inline]
+    pub fn sxtw(rd: u8, rn: u8) -> u32 {
+        // SBFM Xd, Xn, #0, #31
+        0x9340_7c00 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
     pub fn mul(rd: u8, rn: u8, rm: u8) -> u32 {
         0x9b00_7c00 | (u32::from(rm) << 16) | (u32::from(rn) << 5) | u32::from(rd)
     }
@@ -585,6 +591,16 @@ mod enc {
     #[inline]
     pub fn str_x_reg_lsl3(xt: u8, xn: u8, xm: u8) -> u32 {
         0xf820_7800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xt)
+    }
+
+    #[inline]
+    pub fn ldrsw_reg_lsl2(xt: u8, xn: u8, xm: u8) -> u32 {
+        0xb8a0_7800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xt)
+    }
+
+    #[inline]
+    pub fn str_w_reg_lsl2(wt: u8, xn: u8, xm: u8) -> u32 {
+        0xb820_7800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(wt)
     }
 }
 
@@ -1803,11 +1819,24 @@ impl Arm64Assembler {
             let chk_u8 = self.here();
             self.code[br_not_str] = enc::b_cond_off(Cond::Ne, (chk_u8 - br_not_str) as i32);
             self.emit(enc::cmp_w_imm12(12, 3));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            let br_not_u8 = self.here();
+            self.emit(0);
             self.emit(enc::ldrb_reg(14, 13, 10));
             let rd_u8 = Self::dst_reg(dst_slot, 14);
             self.emit(enc::lsl_imm(rd_u8, 14, 3));
             self.finish_slot_write(dst_slot, rd_u8);
+            done_branches.push(self.here());
+            self.emit(0);
+
+            // Check KIND_I32 (4)
+            let chk_i32 = self.here();
+            self.code[br_not_u8] = enc::b_cond_off(Cond::Ne, (chk_i32 - br_not_u8) as i32);
+            self.emit(enc::cmp_w_imm12(12, 4));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::ldrsw_reg_lsl2(14, 13, 10));
+            let rd_i32 = Self::dst_reg(dst_slot, 14);
+            self.emit(enc::lsl_imm(rd_i32, 14, 3));
+            self.finish_slot_write(dst_slot, rd_i32);
         }
 
         let done = self.here();
@@ -1885,7 +1914,8 @@ impl Arm64Assembler {
             let chk_u8 = self.here();
             self.code[br_not_gen] = enc::b_cond_off(Cond::Ne, (chk_u8 - br_not_gen) as i32);
             self.emit(enc::cmp_w_imm12(12, 3));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            let br_not_u8 = self.here();
+            self.emit(0);
             self.emit(enc::lsr_imm(14, ra, 8));
             self.emit(enc::and_imm_0xff(14, 14));
             self.emit(enc::cmp_imm12(14, 4));
@@ -1896,6 +1926,21 @@ impl Arm64Assembler {
             self.emit(enc::cmp_imm12(14, 255));
             self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
             self.emit(enc::strb_reg(14, 13, 10));
+            success_branches.push(self.here());
+            self.emit(0);
+
+            // KIND_I32 (4)
+            let chk_i32 = self.here();
+            self.code[br_not_u8] = enc::b_cond_off(Cond::Ne, (chk_i32 - br_not_u8) as i32);
+            self.emit(enc::cmp_w_imm12(12, 4));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::tst_imm7(rc));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::asr_imm(14, rc, 3));
+            self.emit(enc::sxtw(15, 14));
+            self.emit(enc::cmp_reg(14, 15));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::str_w_reg_lsl2(14, 13, 10));
         }
 
         let success = self.here();
