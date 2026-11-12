@@ -1971,8 +1971,51 @@ impl Arm64Assembler {
         let br_done_nil = self.here();
         self.emit(0);
 
+        let chk_cons = self.here();
+        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (chk_cons - br_not_nil) as i32);
+        self.emit(enc::and_imm_0xf(15, ra));
+        self.emit(enc::cmp_imm12(15, 1)); // TAG_CONS
+        let br_not_cons = self.here();
+        self.emit(0);
+        if ra != 9 {
+            self.emit(enc::mov_reg(9, ra));
+        }
+        self.emit(enc::movz(13, 0, 0)); // len = 0
+        let list_loop = self.here();
+        self.emit(enc::cmp_imm12(13, 64));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::and_imm_0x1f(15, 9));
+        self.emit(enc::cmp_imm12(15, 0x11));
+        let br_not_nursery = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(9, 8, 0, 8, fallback_target);
+        let br_list_next = self.here();
+        self.emit(0);
+        let list_chk_old = self.here();
+        self.code[br_not_nursery] =
+            enc::b_cond_off(Cond::Ne, (list_chk_old - br_not_nursery) as i32);
+        self.emit(enc::and_imm_0xf(15, 9));
+        self.emit(enc::cmp_imm12(15, 1));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(9, 24, 16, 8, fallback_target);
+        let list_next = self.here();
+        self.code[br_list_next] = enc::b_off((list_next - br_list_next) as i32);
+        self.emit(enc::add_x_imm12(13, 13, 1));
+        self.emit(enc::cmp_imm12(9, 2)); // NIL?
+        self.emit(enc::b_cond_off(
+            Cond::Ne,
+            -((self.here() - list_loop) as i32),
+        ));
+        let rd_list = Self::dst_reg(seq_slot, 13);
+        self.emit(enc::lsl_imm(rd_list, 13, 3));
+        self.finish_slot_write(seq_slot, rd_list);
+        let br_done_list = self.here();
+        self.emit(0);
+
         let chk_short = self.here();
-        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_nil) as i32);
+        self.code[br_not_cons] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_cons) as i32);
         self.emit(enc::and_imm_0xff(15, ra));
         self.emit(enc::cmp_imm12(15, 0x23));
         let br_not_short = self.here();
@@ -2001,6 +2044,7 @@ impl Arm64Assembler {
 
         let done = self.here();
         self.code[br_done_nil] = enc::b_off((done - br_done_nil) as i32);
+        self.code[br_done_list] = enc::b_off((done - br_done_list) as i32);
         self.code[br_done_short] = enc::b_off((done - br_done_short) as i32);
     }
 

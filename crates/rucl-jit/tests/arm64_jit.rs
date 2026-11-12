@@ -1906,3 +1906,83 @@ fn jit_call_indirect_and_generic1_fast_and_miss_paths() {
         vec![(host_op::CALL_GLOBAL, 777, vec![other_inst])]
     );
 }
+
+#[test]
+fn jit_inline_proper_list_length_and_fallbacks() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct LengthHost {
+        fallbacks: Vec<(u32, Value)>,
+    }
+    impl JitHost for LengthHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push((op_kind, args[0]));
+            Some(Value::from_fixnum(-42))
+        }
+    }
+
+    let len_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Length, JitOp::Return],
+    })
+    .expect("compile length");
+
+    let mut arena = ConsArena::with_nursery_capacity(1024);
+    // Mixed nursery + old proper list of length 5
+    let old_tail = arena.cons_old(Value::from_fixnum(5), Value::NIL);
+    let old_pair = arena.cons_old(Value::from_fixnum(4), old_tail);
+    let n3 = arena.cons(Value::from_fixnum(3), old_pair);
+    let n2 = arena.cons(Value::from_fixnum(2), n3);
+    let n1 = arena.cons(Value::from_fixnum(1), n2);
+
+    // Dotted list: must fall back cleanly to FALLBACK_LENGTH (error path)
+    let dotted = arena.cons(Value::from_fixnum(1), Value::from_fixnum(2));
+
+    // >64 elements list: must fall back cleanly to FALLBACK_LENGTH (bounded loop)
+    let mut long_list = Value::NIL;
+    for i in 0..70 {
+        long_list = arena.cons_old(Value::from_fixnum(i), long_list);
+    }
+
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = LengthHost {
+        fallbacks: Vec::new(),
+    };
+
+    assert_eq!(
+        len_fn.call_with_ctx(&[Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(0))
+    );
+    assert_eq!(
+        len_fn.call_with_ctx(&[n1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(5))
+    );
+    assert_eq!(host.fallbacks, Vec::new());
+
+    assert_eq!(
+        len_fn.call_with_ctx(&[dotted], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        len_fn.call_with_ctx(&[long_list], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![
+            (host_op::FALLBACK_LENGTH, dotted),
+            (host_op::FALLBACK_LENGTH, long_list),
+        ]
+    );
+}

@@ -3357,3 +3357,42 @@ fn ansi_p31_optional_supplied_p_and_key_jit_specialization() {
     );
     assert_eq!(vm.heap.prin1(res), expected);
 }
+
+#[test]
+fn ansi_p31_jit_list_length_and_call_builtin_invalidation() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-list-len (x) (length x))
+               (defun p31-long-list (n)
+                 (let ((acc nil))
+                   (dotimes (i n acc) (push i acc))))
+               (let ((short '(10 20 30 40))
+                     (long (p31-long-list 90))
+                     (dotted '(1 . 2)))
+                 ;; Warm p31-list-len past JIT threshold
+                 (dotimes (i 200) (p31-list-len short))
+                 (let ((l0 (p31-list-len nil))
+                       (l1 (p31-list-len short))
+                       (l2 (p31-list-len long))
+                       (d-err (handler-case (p31-list-len dotted)
+                                (type-error () :dotted-err))))
+                   ;; Verify CALL_BUILTIN invalidation when target symbol is redefined
+                   (defun p31-helper-target (x) (identity x))
+                   (defun p31-call-builtin-holder (x) (p31-helper-target x))
+                   (defun p31-ident-wrap (x) (identity x))
+                   (dotimes (i 200) (p31-ident-wrap i))
+                   (let ((v1 (p31-ident-wrap 7)))
+                     (setf (symbol-function 'identity) (lambda (z) (+ z 100)))
+                     (let ((v2 (p31-ident-wrap 7)))
+                       ;; Restore original behavior not strictly needed for isolated vm, return summary
+                       (list l0 l1 l2 d-err v1 v2 (sb-ext:function-tier #'p31-list-len)))))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!("(0 4 90 :DOTTED-ERR 7 107 {expected_tier})")
+    );
+}

@@ -10160,6 +10160,18 @@ impl crate::Vm {
                         continue;
                     }
                 }
+                if argc <= 16
+                    && let Some((1, b_idx)) = fn_val.as_function()
+                {
+                    merge_callees(&mut callees, &[(sym, fn_val)]);
+                    out_ops.push(JitOp::HostCall {
+                        kind: host_op::CALL_BUILTIN as u16,
+                        argc,
+                        pushes: 1,
+                        arg: u64::from(b_idx),
+                    });
+                    continue;
+                }
                 if argc > 16 {
                     return None;
                 }
@@ -11122,6 +11134,50 @@ mod tests {
             "Expected zero HostCall ops in static &key caller.\nBytecode: {:?}\nJitOps: {:?}",
             chunk.code,
             lowered.ops
+        );
+    }
+
+    #[test]
+    fn global_builtin_call_lowers_to_call_builtin_with_callee_guard() {
+        let mut vm = Vm::new();
+        vm.eval_str(
+            "(progn
+               (defun call-rev-jit (xs) (reverse xs))
+               (call-rev-jit '(1 2 3)))",
+        )
+        .unwrap();
+        let sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "CALL-REV-JIT")
+            .unwrap();
+        let bc_idx = match vm.heap.symbols.get(sym).function.as_function().unwrap() {
+            (2, bc) => bc,
+            (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+            (k, i) => panic!("Unexpected fn {k}:{i}"),
+        };
+        let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+        let mut visiting = Vec::new();
+        let lowered = vm
+            .lower_chunk_to_jit_ops(bc_idx, &chunk, 0, &mut visiting)
+            .expect("lower call-rev-jit");
+        assert!(
+            lowered.ops.iter().any(|op| matches!(
+                op,
+                JitOp::HostCall { kind, .. } if u32::from(*kind) == host_op::CALL_BUILTIN
+            )),
+            "Expected CALL_BUILTIN lowering, got {:?}",
+            lowered.ops
+        );
+        let rev_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_pkg, "REVERSE")
+            .unwrap();
+        let rev_fn = vm.heap.symbols.get(rev_sym).function;
+        assert!(
+            lowered.callees.contains(&(rev_sym, rev_fn)),
+            "Expected REVERSE recorded in jit_callees for invalidation"
         );
     }
 }
