@@ -3303,3 +3303,57 @@ fn ansi_p31_jit_call_indirect_and_clos_dispatch() {
     );
     assert_eq!(vm.heap.prin1(res), expected);
 }
+
+#[test]
+fn ansi_p31_optional_supplied_p_and_key_jit_specialization() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-opt-sp (x &optional (y 10 y-p))
+                 (if y-p (+ x y) (* x 100)))
+               (defun p31-sum-opt-sp (n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (if (evenp i)
+                                   (p31-opt-sp i)
+                                   (p31-opt-sp i 5))))))
+               (defun p31-key-fn (x &key (step 1 step-p) (bias 0))
+                 (+ (* x step) bias (if step-p 1000 0)))
+               (defun p31-sum-key (n s b)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-key-fn i :bias b :step s)))))
+               (defun p31-sum-key-default (n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-key-fn i :bias 2)))))
+               (list
+                 (p31-opt-sp 3)
+                 (p31-opt-sp 3 7)
+                 (funcall #'p31-opt-sp 4)
+                 (funcall #'p31-opt-sp 4 5)
+                 (handler-case (funcall #'p31-opt-sp 1 2 3) (program-error () :too-many))
+                 (p31-sum-opt-sp 10)
+                 (p31-key-fn 5 :step 2 :step 99)
+                 (p31-key-fn 5 :bogus 123 :allow-other-keys t)
+                 (handler-case (p31-key-fn 5 :bogus 1) (program-error () :unknown-key))
+                 (funcall #'p31-key-fn 5 :step 2)
+                 (p31-sum-key 10 2 3)
+                 (p31-sum-key-default 10)
+                 (sb-ext:function-tier #'p31-opt-sp)
+                 (sb-ext:function-tier #'p31-sum-opt-sp)
+                 (sb-ext:function-tier #'p31-key-fn)
+                 (sb-ext:function-tier #'p31-sum-key)
+                 (sb-ext:function-tier #'p31-sum-key-default)))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    // p31-sum-opt-sp(10): evens 0+200+400+600+800 = 2000; odds 6+8+10+12+14 = 50 -> 2050
+    // p31-sum-key(10, 2, 3): sum_{0..9}(2i + 3 + 1000) = 90 + 30 + 10000 = 10120
+    // p31-sum-key-default(10): sum_{0..9}(i + 2) = 45 + 20 = 65
+    let expected = format!(
+        "(300 10 400 9 :TOO-MANY 2050 1010 5 :UNKNOWN-KEY 1010 10120 65 {expected_tier} {expected_tier} {expected_tier} {expected_tier} {expected_tier})"
+    );
+    assert_eq!(vm.heap.prin1(res), expected);
+}

@@ -1957,6 +1957,47 @@ impl Vm {
         })
     }
 
+    fn emit_supplied_default_init(
+        &mut self,
+        val_slot: u16,
+        sp_slot: Option<u16>,
+        default_form: Value,
+        fn_chunk: &mut BytecodeChunk,
+        fn_scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let j_bound = fn_chunk.emit(Op::JumpIfBound {
+            slot: val_slot,
+            target: 0,
+        });
+        if let Some(ss) = sp_slot {
+            fn_chunk.emit(Op::Nil);
+            fn_chunk.emit(Op::PopSetLocal(ss));
+        }
+        self.compile_expr(default_form, fn_chunk, fn_scope, macro_env)?;
+        fn_chunk.emit(Op::PopSetLocal(val_slot));
+        fn_scope.stack_depth -= 1;
+        if let Some(ss) = sp_slot {
+            let j_done = fn_chunk.emit(Op::Jump(0));
+            let bound_pc = fn_chunk.code.len() as u32;
+            fn_chunk.code[j_bound] = Op::JumpIfBound {
+                slot: val_slot,
+                target: bound_pc,
+            };
+            fn_chunk.emit(Op::True);
+            fn_chunk.emit(Op::PopSetLocal(ss));
+            let done_pc = fn_chunk.code.len() as u32;
+            fn_chunk.code[j_done] = Op::Jump(done_pc);
+        } else {
+            let bound_pc = fn_chunk.code.len() as u32;
+            fn_chunk.code[j_bound] = Op::JumpIfBound {
+                slot: val_slot,
+                target: bound_pc,
+            };
+        }
+        Ok(())
+    }
+
     fn emit_bind_param(
         &self,
         sym: SymbolId,
@@ -2027,29 +2068,30 @@ impl Vm {
                 slot_cursor += 1;
             }
         }
+        let opt_val_base = slot_cursor;
+        slot_cursor += params.optional.len() as u16;
+        let mut opt_sp_slots: Vec<Option<u16>> = Vec::with_capacity(params.optional.len());
         for opt in &params.optional {
-            let ParamPattern::Symbol(opt_sym) = opt.pattern else {
-                unreachable!()
-            };
-            let val_slot = slot_cursor;
-            slot_cursor += 1;
-            let sp_slot = opt.supplied_p.map(|_| {
+            opt_sp_slots.push(opt.supplied_p.map(|_| {
                 let s = slot_cursor;
                 slot_cursor += 1;
                 s
-            });
-            let j_bound = fn_chunk.emit(Op::JumpIfBound {
-                slot: val_slot,
-                target: 0,
-            });
-            self.compile_expr(opt.default, fn_chunk, fn_scope, macro_env)?;
-            fn_chunk.emit(Op::PopSetLocal(val_slot));
-            fn_scope.stack_depth -= 1;
-            let bound_pc = fn_chunk.code.len() as u32;
-            fn_chunk.code[j_bound] = Op::JumpIfBound {
-                slot: val_slot,
-                target: bound_pc,
+            }));
+        }
+        for (i, opt) in params.optional.iter().enumerate() {
+            let ParamPattern::Symbol(opt_sym) = opt.pattern else {
+                unreachable!()
             };
+            let val_slot = opt_val_base + i as u16;
+            let sp_slot = opt_sp_slots[i];
+            self.emit_supplied_default_init(
+                val_slot,
+                sp_slot,
+                opt.default,
+                fn_chunk,
+                fn_scope,
+                macro_env,
+            )?;
             self.emit_bind_param(
                 opt_sym,
                 val_slot,
@@ -2084,18 +2126,9 @@ impl Vm {
                 slot_cursor += 1;
                 s
             });
-            let j_bound = fn_chunk.emit(Op::JumpIfBound {
-                slot: key_slot,
-                target: 0,
-            });
-            self.compile_expr(kp.default, fn_chunk, fn_scope, macro_env)?;
-            fn_chunk.emit(Op::PopSetLocal(key_slot));
-            fn_scope.stack_depth -= 1;
-            let bound_pc = fn_chunk.code.len() as u32;
-            fn_chunk.code[j_bound] = Op::JumpIfBound {
-                slot: key_slot,
-                target: bound_pc,
-            };
+            self.emit_supplied_default_init(
+                key_slot, sp_slot, kp.default, fn_chunk, fn_scope, macro_env,
+            )?;
             self.emit_bind_param(
                 var_sym,
                 key_slot,
@@ -6158,7 +6191,15 @@ impl Vm {
             return None;
         }
         let chunk_meta = &self.bytecode_chunks[bc_idx as usize];
-        let (_, eff_arity, needs_prep) = jit_chunk_arity_info(chunk_meta)?;
+        let abi = jit_chunk_abi(chunk_meta)?;
+        if !abi.needs_prep
+            && (args.len() < usize::from(abi.min_arity)
+                || args.len() > usize::from(abi.max_call_arity))
+        {
+            return None;
+        }
+        let eff_arity = abi.frame_param_slots;
+        let needs_prep = abi.needs_prep;
         if self.jit_entries.len() < self.bytecode_chunks.len() {
             self.jit_entries.resize(self.bytecode_chunks.len(), 0);
         }
@@ -7000,7 +7041,7 @@ impl Vm {
                 callee_sym_val,
             ));
         }
-        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+        if !has_rest && !has_keys {
             out[..argc].copy_from_slice(args);
             out[argc..].fill(Value::UNBOUND);
             return Ok(());
@@ -7008,29 +7049,25 @@ impl Vm {
         let mut arg_idx = min_a;
         out[..min_a].copy_from_slice(&args[..min_a]);
         let mut out_idx = min_a;
-        for i in 0..opt_len {
-            let has_sp = self.bytecode_chunks[bc_idx as usize]
-                .param_spec
-                .as_ref()
-                .unwrap()
-                .opt_supplied_p[i];
+        let opt_sp_count: usize = self.bytecode_chunks[bc_idx as usize]
+            .param_spec
+            .as_ref()
+            .unwrap()
+            .opt_supplied_p
+            .iter()
+            .filter(|&&b| b)
+            .count();
+        for _ in 0..opt_len {
             if arg_idx < args.len() {
                 out[out_idx] = args[arg_idx];
-                out_idx += 1;
                 arg_idx += 1;
-                if has_sp {
-                    out[out_idx] = Value::T;
-                    out_idx += 1;
-                }
             } else {
                 out[out_idx] = Value::UNBOUND;
-                out_idx += 1;
-                if has_sp {
-                    out[out_idx] = Value::NIL;
-                    out_idx += 1;
-                }
             }
+            out_idx += 1;
         }
+        out[out_idx..out_idx + opt_sp_count].fill(Value::UNBOUND);
+        out_idx += opt_sp_count;
         if has_rest {
             out[out_idx] = if arg_idx < args.len() {
                 self.heap.list(&args[arg_idx..])
@@ -7112,7 +7149,7 @@ impl Vm {
             ));
         }
         let total_slots = spec.total_param_slots as usize;
-        if !spec.has_rest && !spec.has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+        if !spec.has_rest && !spec.has_keys {
             if let Some(max_a) = spec.max_arity
                 && argc > max_a as usize
             {
@@ -8925,17 +8962,37 @@ const fn is_inline_jit_const(v: Value) -> bool {
     !v.is_cons()
 }
 
-/// Returns `(min_arity, effective_arity, needs_prepared_entry)` for Tier-2 JIT eligibility.
-fn jit_chunk_arity_info(chunk: &BytecodeChunk) -> Option<(u16, u16, bool)> {
+#[derive(Copy, Clone)]
+struct JitChunkAbi {
+    min_arity: u16,
+    max_call_arity: u16,
+    frame_param_slots: u16,
+    needs_prep: bool,
+    has_register_entry: bool,
+    has_keys: bool,
+}
+
+fn jit_chunk_abi(chunk: &BytecodeChunk) -> Option<JitChunkAbi> {
     if let Some(ref spec) = chunk.param_spec {
-        if !spec.has_rest
-            && !spec.has_keys
-            && spec.opt_supplied_p.iter().all(|&b| !b)
-            && spec
-                .max_arity
-                .is_some_and(|m| m <= 8 && m == spec.total_param_slots)
-        {
-            return Some((spec.min_arity, spec.max_arity?, false));
+        if !spec.has_rest && !spec.has_keys && spec.total_param_slots <= 8 {
+            return Some(JitChunkAbi {
+                min_arity: spec.min_arity,
+                max_call_arity: spec.max_arity?,
+                frame_param_slots: spec.total_param_slots,
+                needs_prep: false,
+                has_register_entry: true,
+                has_keys: false,
+            });
+        }
+        if !spec.has_rest && spec.has_keys && spec.total_param_slots <= 8 {
+            return Some(JitChunkAbi {
+                min_arity: spec.min_arity,
+                max_call_arity: spec.max_arity.unwrap_or(u16::MAX),
+                frame_param_slots: spec.total_param_slots,
+                needs_prep: true,
+                has_register_entry: true,
+                has_keys: true,
+            });
         }
         if spec.total_param_slots <= 64
             && !chunk
@@ -8943,31 +9000,53 @@ fn jit_chunk_arity_info(chunk: &BytecodeChunk) -> Option<(u16, u16, bool)> {
                 .iter()
                 .any(|op| matches!(op, Op::CallSelf(_) | Op::TailCallSelf(_)))
         {
-            return Some((spec.total_param_slots, spec.total_param_slots, true));
+            return Some(JitChunkAbi {
+                min_arity: spec.total_param_slots,
+                max_call_arity: spec.total_param_slots,
+                frame_param_slots: spec.total_param_slots,
+                needs_prep: true,
+                has_register_entry: false,
+                has_keys: spec.has_keys,
+            });
         }
         None
     } else if chunk.arity <= 8 {
-        Some((chunk.arity, chunk.arity, false))
+        Some(JitChunkAbi {
+            min_arity: chunk.arity,
+            max_call_arity: chunk.arity,
+            frame_param_slots: chunk.arity,
+            needs_prep: false,
+            has_register_entry: true,
+            has_keys: false,
+        })
     } else if chunk.arity <= 64
         && !chunk
             .code
             .iter()
             .any(|op| matches!(op, Op::CallSelf(_) | Op::TailCallSelf(_)))
     {
-        Some((chunk.arity, chunk.arity, true))
+        Some(JitChunkAbi {
+            min_arity: chunk.arity,
+            max_call_arity: chunk.arity,
+            frame_param_slots: chunk.arity,
+            needs_prep: true,
+            has_register_entry: false,
+            has_keys: false,
+        })
     } else {
         None
     }
 }
 
-/// Direct register-ABI arity bounds (`!needs_prepared_entry`) for `CallExtern` and inlining.
+/// Direct register-ABI arity bounds (`!needs_prepared_entry`) for inlining.
 fn jit_min_max_arity(chunk: &BytecodeChunk) -> Option<(u16, u16)> {
-    let (min_a, max_a, needs_prep) = jit_chunk_arity_info(chunk)?;
-    (!needs_prep).then_some((min_a, max_a))
+    let abi = jit_chunk_abi(chunk)?;
+    (!abi.needs_prep).then_some((abi.min_arity, abi.max_call_arity))
 }
 
 fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
-    let (min_a, max_a, _) = jit_chunk_arity_info(chunk)?;
+    let abi = jit_chunk_abi(chunk)?;
+    let (min_a, max_a) = (abi.min_arity, abi.max_call_arity);
     let const_inline = |idx: u32| -> Option<Value> {
         let v = *chunk.consts.get(idx as usize)?;
         is_inline_jit_const(v).then_some(v)
@@ -9103,14 +9182,17 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
             target,
         },
         Op::CallGlobal { sym, argc }
-            if chunk.allow_self_call
+            if !abi.needs_prep
+                && chunk.allow_self_call
                 && chunk.name == Some(sym)
                 && u16::from(argc) >= min_a
                 && u16::from(argc) <= max_a =>
         {
             JitOp::CallSelf(argc)
         }
-        Op::CallSelf(argc) if u16::from(argc) >= min_a && u16::from(argc) <= max_a => {
+        Op::CallSelf(argc)
+            if !abi.needs_prep && u16::from(argc) >= min_a && u16::from(argc) <= max_a =>
+        {
             JitOp::CallSelf(argc)
         }
         Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
@@ -9411,6 +9493,166 @@ fn remap_jit_branch_target(op: &mut JitOp, new_target: u32) {
     *t = new_target;
 }
 
+fn compute_chunk_const_stack(
+    chunk: &BytecodeChunk,
+    depths: &[Option<u16>],
+) -> Vec<Vec<Option<Value>>> {
+    fn merge_const_state(
+        target: usize,
+        src: &[Option<Value>],
+        states: &mut [Option<Vec<Option<Value>>>],
+        work: &mut Vec<usize>,
+    ) {
+        if target >= states.len() {
+            return;
+        }
+        match &mut states[target] {
+            None => {
+                states[target] = Some(src.to_vec());
+                work.push(target);
+            }
+            Some(prev) => {
+                let mut changed = false;
+                for (a, &b) in prev.iter_mut().zip(src.iter()) {
+                    if *a != b && a.is_some() {
+                        *a = None;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    work.push(target);
+                }
+            }
+        }
+    }
+
+    let len = chunk.code.len();
+    let mut states: Vec<Option<Vec<Option<Value>>>> = vec![None; len];
+    let Some(init_d) = depths.first().copied().flatten() else {
+        return vec![Vec::new(); len];
+    };
+    states[0] = Some(vec![None; usize::from(init_d)]);
+    let mut work = vec![0_usize];
+
+    while let Some(pc) = work.pop() {
+        let Some(mut st) = states[pc].clone() else {
+            continue;
+        };
+        match chunk.code[pc] {
+            Op::Const(idx) => {
+                st.push(chunk.consts.get(idx as usize).copied());
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::Nil => {
+                st.push(Some(Value::NIL));
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::True => {
+                st.push(Some(Value::T));
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::Dup => {
+                let v = st.last().copied().flatten();
+                st.push(v);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::GetLocal(slot) => {
+                let v = st.get(slot as usize).copied().flatten();
+                st.push(v);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::SetLocal(slot) => {
+                let v = st.last().copied().flatten();
+                if let Some(cell) = st.get_mut(slot as usize) {
+                    *cell = v;
+                }
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::PopSetLocal(slot) => {
+                let v = st.pop().flatten();
+                if let Some(cell) = st.get_mut(slot as usize) {
+                    *cell = v;
+                }
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::AddAssignLocal { dst, .. }
+            | Op::AddConstAssignLocal { dst, .. }
+            | Op::SubConstAssignLocal { dst, .. }
+            | Op::BoxLocal(dst) => {
+                if let Some(cell) = st.get_mut(dst as usize) {
+                    *cell = None;
+                }
+                if matches!(chunk.code[pc], Op::AddAssignLocal { .. })
+                    && let Some(top) = st.last_mut()
+                {
+                    *top = None;
+                }
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::TrimLocals(k) => {
+                let v = st.pop().flatten();
+                st.truncate(k as usize);
+                st.push(v);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::Truncate(k) => {
+                st.truncate(k as usize);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::Jump(t) => merge_const_state(t as usize, &st, &mut states, &mut work),
+            Op::JumpIfNil(t) | Op::JumpIfTruthy(t) => {
+                st.pop();
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+                merge_const_state(t as usize, &st, &mut states, &mut work);
+            }
+            Op::JumpIfBound { target, .. }
+            | Op::JumpIfNotLeLocal { target, .. }
+            | Op::JumpIfNotLtLocal { target, .. }
+            | Op::JumpIfNotGeLocal { target, .. }
+            | Op::JumpIfNotGtLocal { target, .. }
+            | Op::JumpIfNotLeLocalConst { target, .. }
+            | Op::JumpIfNotLtLocalConst { target, .. }
+            | Op::JumpIfNotGeLocalConst { target, .. }
+            | Op::JumpIfNotGtLocalConst { target, .. } => {
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+                merge_const_state(target as usize, &st, &mut states, &mut work);
+            }
+            Op::TailCallSelf(_)
+            | Op::Return
+            | Op::RaiseTypeError
+            | Op::AssertFail(_)
+            | Op::SignalCondition(_)
+            | Op::ReturnFromNonLocal(_) => {}
+            Op::Pop | Op::BindDynamic(_) => {
+                st.pop();
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::ClearMV | Op::UnbindDynamic(_) => {
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::BindMultipleValues(n_vars) => {
+                st.pop();
+                st.resize(st.len() + usize::from(n_vars), None);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            Op::PushMV => {
+                st.push(None);
+                merge_const_state(pc + 1, &st, &mut states, &mut work);
+            }
+            _ => {
+                if let Some(nd) = depths.get(pc + 1).copied().flatten() {
+                    let nd = usize::from(nd);
+                    st.truncate(nd.saturating_sub(1));
+                    st.resize(nd, None);
+                    merge_const_state(pc + 1, &st, &mut states, &mut work);
+                }
+            }
+        }
+    }
+
+    states.into_iter().map(Option::unwrap_or_default).collect()
+}
+
 struct LoweredJitOps {
     ops: Vec<JitOp>,
     callees: Vec<(SymbolId, Value)>,
@@ -9491,7 +9733,7 @@ impl crate::Vm {
         }
         self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
         let chunk = self.bytecode_chunks[bc_idx as usize].clone();
-        let Some((min_arity, max_arity, needs_prep)) = jit_chunk_arity_info(&chunk) else {
+        let Some(abi) = jit_chunk_abi(&chunk) else {
             return false;
         };
         visiting.push(bc_idx);
@@ -9503,10 +9745,10 @@ impl crate::Vm {
         };
         let Some(jit) = compile_jit_with_min_arity(
             &JitProgram {
-                arity: max_arity,
+                arity: abi.frame_param_slots,
                 ops: lowered.ops,
             },
-            min_arity,
+            abi.min_arity,
         ) else {
             return false;
         };
@@ -9516,13 +9758,15 @@ impl crate::Vm {
         if self.jit_arities.len() < self.bytecode_chunks.len() {
             self.jit_arities.resize(self.bytecode_chunks.len(), 0);
         }
-        let (entry_addr, packed_arity) = if needs_prep || max_arity > 8 {
-            (0, 0)
+        let entry_addr = if abi.has_register_entry {
+            jit.internal_entry_addr()
         } else {
-            (
-                jit.internal_entry_addr(),
-                u32::from(min_arity) | (u32::from(max_arity) << 16),
-            )
+            0
+        };
+        let packed_arity = if !abi.needs_prep && abi.frame_param_slots <= 8 {
+            u32::from(abi.min_arity) | (u32::from(abi.max_call_arity) << 16)
+        } else {
+            0
         };
         self.jit_entries[bc_idx as usize] = entry_addr;
         self.jit_arities[bc_idx as usize] = packed_arity;
@@ -9628,6 +9872,120 @@ impl crate::Vm {
         false
     }
 
+    fn compile_and_merge_jit_callee(
+        &mut self,
+        callee_bc: u32,
+        visiting: &mut Vec<u32>,
+        callees: &mut Vec<(SymbolId, Value)>,
+        gfs: &mut Vec<(u32, u64)>,
+        uses_cons: &mut bool,
+        uses_floats: &mut bool,
+    ) -> bool {
+        let compiled = if visiting.contains(&callee_bc) {
+            self.bytecode_chunks[callee_bc as usize].jit_code.is_some()
+        } else {
+            self.try_compile_chunk_jit_idx(callee_bc, visiting)
+        };
+        let callee_slot = &self.bytecode_chunks[callee_bc as usize];
+        let extra_callees = callee_slot.jit_callees.clone();
+        let extra_gfs = callee_slot.jit_gfs.clone();
+        let extra_cons = callee_slot.jit_uses_cons;
+        let extra_floats = callee_slot.jit_uses_floats;
+        merge_callees(callees, &extra_callees);
+        merge_gfs(gfs, &extra_gfs);
+        *uses_cons |= extra_cons;
+        *uses_floats |= extra_floats;
+        compiled
+    }
+
+    fn try_resolve_static_key_slots(
+        &self,
+        callee_bc: u32,
+        argc: u8,
+        base: u16,
+        stack_consts: &[Option<Value>],
+    ) -> Option<Vec<Option<u16>>> {
+        let spec = self.bytecode_chunks[callee_bc as usize]
+            .param_spec
+            .as_ref()?;
+        if spec.has_rest || !spec.has_keys || spec.total_param_slots > 8 {
+            return None;
+        }
+        let argc_u = usize::from(argc);
+        let min_u = usize::from(spec.min_arity);
+        if argc_u < min_u {
+            return None;
+        }
+        let mut slot_src = vec![None; usize::from(spec.total_param_slots)];
+        let mut slot_cursor = 0_usize;
+        for i in 0..min_u {
+            slot_src[slot_cursor] = Some(base + i as u16);
+            slot_cursor += 1;
+        }
+        let mut arg_idx = min_u;
+        let mut opt_sp_count = 0_usize;
+        for &has_sp in &spec.opt_supplied_p {
+            if arg_idx < argc_u {
+                slot_src[slot_cursor] = Some(base + arg_idx as u16);
+                arg_idx += 1;
+            }
+            slot_cursor += 1;
+            if has_sp {
+                opt_sp_count += 1;
+            }
+        }
+        slot_cursor += opt_sp_count;
+        let mut pairs: Vec<(Value, u16)> = Vec::new();
+        if arg_idx < argc_u {
+            if !(argc_u - arg_idx).is_multiple_of(2) {
+                return None;
+            }
+            let aok_val = self.kw_allow_other_keys;
+            let mut aok_pair: Option<Value> = None;
+            let mut p = arg_idx;
+            while p < argc_u {
+                let kw = stack_consts.get(usize::from(base) + p).copied().flatten()?;
+                if !kw.is_symbol() {
+                    return None;
+                }
+                if kw == aok_val && aok_pair.is_none() {
+                    aok_pair = stack_consts
+                        .get(usize::from(base) + p + 1)
+                        .copied()
+                        .flatten();
+                }
+                pairs.push((kw, base + p as u16 + 1));
+                p += 2;
+            }
+            let aok_allowed = spec.allow_other_keys || aok_pair.is_some_and(Value::is_truthy);
+            if !aok_allowed {
+                for &(k, _) in &pairs {
+                    if k == aok_val {
+                        continue;
+                    }
+                    if !spec
+                        .keys
+                        .iter()
+                        .any(|&ks| Value::from_symbol_raw(ks.0) == k)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        for (i, &kw_sym) in spec.keys.iter().enumerate() {
+            let kw_val = Value::from_symbol_raw(kw_sym.0);
+            if let Some(&(_, val_slot)) = pairs.iter().find(|&&(k, _)| k == kw_val) {
+                slot_src[slot_cursor] = Some(val_slot);
+            }
+            slot_cursor += 1;
+            if spec.key_supplied_p[i] {
+                slot_cursor += 1;
+            }
+        }
+        Some(slot_src)
+    }
+
     fn lower_chunk_to_jit_ops(
         &mut self,
         bc_idx: u32,
@@ -9635,11 +9993,18 @@ impl crate::Vm {
         inline_depth: u8,
         visiting: &mut Vec<u32>,
     ) -> Option<LoweredJitOps> {
-        let (min_arity, max_arity, needs_prep) = jit_chunk_arity_info(chunk)?;
+        let abi = jit_chunk_abi(chunk)?;
+        let (min_arity, max_arity, needs_prep) =
+            (abi.min_arity, abi.frame_param_slots, abi.needs_prep);
         if self.chunk_has_nested_non_local_return(chunk) {
             return None;
         }
         let depths = compute_chunk_depths(&chunk.code, max_arity)?;
+        let has_call_global = chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::CallGlobal { .. }));
+        let const_states = has_call_global.then(|| compute_chunk_const_stack(chunk, &depths));
         let mut out_ops = Vec::with_capacity(chunk.code.len());
         let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
         let mut caller_jumps = Vec::new();
@@ -9658,106 +10023,133 @@ impl crate::Vm {
                     && chunk.allow_self_call
                     && chunk.name == Some(sym)
                     && u16::from(argc) >= min_arity
-                    && u16::from(argc) <= max_arity)
+                    && u16::from(argc) <= abi.max_call_arity)
             {
                 let fn_val = self.heap.symbols.get(sym).function;
                 if let Some(callee_bc) = self.resolve_direct_bc_idx(fn_val)
                     && u16::try_from(callee_bc).is_ok()
-                    && let Some((c_min, c_max)) =
-                        jit_min_max_arity(&self.bytecode_chunks[callee_bc as usize])
-                    && u16::from(argc) >= c_min
-                    && u16::from(argc) <= c_max
+                    && let Some(c_abi) = jit_chunk_abi(&self.bytecode_chunks[callee_bc as usize])
+                    && c_abi.has_register_entry
                 {
-                    let fresh_fn_val = self.heap.symbols.get(sym).function;
-                    merge_callees(&mut callees, &[(sym, fresh_fn_val)]);
+                    if !c_abi.needs_prep
+                        && u16::from(argc) >= c_abi.min_arity
+                        && u16::from(argc) <= c_abi.max_call_arity
+                    {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
 
-                    let callee_len = self.bytecode_chunks[callee_bc as usize].code.len();
-                    let callee_has_non_inlinable = self.bytecode_chunks[callee_bc as usize]
-                        .code
-                        .iter()
-                        .any(|co| {
-                            matches!(
-                                co,
-                                Op::CallSelf(_)
-                                    | Op::TailCallSelf(_)
-                                    | Op::GetUpval(_)
-                                    | Op::SetUpval(_)
-                                    | Op::MakeClosure(_)
-                            )
-                        });
-                    let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
-                    let can_inline = inline_depth < max_inline_depth
-                        && u16::from(argc) == c_max
-                        && !visiting.contains(&callee_bc)
-                        && callee_len <= 32
-                        && !callee_has_non_inlinable
-                        && !self.bytecode_chunks[callee_bc as usize].has_backward_jump();
-                    if can_inline {
-                        visiting.push(callee_bc);
-                        let callee_chunk = self.bytecode_chunks[callee_bc as usize].clone();
-                        let inlined = self.lower_chunk_to_jit_ops(
-                            callee_bc,
-                            &callee_chunk,
-                            inline_depth + 1,
-                            visiting,
-                        );
-                        visiting.pop();
-                        if let Some(sub) = inlined {
-                            merge_callees(&mut callees, &sub.callees);
-                            merge_gfs(&mut gfs, &sub.gfs);
-                            uses_cons |= sub.uses_cons;
-                            uses_floats |= sub.uses_floats;
-                            let base = d - u16::from(argc);
-                            splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
-                            continue;
+                        let callee_len = self.bytecode_chunks[callee_bc as usize].code.len();
+                        let callee_has_non_inlinable = self.bytecode_chunks[callee_bc as usize]
+                            .code
+                            .iter()
+                            .any(|co| {
+                                matches!(
+                                    co,
+                                    Op::CallSelf(_)
+                                        | Op::TailCallSelf(_)
+                                        | Op::GetUpval(_)
+                                        | Op::SetUpval(_)
+                                        | Op::MakeClosure(_)
+                                )
+                            });
+                        let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
+                        let can_inline = inline_depth < max_inline_depth
+                            && u16::from(argc) == c_abi.frame_param_slots
+                            && !visiting.contains(&callee_bc)
+                            && callee_len <= 32
+                            && !callee_has_non_inlinable
+                            && !self.bytecode_chunks[callee_bc as usize].has_backward_jump();
+                        if can_inline {
+                            visiting.push(callee_bc);
+                            let callee_chunk = self.bytecode_chunks[callee_bc as usize].clone();
+                            let inlined = self.lower_chunk_to_jit_ops(
+                                callee_bc,
+                                &callee_chunk,
+                                inline_depth + 1,
+                                visiting,
+                            );
+                            visiting.pop();
+                            if let Some(sub) = inlined {
+                                merge_callees(&mut callees, &sub.callees);
+                                merge_gfs(&mut gfs, &sub.gfs);
+                                uses_cons |= sub.uses_cons;
+                                uses_floats |= sub.uses_floats;
+                                let base = d - u16::from(argc);
+                                splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
+                                continue;
+                            }
                         }
-                    }
 
-                    // Fallback to direct cross-chunk BLR (`CallExtern` / `CallExternPadded`): eagerly JIT callee!
-                    if !visiting.contains(&callee_bc) {
-                        let _ = self.try_compile_chunk_jit_idx(callee_bc, visiting);
-                        let callee_slot = &self.bytecode_chunks[callee_bc as usize];
-                        let extra_callees = callee_slot.jit_callees.clone();
-                        let extra_gfs = callee_slot.jit_gfs.clone();
-                        let extra_cons = callee_slot.jit_uses_cons;
-                        let extra_floats = callee_slot.jit_uses_floats;
-                        merge_callees(&mut callees, &extra_callees);
-                        merge_gfs(&mut gfs, &extra_gfs);
-                        uses_cons |= extra_cons;
-                        uses_floats |= extra_floats;
+                        // Direct cross-chunk BLR (`CallExtern` / `CallExternPadded`): eagerly JIT callee!
+                        let _ = self.compile_and_merge_jit_callee(
+                            callee_bc,
+                            visiting,
+                            &mut callees,
+                            &mut gfs,
+                            &mut uses_cons,
+                            &mut uses_floats,
+                        );
+                        if u16::from(argc) == c_abi.frame_param_slots {
+                            out_ops.push(JitOp::CallExtern {
+                                callee_idx: callee_bc as u16,
+                                argc,
+                            });
+                        } else {
+                            out_ops.push(JitOp::CallExternPadded {
+                                callee_idx: callee_bc as u16,
+                                argc,
+                                pad_to: c_abi.frame_param_slots as u8,
+                            });
+                        }
+                        continue;
                     }
-                    if u16::from(argc) == c_max {
+                    if c_abi.has_keys
+                        && usize::from(d) + usize::from(c_abi.frame_param_slots) <= 64
+                        && let Some(c_states) = const_states.as_ref()
+                        && let base = d - u16::from(argc)
+                        && let Some(slot_src) =
+                            self.try_resolve_static_key_slots(callee_bc, argc, base, &c_states[pc])
+                    {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
+                        let _ = self.compile_and_merge_jit_callee(
+                            callee_bc,
+                            visiting,
+                            &mut callees,
+                            &mut gfs,
+                            &mut uses_cons,
+                            &mut uses_floats,
+                        );
+                        for src in slot_src {
+                            match src {
+                                Some(s) => out_ops.push(JitOp::GetLocal(s)),
+                                None => out_ops.push(JitOp::Const(Value::UNBOUND)),
+                            }
+                        }
                         out_ops.push(JitOp::CallExtern {
                             callee_idx: callee_bc as u16,
-                            argc,
+                            argc: c_abi.frame_param_slots as u8,
                         });
-                    } else {
-                        out_ops.push(JitOp::CallExternPadded {
-                            callee_idx: callee_bc as u16,
-                            argc,
-                            pad_to: c_max as u8,
-                        });
+                        if argc > 0 {
+                            out_ops.push(JitOp::TrimLocals(base));
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 if argc == 1
                     && let Some((3, gf_idx)) = fn_val.as_function()
                     && let Some((expected_cid, callee_bc, gf_epoch)) =
                         self.pick_monomorphic_gf1_target(gf_idx)
                 {
-                    let compiled = if !visiting.contains(&callee_bc) {
-                        self.try_compile_chunk_jit_idx(callee_bc, visiting)
-                    } else {
-                        self.bytecode_chunks[callee_bc as usize].jit_code.is_some()
-                    };
+                    let compiled = self.compile_and_merge_jit_callee(
+                        callee_bc,
+                        visiting,
+                        &mut callees,
+                        &mut gfs,
+                        &mut uses_cons,
+                        &mut uses_floats,
+                    );
                     if compiled {
                         merge_callees(&mut callees, &[(sym, fn_val)]);
                         merge_gfs(&mut gfs, &[(gf_idx, gf_epoch)]);
-                        let callee_slot = &self.bytecode_chunks[callee_bc as usize];
-                        let extra_callees = callee_slot.jit_callees.clone();
-                        let extra_gfs = callee_slot.jit_gfs.clone();
-                        merge_callees(&mut callees, &extra_callees);
-                        merge_gfs(&mut gfs, &extra_gfs);
                         uses_cons = true;
                         uses_floats = true;
                         out_ops.push(JitOp::CallGeneric1 {
@@ -10683,6 +11075,53 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, Op::TailCallSelf(_))),
             "Method self-call must dynamically dispatch generic function, not jump to self"
+        );
+    }
+
+    #[test]
+    fn key_and_optional_supplied_p_lower_without_host_call_global() {
+        let mut vm = Vm::new();
+        vm.eval_str(
+            "(progn
+               (defun kp-target (x &optional (y 1 y-p) &key (step 2 step-p))
+                 (+ x y (if y-p 10 0) step (if step-p 100 0)))
+               (defun kp-caller (n s)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (kp-target i i :step s)))))
+               (kp-caller 5 3))",
+        )
+        .unwrap();
+        let caller_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "KP-CALLER")
+            .unwrap();
+        let caller_bc = match vm
+            .heap
+            .symbols
+            .get(caller_sym)
+            .function
+            .as_function()
+            .unwrap()
+        {
+            (2, bc) => bc,
+            (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+            (k, i) => panic!("Unexpected function kind {k} idx {i}"),
+        };
+        let chunk = vm.bytecode_chunks[caller_bc as usize].clone();
+        let mut visiting = Vec::new();
+        let lowered = vm
+            .lower_chunk_to_jit_ops(caller_bc, &chunk, 0, &mut visiting)
+            .expect("lower kp-caller");
+        assert!(
+            !lowered
+                .ops
+                .iter()
+                .any(|op| matches!(op, JitOp::HostCall { .. })),
+            "Expected zero HostCall ops in static &key caller.\nBytecode: {:?}\nJitOps: {:?}",
+            chunk.code,
+            lowered.ops
         );
     }
 }
