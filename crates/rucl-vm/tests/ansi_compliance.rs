@@ -2819,3 +2819,62 @@ fn ansi_p29_jit_defstruct_slot_ref_and_set() {
         "expected InstanceOfP in predicate disassembly, got:\n{printed}"
     );
 }
+
+#[test]
+fn ansi_p29_eql_char_case_position_fill_pointer() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-c3a-kern (s i)
+                 (let ((ch (schar s i)))
+                   (list (eql i 3)
+                         (eql ch #\\B)
+                         (char-downcase ch)
+                         (char-upcase ch)
+                         (position (char-downcase ch) \"0123456789abcdef\"))))
+               (defun p29-c3a-vec (v x)
+                 (let ((idx (vector-push x v)))
+                   (+ idx (fill-pointer v))))
+               (let ((s \"0aBcDe\")
+                     (v (make-array 5 :fill-pointer 0 :initial-element 0))
+                     (plain (make-array 4 :initial-element 0)))
+                 (dotimes (i 135)
+                   (p29-c3a-kern s 3)
+                   (setf (fill-pointer v) 0)
+                   (p29-c3a-vec v i))
+                 (setf (fill-pointer v) 1)
+                 (list (p29-c3a-kern s 2)
+                       (p29-c3a-kern s 3)
+                       (p29-c3a-vec v 99)
+                       (handler-case (p29-c3a-vec plain 1) (error () :no-fp))
+                       (flet ((eql (a b) (+ a b))) (eql 4 5))
+                       (sb-ext:function-tier #'p29-c3a-kern)
+                       (sb-ext:function-tier #'p29-c3a-vec)
+                       (disassemble #'p29-c3a-kern)
+                       (disassemble #'p29-c3a-vec))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with("((NIL T #\\b #\\B 11) (T NIL #\\c #\\C 12) 3 :NO-FP 9 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    for expected_op in [
+        "Eql2",
+        "CharCase { up: false }",
+        "CharCase { up: true }",
+        "Position2",
+    ] {
+        assert!(
+            printed.contains(expected_op),
+            "expected {expected_op} in disassembly, got:\n{printed}"
+        );
+    }
+    for expected_vec_op in ["VectorPush2", "FillPointer"] {
+        assert!(
+            printed.contains(expected_vec_op),
+            "expected {expected_vec_op} in disassembly, got:\n{printed}"
+        );
+    }
+}

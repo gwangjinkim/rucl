@@ -52,6 +52,8 @@ pub mod host_op {
     pub const TAKE_MV_PAIR: u32 = 42;
     pub const NTH_VALUE_CONST: u32 = 43;
     pub const RUCL_INSTANCE_OF_P: u32 = 44;
+    pub const FILL_POINTER: u32 = 45;
+    pub const VECTOR_PUSH2: u32 = 46;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -79,6 +81,9 @@ pub mod host_op {
     pub const FALLBACK_CONS: u32 = 0x8018;
     pub const FALLBACK_SCHAR: u32 = 0x8019;
     pub const FALLBACK_LENGTH: u32 = 0x801A;
+    pub const FALLBACK_CHAR_DOWNCASE: u32 = 0x801B;
+    pub const FALLBACK_CHAR_UPCASE: u32 = 0x801C;
+    pub const FALLBACK_POSITION2: u32 = 0x801D;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -168,6 +173,10 @@ pub enum JitOp {
     CharCode,
     CodeChar,
     CharEq2,
+    CharCase {
+        up: bool,
+    },
+    Position2,
     Schar,
     Length,
     Zerop,
@@ -381,6 +390,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Not
         | JitOp::CharCode
         | JitOp::CodeChar
+        | JitOp::CharCase { .. }
         | JitOp::Length
         | JitOp::Zerop
         | JitOp::Minusp
@@ -403,6 +413,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::CharEq2
+        | JitOp::Position2
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
@@ -571,7 +582,12 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Eql2 | JitOp::CharEq2 | JitOp::Aref => {
+            JitOp::Cmp2(_)
+            | JitOp::Eq2
+            | JitOp::Eql2
+            | JitOp::CharEq2
+            | JitOp::Position2
+            | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
@@ -617,7 +633,7 @@ fn run_forward_masks(
                 st.non_nil |= b;
                 push_edge(pc + 1, st);
             }
-            JitOp::CodeChar => {
+            JitOp::CodeChar | JitOp::CharCase { .. } => {
                 let b = TypeMasks::bit(d - 1);
                 st.clear_slot(d - 1);
                 st.non_nil |= b;
@@ -1005,6 +1021,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::CharEq2
+            | JitOp::Position2
             | JitOp::Schar
             | JitOp::Aref
             | JitOp::InstanceSlotSet { .. }
@@ -1030,6 +1047,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Listp
             | JitOp::CharCode
             | JitOp::CodeChar
+            | JitOp::CharCase { .. }
             | JitOp::Length
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)

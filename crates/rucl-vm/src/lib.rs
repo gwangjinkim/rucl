@@ -9746,6 +9746,32 @@ impl Vm {
         }
     }
 
+    pub(crate) fn fast_position2(
+        &mut self,
+        item: Value,
+        seq: Value,
+    ) -> Result<Value, ControlSignal> {
+        let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
+            self.heap
+                .vector_meta
+                .get(&idx)
+                .is_none_or(|m| m.displaced_to.is_none())
+        });
+        if not_displaced
+            && let Some(found) = self.heap.with_str(seq, |s| {
+                let ch = item.as_char()?;
+                if s.is_ascii() && ch.is_ascii() {
+                    s.as_bytes().iter().position(|&b| b == ch as u8)
+                } else {
+                    s.chars().position(|c| c == ch)
+                }
+            })
+        {
+            return Ok(found.map_or(Value::NIL, |idx| Value::from_fixnum(idx as i64)));
+        }
+        self.eval_seq_search_common::<true, false, false>(&[item, seq], false)
+    }
+
     fn eval_seq_search_common<const WANT_POS: bool, const COUNT_ONLY: bool, const NEGATE: bool>(
         &mut self,
         args: &[Value],

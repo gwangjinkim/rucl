@@ -1357,3 +1357,155 @@ fn jit_inline_instance_slot_and_predicate() {
         vec![(host_op::SLOT_SET, 77), (host_op::RUCL_INSTANCE_OF_P, 42)]
     );
 }
+
+#[test]
+fn jit_inline_char_case_and_ascii_position() {
+    use rucl_core::{SpecializedVector, Value, VectorMeta};
+    use rucl_jit::{
+        JitHost, JitHostCallResult, JitRuntimeCtx, JitVecDesc, host_op, sync_jit_vec_descs,
+    };
+    use std::collections::HashMap;
+
+    struct CasePosHost {
+        fallbacks: Vec<(u32, u64)>,
+    }
+    impl JitHost for CasePosHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push((op_kind, op_arg));
+            match op_kind {
+                host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
+                    Some(Value::from_char('!'))
+                }
+                host_op::FALLBACK_POSITION2 => Some(Value::from_fixnum(-42)),
+                _ => None,
+            }
+        }
+    }
+
+    let down = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::CharCase { up: false }, JitOp::Return],
+    })
+    .unwrap();
+    let up = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::CharCase { up: true }, JitOp::Return],
+    })
+    .unwrap();
+    let pos = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Position2,
+            JitOp::Return,
+        ],
+    })
+    .unwrap();
+
+    let mut vectors = vec![
+        SpecializedVector::String("0123456789bcdefghjkmnpqrstuvwxyz".to_string()),
+        SpecializedVector::String(String::new()),
+    ];
+    let mut dirty = vec![0, 1];
+    let mut descs: Vec<JitVecDesc> = Vec::new();
+    let meta: HashMap<u32, VectorMeta> = HashMap::new();
+    sync_jit_vec_descs(&mut descs, &mut vectors, &mut dirty, &meta);
+
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.set_vec_descs(&descs);
+    let mut host = CasePosHost {
+        fallbacks: Vec::new(),
+    };
+
+    // CharCase fast paths: zero fallbacks on all valid characters!
+    for (ch, exp_down, exp_up) in [
+        ('A', 'a', 'A'),
+        ('Z', 'z', 'Z'),
+        ('m', 'm', 'M'),
+        ('z', 'z', 'Z'),
+        ('5', '5', '5'),
+        (' ', ' ', ' '),
+        ('\u{03A3}', '\u{03A3}', '\u{03A3}'),
+    ] {
+        assert_eq!(
+            down.call_with_ctx(&[Value::from_char(ch)], &mut ctx, &mut host),
+            JitHostCallResult::Value(Value::from_char(exp_down))
+        );
+        assert_eq!(
+            up.call_with_ctx(&[Value::from_char(ch)], &mut ctx, &mut host),
+            JitHostCallResult::Value(Value::from_char(exp_up))
+        );
+    }
+
+    // Position2 fast paths on heap ASCII string and empty string: zero fallbacks!
+    let base32 = Value::from_vector(1, 0);
+    let empty_s = Value::from_vector(1, 1);
+    let short_s = Value::from_short_str("abc").unwrap();
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('0'), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(0))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('g'), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(15))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('z'), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(31))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('a'), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('0'), empty_s], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('c'), short_s], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(2))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('x'), short_s], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert!(
+        host.fallbacks.is_empty(),
+        "expected zero fallbacks on fast paths, got {:?}",
+        host.fallbacks
+    );
+
+    // Non-char / non-ASCII / list arguments trigger cold fallback cleanly.
+    assert_eq!(
+        down.call_with_ctx(&[Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_char('!'))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_fixnum(5), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('\u{03A3}'), base32], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        pos.call_with_ctx(&[Value::from_char('a'), Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![
+            (host_op::FALLBACK_CHAR_DOWNCASE, 0),
+            (host_op::FALLBACK_POSITION2, 0),
+            (host_op::FALLBACK_POSITION2, 0),
+            (host_op::FALLBACK_POSITION2, 0),
+        ]
+    );
+}

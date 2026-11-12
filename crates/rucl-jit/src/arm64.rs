@@ -1539,6 +1539,151 @@ impl Arm64Assembler {
         self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
     }
 
+    fn emit_char_case(&mut self, char_slot: u16, dst_slot: u16, up: bool, return_pc: u32) {
+        let ra = self.load_slot(char_slot, 9);
+        let fb_kind = if up {
+            host_op::FALLBACK_CHAR_UPCASE
+        } else {
+            host_op::FALLBACK_CHAR_DOWNCASE
+        };
+        let fallback_target = self.push_fallback(
+            fb_kind,
+            FallbackArg::Slot(char_slot),
+            None,
+            dst_slot,
+            return_pc,
+        );
+        self.emit(enc::and_imm_0xff(15, ra));
+        self.emit(enc::cmp_imm12(15, 0x03));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+
+        let lo_bound = if up { 97 } else { 65 };
+        self.emit(enc::lsr_imm(11, ra, 8));
+        self.emit(enc::subs_imm12(12, 11, lo_bound));
+        self.emit(enc::cmp_imm12(12, 25));
+        let br_unchanged = self.here();
+        self.emit(0);
+
+        let rd = Self::dst_reg(dst_slot, 11);
+        self.emit(enc::movz(14, 32 << 8, 0));
+        self.emit(if up {
+            enc::subs_reg(rd, ra, 14)
+        } else {
+            enc::adds_reg(rd, ra, 14)
+        });
+        let br_done = self.here();
+        self.emit(0);
+
+        let lbl_unchanged = self.here();
+        self.code[br_unchanged] =
+            enc::b_cond_off(Cond::Hi, (lbl_unchanged - br_unchanged) as i32);
+        if rd != ra {
+            self.emit(enc::mov_reg(rd, ra));
+        }
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+        self.finish_slot_write(dst_slot, rd);
+    }
+
+    fn emit_position2(
+        &mut self,
+        item_slot: u16,
+        seq_slot: u16,
+        dst_slot: u16,
+        return_pc: u32,
+    ) {
+        let ra = self.load_slot(item_slot, 9);
+        let rb = self.load_slot(seq_slot, 10);
+        let fallback_target = self.push_fallback(
+            host_op::FALLBACK_POSITION2,
+            FallbackArg::Slot(item_slot),
+            Some(FallbackArg::Slot(seq_slot)),
+            dst_slot,
+            return_pc,
+        );
+
+        // Guard item is an ASCII Tag::Char; stash target byte in x9.
+        self.emit(enc::and_imm_0xff(15, ra));
+        self.emit(enc::cmp_imm12(15, 0x03));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_imm(9, ra, 8));
+        self.emit(enc::cmp_imm12(9, 128));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+
+        // ShortStr fast path (<= 6 ASCII bytes)
+        self.emit(enc::and_imm_0xff(15, rb));
+        self.emit(enc::cmp_imm12(15, 0x23));
+        let br_not_short = self.here();
+        self.emit(0);
+
+        self.emit_mov_imm64(14, 0x8080_8080_8080_0000);
+        self.emit(enc::tst_reg(rb, 14));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_imm(11, rb, 8));
+        self.emit(enc::and_imm_0xff(11, 11));
+        self.emit(enc::cmp_imm12(11, 6));
+        self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+        self.emit(enc::movz(12, 0, 0));
+        self.emit(enc::lsr_imm(13, rb, 16));
+
+        let lbl_short_loop = self.here();
+        self.emit(enc::cmp_reg(12, 11));
+        let br_short_nf = self.here();
+        self.emit(0);
+        self.emit(enc::and_imm_0xff(14, 13));
+        self.emit(enc::cmp_reg(14, 9));
+        let br_short_found = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_imm(13, 13, 8));
+        self.emit(enc::add_x_imm12(12, 12, 1));
+        let br_short_back = self.here();
+        self.emit(0);
+        self.code[br_short_back] = enc::b_off((lbl_short_loop as i32) - (br_short_back as i32));
+
+        // Heap KIND_ASCII_STR fast path
+        let chk_heap = self.here();
+        self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
+        self.emit_load_vec_desc(rb, fallback_target);
+        self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::movz(12, 0, 0));
+
+        let lbl_heap_loop = self.here();
+        self.emit(enc::cmp_reg(12, 11));
+        let br_heap_nf = self.here();
+        self.emit(0);
+        self.emit(enc::ldrb_reg(14, 13, 12));
+        self.emit(enc::cmp_reg(14, 9));
+        let br_heap_found = self.here();
+        self.emit(0);
+        self.emit(enc::add_x_imm12(12, 12, 1));
+        let br_heap_back = self.here();
+        self.emit(0);
+        self.code[br_heap_back] = enc::b_off((lbl_heap_loop as i32) - (br_heap_back as i32));
+
+        // Found: return fixnum index in x12
+        let lbl_found = self.here();
+        self.code[br_short_found] = enc::b_cond_off(Cond::Eq, (lbl_found - br_short_found) as i32);
+        self.code[br_heap_found] = enc::b_cond_off(Cond::Eq, (lbl_found - br_heap_found) as i32);
+        let rd_found = Self::dst_reg(dst_slot, 11);
+        self.emit(enc::lsl_imm(rd_found, 12, 3));
+        self.finish_slot_write(dst_slot, rd_found);
+        let br_done = self.here();
+        self.emit(0);
+
+        // Not found: return NIL
+        let lbl_nf = self.here();
+        self.code[br_short_nf] = enc::b_cond_off(Cond::Hs, (lbl_nf - br_short_nf) as i32);
+        self.code[br_heap_nf] = enc::b_cond_off(Cond::Hs, (lbl_nf - br_heap_nf) as i32);
+        let rd_nf = Self::dst_reg(dst_slot, 11);
+        self.emit(enc::movz(rd_nf, Value::NIL.0 as u16, 0));
+        self.finish_slot_write(dst_slot, rd_nf);
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+    }
+
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
     /// Clobbers `x11` (`desc.len`), `x12` (`desc.kind`), `x13` (`desc.ptr`), `x14`, `x15`.
     fn emit_load_vec_desc(&mut self, ra: u8, fallback_target: BranchTarget) {
@@ -2780,6 +2925,14 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Length => {
                 asm.emit_length(d - 1, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::CharCase { up } => {
+                asm.emit_char_case(d - 1, d - 1, up, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::Position2 => {
+                asm.emit_position2(d - 2, d - 1, d - 2, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::TrimLocals(keep) => {

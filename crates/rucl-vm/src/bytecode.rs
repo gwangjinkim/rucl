@@ -256,6 +256,16 @@ pub enum Op {
     SetSubseq(bool),
     /// Mutate `(fill-pointer arr)`: pops `[arr, fp]`, pushes `fp`.
     SetFillPointer,
+    /// Fast `(fill-pointer arr)`: pops `arr`, pushes fill-pointer fixnum.
+    FillPointer,
+    /// Fast `(vector-push elt arr)`: pops `[elt, arr]`, pushes index or `NIL`.
+    VectorPush2,
+    /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
+    CharCase {
+        up: bool,
+    },
+    /// Fast `(position item seq)`: pops `[item, seq]`, pushes index or `NIL`.
+    Position2,
     /// Mutate `(symbol-value sym)`: pops `[sym, val]`, pushes `val`.
     SetSymbolValue,
 }
@@ -669,6 +679,7 @@ enum CompileOp {
     Le,
     Ge,
     Eq,
+    Eql,
     Not,
     Cons,
     Car,
@@ -681,6 +692,10 @@ enum CompileOp {
     CharCode,
     CodeChar,
     CharEq,
+    CharCase { up: bool },
+    Position,
+    FillPointer,
+    VectorPush,
     Ash,
     Logand,
     Logior,
@@ -750,6 +765,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "<=" => CompileOp::Le,
         ">=" => CompileOp::Ge,
         "EQ" => CompileOp::Eq,
+        "EQL" => CompileOp::Eql,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
         "CAR" => CompileOp::Car,
@@ -762,6 +778,11 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CHAR-CODE" => CompileOp::CharCode,
         "CODE-CHAR" => CompileOp::CodeChar,
         "CHAR=" => CompileOp::CharEq,
+        "CHAR-DOWNCASE" => CompileOp::CharCase { up: false },
+        "CHAR-UPCASE" => CompileOp::CharCase { up: true },
+        "POSITION" => CompileOp::Position,
+        "FILL-POINTER" => CompileOp::FillPointer,
+        "VECTOR-PUSH" => CompileOp::VectorPush,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -3216,6 +3237,7 @@ impl Vm {
                             | CompileOp::Le
                             | CompileOp::Ge
                             | CompileOp::Eq
+                            | CompileOp::Eql
                             | CompileOp::Not
                             | CompileOp::Cons
                             | CompileOp::Car
@@ -3228,6 +3250,10 @@ impl Vm {
                             | CompileOp::CharCode
                             | CompileOp::CodeChar
                             | CompileOp::CharEq
+                            | CompileOp::CharCase { .. }
+                            | CompileOp::Position
+                            | CompileOp::FillPointer
+                            | CompileOp::VectorPush
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -4779,6 +4805,12 @@ impl Vm {
                         chunk.emit(Op::Eq2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::Eql if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Eql2);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::Not if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Not);
@@ -4833,6 +4865,26 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
                         chunk.emit(Op::CharEq2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::CharCase { up } if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharCase { up });
+                    }
+                    CompileOp::Position if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Position2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::FillPointer if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::FillPointer);
+                    }
+                    CompileOp::VectorPush if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::VectorPush2);
                         scope.stack_depth -= 1;
                     }
                     CompileOp::Ash if items.len() == 3 => {
@@ -6593,6 +6645,30 @@ impl Vm {
                 Ok(Value::from_char(ch))
             }
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
+            host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
+                let c = args[0].as_char().ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Expected CHARACTER", args[0])
+                })?;
+                let out = if op_kind == host_op::FALLBACK_CHAR_UPCASE {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                Ok(Value::from_char(out))
+            }
+            host_op::FALLBACK_POSITION2 => self.fast_position2(args[0], args[1]),
+            host_op::FILL_POINTER => self
+                .heap
+                .vector_fill_pointer(args[0])
+                .map(|fp| Value::from_fixnum(fp as i64))
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Vector does not have a fill pointer", args[0])
+                }),
+            host_op::VECTOR_PUSH2 => match self.heap.vector_push(args[0], args[1], None) {
+                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+                Ok(None) => Ok(Value::NIL),
+                Err(m) => Err(self.make_error("TYPE-ERROR", &m, args[1])),
+            },
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
                 let matched = args[0].as_instance().is_some_and(|(cid, _)| {
@@ -7973,6 +8049,43 @@ impl Vm {
                         }
                     });
                 }
+                Op::CharCase { up } => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let c = v.as_char().ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected CHARACTER", v)
+                    })?;
+                    let out = if up {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    };
+                    stack.push(Value::from_char(out));
+                }
+                Op::Position2 => {
+                    self.clear_stale_mv();
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let item = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(bc_try_call!(self.fast_position2(item, seq)));
+                }
+                Op::FillPointer => {
+                    self.clear_stale_mv();
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let fp = self.heap.vector_fill_pointer(arr).ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Vector does not have a fill pointer", arr)
+                    })?;
+                    stack.push(Value::from_fixnum(fp as i64));
+                }
+                Op::VectorPush2 => {
+                    self.clear_stale_mv();
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let elt = stack.pop().unwrap_or(Value::NIL);
+                    match self.heap.vector_push(elt, arr, None) {
+                        Ok(Some(idx)) => stack.push(Value::from_fixnum(idx as i64)),
+                        Ok(None) => stack.push(Value::NIL),
+                        Err(m) => return Err(self.make_error("TYPE-ERROR", &m, arr)),
+                    }
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -8649,6 +8762,8 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
         Op::CharEq2 => JitOp::CharEq2,
+        Op::CharCase { up } => JitOp::CharCase { up },
+        Op::Position2 => JitOp::Position2,
         Op::Ash => JitOp::Ash,
         Op::Logand2 => JitOp::Logand2,
         Op::Logior2 => JitOp::Logior2,
@@ -8816,6 +8931,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Listp
             | Op::CharCode
             | Op::CodeChar
+            | Op::CharCase { .. }
             | Op::Zerop
             | Op::Minusp
             | Op::Plusp
@@ -8826,6 +8942,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetUpval(_)
             | Op::TypepConst(_)
             | Op::Length
+            | Op::FillPointer
             | Op::InstanceSlotGet(_)
             | Op::InstanceOfP(_)
             | Op::CollectMV
@@ -8845,6 +8962,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logxor2
             | Op::Mod2
             | Op::CharEq2
+            | Op::Position2
+            | Op::VectorPush2
             | Op::NumEq2
             | Op::Lt2
             | Op::Gt2
@@ -9619,6 +9738,18 @@ impl crate::Vm {
                 }
                 Op::SetFillPointer => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_FILL_POINTER as u16,
+                    argc: 2,
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::FillPointer => out_ops.push(JitOp::HostCall {
+                    kind: host_op::FILL_POINTER as u16,
+                    argc: 1,
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::VectorPush2 => out_ops.push(JitOp::HostCall {
+                    kind: host_op::VECTOR_PUSH2 as u16,
                     argc: 2,
                     pushes: 1,
                     arg: 0,
