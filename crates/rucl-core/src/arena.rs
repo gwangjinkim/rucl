@@ -407,8 +407,99 @@ pub struct Heap {
     pub complexes: Vec<(Value, Value)>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
-    /// Hash tables stored on the heap (`(make-hash-table)`), using `Value` (or `String` for `EQUAL`) keys.
-    pub hash_tables: Vec<Vec<(String, Value, Value)>>,
+    /// Open-addressed O(1) hash tables stored on the heap (`(make-hash-table)`).
+    pub hash_tables: Vec<LispHashTable>,
+}
+
+/// Equality predicate used by a Common Lisp `HASH-TABLE`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum HashTest {
+    Eq,
+    #[default]
+    Eql,
+    Equal,
+    Equalp,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HtEntry {
+    pub hash: u64,
+    pub key: Value,
+    pub val: Value,
+}
+
+/// Open-addressed, cache-friendly O(1) Common Lisp hash table.
+/// Dense `entries` storage keeps `MAPHASH`, `HASH-TABLE-COUNT`, and `CLRHASH` linear & fast,
+/// while `buckets` stores `0` (empty), `u32::MAX` (tombstone), or `entry_idx + 1`.
+#[derive(Clone, Debug, Default)]
+pub struct LispHashTable {
+    pub test: HashTest,
+    entries: Vec<HtEntry>,
+    buckets: Vec<u32>,
+    tombstones: usize,
+}
+
+impl LispHashTable {
+    #[inline]
+    pub fn with_capacity_and_test(test: HashTest, size: usize) -> Self {
+        if size == 0 {
+            return Self {
+                test,
+                entries: Vec::new(),
+                buckets: Vec::new(),
+                tombstones: 0,
+            };
+        }
+        let cap = ((size * 10) / 7 + 1).next_power_of_two().max(16);
+        Self {
+            test,
+            entries: Vec::with_capacity(size),
+            buckets: vec![0; cap],
+            tombstones: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.buckets.fill(0);
+        self.tombstones = 0;
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
+        self.entries.iter().map(|e| (e.key, e.val))
+    }
+
+    fn rehash(&mut self, min_cap: usize) {
+        let cap = min_cap.next_power_of_two().max(16);
+        self.buckets.clear();
+        self.buckets.resize(cap, 0);
+        self.tombstones = 0;
+        let mask = cap - 1;
+        for (e_idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = (entry.hash as usize) & mask;
+            while self.buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = (e_idx + 1) as u32;
+        }
+    }
 }
 
 /// An instant, deterministic point-in-time snapshot of the entire Lisp runtime state.
@@ -1183,11 +1274,18 @@ impl Heap {
 
     /// Allocate a Common Lisp Hash Table (`(make-hash-table)`), encoded with `Tag::Vector` subtype `9`.
     pub fn alloc_hash_table(&mut self) -> Value {
+        self.alloc_hash_table_with(HashTest::Eql, 0)
+    }
+
+    /// Allocate a Common Lisp Hash Table with explicit `:test` and initial `:size`.
+    pub fn alloc_hash_table_with(&mut self, test: HashTest, size: usize) -> Value {
         let idx = self.hash_tables.len() as u32;
-        self.hash_tables.push(Vec::new());
+        self.hash_tables
+            .push(LispHashTable::with_capacity_and_test(test, size));
         Value::from_vector(9, idx)
     }
 
+    #[inline(always)]
     pub fn hash_table_id(&self, val: Value) -> Option<usize> {
         let (sub, idx) = val.as_vector()?;
         if sub == 9 { Some(idx as usize) } else { None }
@@ -1199,76 +1297,436 @@ impl Heap {
         matches!(val.tag(), Tag::Fixnum | Tag::Symbol | Tag::Char)
     }
 
-    /// Find matching `(slot_idx, fallback_prin1_key)` inside `hash_tables[ht_id]`, avoiding
-    /// string allocation completely for immediate (`Fixnum`, `Symbol`, `Char`) and string keys.
-    fn hash_table_find_slot(&self, ht_id: usize, key: Value) -> (Option<usize>, Option<String>) {
-        let bucket = &self.hash_tables[ht_id];
-        if Self::is_eq_immediate(key) {
-            let pos = bucket
-                .iter()
-                .position(|(_, k, _)| Self::is_eq_immediate(*k) && *k == key);
-            return (pos, None);
-        }
-        if let Some(pos) = self.with_str(key, |s| {
-            bucket
-                .iter()
-                .position(|(_, k, _)| *k == key || self.with_str(*k, |es| es == s).unwrap_or(false))
-        }) {
-            return (pos, None);
-        }
-        let ks = self.prin1(key);
-        let pos = bucket
-            .iter()
-            .position(|(s, _, _)| !s.is_empty() && *s == ks);
-        (pos, Some(ks))
+    #[inline(always)]
+    const fn mix64(mut x: u64) -> u64 {
+        x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^ (x >> 27)
     }
 
-    /// Look up `key` in hash table `ht_id` without heap string allocation for immediates/strings.
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        Self::mix64(h)
+    }
+
+    /// Compute canonical 64-bit hash for `key` under `test`.
+    pub fn hash_key(&self, test: HashTest, key: Value) -> u64 {
+        if matches!(test, HashTest::Eq) {
+            return Self::mix64(key.0);
+        }
+        if !matches!(test, HashTest::Equalp) && Self::is_eq_immediate(key) {
+            return Self::mix64(key.0);
+        }
+        self.hash_key_slow(test, key, 0)
+    }
+
+    fn hash_key_slow(&self, test: HashTest, key: Value, depth: usize) -> u64 {
+        if depth > 64 {
+            return 0x517c_c1b7_2722_0a95;
+        }
+        if matches!(test, HashTest::Equalp) {
+            if let Some(ch) = key.as_char() {
+                return Self::mix64(u64::from(ch.to_ascii_lowercase()));
+            }
+            if let Some(f) = self.get_real_f64(key) {
+                let norm = if f == 0.0 { 0.0 } else { f };
+                return Self::mix64(norm.to_bits() ^ 0xA5A5_5A5A);
+            }
+            if let Some((re, im)) = self.get_complex(key) {
+                let h1 = self.hash_key_slow(test, re, depth + 1);
+                let h2 = self.hash_key_slow(test, im, depth + 1);
+                return Self::mix64(h1 ^ h2.rotate_left(17));
+            }
+            if let Some(h) = self.with_str(key, |s| {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in s.bytes() {
+                    h ^= u64::from(b.to_ascii_lowercase());
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                Self::mix64(h)
+            }) {
+                return h;
+            }
+        }
+        match key.tag() {
+            Tag::Fixnum | Tag::Symbol | Tag::Char | Tag::Unbound | Tag::Function | Tag::Instance => {
+                Self::mix64(key.0)
+            }
+            Tag::SingleFloat => {
+                let f = key.as_f32().unwrap_or(0.0);
+                Self::mix64(u64::from(f.to_bits()) ^ 0xF320_0001)
+            }
+            Tag::ShortStr => {
+                if matches!(test, HashTest::Eql) {
+                    Self::mix64(key.0)
+                } else if let Some((buf, len)) = key.as_short_str_bytes() {
+                    Self::hash_bytes(&buf[..len])
+                } else {
+                    Self::mix64(key.0)
+                }
+            }
+            Tag::HeapNumber => {
+                let Some((kind, idx)) = key.as_heap_number() else {
+                    return Self::mix64(key.0);
+                };
+                match kind {
+                    0 => {
+                        let bits = self.floats.get(idx as usize).copied().unwrap_or(0.0).to_bits();
+                        Self::mix64(bits ^ 0xF640_0002)
+                    }
+                    1 => {
+                        let mut h: u64 = 0xB161_0003;
+                        if let Some(b) = self.bignums.get(idx as usize) {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            b.hash(&mut hasher);
+                            h = hasher.finish();
+                        }
+                        Self::mix64(h)
+                    }
+                    2 => {
+                        let mut h: u64 = 0xAA71_0004;
+                        if let Some((n, d)) = self.ratios.get(idx as usize) {
+                            use std::hash::{Hash, Hasher};
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            n.hash(&mut hasher);
+                            d.hash(&mut hasher);
+                            h = hasher.finish();
+                        }
+                        Self::mix64(h)
+                    }
+                    3 => {
+                        if let Some((re, im)) = self.complexes.get(idx as usize).copied() {
+                            let h1 = self.hash_key_slow(test, re, depth + 1);
+                            let h2 = self.hash_key_slow(test, im, depth + 1);
+                            Self::mix64(h1 ^ h2.rotate_left(17))
+                        } else {
+                            Self::mix64(key.0)
+                        }
+                    }
+                    _ => Self::mix64(key.0),
+                }
+            }
+            Tag::Cons => {
+                if !matches!(test, HashTest::Equal | HashTest::Equalp) {
+                    return Self::mix64(key.0);
+                }
+                let Some(cid) = key.as_cons() else {
+                    return Self::mix64(key.0);
+                };
+                let ha = self.hash_key_slow(test, self.conses.car(cid), depth + 1);
+                let hd = self.hash_key_slow(test, self.conses.cdr(cid), depth + 1);
+                Self::mix64(ha ^ hd.rotate_left(23) ^ 0xC0C5_0005)
+            }
+            Tag::Vector => {
+                let Some((sub, idx)) = key.as_vector() else {
+                    return Self::mix64(key.0);
+                };
+                if sub == 1 && matches!(test, HashTest::Equal) {
+                    if let Some(SpecializedVector::String(s)) = self.vectors.get(idx as usize) {
+                        return Self::hash_bytes(s.as_bytes());
+                    }
+                } else if sub == 5 && matches!(test, HashTest::Equal | HashTest::Equalp) {
+                    if let Some(SpecializedVector::U8(bits)) = self.vectors.get(idx as usize) {
+                        return Self::hash_bytes(bits);
+                    }
+                } else if matches!(test, HashTest::Equalp)
+                    && let Some(sv) = self.vectors.get(idx as usize)
+                {
+                    let mut h = 0x5EC7_0006_u64;
+                    match sv {
+                        SpecializedVector::General(items) => {
+                            for &item in items.iter().take(16) {
+                                h ^= self.hash_key_slow(test, item, depth + 1).rotate_left(7);
+                                h = Self::mix64(h);
+                            }
+                            h ^= items.len() as u64;
+                        }
+                        SpecializedVector::U8(bytes) => return Self::hash_bytes(bytes),
+                        _ => {}
+                    }
+                    return Self::mix64(h);
+                }
+                Self::mix64(key.0)
+            }
+        }
+    }
+
+    /// Compare two keys according to `test`.
+    #[inline]
+    pub fn keys_match(&self, test: HashTest, a: Value, b: Value) -> bool {
+        if a == b {
+            return true;
+        }
+        if matches!(test, HashTest::Eq) {
+            return false;
+        }
+        if !matches!(test, HashTest::Equalp)
+            && Self::is_eq_immediate(a)
+            && Self::is_eq_immediate(b)
+        {
+            return false;
+        }
+        self.keys_match_slow(test, a, b, 0)
+    }
+
+    fn keys_match_slow(&self, test: HashTest, a: Value, b: Value, depth: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth > 64 {
+            return false;
+        }
+        match test {
+            HashTest::Eq => false,
+            HashTest::Eql => self.eql_heap_numbers(a, b),
+            HashTest::Equal => {
+                if self.eql_heap_numbers(a, b) {
+                    return true;
+                }
+                if let (Some(sa), Some(sb)) = (a.as_vector(), b.as_vector()) {
+                    if sa.0 == 5 && sb.0 == 5 {
+                        if let (
+                            Some(SpecializedVector::U8(ba)),
+                            Some(SpecializedVector::U8(bb)),
+                        ) = (
+                            self.vectors.get(sa.1 as usize),
+                            self.vectors.get(sb.1 as usize),
+                        ) {
+                            return ba == bb;
+                        }
+                    }
+                }
+                if let Some(eq) = self.with_str(a, |sa| self.with_str(b, |sb| sa == sb).unwrap_or(false)) {
+                    return eq;
+                }
+                if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
+                    return self.keys_match_slow(
+                        test,
+                        self.conses.car(ca),
+                        self.conses.car(cb),
+                        depth + 1,
+                    ) && self.keys_match_slow(
+                        test,
+                        self.conses.cdr(ca),
+                        self.conses.cdr(cb),
+                        depth + 1,
+                    );
+                }
+                false
+            }
+            HashTest::Equalp => {
+                if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
+                    return ca.eq_ignore_ascii_case(&cb)
+                        || ca.to_lowercase().eq(cb.to_lowercase());
+                }
+                if let (Some(fa), Some(fb)) = (self.get_real_f64(a), self.get_real_f64(b)) {
+                    if let (Some(ia), Some(ib)) = (self.get_bigint(a), self.get_bigint(b)) {
+                        return ia == ib;
+                    }
+                    if let (Some(ra), Some(rb)) = (self.get_rational_big(a), self.get_rational_big(b))
+                    {
+                        return ra == rb;
+                    }
+                    return fa == fb;
+                }
+                if let (Some((ra, ia)), Some((rb, ib))) =
+                    (self.get_complex(a), self.get_complex(b))
+                {
+                    return self.keys_match_slow(test, ra, rb, depth + 1)
+                        && self.keys_match_slow(test, ia, ib, depth + 1);
+                }
+                if let Some(eq) =
+                    self.with_str(a, |sa| self.with_str(b, |sb| sa.eq_ignore_ascii_case(sb)).unwrap_or(false))
+                {
+                    return eq;
+                }
+                if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
+                    return self.keys_match_slow(
+                        test,
+                        self.conses.car(ca),
+                        self.conses.car(cb),
+                        depth + 1,
+                    ) && self.keys_match_slow(
+                        test,
+                        self.conses.cdr(ca),
+                        self.conses.cdr(cb),
+                        depth + 1,
+                    );
+                }
+                if let (Some((sa, ia)), Some((sb, ib))) = (a.as_vector(), b.as_vector())
+                    && sa != 9
+                    && sb != 9
+                    && let (Some(va), Some(vb)) =
+                        (self.vectors.get(ia as usize), self.vectors.get(ib as usize))
+                {
+                    return match (va, vb) {
+                        (SpecializedVector::General(ea), SpecializedVector::General(eb)) => {
+                            ea.len() == eb.len()
+                                && ea.iter().zip(eb.iter()).all(|(&xa, &xb)| {
+                                    self.keys_match_slow(test, xa, xb, depth + 1)
+                                })
+                        }
+                        (SpecializedVector::U8(ea), SpecializedVector::U8(eb)) => ea == eb,
+                        (SpecializedVector::I32(ea), SpecializedVector::I32(eb)) => ea == eb,
+                        (SpecializedVector::F64(ea), SpecializedVector::F64(eb)) => ea == eb,
+                        _ => false,
+                    };
+                }
+                false
+            }
+        }
+    }
+
+    fn eql_heap_numbers(&self, a: Value, b: Value) -> bool {
+        if let (Some(fa), Some(fb)) = (a.as_f32(), b.as_f32()) {
+            return fa.to_bits() == fb.to_bits();
+        }
+        let (Some((ka, ia)), Some((kb, ib))) = (a.as_heap_number(), b.as_heap_number()) else {
+            return false;
+        };
+        if ka != kb {
+            return false;
+        }
+        match ka {
+            0 => {
+                self.floats.get(ia as usize).map(|f| f.to_bits())
+                    == self.floats.get(ib as usize).map(|f| f.to_bits())
+            }
+            1 => self.bignums.get(ia as usize) == self.bignums.get(ib as usize),
+            2 => self.ratios.get(ia as usize) == self.ratios.get(ib as usize),
+            3 => {
+                if let (Some((ra, xa)), Some((rb, xb))) = (
+                    self.complexes.get(ia as usize).copied(),
+                    self.complexes.get(ib as usize).copied(),
+                ) {
+                    (ra == rb || self.eql_heap_numbers(ra, rb))
+                        && (xa == xb || self.eql_heap_numbers(xa, xb))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn hash_table_probe(&self, ht_id: usize, key: Value) -> (u64, Option<(usize, usize)>) {
+        let ht = &self.hash_tables[ht_id];
+        let hash = self.hash_key(ht.test, key);
+        if ht.buckets.is_empty() {
+            return (hash, None);
+        }
+        let mask = ht.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let b = ht.buckets[slot];
+            if b == 0 {
+                return (hash, None);
+            }
+            if b != u32::MAX {
+                let e_idx = (b - 1) as usize;
+                let entry = &ht.entries[e_idx];
+                if entry.hash == hash && self.keys_match(ht.test, entry.key, key) {
+                    return (hash, Some((slot, e_idx)));
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Look up `key` in hash table `ht_id` in O(1) expected time.
+    #[inline]
     pub fn hash_table_get(&self, ht_id: usize, key: Value) -> Option<Value> {
-        let (pos, _) = self.hash_table_find_slot(ht_id, key);
-        pos.map(|idx| self.hash_tables[ht_id][idx].2)
+        let (_, found) = self.hash_table_probe(ht_id, key);
+        found.map(|(_, e_idx)| self.hash_tables[ht_id].entries[e_idx].val)
     }
 
-    /// Insert or overwrite `(key, new_val)` in hash table `ht_id`.
+    fn hash_table_insert_slot(ht: &mut LispHashTable, hash: u64, key: Value, val: Value) {
+        if ht.buckets.is_empty() || (ht.entries.len() + ht.tombstones + 1) * 10 >= ht.buckets.len() * 7
+        {
+            let next_cap = (ht.entries.len() * 2 + 1).max(16);
+            ht.rehash(next_cap);
+        }
+        let e_idx = ht.entries.len();
+        ht.entries.push(HtEntry { hash, key, val });
+        let mask = ht.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let b = ht.buckets[slot];
+            if b == 0 || b == u32::MAX {
+                if b == u32::MAX {
+                    ht.tombstones -= 1;
+                }
+                ht.buckets[slot] = (e_idx + 1) as u32;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Insert or overwrite `(key, new_val)` in hash table `ht_id` in O(1) expected time.
+    #[inline]
     pub fn hash_table_set(&mut self, ht_id: usize, key: Value, new_val: Value) {
-        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
-        let bucket = &mut self.hash_tables[ht_id];
-        if let Some(idx) = pos {
-            bucket[idx].2 = new_val;
+        let (hash, found) = self.hash_table_probe(ht_id, key);
+        let ht = &mut self.hash_tables[ht_id];
+        if let Some((_, e_idx)) = found {
+            ht.entries[e_idx].val = new_val;
         } else {
-            bucket.push((fallback_ks.unwrap_or_default(), key, new_val));
+            Self::hash_table_insert_slot(ht, hash, key, new_val);
         }
     }
 
     /// Insert `(key, val)` into hash table `ht_id` only if `key` is not yet present.
+    #[inline]
     pub fn hash_table_insert_if_absent(&mut self, ht_id: usize, key: Value, val: Value) {
-        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
-        if pos.is_none() {
-            self.hash_tables[ht_id].push((fallback_ks.unwrap_or_default(), key, val));
+        let (hash, found) = self.hash_table_probe(ht_id, key);
+        if found.is_none() {
+            Self::hash_table_insert_slot(&mut self.hash_tables[ht_id], hash, key, val);
         }
     }
 
     /// Increment integer count stored under `key` in hash table `ht_id`, initializing to `1`.
+    #[inline]
     pub fn hash_table_inc(&mut self, ht_id: usize, key: Value) {
-        let (pos, fallback_ks) = self.hash_table_find_slot(ht_id, key);
-        let bucket = &mut self.hash_tables[ht_id];
-        if let Some(idx) = pos {
-            let next = bucket[idx].2.as_fixnum().unwrap_or(0) + 1;
-            bucket[idx].2 = Value::from_fixnum(next);
+        let (hash, found) = self.hash_table_probe(ht_id, key);
+        let ht = &mut self.hash_tables[ht_id];
+        if let Some((_, e_idx)) = found {
+            let next = ht.entries[e_idx].val.as_fixnum().unwrap_or(0) + 1;
+            ht.entries[e_idx].val = Value::from_fixnum(next);
         } else {
-            bucket.push((fallback_ks.unwrap_or_default(), key, Value::from_fixnum(1)));
+            Self::hash_table_insert_slot(ht, hash, key, Value::from_fixnum(1));
         }
     }
 
-    /// Remove `key` from hash table `ht_id`, returning `true` if an entry was removed.
+    /// Remove `key` from hash table `ht_id` in O(1) expected time, returning `true` if removed.
+    #[inline]
     pub fn hash_table_rem(&mut self, ht_id: usize, key: Value) -> bool {
-        let (pos, _) = self.hash_table_find_slot(ht_id, key);
-        if let Some(idx) = pos {
-            self.hash_tables[ht_id].remove(idx);
-            true
-        } else {
-            false
+        let (_, found) = self.hash_table_probe(ht_id, key);
+        let Some((bucket_slot, e_idx)) = found else {
+            return false;
+        };
+        let ht = &mut self.hash_tables[ht_id];
+        ht.buckets[bucket_slot] = u32::MAX;
+        ht.tombstones += 1;
+        let last_idx = ht.entries.len() - 1;
+        ht.entries.swap_remove(e_idx);
+        if e_idx != last_idx {
+            let moved_hash = ht.entries[e_idx].hash;
+            let mask = ht.buckets.len() - 1;
+            let mut slot = (moved_hash as usize) & mask;
+            let target = (last_idx + 1) as u32;
+            while ht.buckets[slot] != target {
+                slot = (slot + 1) & mask;
+            }
+            ht.buckets[slot] = (e_idx + 1) as u32;
         }
+        true
     }
 
     /// Allocate a zero-copy FFI-ready `f64` vector (`(simple-array double-float (*))`).
@@ -1627,7 +2085,7 @@ impl Heap {
                         let count = self
                             .hash_tables
                             .get(idx as usize)
-                            .map_or(0, std::vec::Vec::len);
+                            .map_or(0, LispHashTable::len);
                         let _ = write!(out, "#<HASH-TABLE :COUNT {count}>");
                         return;
                     }

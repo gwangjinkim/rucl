@@ -3180,3 +3180,57 @@ fn ansi_p30_ecosystem_intrinsics_protected_from_defun() {
         .unwrap();
     assert_eq!(p_int.as_fixnum(), Some(-123_456));
 }
+
+#[test]
+fn ansi_p31_o1_hash_tables_tests_and_scale() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(let ((ht-eq (make-hash-table :test 'eq))
+                   (ht-eql (make-hash-table :size 64))
+                   (ht-equal (make-hash-table :test #'equal))
+                   (ht-equalp (make-hash-table :test #'equalp)))
+               ;; Check HASH-TABLE-TEST & HASH-TABLE-SIZE
+               (let ((tests (list (hash-table-test ht-eq)
+                                  (hash-table-test ht-eql)
+                                  (hash-table-test ht-equal)
+                                  (hash-table-test ht-equalp)))
+                     (ok-size (>= (hash-table-size ht-eql) 64)))
+                 ;; EQL distinguishes \"abc\" copies unless EQUAL/EQUALP, matches same double-float value
+                 (let ((d1 (+ 1.25d0 0.25d0))
+                       (d2 (+ 1.0d0 0.5d0)))
+                   (setf (gethash d1 ht-eql) :found-dbl)
+                   ;; EQUAL matches distinct strings and cons trees
+                   (setf (gethash (concatenate 'string \"ab\" \"c\") ht-equal) 77)
+                   (setf (gethash (list 1 (list 2 3)) ht-equal) 88)
+                   ;; EQUALP matches case-insensitively and 1 == 1.0d0
+                   (setf (gethash \"Hello\" ht-equalp) 99)
+                   (setf (gethash 5 ht-equalp) 55)
+                   ;; Scale test: 10,000 inserts + lookups + 5,000 remhash
+                   (let ((big (make-hash-table :test #'eql))
+                         (sum 0))
+                     (dotimes (i 10000)
+                       (setf (gethash i big) (* i 2)))
+                     (dotimes (i 5000)
+                       (remhash (* i 2) big))
+                     (dotimes (i 10000)
+                       (let ((v (gethash i big 0)))
+                         (incf sum v)))
+                     (list tests
+                           ok-size
+                           (gethash d2 ht-eql)
+                           (gethash \"abc\" ht-equal)
+                           (gethash '(1 (2 3)) ht-equal)
+                           (gethash \"HELLO\" ht-equalp)
+                           (gethash 5.0d0 ht-equalp)
+                           (hash-table-count big)
+                           sum)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    // sum of odd i in 0..10000 of 2*i = 2 * sum_{k=0..4999} (2k+1) = 2 * 5000^2 = 50,000,000
+    assert_eq!(
+        printed,
+        "((EQ EQL EQUAL EQUALP) T :FOUND-DBL 77 88 99 55 5000 50000000)"
+    );
+}
