@@ -2878,3 +2878,68 @@ fn ansi_p29_eql_char_case_position_fill_pointer() {
         );
     }
 }
+
+#[test]
+fn ansi_p29_member_typep_seq_search_and_parse_int() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-ws-p (ch)
+                 (member ch '(#\\Space #\\Tab #\\Newline)))
+               (defun p29-str-check (x)
+                 (and (typep x 'simple-base-string)
+                      (typep x 'string)
+                      (not (typep x 'fixnum))))
+               (defun p29-parse-ws (s)
+                 (let ((start (or (position-if-not #'p29-ws-p s) (length s)))
+                       (end (1+ (or (position-if-not #'p29-ws-p s :from-end t) -1))))
+                   (parse-integer s :start start :end end)))
+               (dotimes (i 135)
+                 (p29-ws-p #\\Tab)
+                 (p29-str-check \"hello-world\"))
+               (let ((side 0))
+                 (list (p29-ws-p #\\Tab)
+                       (p29-ws-p #\\a)
+                       (member (progn (incf side) 1) '())
+                       side
+                       (flet ((member (x l) (declare (ignore x l)) :shadow-mem))
+                         (member 1 '(1)))
+                       (p29-str-check \"hello-world\")
+                       (p29-str-check 42)
+                       (flet ((typep (x y) (declare (ignore x y)) :shadow-typ))
+                         (typep 1 'fixnum))
+                       (position-if #'evenp #(1 3 4 6 5) :from-end t :end 4)
+                       (position-if (lambda (c) (char= c (code-char 955))) \"αβλγ\" :from-end t)
+                       (multiple-value-list (p29-parse-ws \"  -4209  \"))
+                       (multiple-value-list (parse-integer \"1010\" :radix 2))
+                       (multiple-value-list (parse-integer \"77\" :radix 16))
+                       (multiple-value-list (parse-integer \"123xyz\" :junk-allowed t))
+                       (multiple-value-list (parse-integer \"abc\" :junk-allowed t))
+                       (parse-integer \"123456789012345678901234567890\")
+                       (disassemble #'p29-ws-p)
+                       (disassemble #'p29-str-check))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "((#\\Tab #\\Newline) NIL NIL 1 :SHADOW-MEM T NIL :SHADOW-TYP 3 2 (-4209 7) (10 4) (119 2) (123 3) (NIL 0) 123456789012345678901234567890 "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    // Split off disassembly strings cleanly by searching for expected opcodes
+    assert!(
+        printed.contains("Eql2"),
+        "expected inline Eql2 for literal MEMBER in disassembly, got:\n{printed}"
+    );
+    assert!(
+        !printed.contains("CallGlobal { sym: SymbolId(")
+            || !printed.contains("MEMBER"),
+        "expected literal MEMBER not to emit CallGlobal(MEMBER), got:\n{printed}"
+    );
+    assert!(
+        printed.contains("TypepConst("),
+        "expected TypepConst for literal TYPEP in disassembly, got:\n{printed}"
+    );
+}

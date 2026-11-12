@@ -6646,6 +6646,9 @@ impl Vm {
     }
 
     fn expand_type_spec(&mut self, mut spec: Value) -> Result<Value, ControlSignal> {
+        if self.deftypes.is_empty() {
+            return Ok(spec);
+        }
         let mut env = LexicalEnv::new();
         for _ in 0..32 {
             if let Some(s) = spec.as_symbol_raw() {
@@ -6817,7 +6820,7 @@ impl Vm {
                     .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s))),
                 "BOOLEAN" => val.is_nil() || val == Value::T,
                 "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
-                    self.heap.get_str(val).is_some()
+                    self.heap.is_str(val)
                 }
                 "BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| sub == 5),
                 "SIMPLE-BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| {
@@ -9772,12 +9775,86 @@ impl Vm {
         self.eval_seq_search_common::<true, false, false>(&[item, seq], false)
     }
 
+    fn eval_seq_fast_len(&self, seq: Value) -> Option<usize> {
+        let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
+            self.heap
+                .vector_meta
+                .get(&idx)
+                .is_none_or(|m| m.displaced_to.is_none())
+        });
+        if !not_displaced {
+            return None;
+        }
+        match seq.tag() {
+            Tag::ShortStr => self
+                .heap
+                .with_str(seq, |s| if s.is_ascii() { Some(s.len()) } else { None })
+                .flatten(),
+            Tag::Vector => {
+                let (sub, v_idx) = seq.as_vector()?;
+                if sub == 9 {
+                    return None;
+                }
+                match &self.heap.vectors[v_idx as usize] {
+                    SpecializedVector::String(s) => {
+                        if s.is_ascii() {
+                            Some(self.heap.vector_active_len(seq).unwrap_or(s.len()))
+                        } else {
+                            None
+                        }
+                    }
+                    SpecializedVector::General(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::U8(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::I32(v) => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
+                    }
+                    SpecializedVector::F64(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_seq_elem_at(&self, seq: Value, idx: usize) -> Option<Value> {
+        match seq.tag() {
+            Tag::ShortStr => self
+                .heap
+                .with_str(seq, |s| s.as_bytes().get(idx).map(|&b| Value::from_char(b as char)))
+                .flatten(),
+            Tag::Vector => {
+                let (_, v_idx) = seq.as_vector()?;
+                match &self.heap.vectors[v_idx as usize] {
+                    SpecializedVector::String(s) => {
+                        s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
+                    }
+                    SpecializedVector::General(v) => v.get(idx).copied(),
+                    SpecializedVector::U8(v) => v.get(idx).map(|&b| Value::from_fixnum(i64::from(b))),
+                    SpecializedVector::I32(v) => v.get(idx).map(|&n| Value::from_fixnum(i64::from(n))),
+                    SpecializedVector::F64(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn eval_seq_search_common<const WANT_POS: bool, const COUNT_ONLY: bool, const NEGATE: bool>(
         &mut self,
         args: &[Value],
         by_predicate: bool,
     ) -> Result<Value, ControlSignal> {
-        let items = self.sequence_elements(args[1])?;
+        let fast_len = self.eval_seq_fast_len(args[1]);
+        let items_vec;
+        let items: &[Value] = if fast_len.is_some() {
+            &[]
+        } else {
+            items_vec = self.sequence_elements(args[1])?;
+            &items_vec
+        };
+        let total_len = fast_len.unwrap_or(items.len());
         let mut from_end = false;
         let mut start_opt: Option<usize> = None;
         let mut end_opt: Option<usize> = None;
@@ -9815,17 +9892,19 @@ impl Vm {
         } else {
             None
         };
-        let start = start_opt.unwrap_or(0).min(items.len());
-        let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+        let start = start_opt.unwrap_or(0).min(total_len);
+        let end = end_opt.unwrap_or(total_len).min(total_len).max(start);
         let mut env = LexicalEnv::new();
         let mut count = 0_i64;
-        let indices: Box<dyn Iterator<Item = usize>> = if from_end {
-            Box::new((start..end).rev())
-        } else {
-            Box::new(start..end)
-        };
-        for idx in indices {
-            let item = items[idx];
+        let steps = end - start;
+        for step in 0..steps {
+            let idx = if from_end { end - 1 - step } else { start + step };
+            let item = if fast_len.is_some() {
+                self.eval_seq_elem_at(args[1], idx)
+                    .ok_or_else(|| self.make_error("INDEX-ERROR", "Index out of bounds", args[1]))?
+            } else {
+                items[idx]
+            };
             let target = if let Some(kf) = key_fn {
                 self.apply_function(kf, &[item], &mut env)?
             } else {
@@ -12228,6 +12307,9 @@ impl Vm {
             vm.eval_seq_search_common::<false, false, false>(args, false)
         });
         self.def_builtin("POSITION", |vm, args| {
+            if args.len() == 2 {
+                return vm.fast_position2(args[0], args[1]);
+            }
             vm.eval_seq_search_common::<true, false, false>(args, false)
         });
         self.def_builtin("COUNT", |vm, args| {

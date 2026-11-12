@@ -680,6 +680,8 @@ enum CompileOp {
     Ge,
     Eq,
     Eql,
+    Member,
+    Typep,
     Not,
     Cons,
     Car,
@@ -766,6 +768,8 @@ fn classify_compile_op(name: &str) -> CompileOp {
         ">=" => CompileOp::Ge,
         "EQ" => CompileOp::Eq,
         "EQL" => CompileOp::Eql,
+        "MEMBER" => CompileOp::Member,
+        "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
         "CAR" => CompileOp::Car,
@@ -2218,6 +2222,45 @@ impl Vm {
         )
     }
 
+    fn quoted_const_arg(&self, expr: Value) -> Option<Value> {
+        if expr.is_nil()
+            || expr == Value::T
+            || expr
+                .as_symbol_raw()
+                .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s)))
+        {
+            return Some(expr);
+        }
+        let cid = expr.as_cons()?;
+        let head = self.heap.conses.car(cid).as_symbol_raw()?;
+        if self.heap.symbols.name(SymbolId(head)) != "QUOTE" {
+            return None;
+        }
+        let arg_cid = self.heap.conses.cdr(cid).as_cons()?;
+        self.heap
+            .conses
+            .cdr(arg_cid)
+            .is_nil()
+            .then_some(self.heap.conses.car(arg_cid))
+    }
+
+    fn quoted_member_tails(&self, list_expr: Value) -> Option<Vec<(Value, Value)>> {
+        let list_val = self.quoted_const_arg(list_expr)?;
+        if list_val.is_nil() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cur = list_val;
+        while let Some(cid) = cur.as_cons() {
+            if out.len() >= 8 {
+                return None;
+            }
+            out.push((self.heap.conses.car(cid), cur));
+            cur = self.heap.conses.cdr(cid);
+        }
+        cur.is_nil().then_some(out)
+    }
+
     fn try_eval_pure_const(
         &mut self,
         raw_form: Value,
@@ -3238,6 +3281,8 @@ impl Vm {
                             | CompileOp::Ge
                             | CompileOp::Eq
                             | CompileOp::Eql
+                            | CompileOp::Member
+                            | CompileOp::Typep
                             | CompileOp::Not
                             | CompileOp::Cons
                             | CompileOp::Car
@@ -4964,6 +5009,49 @@ impl Vm {
                     CompileOp::Plusp if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Plusp);
+                    }
+                    CompileOp::Typep
+                        if items.len() == 3 && self.quoted_const_arg(items[2]).is_some() =>
+                    {
+                        let ty_spec = self.quoted_const_arg(items[2]).expect("checked above");
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        let tc = chunk.add_const(ty_spec);
+                        chunk.emit(Op::TypepConst(tc));
+                    }
+                    CompileOp::Member
+                        if items.len() == 3 && self.quoted_member_tails(items[2]).is_some() =>
+                    {
+                        let pairs = self.quoted_member_tails(items[2]).expect("checked above");
+                        let saved_depth = scope.stack_depth;
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        if pairs.is_empty() {
+                            chunk.emit(Op::Pop);
+                            chunk.emit(Op::Nil);
+                            scope.stack_depth = saved_depth + 1;
+                        } else {
+                            let val_slot = saved_depth;
+                            let mut hit_jumps = Vec::with_capacity(pairs.len());
+                            for (elem, tail) in pairs {
+                                chunk.emit(Op::GetLocal(val_slot));
+                                let ec = chunk.add_const(elem);
+                                chunk.emit(Op::Const(ec));
+                                chunk.emit(Op::Eql2);
+                                let j_miss = chunk.emit(Op::JumpIfNil(0));
+                                chunk.emit(Op::Pop);
+                                let tc = chunk.add_const(tail);
+                                chunk.emit(Op::Const(tc));
+                                hit_jumps.push(chunk.emit(Op::Jump(0)));
+                                let next_pc = chunk.code.len() as u32;
+                                chunk.code[j_miss] = Op::JumpIfNil(next_pc);
+                            }
+                            chunk.emit(Op::Pop);
+                            chunk.emit(Op::Nil);
+                            let end_pc = chunk.code.len() as u32;
+                            for j in hit_jumps {
+                                chunk.code[j] = Op::Jump(end_pc);
+                            }
+                            scope.stack_depth = saved_depth + 1;
+                        }
                     }
                     CompileOp::Funcall => {
                         if items.len() < 2 {

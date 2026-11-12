@@ -2149,27 +2149,116 @@ impl Vm {
             }
         });
         self.def_builtin("PARSE-INTEGER", |vm, args| {
-            let s = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
-            let chars: Vec<char> = s.chars().collect();
             let mut start = 0usize;
-            let mut end = chars.len();
+            let mut end_arg: Option<usize> = None;
             let mut radix: u32 = 10;
             let mut junk_allowed = false;
             for pair in args[1..].as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
                     "START" => start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize,
                     "END" if !pair[1].is_nil() => {
-                        end = pair[1].as_fixnum().unwrap_or(chars.len() as i64).max(0) as usize;
+                        end_arg = Some(pair[1].as_fixnum().unwrap_or(i64::MAX).max(0) as usize);
                     }
                     "RADIX" => radix = pair[1].as_fixnum().unwrap_or(10).clamp(2, 36) as u32,
                     "JUNK-ALLOWED" => junk_allowed = !pair[1].is_nil(),
                     _ => {}
                 }
             }
-            let end = end.min(chars.len());
+
+            let not_displaced = args[0].as_vector().is_none_or(|(_, idx)| {
+                vm.heap
+                    .vector_meta
+                    .get(&idx)
+                    .is_none_or(|m| m.displaced_to.is_none())
+            });
+            if not_displaced
+                && let Some(ascii_res) = vm.heap.with_str(args[0], |s| -> Option<(Option<i64>, bool, usize)> {
+                    if !s.is_ascii() {
+                        return None;
+                    }
+                    let b = s.as_bytes();
+                    let end = end_arg.unwrap_or(b.len()).min(b.len());
+                    let mut idx = start.min(end);
+                    while idx < end && b[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    let mut neg = false;
+                    if idx < end {
+                        if b[idx] == b'-' {
+                            neg = true;
+                            idx += 1;
+                        } else if b[idx] == b'+' {
+                            idx += 1;
+                        }
+                    }
+                    let digit_start = idx;
+                    let mut acc: i128 = 0;
+                    let mut fits_i64 = true;
+                    while idx < end {
+                        let Some(d) = (b[idx] as char).to_digit(radix) else {
+                            break;
+                        };
+                        if fits_i64 {
+                            if let Some(next) = acc
+                                .checked_mul(i128::from(radix))
+                                .and_then(|v| v.checked_add(i128::from(d)))
+                                && next <= i128::from(Value::MOST_POSITIVE_FIXNUM) + i128::from(neg)
+                            {
+                                acc = next;
+                            } else {
+                                fits_i64 = false;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    let had_digits = idx > digit_start;
+                    let mut after = idx;
+                    if !junk_allowed {
+                        while after < end && b[after].is_ascii_whitespace() {
+                            after += 1;
+                        }
+                        if !had_digits || after < end {
+                            return Some((None, false, usize::MAX));
+                        }
+                    }
+                    if !had_digits {
+                        return Some((None, false, idx));
+                    }
+                    let ret_pos = if junk_allowed { idx } else { after };
+                    if fits_i64 {
+                        let signed = if neg { -acc } else { acc } as i64;
+                        return Some((Some(signed), false, ret_pos));
+                    }
+                    Some((None, true, ret_pos))
+                })
+            {
+                let (fix_opt, overflowed, ret_pos) = ascii_res.unwrap_or((None, false, usize::MAX - 1));
+                if ret_pos == usize::MAX {
+                    return Err(vm.make_error("PARSE-ERROR", "Invalid integer syntax", args[0]));
+                }
+                if ret_pos != usize::MAX - 1 && !overflowed {
+                    if let Some(n) = fix_opt {
+                        let val = Value::from_fixnum(n);
+                        let pos_val = Value::from_fixnum(ret_pos as i64);
+                        vm.multiple_values.clear();
+                        vm.multiple_values.push(val);
+                        vm.multiple_values.push(pos_val);
+                        return Ok(val);
+                    }
+                    let pos_val = Value::from_fixnum(ret_pos as i64);
+                    vm.multiple_values.clear();
+                    vm.multiple_values.push(Value::NIL);
+                    vm.multiple_values.push(pos_val);
+                    return Ok(Value::NIL);
+                }
+            }
+
+            let s = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
+            let chars: Vec<char> = s.chars().collect();
+            let end = end_arg.unwrap_or(chars.len()).min(chars.len());
             let mut idx = start.min(end);
             while idx < end && chars[idx].is_whitespace() {
                 idx += 1;
@@ -2199,7 +2288,9 @@ impl Vm {
             }
             if !had_digits {
                 let pos_val = Value::from_fixnum(idx as i64);
-                vm.multiple_values = vec![Value::NIL, pos_val];
+                vm.multiple_values.clear();
+                vm.multiple_values.push(Value::NIL);
+                vm.multiple_values.push(pos_val);
                 return Ok(Value::NIL);
             }
             let digit_slice: String = chars[digit_start..idx].iter().collect();
@@ -2208,7 +2299,9 @@ impl Vm {
             let num = if neg { parsed.neg() } else { parsed };
             let val = vm.heap.alloc_bigint(num);
             let pos_val = Value::from_fixnum(if junk_allowed { idx } else { after } as i64);
-            vm.multiple_values = vec![val, pos_val];
+            vm.multiple_values.clear();
+            vm.multiple_values.push(val);
+            vm.multiple_values.push(pos_val);
             Ok(val)
         });
         self.def_builtin("RANDOM", |vm, args| {
