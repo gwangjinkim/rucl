@@ -1404,6 +1404,18 @@ impl Vm {
                 Value::NIL
             })
         });
+        self.def_builtin("BOTH-CASE-P", |_, args| {
+            Ok(
+                if args[0]
+                    .as_char()
+                    .is_some_and(|c| c.is_uppercase() || c.is_lowercase())
+                {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
+        });
         self.def_builtin("CHAR-CODE", |_, args| {
             let c = args[0].as_char().unwrap_or('\0') as i64;
             Ok(Value::from_fixnum(c))
@@ -2335,14 +2347,25 @@ impl Vm {
         self.def_builtin("LAST", |vm, args| {
             let list = args.first().copied().unwrap_or(Value::NIL);
             let n = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(1).max(0) as usize;
-            let Ok(items) = vm.heap.list_to_vec(list) else {
-                return Ok(Value::NIL);
-            };
-            if items.is_empty() || n == 0 {
-                return Ok(Value::NIL);
+            if !list.is_cons() {
+                return Ok(list);
             }
-            let start = items.len().saturating_sub(n);
-            Ok(vm.heap.list(&items[start..]))
+            let mut ahead = list;
+            for _ in 0..n {
+                if let Some(cid) = ahead.as_cons() {
+                    ahead = vm.heap.conses.cdr(cid);
+                } else {
+                    return Ok(list);
+                }
+            }
+            let mut cur = list;
+            while let Some(a_cid) = ahead.as_cons() {
+                ahead = vm.heap.conses.cdr(a_cid);
+                if let Some(c_cid) = cur.as_cons() {
+                    cur = vm.heap.conses.cdr(c_cid);
+                }
+            }
+            Ok(if n == 0 { ahead } else { cur })
         });
         self.def_builtin("NREVERSE", |vm, args| {
             let seq = args.first().copied().unwrap_or(Value::NIL);

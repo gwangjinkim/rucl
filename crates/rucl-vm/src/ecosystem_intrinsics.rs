@@ -390,6 +390,238 @@ impl Vm {
     }
 
     fn register_ppcre_intrinsics(&mut self) {
+        enum CompiledOrFn {
+            Regex(Rc<CompiledRegex>),
+            Fn(Value),
+        }
+
+        fn resolve_scanner(vm: &Vm, val: Value) -> Result<CompiledOrFn, ControlSignal> {
+            if val.as_function().is_some() {
+                Ok(CompiledOrFn::Fn(val))
+            } else {
+                Ok(CompiledOrFn::Regex(compile_cached_regex_val(vm, val)?))
+            }
+        }
+
+        fn invoke_fn_scanner(
+            vm: &mut Vm,
+            scanner: Value,
+            target_val: Value,
+            start: usize,
+            end: usize,
+        ) -> Result<Option<RegexMatch>, ControlSignal> {
+            let mut env = LexicalEnv::new();
+            let ms_val = vm.apply_function(
+                scanner,
+                &[
+                    target_val,
+                    Value::from_fixnum(start as i64),
+                    Value::from_fixnum(end as i64),
+                ],
+                &mut env,
+            )?;
+            if ms_val.is_nil() {
+                return Ok(None);
+            }
+            let ms = ms_val.as_fixnum().unwrap_or(0).max(0) as usize;
+            let me = vm
+                .multiple_values
+                .get(1)
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(ms as i64)
+                .max(0) as usize;
+            let rs_vals = vm
+                .multiple_values
+                .get(2)
+                .copied()
+                .filter(|v| !v.is_nil())
+                .map(|v| vm.sequence_elements(v))
+                .transpose()?
+                .unwrap_or_default();
+            let re_vals = vm
+                .multiple_values
+                .get(3)
+                .copied()
+                .filter(|v| !v.is_nil())
+                .map(|v| vm.sequence_elements(v))
+                .transpose()?
+                .unwrap_or_default();
+            let mut captures = Vec::with_capacity(rs_vals.len());
+            for (sv, ev) in rs_vals.into_iter().zip(re_vals) {
+                let a = sv.as_fixnum().map(|n| n.max(0) as usize);
+                let b = ev.as_fixnum().map(|n| n.max(0) as usize);
+                captures.push((a, b));
+            }
+            Ok(Some(RegexMatch {
+                start: ms,
+                end: me,
+                captures,
+            }))
+        }
+
+        fn build_reg_vecs(vm: &mut Vm, caps: &[(Option<usize>, Option<usize>)]) -> (Value, Value) {
+            let mut rs = Vec::with_capacity(caps.len());
+            let mut re = Vec::with_capacity(caps.len());
+            for &(cs, ce) in caps {
+                rs.push(cs.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
+                re.push(ce.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
+            }
+            (vm.heap.alloc_vector(rs), vm.heap.alloc_vector(re))
+        }
+
+        fn apply_preserve_case(matched: &str, rep: &str) -> String {
+            let mut saw_alpha = false;
+            let mut all_upper = true;
+            let mut first_upper = false;
+            let mut rest_upper = false;
+            for ch in matched.chars().filter(|c| c.is_alphabetic()) {
+                let up = ch.is_uppercase();
+                if !saw_alpha {
+                    saw_alpha = true;
+                    first_upper = up;
+                    all_upper = up;
+                } else {
+                    if !up {
+                        all_upper = false;
+                    }
+                    if up {
+                        rest_upper = true;
+                    }
+                }
+            }
+            if !saw_alpha {
+                return rep.to_string();
+            }
+            let alpha_count = matched.chars().filter(|c| c.is_alphabetic()).count();
+            if all_upper && alpha_count > 1 {
+                rep.to_uppercase()
+            } else if first_upper && !rest_upper {
+                let mut out = String::with_capacity(rep.len());
+                let mut done = false;
+                for ch in rep.chars() {
+                    if !done && ch.is_alphabetic() {
+                        for u in ch.to_uppercase() {
+                            out.push(u);
+                        }
+                        done = true;
+                    } else {
+                        for l in ch.to_lowercase() {
+                            out.push(l);
+                        }
+                    }
+                }
+                out
+            } else {
+                rep.to_string()
+            }
+        }
+
+        struct RepMatch<'a> {
+            simple_calls: bool,
+            preserve_case: bool,
+            target_val: Value,
+            start: usize,
+            end: usize,
+            ms: usize,
+            me: usize,
+            caps: &'a [(Option<usize>, Option<usize>)],
+        }
+
+        fn eval_rep_callable<T: RegexText + ?Sized>(
+            vm: &mut Vm,
+            callable: Value,
+            ctx: &RepMatch<'_>,
+            text: &T,
+            env: &mut LexicalEnv,
+        ) -> Result<String, ControlSignal> {
+            let fn_val = vm.resolve_callable(callable)?;
+            let call_args: Vec<Value> = if ctx.simple_calls {
+                let mut args = Vec::with_capacity(1 + ctx.caps.len());
+                let mut m_buf = String::new();
+                text.push_range(ctx.ms, ctx.me, &mut m_buf);
+                args.push(vm.heap.alloc_str(&m_buf));
+                for &(cs, ce) in ctx.caps {
+                    if let (Some(a), Some(b)) = (cs, ce) {
+                        let mut r_buf = String::new();
+                        text.push_range(a, b, &mut r_buf);
+                        args.push(vm.heap.alloc_str(&r_buf));
+                    } else {
+                        args.push(Value::NIL);
+                    }
+                }
+                args
+            } else {
+                let (rs_vec, re_vec) = build_reg_vecs(vm, ctx.caps);
+                vec![
+                    ctx.target_val,
+                    Value::from_fixnum(ctx.start as i64),
+                    Value::from_fixnum(ctx.end as i64),
+                    Value::from_fixnum(ctx.ms as i64),
+                    Value::from_fixnum(ctx.me as i64),
+                    rs_vec,
+                    re_vec,
+                ]
+            };
+            let res = vm.apply_function(fn_val, &call_args, env)?;
+            Ok(vm.heap.get_str(res).unwrap_or_else(|| vm.heap.princ(res)))
+        }
+
+        fn eval_rep_item<T: RegexText + ?Sized>(
+            vm: &mut Vm,
+            rep_arg: Value,
+            ctx: &RepMatch<'_>,
+            text: &T,
+            env: &mut LexicalEnv,
+        ) -> Result<String, ControlSignal> {
+            let mut expanded = String::new();
+            if let Some(tpl) = vm.heap.get_str(rep_arg) {
+                expand_replacement_template(&tpl, text, ctx.ms, ctx.me, ctx.caps, &mut expanded);
+            } else if rep_arg.is_cons() {
+                let parts = vm
+                    .heap
+                    .list_to_vec(rep_arg)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, rep_arg))?;
+                for part in parts {
+                    if let Some(s) = vm.heap.get_str(part) {
+                        expand_replacement_template(
+                            &s,
+                            text,
+                            ctx.ms,
+                            ctx.me,
+                            ctx.caps,
+                            &mut expanded,
+                        );
+                    } else if let Some(n) = part.as_fixnum() {
+                        if let Some((Some(a), Some(b))) = ctx.caps.get(n.max(0) as usize).copied() {
+                            text.push_range(a, b, &mut expanded);
+                        }
+                    } else if let Some(sym_raw) = part.as_symbol_raw()
+                        && vm.heap.symbols.get(SymbolId(sym_raw)).package
+                            == vm.heap.symbols.keyword_pkg
+                    {
+                        match vm.heap.symbols.name(SymbolId(sym_raw)) {
+                            "MATCH" => text.push_range(ctx.ms, ctx.me, &mut expanded),
+                            "BEFORE-MATCH" => text.push_range(ctx.start, ctx.ms, &mut expanded),
+                            "AFTER-MATCH" => text.push_range(ctx.me, ctx.end, &mut expanded),
+                            _ => {}
+                        }
+                    } else {
+                        let s = eval_rep_callable(vm, part, ctx, text, env)?;
+                        expanded.push_str(&s);
+                    }
+                }
+            } else {
+                expanded = eval_rep_callable(vm, rep_arg, ctx, text, env)?;
+            }
+            if ctx.preserve_case {
+                let mut matched = String::new();
+                text.push_range(ctx.ms, ctx.me, &mut matched);
+                Ok(apply_preserve_case(&matched, &expanded))
+            } else {
+                Ok(expanded)
+            }
+        }
+
         self.def_builtin_in_pkg("CL-PPCRE", "CREATE-SCANNER", |_vm, args| {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
@@ -402,30 +634,29 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let regex = compile_cached_regex_val(vm, args[0])?;
-            let found = with_str_arg(vm, args[1], |target| {
-                let char_len = if target.is_ascii() {
-                    target.len()
-                } else {
-                    target.chars().count()
-                };
-                let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
-                Ok(regex.find_in(target, start, end))
-            })??;
+            let scanner = resolve_scanner(vm, args[0])?;
+            let found = match scanner {
+                CompiledOrFn::Regex(regex) => with_str_arg(vm, args[1], |target| {
+                    let char_len = if target.is_ascii() {
+                        target.len()
+                    } else {
+                        target.chars().count()
+                    };
+                    let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
+                    Ok(regex.find_in(target, start, end))
+                })??,
+                CompiledOrFn::Fn(fn_val) => {
+                    let char_len = with_str_arg(vm, args[1], |target| target.chars().count())?;
+                    let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
+                    invoke_fn_scanner(vm, fn_val, args[1], start, end)?
+                }
+            };
             let Some(m) = found else {
                 vm.multiple_values.clear();
                 return Ok(Value::NIL);
             };
 
-            let cap_count = m.captures.len();
-            let mut reg_starts = Vec::with_capacity(cap_count);
-            let mut reg_ends = Vec::with_capacity(cap_count);
-            for (cs, ce) in m.captures {
-                reg_starts.push(cs.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
-                reg_ends.push(ce.map_or(Value::NIL, |v| Value::from_fixnum(v as i64)));
-            }
-            let rs_vec = vm.heap.alloc_vector(reg_starts);
-            let re_vec = vm.heap.alloc_vector(reg_ends);
+            let (rs_vec, re_vec) = build_reg_vecs(vm, &m.captures);
             let sv = Value::from_fixnum(m.start as i64);
             let ev = Value::from_fixnum(m.end as i64);
             vm.multiple_values.clear();
@@ -442,40 +673,58 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let regex = compile_cached_regex_val(vm, args[0])?;
+            let scanner = resolve_scanner(vm, args[0])?;
             enum ScanStrings {
                 None,
                 Ascii((usize, usize), Vec<Option<(usize, usize)>>),
                 Owned(String, Vec<Option<String>>),
             }
-            let res = with_str_arg(vm, args[1], |target| {
-                if target.is_ascii() {
-                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
-                    let mut caps = vec![(None, None); regex.num_captures];
-                    let Some((m_start, m_end)) = regex.find_into_slice(
-                        &AsciiSlice(target.as_bytes()),
-                        start,
-                        end,
-                        &mut caps,
-                    ) else {
+            let res = match scanner {
+                CompiledOrFn::Regex(regex) => with_str_arg(vm, args[1], |target| {
+                    if target.is_ascii() {
+                        let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                        let mut caps = vec![(None, None); regex.num_captures];
+                        let Some((m_start, m_end)) = regex.find_into_slice(
+                            &AsciiSlice(target.as_bytes()),
+                            start,
+                            end,
+                            &mut caps,
+                        ) else {
+                            return Ok(ScanStrings::None);
+                        };
+                        let cap_ranges = caps.into_iter().map(|(cs, ce)| cs.zip(ce)).collect();
+                        return Ok(ScanStrings::Ascii((m_start, m_end), cap_ranges));
+                    }
+                    let chars: Vec<char> = target.chars().collect();
+                    let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                    let Some(m) = regex.find_in_chars(&chars, start, end) else {
                         return Ok(ScanStrings::None);
                     };
-                    let cap_ranges = caps.into_iter().map(|(cs, ce)| cs.zip(ce)).collect();
-                    return Ok(ScanStrings::Ascii((m_start, m_end), cap_ranges));
+                    let full: String = chars[m.start..m.end].iter().collect();
+                    let caps = m
+                        .captures
+                        .into_iter()
+                        .map(|(cs, ce)| cs.zip(ce).map(|(a, b)| chars[a..b].iter().collect()))
+                        .collect();
+                    Ok(ScanStrings::Owned(full, caps))
+                })??,
+                CompiledOrFn::Fn(fn_val) => {
+                    let chars: Vec<char> =
+                        with_str_arg(vm, args[1], |t| t.chars().collect::<Vec<char>>())?;
+                    let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                    if let Some(m) = invoke_fn_scanner(vm, fn_val, args[1], start, end)? {
+                        let full: String = chars[m.start..m.end].iter().collect();
+                        let caps = m
+                            .captures
+                            .into_iter()
+                            .map(|(cs, ce)| cs.zip(ce).map(|(a, b)| chars[a..b].iter().collect()))
+                            .collect();
+                        ScanStrings::Owned(full, caps)
+                    } else {
+                        ScanStrings::None
+                    }
                 }
-                let chars: Vec<char> = target.chars().collect();
-                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
-                let Some(m) = regex.find_in_chars(&chars, start, end) else {
-                    return Ok(ScanStrings::None);
-                };
-                let full: String = chars[m.start..m.end].iter().collect();
-                let caps = m
-                    .captures
-                    .into_iter()
-                    .map(|(cs, ce)| cs.zip(ce).map(|(a, b)| chars[a..b].iter().collect()))
-                    .collect();
-                Ok(ScanStrings::Owned(full, caps))
-            })??;
+            };
             let (full_val, regs) = match res {
                 ScanStrings::None => {
                     vm.multiple_values.clear();
@@ -520,16 +769,33 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let regex = compile_cached_regex_val(vm, args[0])?;
+            let scanner = resolve_scanner(vm, args[0])?;
             enum AllMatches {
                 Ascii(Vec<(usize, usize)>),
                 Owned(Vec<String>),
             }
-            let res = with_str_arg(vm, args[1], |target| {
-                if target.is_ascii() {
-                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
-                    let slice = AsciiSlice(target.as_bytes());
-                    let mut ranges = Vec::new();
+            let res = match scanner {
+                CompiledOrFn::Regex(regex) => with_str_arg(vm, args[1], |target| {
+                    if target.is_ascii() {
+                        let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                        let slice = AsciiSlice(target.as_bytes());
+                        let mut ranges = Vec::new();
+                        let mut caps = vec![(None, None); regex.num_captures];
+                        let mut cur = start;
+                        while cur <= end {
+                            let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                            else {
+                                break;
+                            };
+                            ranges.push((ms, me));
+                            cur = if me > cur { me } else { me + 1 };
+                        }
+                        return Ok(AllMatches::Ascii(ranges));
+                    }
+                    let chars: Vec<char> = target.chars().collect();
+                    let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                    let slice = CharSlice(&chars);
+                    let mut owned = Vec::new();
                     let mut caps = vec![(None, None); regex.num_captures];
                     let mut cur = start;
                     while cur <= end {
@@ -537,26 +803,27 @@ impl Vm {
                         else {
                             break;
                         };
-                        ranges.push((ms, me));
+                        owned.push(chars[ms..me].iter().collect());
                         cur = if me > cur { me } else { me + 1 };
                     }
-                    return Ok(AllMatches::Ascii(ranges));
+                    Ok(AllMatches::Owned(owned))
+                })??,
+                CompiledOrFn::Fn(fn_val) => {
+                    let chars: Vec<char> =
+                        with_str_arg(vm, args[1], |t| t.chars().collect::<Vec<char>>())?;
+                    let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                    let mut owned = Vec::new();
+                    let mut cur = start;
+                    while cur <= end {
+                        let Some(m) = invoke_fn_scanner(vm, fn_val, args[1], cur, end)? else {
+                            break;
+                        };
+                        owned.push(chars[m.start..m.end].iter().collect());
+                        cur = if m.end > cur { m.end } else { m.end + 1 };
+                    }
+                    AllMatches::Owned(owned)
                 }
-                let chars: Vec<char> = target.chars().collect();
-                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
-                let slice = CharSlice(&chars);
-                let mut owned = Vec::new();
-                let mut caps = vec![(None, None); regex.num_captures];
-                let mut cur = start;
-                while cur <= end {
-                    let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
-                        break;
-                    };
-                    owned.push(chars[ms..me].iter().collect());
-                    cur = if me > cur { me } else { me + 1 };
-                }
-                Ok(AllMatches::Owned(owned))
-            })??;
+            };
             match res {
                 AllMatches::Ascii(ranges) => Ok(vm
                     .heap
@@ -581,108 +848,146 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let regex = compile_cached_regex_val(vm, args[0])?;
-            let limit = lookup_kw(vm, &args[2..], "LIMIT").and_then(Value::as_fixnum);
-            enum SplitOut {
-                Empty,
-                Ascii(Vec<(usize, usize)>),
-                Owned(Vec<String>),
+            let scanner = resolve_scanner(vm, args[0])?;
+            let kw = &args[2..];
+            let limit = lookup_kw(vm, kw, "LIMIT").and_then(Value::as_fixnum);
+            let with_regs = lookup_kw(vm, kw, "WITH-REGISTERS-P").is_some_and(Value::is_truthy);
+            let omit_unmatched =
+                lookup_kw(vm, kw, "OMIT-UNMATCHED-P").is_some_and(Value::is_truthy);
+            let keep_trailing_empty = limit.is_some();
+
+            enum SplitPart {
+                Str(String),
+                Nil,
             }
-            let res = with_str_arg(vm, args[1], |target| {
-                if target.is_ascii() {
-                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
-                    if start >= end {
-                        return Ok(SplitOut::Empty);
-                    }
+
+            let (chars, is_ascii) = with_str_arg(vm, args[1], |target| {
+                (target.chars().collect::<Vec<char>>(), target.is_ascii())
+            })?;
+            let (start, end) = parse_start_end(vm, kw, chars.len())?;
+            if start >= end {
+                return Ok(Value::NIL);
+            }
+
+            // Fast ASCII path when regex is compiled and no register emission is requested
+            if !with_regs
+                && is_ascii
+                && let CompiledOrFn::Regex(regex) = &scanner
+            {
+                let ranges = with_str_arg(vm, args[1], |target| {
                     let slice = AsciiSlice(target.as_bytes());
                     let mut parts: Vec<(usize, usize)> = Vec::new();
                     let mut caps = vec![(None, None); regex.num_captures];
                     let mut cur = start;
-                    while cur <= end {
+                    let mut search_pos = start;
+                    let mut chunk_count: i64 = 0;
+                    while search_pos <= end {
                         if let Some(lim) = limit
-                            && parts.len() as i64 + 1 >= lim
+                            && lim > 0
+                            && chunk_count + 1 >= lim
                         {
                             break;
                         }
-                        let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
+                        let Some((ms, me)) =
+                            regex.find_into_slice(&slice, search_pos, end, &mut caps)
                         else {
                             break;
                         };
                         if ms == me && ms == cur {
-                            if cur == end {
+                            if search_pos == end {
                                 break;
                             }
-                            parts.push((cur, cur + 1));
-                            cur += 1;
+                            search_pos += 1;
                             continue;
                         }
                         parts.push((cur, ms));
+                        chunk_count += 1;
                         cur = me;
+                        search_pos = me;
                     }
-                    if cur <= end {
-                        parts.push((cur, end));
-                    }
-                    if limit.is_none() {
+                    parts.push((cur, end));
+                    if !keep_trailing_empty {
                         while parts.last().is_some_and(|&(a, b)| a == b) {
                             parts.pop();
                         }
                     }
-                    return Ok(SplitOut::Ascii(parts));
-                }
-                let chars: Vec<char> = target.chars().collect();
-                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
-                if start >= end {
-                    return Ok(SplitOut::Empty);
-                }
-                let slice = CharSlice(&chars);
-                let mut parts: Vec<String> = Vec::new();
-                let mut caps = vec![(None, None); regex.num_captures];
-                let mut cur = start;
-                while cur <= end {
-                    if let Some(lim) = limit
-                        && parts.len() as i64 + 1 >= lim
-                    {
-                        break;
-                    }
-                    let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
-                        break;
-                    };
-                    if ms == me && ms == cur {
-                        if cur == end {
-                            break;
-                        }
-                        parts.push(chars[cur].to_string());
-                        cur += 1;
-                        continue;
-                    }
-                    parts.push(chars[cur..ms].iter().collect());
-                    cur = me;
-                }
-                if cur <= end {
-                    parts.push(chars[cur..end].iter().collect());
-                }
-                if limit.is_none() {
-                    while parts.last().is_some_and(String::is_empty) {
-                        parts.pop();
-                    }
-                }
-                Ok(SplitOut::Owned(parts))
-            })??;
-            match res {
-                SplitOut::Empty => Ok(Value::NIL),
-                SplitOut::Ascii(ranges) => Ok(vm
+                    parts
+                })?;
+                return Ok(vm
                     .heap
                     .alloc_str_ranges_list(args[1], &ranges)
-                    .unwrap_or(Value::NIL)),
-                SplitOut::Owned(parts) => {
-                    let mut acc = Value::NIL;
-                    for p in parts.iter().rev() {
-                        let v = vm.heap.alloc_str(p);
-                        acc = vm.heap.cons(v, acc);
+                    .unwrap_or(Value::NIL));
+            }
+
+            let slice = CharSlice(&chars);
+            let mut caps_buf = match &scanner {
+                CompiledOrFn::Regex(r) => vec![(None, None); r.num_captures],
+                CompiledOrFn::Fn(_) => Vec::new(),
+            };
+            let mut out_parts: Vec<(bool, SplitPart)> = Vec::new();
+            let mut cur = start;
+            let mut search_pos = start;
+            let mut chunk_count: i64 = 0;
+            while search_pos <= end {
+                if let Some(lim) = limit
+                    && lim > 0
+                    && chunk_count + 1 >= lim
+                {
+                    break;
+                }
+                let found = match &scanner {
+                    CompiledOrFn::Regex(r) => r
+                        .find_into_slice(&slice, search_pos, end, &mut caps_buf)
+                        .map(|(ms, me)| (ms, me, caps_buf.as_slice())),
+                    CompiledOrFn::Fn(fn_val) => {
+                        match invoke_fn_scanner(vm, *fn_val, args[1], search_pos, end)? {
+                            Some(m) => {
+                                caps_buf = m.captures;
+                                Some((m.start, m.end, caps_buf.as_slice()))
+                            }
+                            None => None,
+                        }
                     }
-                    Ok(acc)
+                };
+                let Some((ms, me, caps_slice)) = found else {
+                    break;
+                };
+                if ms == me && ms == cur {
+                    if search_pos == end {
+                        break;
+                    }
+                    search_pos += 1;
+                    continue;
+                }
+                out_parts.push((false, SplitPart::Str(chars[cur..ms].iter().collect())));
+                chunk_count += 1;
+                if with_regs {
+                    for &(cs, ce) in caps_slice {
+                        if let (Some(a), Some(b)) = (cs, ce) {
+                            out_parts.push((true, SplitPart::Str(chars[a..b].iter().collect())));
+                        } else if !omit_unmatched {
+                            out_parts.push((true, SplitPart::Nil));
+                        }
+                    }
+                }
+                cur = me;
+                search_pos = me;
+            }
+            out_parts.push((false, SplitPart::Str(chars[cur..end].iter().collect())));
+            if !keep_trailing_empty {
+                while matches!(out_parts.last(), Some((false, SplitPart::Str(s))) if s.is_empty()) {
+                    out_parts.pop();
                 }
             }
+            let mut acc = Value::NIL;
+            for (_, part) in out_parts.into_iter().rev() {
+                let v = match part {
+                    SplitPart::Str(s) => vm.heap.alloc_str(&s),
+                    SplitPart::Nil => Value::NIL,
+                };
+                acc = vm.heap.cons(v, acc);
+            }
+            Ok(acc)
         });
 
         self.def_builtin_in_pkg("CL-PPCRE", "REGEX-REPLACE-ALL", |vm, args| {
@@ -693,106 +998,136 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let regex = compile_cached_regex_val(vm, args[0])?;
+            let scanner = resolve_scanner(vm, args[0])?;
             let rep_arg = args[2];
-            if let Some(out) = vm.heap.with_str(rep_arg, |tpl| {
-                with_str_arg(vm, args[1], |target| {
-                    if target.is_ascii() {
-                        let (start, end) = parse_start_end(vm, &args[3..], target.len())?;
-                        let mut out = String::with_capacity(target.len());
-                        out.push_str(&target[..start]);
-                        let slice = AsciiSlice(target.as_bytes());
+            let kw = &args[3..];
+            let preserve_case = lookup_kw(vm, kw, "PRESERVE-CASE").is_some_and(Value::is_truthy);
+            let simple_calls = lookup_kw(vm, kw, "SIMPLE-CALLS").is_some_and(Value::is_truthy);
+
+            if !preserve_case
+                && !simple_calls
+                && let CompiledOrFn::Regex(regex) = &scanner
+                && let Some(out) = vm.heap.with_str(rep_arg, |tpl| {
+                    with_str_arg(vm, args[1], |target| {
+                        if target.is_ascii() {
+                            let (start, end) = parse_start_end(vm, kw, target.len())?;
+                            let mut out = String::with_capacity(end.saturating_sub(start));
+                            let slice = AsciiSlice(target.as_bytes());
+                            let mut caps = vec![(None, None); regex.num_captures];
+                            let mut cur = start;
+                            let mut matched_any = false;
+                            while cur <= end {
+                                let Some((ms, me)) =
+                                    regex.find_into_slice(&slice, cur, end, &mut caps)
+                                else {
+                                    break;
+                                };
+                                matched_any = true;
+                                out.push_str(&target[cur..ms]);
+                                expand_replacement_template(tpl, &slice, ms, me, &caps, &mut out);
+                                if me > cur {
+                                    cur = me;
+                                } else {
+                                    if cur < end {
+                                        out.push(target.as_bytes()[cur] as char);
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                            if cur < end {
+                                out.push_str(&target[cur..end]);
+                            }
+                            return Ok((out, matched_any));
+                        }
+                        let chars: Vec<char> = target.chars().collect();
+                        let (start, end) = parse_start_end(vm, kw, chars.len())?;
+                        let mut out = String::with_capacity(end.saturating_sub(start));
+                        let slice = CharSlice(&chars);
                         let mut caps = vec![(None, None); regex.num_captures];
                         let mut cur = start;
+                        let mut matched_any = false;
                         while cur <= end {
                             let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
                             else {
                                 break;
                             };
-                            out.push_str(&target[cur..ms]);
+                            matched_any = true;
+                            for &ch in &chars[cur..ms] {
+                                out.push(ch);
+                            }
                             expand_replacement_template(tpl, &slice, ms, me, &caps, &mut out);
                             if me > cur {
                                 cur = me;
                             } else {
                                 if cur < end {
-                                    out.push(target.as_bytes()[cur] as char);
+                                    out.push(chars[cur]);
                                 }
                                 cur += 1;
                             }
                         }
-                        out.push_str(&target[cur..]);
-                        return Ok(out);
-                    }
-                    let chars: Vec<char> = target.chars().collect();
-                    let (start, end) = parse_start_end(vm, &args[3..], chars.len())?;
-                    let mut out = String::with_capacity(target.len());
-                    for &ch in &chars[..start] {
-                        out.push(ch);
-                    }
-                    let slice = CharSlice(&chars);
-                    let mut caps = vec![(None, None); regex.num_captures];
-                    let mut cur = start;
-                    while cur <= end {
-                        let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps)
-                        else {
-                            break;
-                        };
-                        for &ch in &chars[cur..ms] {
-                            out.push(ch);
-                        }
-                        expand_replacement_template(tpl, &slice, ms, me, &caps, &mut out);
-                        if me > cur {
-                            cur = me;
-                        } else {
-                            if cur < end {
-                                out.push(chars[cur]);
+                        if cur < end {
+                            for &ch in &chars[cur..end] {
+                                out.push(ch);
                             }
-                            cur += 1;
                         }
-                    }
-                    for &ch in &chars[cur..] {
-                        out.push(ch);
-                    }
-                    Ok(out)
+                        Ok((out, matched_any))
+                    })
                 })
-            }) {
-                let replaced = out??;
-                return Ok(vm.heap.alloc_str(&replaced));
+            {
+                let (replaced, matched_any) = out??;
+                let res_str = vm.heap.alloc_str(&replaced);
+                let matched_val = if matched_any { Value::T } else { Value::NIL };
+                vm.multiple_values.clear();
+                vm.multiple_values
+                    .extend_from_slice(&[res_str, matched_val]);
+                return Ok(res_str);
             }
 
-            let (chars, cap_hint) = with_str_arg(vm, args[1], |target| {
+            let (chars, _) = with_str_arg(vm, args[1], |target| {
                 (target.chars().collect::<Vec<char>>(), target.len())
             })?;
-            let (start, end) = parse_start_end(vm, &args[3..], chars.len())?;
-            let mut out = String::with_capacity(cap_hint);
-            for &ch in &chars[..start] {
-                out.push(ch);
-            }
+            let (start, end) = parse_start_end(vm, kw, chars.len())?;
+            let mut out = String::with_capacity(end.saturating_sub(start));
             let slice = CharSlice(&chars);
-            let mut caps = vec![(None, None); regex.num_captures];
+            let mut caps = match &scanner {
+                CompiledOrFn::Regex(r) => vec![(None, None); r.num_captures],
+                CompiledOrFn::Fn(_) => Vec::new(),
+            };
             let mut cur = start;
             let mut env = LexicalEnv::new();
+            let mut matched_any = false;
             while cur <= end {
-                let Some((ms, me)) = regex.find_into_slice(&slice, cur, end, &mut caps) else {
+                let found = match &scanner {
+                    CompiledOrFn::Regex(r) => r.find_into_slice(&slice, cur, end, &mut caps),
+                    CompiledOrFn::Fn(fn_val) => {
+                        match invoke_fn_scanner(vm, *fn_val, args[1], cur, end)? {
+                            Some(m) => {
+                                caps = m.captures;
+                                Some((m.start, m.end))
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                let Some((ms, me)) = found else {
                     break;
                 };
+                matched_any = true;
                 for &ch in &chars[cur..ms] {
                     out.push(ch);
                 }
-                let rep_val = vm.apply_function(
-                    rep_arg,
-                    &[
-                        args[1],
-                        Value::from_fixnum(start as i64),
-                        Value::from_fixnum(end as i64),
-                        Value::from_fixnum(ms as i64),
-                        Value::from_fixnum(me as i64),
-                        Value::NIL,
-                        Value::NIL,
-                    ],
-                    &mut env,
-                )?;
-                let _ = vm.heap.with_str(rep_val, |s| out.push_str(s));
+                let rep_ctx = RepMatch {
+                    simple_calls,
+                    preserve_case,
+                    target_val: args[1],
+                    start,
+                    end,
+                    ms,
+                    me,
+                    caps: &caps,
+                };
+                let rep_piece = eval_rep_item(vm, rep_arg, &rep_ctx, &slice, &mut env)?;
+                out.push_str(&rep_piece);
                 if me > cur {
                     cur = me;
                 } else {
@@ -802,10 +1137,17 @@ impl Vm {
                     cur += 1;
                 }
             }
-            for &ch in &chars[cur..] {
-                out.push(ch);
+            if cur < end {
+                for &ch in &chars[cur..end] {
+                    out.push(ch);
+                }
             }
-            Ok(vm.heap.alloc_str(&out))
+            let res_str = vm.heap.alloc_str(&out);
+            let matched_val = if matched_any { Value::T } else { Value::NIL };
+            vm.multiple_values.clear();
+            vm.multiple_values
+                .extend_from_slice(&[res_str, matched_val]);
+            Ok(res_str)
         });
     }
 
@@ -1776,10 +2118,9 @@ enum RegexNode {
     Space(bool),
     Word(bool),
     Class(CharClass),
-    Group {
-        cap_idx: Option<usize>,
-        inner: Vec<RegexNode>,
-    },
+    Seq(Vec<RegexNode>),
+    CaptureStart(usize),
+    CaptureEnd(usize),
     Alt(Vec<Vec<RegexNode>>),
     Repeat {
         inner: Box<RegexNode>,
@@ -1788,6 +2129,8 @@ enum RegexNode {
         greedy: bool,
     },
 }
+
+type CaptureSnap = Vec<(Option<usize>, Option<usize>)>;
 
 struct CompiledRegex {
     nodes: Vec<RegexNode>,
@@ -1906,10 +2249,7 @@ impl RegexParser {
                             if self.peek() == Some(')') {
                                 self.next();
                                 self.case_insensitive = true;
-                                return Ok(RegexNode::Group {
-                                    cap_idx: None,
-                                    inner: Vec::new(),
-                                });
+                                return Ok(RegexNode::Seq(Vec::new()));
                             }
                             if self.peek() == Some(':') {
                                 self.next();
@@ -1926,7 +2266,15 @@ impl RegexParser {
                 if self.next() != Some(')') {
                     return Err("Unclosed '(' in regex".to_string());
                 }
-                Ok(RegexNode::Group { cap_idx, inner })
+                if let Some(id) = cap_idx {
+                    let mut wrapped = Vec::with_capacity(inner.len() + 2);
+                    wrapped.push(RegexNode::CaptureStart(id));
+                    wrapped.extend(inner);
+                    wrapped.push(RegexNode::CaptureEnd(id));
+                    Ok(RegexNode::Seq(wrapped))
+                } else {
+                    Ok(RegexNode::Seq(inner))
+                }
             }
             '\\' => {
                 let esc = self
@@ -2248,32 +2596,34 @@ impl CompiledRegex {
                 }
                 None
             }
-            RegexNode::Group { cap_idx, inner } => {
-                if let Some(id) = cap_idx {
-                    let saved = caps[*id];
-                    let mut inner_matches = Vec::new();
-                    self.collect_group_ends(inner, text, pos, end, &mut inner_matches);
-                    for g_end in inner_matches {
-                        let snap = caps.to_vec();
-                        caps[*id] = (Some(pos), Some(g_end));
-                        if let Some(m) = self.match_seq(&seq[1..], rest, text, g_end, end, caps) {
-                            return Some(m);
-                        }
-                        caps.copy_from_slice(&snap);
-                    }
-                    caps[*id] = saved;
-                    None
-                } else {
-                    let mut next_rest = Vec::with_capacity(rest.len() + 1);
-                    next_rest.push(&seq[1..]);
-                    next_rest.extend_from_slice(rest);
-                    let snap = caps.to_vec();
-                    if let Some(m) = self.match_seq(inner, &next_rest, text, pos, end, caps) {
-                        return Some(m);
-                    }
-                    caps.copy_from_slice(&snap);
-                    None
+            RegexNode::Seq(inner) => {
+                let mut next_rest = Vec::with_capacity(rest.len() + 1);
+                next_rest.push(&seq[1..]);
+                next_rest.extend_from_slice(rest);
+                let snap = caps.to_vec();
+                if let Some(m) = self.match_seq(inner, &next_rest, text, pos, end, caps) {
+                    return Some(m);
                 }
+                caps.copy_from_slice(&snap);
+                None
+            }
+            RegexNode::CaptureStart(id) => {
+                let saved = caps[*id];
+                caps[*id] = (Some(pos), None);
+                let res = self.match_seq(&seq[1..], rest, text, pos, end, caps);
+                if res.is_none() {
+                    caps[*id] = saved;
+                }
+                res
+            }
+            RegexNode::CaptureEnd(id) => {
+                let saved = caps[*id];
+                caps[*id].1 = Some(pos);
+                let res = self.match_seq(&seq[1..], rest, text, pos, end, caps);
+                if res.is_none() {
+                    caps[*id] = saved;
+                }
+                res
             }
             RegexNode::Repeat {
                 inner,
@@ -2292,32 +2642,6 @@ impl CompiledRegex {
                 end,
                 caps,
             ),
-        }
-    }
-
-    fn collect_group_ends<T: RegexText + ?Sized>(
-        &self,
-        inner: &[RegexNode],
-        text: &T,
-        pos: usize,
-        end: usize,
-        out: &mut Vec<usize>,
-    ) {
-        let mut dummy = vec![(None, None); self.num_captures];
-        if let Some(m) = self.match_seq(inner, &[], text, pos, end, &mut dummy) {
-            out.push(m);
-            // Also try shorter matches if greedy quantifier inside group over-consumed
-            let mut sub = m;
-            while sub > pos {
-                sub -= 1;
-                let mut dummy2 = vec![(None, None); self.num_captures];
-                if let Some(m2) = self.match_seq(inner, &[], text, pos, sub, &mut dummy2)
-                    && m2 <= sub
-                    && !out.contains(&m2)
-                {
-                    out.push(m2);
-                }
-            }
         }
     }
 
@@ -2421,13 +2745,13 @@ impl CompiledRegex {
             );
         }
 
-        // Now min == 0: collect all reachable step positions up to `max`
+        // Now min == 0: collect all reachable step positions and capture snapshots up to `max`
         let limit = max.unwrap_or(usize::MAX);
-        let mut positions = vec![pos];
+        let mut states: Vec<(usize, CaptureSnap)> = vec![(pos, caps.to_vec())];
         let mut cur_pos = pos;
-        while positions.len() - 1 < limit {
-            let mut probe_caps = caps.to_vec();
-            let Some(next_p) = self.match_seq(one_atom, &[], text, cur_pos, end, &mut probe_caps)
+        let mut cur_caps = caps.to_vec();
+        while states.len() - 1 < limit {
+            let Some(next_p) = self.match_seq(one_atom, &[], text, cur_pos, end, &mut cur_caps)
             else {
                 break;
             };
@@ -2435,26 +2759,25 @@ impl CompiledRegex {
                 break;
             }
             cur_pos = next_p;
-            positions.push(cur_pos);
+            states.push((cur_pos, cur_caps.clone()));
         }
 
         if greedy {
-            for &p in positions.iter().rev() {
-                let snap = caps.to_vec();
-                if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+            for (p, step_caps) in states.iter().rev() {
+                caps.copy_from_slice(step_caps);
+                if let Some(m) = self.match_seq(tail, rest, text, *p, end, caps) {
                     return Some(m);
                 }
-                caps.copy_from_slice(&snap);
             }
         } else {
-            for &p in &positions {
-                let snap = caps.to_vec();
-                if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
+            for (p, step_caps) in &states {
+                caps.copy_from_slice(step_caps);
+                if let Some(m) = self.match_seq(tail, rest, text, *p, end, caps) {
                     return Some(m);
                 }
-                caps.copy_from_slice(&snap);
             }
         }
+        caps.copy_from_slice(&states[0].1);
         None
     }
 }
