@@ -1616,10 +1616,7 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(args[1]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[1]));
             };
-            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id]
-                .iter()
-                .map(|(_, k, v)| (*k, *v))
-                .collect();
+            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id].iter().collect();
             let mut env = LexicalEnv::new();
             for (k, v) in entries {
                 let _ = vm.apply_function(fn_val, &[k, v], &mut env)?;

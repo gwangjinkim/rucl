@@ -1740,3 +1740,249 @@ fn jit_inline_fill_pointer() {
         vec![(host_op::FILL_POINTER, 0), (host_op::FILL_POINTER, 0)]
     );
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_call_indirect_and_generic1_fast_and_miss_paths() {
+    use rucl_core::{ClassId, Value};
+    use rucl_jit::{
+        JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx, compile_jit,
+        compile_jit_with_min_arity, host_op,
+    };
+
+    struct DispatchHost {
+        calls: Vec<(u32, u64, Vec<Value>)>,
+    }
+    impl JitHost for DispatchHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push((op_kind, op_arg, args.to_vec()));
+            Some(Value::from_fixnum(-77))
+        }
+    }
+
+    // Callee 0: (lambda (x &optional (y 10)) (+ x (if (unboundp y) 10 y)))
+    // Wait: use min_arity=1, max_arity=2 where omitted optional is Value::UNBOUND!
+    let opt_callee = compile_jit_with_min_arity(
+        &JitProgram {
+            arity: 2,
+            ops: vec![
+                JitOp::JumpIfBound { slot: 1, target: 4 },
+                JitOp::Const(Value::from_fixnum(10)),
+                JitOp::PopSetLocal(1),
+                JitOp::Jump(4),
+                JitOp::GetLocal(0),
+                JitOp::GetLocal(1),
+                JitOp::Add2,
+                JitOp::Return,
+            ],
+        },
+        1,
+    )
+    .expect("compile opt_callee");
+
+    // Callee 1: exact 1-arg method target (returns 900 + (if fixnum arg then arg else 1))
+    let gf_method = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Pop,
+            JitOp::Const(Value::from_fixnum(900)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile gf_method");
+
+    // Caller for CallIndirect(1)
+    let caller_ind1 = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::CallIndirect(1),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile caller_ind1");
+
+    // Caller for CallIndirect(2)
+    let caller_ind2 = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::GetLocal(2),
+            JitOp::CallIndirect(2),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile caller_ind2");
+
+    // Caller for CallGeneric1 { expected_cid: 42, callee_bc: 1, sym_raw: 777 }
+    let caller_gf1 = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::CallGeneric1 {
+                expected_cid: 42,
+                callee_bc: 1,
+                sym_raw: 777,
+            },
+            JitOp::Return,
+        ],
+    })
+    .expect("compile caller_gf1");
+
+    let entries = vec![
+        opt_callee.internal_entry_addr(),
+        gf_method.internal_entry_addr(),
+    ];
+    let arities = vec![
+        1_u32 | (2_u32 << 16), // bc 0: min=1, max=2
+        1_u32 | (1_u32 << 16), // bc 1: min=1, max=1
+    ];
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &entries);
+    ctx.set_jit_arities(&arities);
+    let mut host = DispatchHost { calls: Vec::new() };
+
+    let fn0 = Value::from_function(2, 0);
+    let fn1 = Value::from_function(2, 1);
+
+    // CallIndirect fast path with 1 arg (default y=10) & 2 args -> ZERO host fallbacks!
+    assert_eq!(
+        caller_ind1.call_with_ctx(&[fn0, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(15))
+    );
+    assert_eq!(
+        caller_ind2.call_with_ctx(
+            &[fn0, Value::from_fixnum(5), Value::from_fixnum(20)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(25))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    // CallIndirect arity miss (passing 2 args to 1-arg fn1) & non-kind-2 miss fall back cleanly!
+    assert_eq!(
+        caller_ind2.call_with_ctx(
+            &[fn1, Value::from_fixnum(1), Value::from_fixnum(2)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(-77))
+    );
+    assert_eq!(
+        caller_ind1.call_with_ctx(&[Value::NIL, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-77))
+    );
+    assert_eq!(host.calls.len(), 2);
+    assert_eq!(host.calls[0].0, host_op::CALL_INDIRECT);
+    assert_eq!(host.calls[1].0, host_op::CALL_INDIRECT);
+    host.calls.clear();
+
+    // CallGeneric1 ClassId match -> direct native BLR (0 host calls); mismatch -> CALL_GLOBAL fallback
+    let match_inst = Value::from_instance(ClassId(42), 0);
+    let other_inst = Value::from_instance(ClassId(99), 0);
+    assert_eq!(
+        caller_gf1.call_with_ctx(&[match_inst], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(900))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    assert_eq!(
+        caller_gf1.call_with_ctx(&[other_inst], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-77))
+    );
+    assert_eq!(
+        host.calls,
+        vec![(host_op::CALL_GLOBAL, 777, vec![other_inst])]
+    );
+}
+
+#[test]
+fn jit_inline_proper_list_length_and_fallbacks() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct LengthHost {
+        fallbacks: Vec<(u32, Value)>,
+    }
+    impl JitHost for LengthHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push((op_kind, args[0]));
+            Some(Value::from_fixnum(-42))
+        }
+    }
+
+    let len_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Length, JitOp::Return],
+    })
+    .expect("compile length");
+
+    let mut arena = ConsArena::with_nursery_capacity(1024);
+    // Mixed nursery + old proper list of length 5
+    let old_tail = arena.cons_old(Value::from_fixnum(5), Value::NIL);
+    let old_pair = arena.cons_old(Value::from_fixnum(4), old_tail);
+    let n3 = arena.cons(Value::from_fixnum(3), old_pair);
+    let n2 = arena.cons(Value::from_fixnum(2), n3);
+    let n1 = arena.cons(Value::from_fixnum(1), n2);
+
+    // Dotted list: must fall back cleanly to FALLBACK_LENGTH (error path)
+    let dotted = arena.cons(Value::from_fixnum(1), Value::from_fixnum(2));
+
+    // >64 elements list: must fall back cleanly to FALLBACK_LENGTH (bounded loop)
+    let mut long_list = Value::NIL;
+    for i in 0..70 {
+        long_list = arena.cons_old(Value::from_fixnum(i), long_list);
+    }
+
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = LengthHost {
+        fallbacks: Vec::new(),
+    };
+
+    assert_eq!(
+        len_fn.call_with_ctx(&[Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(0))
+    );
+    assert_eq!(
+        len_fn.call_with_ctx(&[n1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(5))
+    );
+    assert_eq!(host.fallbacks, Vec::new());
+
+    assert_eq!(
+        len_fn.call_with_ctx(&[dotted], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        len_fn.call_with_ctx(&[long_list], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-42))
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![
+            (host_op::FALLBACK_LENGTH, dotted),
+            (host_op::FALLBACK_LENGTH, long_list),
+        ]
+    );
+}

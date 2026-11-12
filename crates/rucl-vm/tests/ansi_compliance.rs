@@ -3180,3 +3180,219 @@ fn ansi_p30_ecosystem_intrinsics_protected_from_defun() {
         .unwrap();
     assert_eq!(p_int.as_fixnum(), Some(-123_456));
 }
+
+#[test]
+fn ansi_p31_o1_hash_tables_tests_and_scale() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(let ((ht-eq (make-hash-table :test 'eq))
+                   (ht-eql (make-hash-table :size 64))
+                   (ht-equal (make-hash-table :test #'equal))
+                   (ht-equalp (make-hash-table :test #'equalp)))
+               ;; Check HASH-TABLE-TEST & HASH-TABLE-SIZE
+               (let ((tests (list (hash-table-test ht-eq)
+                                  (hash-table-test ht-eql)
+                                  (hash-table-test ht-equal)
+                                  (hash-table-test ht-equalp)))
+                     (ok-size (>= (hash-table-size ht-eql) 64)))
+                 ;; EQL distinguishes \"abc\" copies unless EQUAL/EQUALP, matches same double-float value
+                 (let ((d1 (+ 1.25d0 0.25d0))
+                       (d2 (+ 1.0d0 0.5d0)))
+                   (setf (gethash d1 ht-eql) :found-dbl)
+                   ;; EQUAL matches distinct strings and cons trees
+                   (setf (gethash (concatenate 'string \"ab\" \"c\") ht-equal) 77)
+                   (setf (gethash (list 1 (list 2 3)) ht-equal) 88)
+                   ;; EQUALP matches case-insensitively and 1 == 1.0d0
+                   (setf (gethash \"Hello\" ht-equalp) 99)
+                   (setf (gethash 5 ht-equalp) 55)
+                   ;; Scale test: 10,000 inserts + lookups + 5,000 remhash
+                   (let ((big (make-hash-table :test #'eql))
+                         (sum 0))
+                     (dotimes (i 10000)
+                       (setf (gethash i big) (* i 2)))
+                     (dotimes (i 5000)
+                       (remhash (* i 2) big))
+                     (dotimes (i 10000)
+                       (let ((v (gethash i big 0)))
+                         (incf sum v)))
+                     (list tests
+                           ok-size
+                           (gethash d2 ht-eql)
+                           (gethash \"abc\" ht-equal)
+                           (gethash '(1 (2 3)) ht-equal)
+                           (gethash \"HELLO\" ht-equalp)
+                           (gethash 5.0d0 ht-equalp)
+                           (hash-table-count big)
+                           sum)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    // sum of odd i in 0..10000 of 2*i = 2 * sum_{k=0..4999} (2k+1) = 2 * 5000^2 = 50,000,000
+    assert_eq!(
+        printed,
+        "((EQ EQL EQUAL EQUALP) T :FOUND-DBL 77 88 99 55 5000 50000000)"
+    );
+}
+
+#[test]
+fn ansi_p31_jit_call_indirect_and_clos_dispatch() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-add-one (x) (+ x 1))
+               (defun p31-ho-sum (fn n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (funcall fn i)))))
+               (defclass p31-shape () ())
+               (defclass p31-rect (p31-shape)
+                 ((w :initarg :w :accessor p31-rect-w)
+                  (h :initarg :h :accessor p31-rect-h)))
+               (defclass p31-circle (p31-shape)
+                 ((r :initarg :r :accessor p31-circle-r)))
+               (defgeneric p31-area (shape))
+               (defmethod p31-area ((s p31-rect))
+                 (* (p31-rect-w s) (p31-rect-h s)))
+               (defmethod p31-area ((s p31-circle))
+                 (* 3 (p31-circle-r s) (p31-circle-r s)))
+               (defun p31-sum-areas (shape n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-area shape)))))
+               (let* ((lam (lambda (x) (+ x 2)))
+                      (k 3)
+                      (cap (lambda (x) (+ x k)))
+                      (r (make-instance 'p31-rect :w 6 :h 7))
+                      (c (make-instance 'p31-circle :r 5))
+                      (s1 (p31-ho-sum #'p31-add-one 200))
+                      (s2 (p31-ho-sum lam 200))
+                      (s3 (p31-ho-sum cap 200))
+                      (a1 (p31-sum-areas r 200))
+                      (a2 (p31-sum-areas c 200)))
+                 ;; Redefine primary method dynamically -> must invalidate inline cache!
+                 (defmethod p31-area ((s p31-rect))
+                   (+ (p31-rect-w s) (p31-rect-h s)))
+                 ;; Warm cached GF caller + class redefinition epoch invalidation check
+                 (defun p31-sum-areas-cached (shape n)
+                   (let ((acc 0))
+                     (dotimes (i n acc)
+                       (incf acc (p31-area shape)))))
+                 (let ((a3 (p31-sum-areas r 10))
+                       (a4 (p31-sum-areas-cached r 10)))
+                   (defclass p31-rect (p31-shape)
+                     ((w :initarg :w :accessor p31-rect-w)
+                      (h :initarg :h :accessor p31-rect-h)))
+                   (defmethod p31-area ((s p31-rect))
+                     (* 10 (+ (p31-rect-w s) (p31-rect-h s))))
+                   (let ((a5 (p31-sum-areas-cached (make-instance 'p31-rect :w 6 :h 7) 10)))
+                     (list s1 s2 s3 a1 a2 a3 a4 a5
+                           (compiled-function-p lam)
+                           (compiled-function-p cap)
+                           (sb-ext:function-tier #'p31-ho-sum)
+                           (sb-ext:function-tier #'p31-sum-areas)
+                           (sb-ext:function-tier #'p31-sum-areas-cached)
+                           (sb-ext:function-tier lam)
+                           (sb-ext:function-tier cap))))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    let expected = format!(
+        "(20100 20300 20500 8400 15000 130 130 1300 T T {expected_tier} {expected_tier} {expected_tier} {expected_tier} {expected_tier})"
+    );
+    assert_eq!(vm.heap.prin1(res), expected);
+}
+
+#[test]
+fn ansi_p31_optional_supplied_p_and_key_jit_specialization() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-opt-sp (x &optional (y 10 y-p))
+                 (if y-p (+ x y) (* x 100)))
+               (defun p31-sum-opt-sp (n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (if (evenp i)
+                                   (p31-opt-sp i)
+                                   (p31-opt-sp i 5))))))
+               (defun p31-key-fn (x &key (step 1 step-p) (bias 0))
+                 (+ (* x step) bias (if step-p 1000 0)))
+               (defun p31-sum-key (n s b)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-key-fn i :bias b :step s)))))
+               (defun p31-sum-key-default (n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-key-fn i :bias 2)))))
+               (list
+                 (p31-opt-sp 3)
+                 (p31-opt-sp 3 7)
+                 (funcall #'p31-opt-sp 4)
+                 (funcall #'p31-opt-sp 4 5)
+                 (handler-case (funcall #'p31-opt-sp 1 2 3) (program-error () :too-many))
+                 (p31-sum-opt-sp 10)
+                 (p31-key-fn 5 :step 2 :step 99)
+                 (p31-key-fn 5 :bogus 123 :allow-other-keys t)
+                 (handler-case (p31-key-fn 5 :bogus 1) (program-error () :unknown-key))
+                 (funcall #'p31-key-fn 5 :step 2)
+                 (p31-sum-key 10 2 3)
+                 (p31-sum-key-default 10)
+                 (sb-ext:function-tier #'p31-opt-sp)
+                 (sb-ext:function-tier #'p31-sum-opt-sp)
+                 (sb-ext:function-tier #'p31-key-fn)
+                 (sb-ext:function-tier #'p31-sum-key)
+                 (sb-ext:function-tier #'p31-sum-key-default)))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    // p31-sum-opt-sp(10): evens 0+200+400+600+800 = 2000; odds 6+8+10+12+14 = 50 -> 2050
+    // p31-sum-key(10, 2, 3): sum_{0..9}(2i + 3 + 1000) = 90 + 30 + 10000 = 10120
+    // p31-sum-key-default(10): sum_{0..9}(i + 2) = 45 + 20 = 65
+    let expected = format!(
+        "(300 10 400 9 :TOO-MANY 2050 1010 5 :UNKNOWN-KEY 1010 10120 65 {expected_tier} {expected_tier} {expected_tier} {expected_tier} {expected_tier})"
+    );
+    assert_eq!(vm.heap.prin1(res), expected);
+}
+
+#[test]
+fn ansi_p31_jit_list_length_and_call_builtin_invalidation() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-list-len (x) (length x))
+               (defun p31-long-list (n)
+                 (let ((acc nil))
+                   (dotimes (i n acc) (push i acc))))
+               (let ((short '(10 20 30 40))
+                     (long (p31-long-list 90))
+                     (dotted '(1 . 2)))
+                 ;; Warm p31-list-len past JIT threshold
+                 (dotimes (i 200) (p31-list-len short))
+                 (let ((l0 (p31-list-len nil))
+                       (l1 (p31-list-len short))
+                       (l2 (p31-list-len long))
+                       (d-err (handler-case (p31-list-len dotted)
+                                (type-error () :dotted-err))))
+                   ;; Verify CALL_BUILTIN invalidation when target symbol is redefined
+                   (defun p31-helper-target (x) (identity x))
+                   (defun p31-call-builtin-holder (x) (p31-helper-target x))
+                   (defun p31-ident-wrap (x) (identity x))
+                   (dotimes (i 200) (p31-ident-wrap i))
+                   (let ((v1 (p31-ident-wrap 7)))
+                     (setf (symbol-function 'identity) (lambda (z) (+ z 100)))
+                     (let ((v2 (p31-ident-wrap 7)))
+                       ;; Restore original behavior not strictly needed for isolated vm, return summary
+                       (list l0 l1 l2 d-err v1 v2 (sb-ext:function-tier #'p31-list-len)))))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!("(0 4 90 :DOTTED-ERR 7 107 {expected_tier})")
+    );
+}

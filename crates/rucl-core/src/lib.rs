@@ -6,7 +6,10 @@ pub mod bigint;
 pub mod symbol;
 pub mod value;
 
-pub use arena::{Cons, ConsArena, Heap, HeapSnapshot, SpecializedVector, VectorMeta, VectorSlab};
+pub use arena::{
+    Cons, ConsArena, HashTest, Heap, HeapSnapshot, LispHashTable, SpecializedVector, VectorMeta,
+    VectorSlab,
+};
 pub use bigint::{BigInt, ratio_to_f64};
 pub use symbol::{PackageId, SymbolId, SymbolStatus, SymbolTable};
 pub use value::{ClassId, ConsId, Tag, Value};

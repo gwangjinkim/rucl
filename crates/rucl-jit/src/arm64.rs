@@ -18,6 +18,7 @@ enum Cond {
     Eq = 0x0,
     Ne = 0x1,
     Hs = 0x2,
+    Lo = 0x3,
     Mi = 0x4,
     Vs = 0x6,
     Hi = 0x8,
@@ -1970,8 +1971,51 @@ impl Arm64Assembler {
         let br_done_nil = self.here();
         self.emit(0);
 
+        let chk_cons = self.here();
+        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (chk_cons - br_not_nil) as i32);
+        self.emit(enc::and_imm_0xf(15, ra));
+        self.emit(enc::cmp_imm12(15, 1)); // TAG_CONS
+        let br_not_cons = self.here();
+        self.emit(0);
+        if ra != 9 {
+            self.emit(enc::mov_reg(9, ra));
+        }
+        self.emit(enc::movz(13, 0, 0)); // len = 0
+        let list_loop = self.here();
+        self.emit(enc::cmp_imm12(13, 64));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::and_imm_0x1f(15, 9));
+        self.emit(enc::cmp_imm12(15, 0x11));
+        let br_not_nursery = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(9, 8, 0, 8, fallback_target);
+        let br_list_next = self.here();
+        self.emit(0);
+        let list_chk_old = self.here();
+        self.code[br_not_nursery] =
+            enc::b_cond_off(Cond::Ne, (list_chk_old - br_not_nursery) as i32);
+        self.emit(enc::and_imm_0xf(15, 9));
+        self.emit(enc::cmp_imm12(15, 1));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(9, 24, 16, 8, fallback_target);
+        let list_next = self.here();
+        self.code[br_list_next] = enc::b_off((list_next - br_list_next) as i32);
+        self.emit(enc::add_x_imm12(13, 13, 1));
+        self.emit(enc::cmp_imm12(9, 2)); // NIL?
+        self.emit(enc::b_cond_off(
+            Cond::Ne,
+            -((self.here() - list_loop) as i32),
+        ));
+        let rd_list = Self::dst_reg(seq_slot, 13);
+        self.emit(enc::lsl_imm(rd_list, 13, 3));
+        self.finish_slot_write(seq_slot, rd_list);
+        let br_done_list = self.here();
+        self.emit(0);
+
         let chk_short = self.here();
-        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_nil) as i32);
+        self.code[br_not_cons] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_cons) as i32);
         self.emit(enc::and_imm_0xff(15, ra));
         self.emit(enc::cmp_imm12(15, 0x23));
         let br_not_short = self.here();
@@ -2000,6 +2044,7 @@ impl Arm64Assembler {
 
         let done = self.here();
         self.code[br_done_nil] = enc::b_off((done - br_done_nil) as i32);
+        self.code[br_done_list] = enc::b_off((done - br_done_list) as i32);
         self.code[br_done_short] = enc::b_off((done - br_done_short) as i32);
     }
 
@@ -2134,6 +2179,8 @@ pub(crate) fn compile_arm64(
             JitOp::CallExtern { argc, .. } | JitOp::CallExternPadded { argc, .. } => {
                 Some(u16::from(*argc))
             }
+            JitOp::CallIndirect(argc) => Some(u16::from(*argc) + 1),
+            JitOp::CallGeneric1 { .. } => Some(1),
             JitOp::SetElem(_) => Some(3),
             _ => None,
         })
@@ -2160,6 +2207,8 @@ pub(crate) fn compile_arm64(
                 | JitOp::TailCallSelf(_)
                 | JitOp::CallExtern { .. }
                 | JitOp::CallExternPadded { .. }
+                | JitOp::CallIndirect(_)
+                | JitOp::CallGeneric1 { .. }
         ) || matches!(op, JitOp::HostCall { kind, .. } if host_op::may_produce_mv(u32::from(*kind)))
     });
 
@@ -2904,6 +2953,95 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::ldr_uimm(15, 15, 0));
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+                asm.clear_mv_if_needed();
+                asm.emit(enc::blr_reg(15));
+                asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));
+            }
+            JitOp::CallIndirect(argc) => {
+                let fn_slot = d - 1 - u16::from(argc);
+                let arg_base = d - u16::from(argc);
+                let miss_cold = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::CALL_INDIRECT,
+                    op_arg: 0,
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: Some((fn_slot, argc + 1)),
+                    dst_slot: Some(fn_slot),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                let fn_reg = asm.load_slot(fn_slot, 9);
+                asm.emit_mov_imm64(10, 0xFFF);
+                asm.emit(enc::and_reg(10, fn_reg, 10));
+                asm.emit(enc::cmp_imm12(10, 0x205));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+
+                asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+                asm.emit(enc::ldr_w_uimm(10, 28, 128)); // jit_arities_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+
+                asm.emit(enc::ldr_uimm(11, 28, 120)); // jit_arities_ptr
+                asm.emit(enc::add_lsl(11, 11, 9, 2));
+                asm.emit(enc::ldr_w_uimm(12, 11, 0));
+                asm.emit(enc::and_imm_0xffff(13, 12)); // min_arity
+                asm.emit(enc::lsr_imm(14, 12, 16)); // max_arity
+                asm.emit(enc::movz(10, u16::from(argc), 0));
+                asm.emit(enc::cmp_w_reg(10, 13));
+                asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(miss_cold));
+                asm.emit(enc::cmp_w_reg(10, 14));
+                asm.emit_branch(BranchKind::Cond(Cond::Hi), BranchTarget::Cold(miss_cold));
+
+                asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
+                asm.emit(enc::add_lsl(15, 15, 9, 3));
+                asm.emit(enc::ldr_uimm(15, 15, 0));
+                asm.emit(enc::cmp_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+
+                asm.emit_setup_args(arg_base, argc);
+                for pad_i in u16::from(argc)..8 {
+                    asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
+                }
+                asm.clear_mv_if_needed();
+                asm.emit(enc::blr_reg(15));
+                asm.emit_call_return_check(fn_slot, Some(BranchTarget::Cold(miss_cold)));
+            }
+            JitOp::CallGeneric1 {
+                expected_cid,
+                callee_bc,
+                sym_raw,
+            } => {
+                let arg_base = d - 1;
+                let miss_cold = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::CALL_GLOBAL,
+                    op_arg: u64::from(sym_raw),
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: Some((arg_base, 1)),
+                    dst_slot: Some(arg_base),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                let arg_reg = asm.load_slot(arg_base, 9);
+                asm.emit(enc::mov_w_reg(9, arg_reg));
+                asm.emit_mov_imm64(10, (u64::from(expected_cid) << 8) | 0x06);
+                asm.emit(enc::cmp_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+
+                asm.emit(enc::movz(9, callee_bc, 0));
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+                asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
+                asm.emit(enc::add_lsl(15, 15, 9, 3));
+                asm.emit(enc::ldr_uimm(15, 15, 0));
+                asm.emit(enc::cmp_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+
+                asm.emit_setup_args(arg_base, 1);
                 asm.clear_mv_if_needed();
                 asm.emit(enc::blr_reg(15));
                 asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));

@@ -259,6 +259,7 @@ pub struct GenericFunction {
     pub max_spec_len: u8,
     pub has_eql_specializers: bool,
     pub dispatch_cache: Vec<EffectiveMethodCacheEntry>,
+    pub gf_epoch: u64,
 }
 
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
@@ -691,6 +692,8 @@ pub struct Vm {
     pub(crate) bc_stack_pool: Vec<BcStackPair>,
     /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
     pub(crate) jit_entries: Vec<usize>,
+    /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
+    pub(crate) jit_arities: Vec<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -780,6 +783,7 @@ impl Vm {
             cached_thread_tag: None,
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
+            jit_arities: Vec::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),
@@ -4797,6 +4801,7 @@ impl Vm {
         self.class_by_name.insert(class_sym, class_id);
         for gf in &mut self.generics {
             gf.dispatch_cache.clear();
+            gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
         }
         Ok(parts[0])
     }
@@ -4821,6 +4826,7 @@ impl Vm {
             max_spec_len: 0,
             has_eql_specializers: false,
             dispatch_cache: Vec::new(),
+            gf_epoch: 0,
         });
         self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
         gf_idx
@@ -4861,6 +4867,7 @@ impl Vm {
             .iter()
             .any(|m| m.eql_specializers.iter().any(Option::is_some));
         gf.dispatch_cache.clear();
+        gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
     }
 
     fn eval_defgeneric(
@@ -4996,6 +5003,7 @@ impl Vm {
                 closure: closure_val,
             },
         );
+        self.maybe_compile_closure_eager(closure_val);
         Ok(parts[0])
     }
 
@@ -10381,10 +10389,7 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(ht_val) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht_val));
             };
-            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id]
-                .iter()
-                .map(|(_, k, v)| (*k, *v))
-                .collect();
+            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id].iter().collect();
             let mut list = Value::NIL;
             for (k, v) in entries.into_iter().rev() {
                 let pair = vm.heap.cons(k, v);
@@ -12357,8 +12362,77 @@ impl Vm {
             Ok(v1)
         });
 
-        // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`)
-        self.def_builtin("MAKE-HASH-TABLE", |vm, _| Ok(vm.heap.alloc_hash_table()));
+        // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`, `HASH-TABLE-TEST`, `HASH-TABLE-SIZE`, `HASH-TABLE-P`)
+        self.def_builtin("MAKE-HASH-TABLE", |vm, args| {
+            let mut test = rucl_core::HashTest::Eql;
+            let mut size = 0usize;
+            let mut i = 0;
+            while i + 1 < args.len() {
+                if let Some(kw) = args[i].as_symbol_raw() {
+                    let kw_name = vm.heap.symbols.name(SymbolId(kw));
+                    if kw_name.eq_ignore_ascii_case("TEST") {
+                        let t_val = args[i + 1];
+                        let test_name = if let Some(s) = t_val.as_symbol_raw() {
+                            Some(vm.heap.symbols.name(SymbolId(s)))
+                        } else if let Some((1, bi)) = t_val.as_function() {
+                            vm.builtins.get(bi as usize).map(|(n, _)| *n)
+                        } else {
+                            None
+                        };
+                        if let Some(name) = test_name {
+                            match name.to_ascii_uppercase().as_str() {
+                                "EQ" => test = rucl_core::HashTest::Eq,
+                                "EQL" => test = rucl_core::HashTest::Eql,
+                                "EQUAL" => test = rucl_core::HashTest::Equal,
+                                "EQUALP" => test = rucl_core::HashTest::Equalp,
+                                _ => {
+                                    return Err(vm.make_error(
+                                        "TYPE-ERROR",
+                                        "Invalid :TEST for MAKE-HASH-TABLE",
+                                        t_val,
+                                    ));
+                                }
+                            }
+                        }
+                    } else if kw_name.eq_ignore_ascii_case("SIZE")
+                        && let Some(n) = args[i + 1].as_fixnum()
+                        && n >= 0
+                    {
+                        size = n as usize;
+                    }
+                }
+                i += 2;
+            }
+            Ok(vm.heap.alloc_hash_table_with(test, size))
+        });
+        self.def_builtin("HASH-TABLE-P", |vm, args| {
+            let v = args.first().copied().unwrap_or(Value::NIL);
+            Ok(if vm.heap.hash_table_id(v).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("HASH-TABLE-TEST", |vm, args| {
+            let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            };
+            let name = match vm.heap.hash_tables[ht_id].test {
+                rucl_core::HashTest::Eq => "EQ",
+                rucl_core::HashTest::Eql => "EQL",
+                rucl_core::HashTest::Equal => "EQUAL",
+                rucl_core::HashTest::Equalp => "EQUALP",
+            };
+            Ok(vm.heap.symbols.intern_cl(name))
+        });
+        self.def_builtin("HASH-TABLE-SIZE", |vm, args| {
+            let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            };
+            Ok(Value::from_fixnum(
+                vm.heap.hash_tables[ht_id].capacity() as i64
+            ))
+        });
         self.def_builtin("GETHASH", |vm, args| {
             vm.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
         });

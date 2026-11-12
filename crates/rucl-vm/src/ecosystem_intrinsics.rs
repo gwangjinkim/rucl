@@ -287,10 +287,7 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(ht) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
             };
-            let pairs: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id]
-                .iter()
-                .map(|(_, k, v)| (*k, *v))
-                .collect();
+            let pairs: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id].iter().collect();
             let mut cons_list = Vec::with_capacity(pairs.len());
             for (k, v) in pairs {
                 cons_list.push(vm.heap.cons(k, v));
