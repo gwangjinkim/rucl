@@ -1678,3 +1678,58 @@ deftest_ansi!(
            (type-error () :caught))))",
     "(NIL NIL NIL 1 :CAUGHT)"
 );
+
+deftest_ansi!(
+    ansi_multi_method_dispatch_and_every_sequences,
+    "(progn
+       (defclass eseq-box ()
+         ((actual-seq :initarg :actual-seq :accessor eseq-actual)))
+       (defgeneric equalp-seq (x y)
+         (:method (x y) (equalp x y))
+         (:method ((x cons) (y cons))
+           (and (loop while (and (consp x) (consp y))
+                      always (equalp-seq (pop x) (pop y)))
+                (equalp-seq x y)))
+         (:method ((x vector) (y vector))
+           (and (= (length x) (length y))
+                (every #'equalp-seq x y)))
+         (:method ((x eseq-box) y) (equalp-seq (eseq-actual x) y))
+         (:method (x (y eseq-box)) (equalp-seq x (eseq-actual y))))
+       (let ((e (make-instance 'eseq-box :actual-seq '(#\\a #\\b))))
+         (list
+           (equalp-seq e e)
+           (equalp-seq '(#\\a #\\b) e)
+           (equalp-seq \"ab\" \"ab\")
+           (equalp-seq 42 42)
+           (every #'< '(1 2 3) #(2 3 4))
+           (every #'char= \"abc\" \"abc\")
+           (some #'= '(1 2) '(9 2))
+           (eq 'sb-sequence:length 'cl:length))))",
+    "(T T T T T T T NIL)"
+);
+
+deftest_ansi!(
+    ansi_format_float_width_case_directives,
+    "(list
+       (format nil \"~,3f\" 1.23456)
+       (format nil \"~8,2f\" 3.5)
+       (format nil \"~2,'0x\" 10)
+       (format nil \"~:@(~2,'0x~)\" 10)
+       (format nil \"~(~A~)\" \"HeLLo\")
+       (format nil \"~@(~A~)\" \"hello world\")
+       (format nil \"~:(~A~)\" \"hello world\")
+       (format nil \"~5,'0d\" 42))",
+    "(\"1.235\" \"    3.50\" \"0A\" \"0A\" \"hello\" \"Hello world\" \"Hello World\" \"00042\")"
+);
+
+deftest_ansi!(
+    ansi_split_sequence_from_end_key_and_if,
+    "(list
+       (multiple-value-list (split-sequence:split-sequence #\\; \"a;;b;c\" :from-end t :count 1))
+       (multiple-value-list (split-sequence:split-sequence #\\; \"a;;b;c\" :from-end t :remove-empty-subseqs t :count 2))
+       (multiple-value-list (split-sequence:split-sequence #\\A \"abracadabra\" :key #'char-upcase))
+       (multiple-value-list (split-sequence:split-sequence-if #'evenp #(1 2 3 4 5) :from-end t :count 1))
+       (multiple-value-list (split-sequence:split-sequence-if #'digit-char-p \"a1b2c\"))
+       (multiple-value-list (split-sequence:split-sequence nil '(nil nil 1 nil 2 3) :count 0 :remove-empty-subseqs t)))",
+    "(((\"c\") 4) ((\"b\" \"c\") 1) ((\"\" \"br\" \"c\" \"d\" \"br\" \"\") 11) ((#(5)) 3) ((\"a\" \"b\" \"c\") 5) (NIL 2))"
+);

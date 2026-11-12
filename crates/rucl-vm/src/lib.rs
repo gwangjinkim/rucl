@@ -215,8 +215,8 @@ pub enum MethodQualifier {
 #[derive(Clone, Debug)]
 pub struct MethodEntry {
     pub qualifier: MethodQualifier,
-    pub specializer: Option<rucl_core::ClassId>,
-    pub eql_specializer: Option<Value>,
+    pub specializers: Vec<Option<rucl_core::ClassId>>,
+    pub eql_specializers: Vec<Option<Value>>,
     pub closure: Value,
 }
 
@@ -4094,8 +4094,8 @@ impl Vm {
                         gf_idx,
                         MethodEntry {
                             qualifier: MethodQualifier::Primary,
-                            specializer: Some(class_id),
-                            eql_specializer: None,
+                            specializers: vec![Some(class_id)],
+                            eql_specializers: vec![None],
                             closure: Value::from_function(0, a_idx),
                         },
                     );
@@ -4131,14 +4131,20 @@ impl Vm {
 
     fn add_or_replace_method(&mut self, gf_idx: u32, entry: MethodEntry) {
         let existing_idx = self.generics[gf_idx as usize].methods.iter().position(|m| {
-            if m.qualifier != entry.qualifier {
+            if m.qualifier != entry.qualifier
+                || m.specializers != entry.specializers
+                || m.eql_specializers.len() != entry.eql_specializers.len()
+            {
                 return false;
             }
-            match (m.eql_specializer, entry.eql_specializer) {
-                (Some(a), Some(b)) => self.values_eql(a, b),
-                (None, None) => m.specializer == entry.specializer,
-                _ => false,
-            }
+            m.eql_specializers
+                .iter()
+                .zip(entry.eql_specializers.iter())
+                .all(|(a, b)| match (a, b) {
+                    (Some(va), Some(vb)) => self.values_eql(*va, *vb),
+                    (None, None) => true,
+                    _ => false,
+                })
         });
         if let Some(ei) = existing_idx {
             self.generics[gf_idx as usize].methods[ei].closure = entry.closure;
@@ -4208,11 +4214,11 @@ impl Vm {
             .heap
             .list_to_vec(parts[ll_idx])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[ll_idx]))?;
-        let mut specializer_class = None;
-        let mut eql_specializer: Option<Value> = None;
+        let mut specializers: Vec<Option<rucl_core::ClassId>> = Vec::new();
+        let mut eql_specializers: Vec<Option<Value>> = Vec::new();
         let mut clean_params = Vec::new();
         let mut seen_ll_kw = false;
-        for (i, p) in raw_params.into_iter().enumerate() {
+        for p in raw_params {
             if let Some(s) = p.as_symbol_raw()
                 && matches!(
                     self.heap.symbols.name(SymbolId(s)),
@@ -4223,21 +4229,29 @@ impl Vm {
                 clean_params.push(p);
                 continue;
             }
-            if !seen_ll_kw
-                && let Ok(spec_pair) = self.heap.list_to_vec(p)
-                && spec_pair.len() == 2
-            {
-                clean_params.push(spec_pair[0]);
-                if i == 0 {
+            if !seen_ll_kw {
+                if let Ok(spec_pair) = self.heap.list_to_vec(p)
+                    && spec_pair.len() == 2
+                {
+                    clean_params.push(spec_pair[0]);
                     if let Some(cls_raw) = spec_pair[1].as_symbol_raw() {
-                        specializer_class = self.class_by_name.get(&SymbolId(cls_raw)).copied();
+                        specializers.push(self.class_by_name.get(&SymbolId(cls_raw)).copied());
+                        eql_specializers.push(None);
                     } else if let Ok(eql_parts) = self.heap.list_to_vec(spec_pair[1])
                         && eql_parts.len() == 2
                         && let Some(op_raw) = eql_parts[0].as_symbol_raw()
                         && self.heap.symbols.name(SymbolId(op_raw)) == "EQL"
                     {
-                        eql_specializer = Some(self.eval(eql_parts[1], env)?);
+                        specializers.push(None);
+                        eql_specializers.push(Some(self.eval(eql_parts[1], env)?));
+                    } else {
+                        specializers.push(None);
+                        eql_specializers.push(None);
                     }
+                } else {
+                    clean_params.push(p);
+                    specializers.push(None);
+                    eql_specializers.push(None);
                 }
             } else {
                 clean_params.push(p);
@@ -4253,8 +4267,8 @@ impl Vm {
             gf_idx,
             MethodEntry {
                 qualifier,
-                specializer: specializer_class,
-                eql_specializer,
+                specializers,
+                eql_specializers,
                 closure: closure_val,
             },
         );
@@ -7488,47 +7502,69 @@ impl Vm {
                 self.exec_bytecode_idx(idx, args)
             }
             3 => {
-                // Full CLOS Generic Function Dispatch with CPL, :around/:before/:after, and call-next-method!
-                let mut cpl_specs: Vec<Option<rucl_core::ClassId>> = Vec::new();
-                let arg_cid = args.first().and_then(|&v| {
-                    v.as_instance()
-                        .map(|(cid, _)| cid)
-                        .or_else(|| self.builtin_class_id(v))
-                });
-                if let Some(cid) = arg_cid {
-                    for &anc in &self.classes[cid.0 as usize].cpl {
-                        cpl_specs.push(Some(anc));
-                    }
-                }
-                cpl_specs.push(None);
+                // Full CLOS Generic Function Dispatch with multi-parameter CPL,
+                // :around/:before/:after, and call-next-method.
+                let arg_cids: Vec<Option<rucl_core::ClassId>> = args
+                    .iter()
+                    .map(|&v| {
+                        v.as_instance()
+                            .map(|(cid, _)| cid)
+                            .or_else(|| self.builtin_class_id(v))
+                    })
+                    .collect();
 
                 let gf = self.generics[idx as usize].clone();
+                let mut applicable: Vec<(Vec<usize>, &MethodEntry)> = Vec::new();
+                for m in &gf.methods {
+                    let req_len = m.specializers.len();
+                    if args.len() < req_len {
+                        continue;
+                    }
+                    let mut ranks = Vec::with_capacity(req_len);
+                    let mut matches_all = true;
+                    for i in 0..req_len {
+                        if let Some(eql_val) = m.eql_specializers[i] {
+                            if self.values_eql(args[i], eql_val) {
+                                ranks.push(0);
+                            } else {
+                                matches_all = false;
+                                break;
+                            }
+                        } else if let Some(req_cid) = m.specializers[i] {
+                            let Some(arg_cid) = arg_cids[i] else {
+                                matches_all = false;
+                                break;
+                            };
+                            if let Some(pos) = self.classes[arg_cid.0 as usize]
+                                .cpl
+                                .iter()
+                                .position(|&c| c == req_cid)
+                            {
+                                ranks.push(pos + 1);
+                            } else {
+                                matches_all = false;
+                                break;
+                            }
+                        } else {
+                            ranks.push(usize::MAX);
+                        }
+                    }
+                    if matches_all {
+                        applicable.push((ranks, m));
+                    }
+                }
+                applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+
                 let mut around = Vec::new();
                 let mut before = Vec::new();
                 let mut primary = Vec::new();
                 let mut after = Vec::new();
-
-                let mut push_method = |m: &MethodEntry| match m.qualifier {
-                    MethodQualifier::Around => around.push(m.closure),
-                    MethodQualifier::Before => before.push(m.closure),
-                    MethodQualifier::Primary => primary.push(m.closure),
-                    MethodQualifier::After => after.push(m.closure),
-                };
-
-                if let Some(&first_arg) = args.first() {
-                    for m in &gf.methods {
-                        if let Some(eql_val) = m.eql_specializer
-                            && self.values_eql(first_arg, eql_val)
-                        {
-                            push_method(m);
-                        }
-                    }
-                }
-                for spec in &cpl_specs {
-                    for m in &gf.methods {
-                        if m.eql_specializer.is_none() && m.specializer == *spec {
-                            push_method(m);
-                        }
+                for (_, m) in applicable {
+                    match m.qualifier {
+                        MethodQualifier::Around => around.push(m.closure),
+                        MethodQualifier::Before => before.push(m.closure),
+                        MethodQualifier::Primary => primary.push(m.closure),
+                        MethodQualifier::After => after.push(m.closure),
                     }
                 }
                 // ANSI CL: `:after` methods run least-specific first!
@@ -8091,6 +8127,210 @@ impl Vm {
 
     /// Recursive ANSI Common Lisp `FORMAT` engine supporting `~A`, `~S`, `~D`, `~X`, `~B`, `~O`,
     /// `~{...~^...~}` iteration, `~:[false~;true~]` / `~[...~]` conditionals, `~%`, `~&`, and `~~`.
+    fn parse_format_prefix(
+        &self,
+        fmt_str: &str,
+        pos: &mut usize,
+        args: &[Value],
+        arg_idx: &mut usize,
+    ) -> (Vec<Option<i64>>, Vec<Option<char>>, bool, bool) {
+        let mut ints: Vec<Option<i64>> = Vec::new();
+        let mut chars: Vec<Option<char>> = Vec::new();
+        loop {
+            let rem = &fmt_str[*pos..];
+            let Some(c) = rem.chars().next() else {
+                break;
+            };
+            if c == ',' {
+                ints.push(None);
+                chars.push(None);
+                *pos += 1;
+                continue;
+            }
+            let parsed: Option<(Option<i64>, Option<char>)> = if c == '\'' {
+                let mut it = rem.chars();
+                it.next();
+                it.next().map(|ch| {
+                    *pos += 1 + ch.len_utf8();
+                    (None, Some(ch))
+                })
+            } else if c == 'v' || c == 'V' {
+                *pos += 1;
+                let v = args.get(*arg_idx).copied();
+                if v.is_some() {
+                    *arg_idx += 1;
+                }
+                Some(match v {
+                    Some(val) if val.as_char().is_some() => (None, val.as_char()),
+                    Some(val) => (self.heap.get_int(val).map(|n| n as i64), None),
+                    None => (None, None),
+                })
+            } else if c == '#' {
+                *pos += 1;
+                Some((Some((args.len().saturating_sub(*arg_idx)) as i64), None))
+            } else if c.is_ascii_digit()
+                || ((c == '-' || c == '+') && rem.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            {
+                let mut end = 1;
+                let bytes = rem.as_bytes();
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let n = rem[..end].parse::<i64>().unwrap_or(0);
+                *pos += end;
+                Some((Some(n), None))
+            } else {
+                None
+            };
+            match parsed {
+                Some((iv, cv)) => {
+                    ints.push(iv);
+                    chars.push(cv);
+                    if fmt_str.as_bytes().get(*pos) == Some(&b',') {
+                        *pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let mut colon_mod = false;
+        let mut at_mod = false;
+        while *pos < fmt_str.len() {
+            match fmt_str.as_bytes()[*pos] {
+                b':' => colon_mod = true,
+                b'@' => at_mod = true,
+                _ => break,
+            }
+            *pos += 1;
+        }
+        (ints, chars, colon_mod, at_mod)
+    }
+
+    fn find_matching_format_close(s: &str, open: char, close: char) -> Option<(usize, usize)> {
+        let mut depth = 0usize;
+        let mut i = 0usize;
+        while i < s.len() {
+            let ch = s[i..].chars().next()?;
+            let tilde_idx = i;
+            i += ch.len_utf8();
+            if ch != '~' {
+                continue;
+            }
+            // Skip parameter list
+            loop {
+                let rem = &s[i..];
+                let pc = rem.chars().next()?;
+                if pc == '\'' {
+                    let mut it = rem.chars();
+                    it.next();
+                    let lit = it.next()?;
+                    i += 1 + lit.len_utf8();
+                } else if pc == ','
+                    || pc == '#'
+                    || pc == 'v'
+                    || pc == 'V'
+                    || pc.is_ascii_digit()
+                    || ((pc == '-' || pc == '+')
+                        && rem.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            while i < s.len() && matches!(s.as_bytes()[i], b':' | b'@') {
+                i += 1;
+            }
+            let dir = s[i..].chars().next()?;
+            i += dir.len_utf8();
+            if dir == open {
+                depth += 1;
+            } else if dir == close {
+                if depth == 0 {
+                    return Some((tilde_idx, i));
+                }
+                depth -= 1;
+            }
+        }
+        None
+    }
+
+    fn format_push_padded(
+        out: &mut String,
+        text: &str,
+        mincol: usize,
+        colinc: usize,
+        minpad: usize,
+        padchar: char,
+        pad_left: bool,
+    ) {
+        let len = text.chars().count();
+        let mut pad = minpad;
+        let step = colinc.max(1);
+        while len + pad < mincol {
+            pad += step;
+        }
+        if pad_left {
+            for _ in 0..pad {
+                out.push(padchar);
+            }
+            out.push_str(text);
+        } else {
+            out.push_str(text);
+            for _ in 0..pad {
+                out.push(padchar);
+            }
+        }
+    }
+
+    fn format_apply_case(s: &str, colon_mod: bool, at_mod: bool) -> String {
+        match (colon_mod, at_mod) {
+            (false, false) => s.to_lowercase(),
+            (true, true) => s.to_uppercase(),
+            (true, false) => {
+                let mut res = String::with_capacity(s.len());
+                let mut in_word = false;
+                for ch in s.chars() {
+                    if ch.is_alphanumeric() {
+                        if !in_word {
+                            for u in ch.to_uppercase() {
+                                res.push(u);
+                            }
+                            in_word = true;
+                        } else {
+                            for l in ch.to_lowercase() {
+                                res.push(l);
+                            }
+                        }
+                    } else {
+                        in_word = false;
+                        res.push(ch);
+                    }
+                }
+                res
+            }
+            (false, true) => {
+                let mut res = String::with_capacity(s.len());
+                let mut capitalized = false;
+                for ch in s.chars() {
+                    if !capitalized && ch.is_alphanumeric() {
+                        for u in ch.to_uppercase() {
+                            res.push(u);
+                        }
+                        capitalized = true;
+                    } else {
+                        for l in ch.to_lowercase() {
+                            res.push(l);
+                        }
+                    }
+                }
+                res
+            }
+        }
+    }
+
     pub fn format_control(&self, fmt_str: &str, args: &[Value]) -> (String, usize, bool) {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -8108,69 +8348,201 @@ impl Vm {
             if pos >= bytes.len() {
                 break;
             }
-            let mut colon_mod = false;
-            if bytes[pos] == b':' {
-                colon_mod = true;
-                pos += 1;
-            }
+            let (int_params, char_params, colon_mod, at_mod) =
+                self.parse_format_prefix(fmt_str, &mut pos, args, &mut arg_idx);
             if pos >= bytes.len() {
                 break;
             }
             let dir = fmt_str[pos..].chars().next().unwrap_or('\0');
             pos += dir.len_utf8();
 
+            let param_int = |idx: usize| -> Option<i64> { int_params.get(idx).copied().flatten() };
+            let param_char =
+                |idx: usize| -> Option<char> { char_params.get(idx).copied().flatten() };
+
             match dir {
-                'a' | 'A' | 'd' | 'D' => {
+                'a' | 'A' | 's' | 'S' => {
                     if let Some(&v) = args.get(arg_idx) {
-                        out.push_str(&self.heap.princ(v));
                         arg_idx += 1;
+                        let rendered = if colon_mod && v.is_nil() {
+                            "()".to_string()
+                        } else if matches!(dir, 's' | 'S') {
+                            self.heap.prin1(v)
+                        } else {
+                            self.heap.princ(v)
+                        };
+                        let mincol = param_int(0).unwrap_or(0).max(0) as usize;
+                        let colinc = param_int(1).unwrap_or(1).max(1) as usize;
+                        let minpad = param_int(2).unwrap_or(0).max(0) as usize;
+                        let padchar = param_char(3).unwrap_or(' ');
+                        Self::format_push_padded(
+                            &mut out, &rendered, mincol, colinc, minpad, padchar, at_mod,
+                        );
                     }
                 }
-                's' | 'S' => {
+                'd' | 'D' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O' => {
                     if let Some(&v) = args.get(arg_idx) {
-                        out.push_str(&self.heap.prin1(v));
                         arg_idx += 1;
+                        let mincol = param_int(0).unwrap_or(0).max(0) as usize;
+                        let padchar = param_char(1).unwrap_or(' ');
+                        let rendered = if let Some(n) = self.heap.get_int(v) {
+                            let mut s = String::new();
+                            if at_mod && n >= 0 {
+                                s.push('+');
+                            }
+                            match dir {
+                                'd' | 'D' => {
+                                    let _ = write!(s, "{n}");
+                                }
+                                'x' | 'X' => {
+                                    let _ = write!(s, "{n:X}");
+                                }
+                                'b' | 'B' => {
+                                    let _ = write!(s, "{n:b}");
+                                }
+                                'o' | 'O' => {
+                                    let _ = write!(s, "{n:o}");
+                                }
+                                _ => {}
+                            }
+                            s
+                        } else {
+                            self.heap.princ(v)
+                        };
+                        Self::format_push_padded(&mut out, &rendered, mincol, 1, 0, padchar, true);
                     }
                 }
-                'x' | 'X' => {
+                'f' | 'F' => {
                     if let Some(&v) = args.get(arg_idx) {
-                        let n = self.heap.get_int(v).unwrap_or(0);
-                        let _ = write!(out, "{n:X}");
                         arg_idx += 1;
+                        let w = param_int(0).map(|n| n.max(0) as usize);
+                        let d = param_int(1).map(|n| n.max(0) as usize);
+                        let k = param_int(2).unwrap_or(0);
+                        let padchar = param_char(4).unwrap_or(' ');
+                        let val_opt = self
+                            .heap
+                            .get_f64(v)
+                            .or_else(|| self.heap.get_int(v).map(|n| n as f64));
+                        let rendered = if let Some(raw) = val_opt {
+                            let scaled = raw * 10f64.powi(k as i32);
+                            let mut s = String::new();
+                            if at_mod && scaled >= 0.0 {
+                                s.push('+');
+                            }
+                            if let Some(prec) = d {
+                                let _ = write!(s, "{scaled:.prec$}");
+                            } else {
+                                let _ = write!(s, "{scaled}");
+                                if !s.contains('.') {
+                                    s.push_str(".0");
+                                }
+                            }
+                            s
+                        } else {
+                            self.heap.princ(v)
+                        };
+                        Self::format_push_padded(
+                            &mut out,
+                            &rendered,
+                            w.unwrap_or(0),
+                            1,
+                            0,
+                            padchar,
+                            true,
+                        );
                     }
                 }
-                'b' | 'B' => {
+                'c' | 'C' => {
                     if let Some(&v) = args.get(arg_idx) {
-                        let n = self.heap.get_int(v).unwrap_or(0);
-                        let _ = write!(out, "{n:b}");
                         arg_idx += 1;
+                        if let Some(ch) = v.as_char() {
+                            if at_mod {
+                                out.push_str(&self.heap.prin1(v));
+                            } else {
+                                out.push(ch);
+                            }
+                        } else {
+                            out.push_str(&self.heap.princ(v));
+                        }
                     }
                 }
-                'o' | 'O' => {
-                    if let Some(&v) = args.get(arg_idx) {
-                        let n = self.heap.get_int(v).unwrap_or(0);
-                        let _ = write!(out, "{n:o}");
-                        arg_idx += 1;
-                    }
-                }
-                '%' => out.push('\n'),
-                '&' => {
-                    if !out.is_empty() && !out.ends_with('\n') {
+                '%' => {
+                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    for _ in 0..count {
                         out.push('\n');
                     }
                 }
-                '~' => out.push('~'),
+                '&' => {
+                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    if count > 0 {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                            for _ in 1..count {
+                                out.push('\n');
+                            }
+                        } else if out.is_empty() {
+                            for _ in 0..count {
+                                out.push('\n');
+                            }
+                        } else {
+                            for _ in 1..count {
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+                '~' => {
+                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    for _ in 0..count {
+                        out.push('~');
+                    }
+                }
+                '*' => {
+                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    if at_mod {
+                        arg_idx = count.min(args.len());
+                    } else if colon_mod {
+                        arg_idx = arg_idx.saturating_sub(count);
+                    } else {
+                        arg_idx = (arg_idx + count).min(args.len());
+                    }
+                }
                 '^' => {
                     if arg_idx >= args.len() {
                         return (out, arg_idx, true);
                     }
                 }
+                '(' => {
+                    if let Some((end_tilde, after_end)) =
+                        Self::find_matching_format_close(&fmt_str[pos..], '(', ')')
+                    {
+                        let body = &fmt_str[pos..pos + end_tilde];
+                        pos += after_end;
+                        let (chunk, consumed, _) = self.format_control(body, &args[arg_idx..]);
+                        arg_idx += consumed;
+                        out.push_str(&Self::format_apply_case(&chunk, colon_mod, at_mod));
+                    }
+                }
                 '{' => {
-                    // Find matching `~}`
-                    if let Some(end_rel) = fmt_str[pos..].find("~}") {
-                        let body = &fmt_str[pos..pos + end_rel];
-                        pos += end_rel + 2;
-                        if let Some(&list_arg) = args.get(arg_idx) {
+                    if let Some((end_tilde, after_end)) =
+                        Self::find_matching_format_close(&fmt_str[pos..], '{', '}')
+                    {
+                        let body = &fmt_str[pos..pos + end_tilde];
+                        pos += after_end;
+                        if at_mod {
+                            while arg_idx < args.len() {
+                                let (chunk, consumed, escaped) =
+                                    self.format_control(body, &args[arg_idx..]);
+                                out.push_str(&chunk);
+                                if consumed == 0 {
+                                    break;
+                                }
+                                arg_idx += consumed;
+                                if escaped {
+                                    break;
+                                }
+                            }
+                        } else if let Some(&list_arg) = args.get(arg_idx) {
                             arg_idx += 1;
                             let items = self.heap.list_to_vec(list_arg).unwrap_or_default();
                             let mut sub_idx = 0;
@@ -8190,10 +8562,11 @@ impl Vm {
                     }
                 }
                 '[' => {
-                    // Find matching `~]` and split clauses by `~;`
-                    if let Some(end_rel) = fmt_str[pos..].find("~]") {
-                        let body = &fmt_str[pos..pos + end_rel];
-                        pos += end_rel + 2;
+                    if let Some((end_tilde, after_end)) =
+                        Self::find_matching_format_close(&fmt_str[pos..], '[', ']')
+                    {
+                        let body = &fmt_str[pos..pos + end_tilde];
+                        pos += after_end;
                         let clauses: Vec<&str> = body.split("~;").collect();
                         if let Some(&cond_arg) = args.get(arg_idx) {
                             arg_idx += 1;
@@ -10141,36 +10514,47 @@ impl Vm {
         self.def_builtin("COUNT", |vm, args| {
             vm.eval_seq_search_common::<false, true, false>(args, false)
         });
-        self.def_builtin("EVERY", |vm, args| {
-            let pred = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+        fn eval_quantifier<const STOP_ON_TRUTHY: bool, const INVERT: bool>(
+            vm: &mut Vm,
+            args: &[Value],
+        ) -> Result<Value, ControlSignal> {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Expected predicate and at least one sequence",
+                    Value::NIL,
+                ));
+            }
+            let pred = vm.resolve_callable(args[0])?;
+            let seqs = args[1..]
+                .iter()
+                .map(|&s| vm.sequence_elements(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            let min_len = seqs.iter().map(Vec::len).min().unwrap_or(0);
             let mut env = LexicalEnv::new();
-            for item in items {
-                let res = vm.apply_function(pred, &[item], &mut env)?;
-                if res.is_nil() {
-                    return Ok(Value::NIL);
+            let mut call_args = Vec::with_capacity(seqs.len());
+            for i in 0..min_len {
+                call_args.clear();
+                for seq in &seqs {
+                    call_args.push(seq[i]);
+                }
+                let res = vm.apply_function(pred, &call_args, &mut env)?;
+                if STOP_ON_TRUTHY && res.is_truthy() {
+                    return Ok(if INVERT { Value::NIL } else { res });
+                }
+                if !STOP_ON_TRUTHY && res.is_nil() {
+                    return Ok(if INVERT { Value::T } else { Value::NIL });
                 }
             }
-            Ok(Value::T)
-        });
-        self.def_builtin("SOME", |vm, args| {
-            let pred = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let mut env = LexicalEnv::new();
-            for item in items {
-                let res = vm.apply_function(pred, &[item], &mut env)?;
-                if res.is_truthy() {
-                    return Ok(res);
-                }
-            }
-            Ok(Value::NIL)
-        });
+            Ok(match (STOP_ON_TRUTHY, INVERT) {
+                (false, false) | (true, true) => Value::T,
+                (false, true) | (true, false) => Value::NIL,
+            })
+        }
+        self.def_builtin("EVERY", eval_quantifier::<false, false>);
+        self.def_builtin("SOME", eval_quantifier::<true, false>);
+        self.def_builtin("NOTEVERY", eval_quantifier::<false, true>);
+        self.def_builtin("NOTANY", eval_quantifier::<true, true>);
         fn eval_sort_seq(vm: &mut Vm, args: &[Value]) -> Result<Value, ControlSignal> {
             let seq = args[0];
             let pred = vm.resolve_callable(args[1])?;
@@ -10787,6 +11171,21 @@ impl Vm {
             ("UIOP", &["ASDF/INTERFACE"][..]),
         ] {
             self.heap.symbols.make_package(pkg, nicks, &[cl_pkg]);
+        }
+        // `SB-SEQUENCE` uses no packages so `sb-sequence:length` / `sb-sequence:elt`
+        // stay isolated from `CL:LENGTH` and `CL:ELT`.
+        let sb_seq_pkg = self.heap.symbols.make_package("SB-SEQUENCE", &[], &[]);
+        for sym_name in [
+            "LENGTH",
+            "ELT",
+            "ADJUST-SEQUENCE",
+            "MAKE-SEQUENCE-LIKE",
+            "EMPTYP",
+            "DOSEQUENCE",
+            "PROTOCOL-UNIMPLEMENTED",
+        ] {
+            let sym = self.heap.symbols.intern_in(sb_seq_pkg, sym_name);
+            self.heap.symbols.export(sb_seq_pkg, sym);
         }
 
         // Populate `*FEATURES*` in `COMMON-LISP`

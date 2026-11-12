@@ -935,242 +935,274 @@ impl Vm {
     }
 
     fn register_split_serapeum_intrinsics(&mut self) {
-        self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE", |vm, args| {
+        enum SplitMode {
+            Delimiter(Value),
+            If(Value),
+            IfNot(Value),
+        }
+
+        fn eval_split_common(
+            vm: &mut Vm,
+            args: &[Value],
+            kind: u8, // 0 = item, 1 = if, 2 = if-not
+        ) -> Result<Value, ControlSignal> {
             if args.len() < 2 {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "SPLIT-SEQUENCE requires (delimiter sequence)",
+                    "SPLIT-SEQUENCE requires (target sequence)",
                     Value::NIL,
                 ));
             }
-            let delim = args[0];
+            let target = args[0];
             let seq = args[1];
+            let kw = &args[2..];
             let remove_empty =
-                lookup_kw(vm, &args[2..], "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
-            let count_limit = lookup_kw(vm, &args[2..], "COUNT").and_then(Value::as_fixnum);
-            let test_fn = lookup_kw(vm, &args[2..], "TEST");
+                lookup_kw(vm, kw, "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
+            let from_end = lookup_kw(vm, kw, "FROM-END").is_some_and(Value::is_truthy);
+            let count_limit = lookup_kw(vm, kw, "COUNT").and_then(Value::as_fixnum);
+            let key_fn = match lookup_kw(vm, kw, "KEY") {
+                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                _ => None,
+            };
+            let test_fn = match lookup_kw(vm, kw, "TEST") {
+                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                _ => None,
+            };
+            let test_not_fn = match lookup_kw(vm, kw, "TEST-NOT") {
+                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                _ => None,
+            };
+            let mode = match kind {
+                1 => SplitMode::If(vm.resolve_callable(target)?),
+                2 => SplitMode::IfNot(vm.resolve_callable(target)?),
+                _ => SplitMode::Delimiter(target),
+            };
 
-            enum SplitStr {
-                AsciiRanges(Vec<(usize, usize)>, usize),
-                Chars(Vec<char>, usize, usize),
+            if kind == 0
+                && !from_end
+                && key_fn.is_none()
+                && test_fn.is_none()
+                && test_not_fn.is_none()
+            {
+                if let Some(delim_ch) = target.as_char()
+                    && delim_ch.is_ascii()
+                    && let Some(ascii_res) = vm.heap.with_str(seq, |s| {
+                        if !s.is_ascii() {
+                            return Ok(None);
+                        }
+                        let (start, end) = parse_start_end(vm, kw, s.len())?;
+                        let delim_b = delim_ch as u8;
+                        let bytes = s.as_bytes();
+                        let mut ranges = Vec::new();
+                        let mut cur = start;
+                        let mut stop = end;
+                        let mut hit_limit = false;
+                        while let Some(rel) = bytes[cur..end].iter().position(|&b| b == delim_b) {
+                            let pos = cur + rel;
+                            if !remove_empty || pos > cur {
+                                if let Some(lim) = count_limit
+                                    && ranges.len() as i64 >= lim
+                                {
+                                    stop = cur;
+                                    hit_limit = true;
+                                    break;
+                                }
+                                ranges.push((cur, pos));
+                            }
+                            cur = pos + 1;
+                        }
+                        if !hit_limit {
+                            if let Some(lim) = count_limit
+                                && ranges.len() as i64 >= lim
+                            {
+                                stop = cur;
+                            } else if !remove_empty || end > cur {
+                                ranges.push((cur, end));
+                            }
+                        }
+                        Ok(Some((ranges, stop)))
+                    })
+                    && let Some((ranges, stop)) = ascii_res?
+                {
+                    let list = vm
+                        .heap
+                        .alloc_str_ranges_list(seq, &ranges)
+                        .unwrap_or(Value::NIL);
+                    let stop_idx = Value::from_fixnum(stop as i64);
+                    vm.multiple_values.clear();
+                    vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                    return Ok(list);
+                }
+
+                if seq.is_cons()
+                    && count_limit.is_none()
+                    && lookup_kw(vm, kw, "START").is_none()
+                    && lookup_kw(vm, kw, "END").is_none()
+                {
+                    let mut subseqs = Vec::new();
+                    let mut chunk_buf: Vec<Value> = Vec::with_capacity(8);
+                    let mut cur = seq;
+                    let mut idx: i64 = 0;
+                    while let Some(cid) = cur.as_cons() {
+                        let v = vm.heap.conses.car(cid);
+                        if vm.values_eql(v, target) {
+                            if !remove_empty || !chunk_buf.is_empty() {
+                                subseqs.push(vm.heap.list(&chunk_buf));
+                            }
+                            chunk_buf.clear();
+                        } else {
+                            chunk_buf.push(v);
+                        }
+                        idx += 1;
+                        cur = vm.heap.conses.cdr(cid);
+                    }
+                    if !cur.is_nil() {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                    }
+                    if !remove_empty || !chunk_buf.is_empty() {
+                        subseqs.push(vm.heap.list(&chunk_buf));
+                    }
+                    let list = vm.heap.list(&subseqs);
+                    let stop_idx = Value::from_fixnum(idx);
+                    vm.multiple_values.clear();
+                    vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                    return Ok(list);
+                }
             }
-            if let Some(res) = vm.heap.with_str(seq, |s| {
-                let delim_ch = delim.as_char().ok_or_else(|| {
-                    vm.make_error("TYPE-ERROR", "Expected CHAR delimiter for string", delim)
-                })?;
-                if s.is_ascii() && test_fn.is_none() && delim_ch.is_ascii() {
-                    let (start, end) = parse_start_end(vm, &args[2..], s.len())?;
-                    let delim_b = delim_ch as u8;
-                    let bytes = s.as_bytes();
-                    let mut ranges = Vec::new();
-                    let mut cur = start;
-                    let mut stop = end;
-                    let mut hit_limit = false;
-                    while let Some(rel) = bytes[cur..end].iter().position(|&b| b == delim_b) {
+
+            let is_str = vm.heap.get_str(seq).is_some();
+            let is_vec = !is_str && seq.as_vector().is_some();
+            let elems = vm.sequence_elements(seq)?;
+            let (start, end) = parse_start_end(vm, kw, elems.len())?;
+            let mut env = LexicalEnv::new();
+
+            let check_match = |vm: &mut Vm,
+                               env: &mut LexicalEnv,
+                               raw: Value|
+             -> Result<bool, ControlSignal> {
+                let item = if let Some(kf) = key_fn {
+                    vm.apply_function(kf, &[raw], env)?
+                } else {
+                    raw
+                };
+                match mode {
+                    SplitMode::Delimiter(delim) => {
+                        if let Some(tf) = test_fn {
+                            Ok(vm.apply_function(tf, &[delim, item], env)?.is_truthy())
+                        } else if let Some(tnf) = test_not_fn {
+                            Ok(!vm.apply_function(tnf, &[delim, item], env)?.is_truthy())
+                        } else {
+                            Ok(vm.values_eql(delim, item))
+                        }
+                    }
+                    SplitMode::If(pred) => Ok(vm.apply_function(pred, &[item], env)?.is_truthy()),
+                    SplitMode::IfNot(pred) => {
+                        Ok(!vm.apply_function(pred, &[item], env)?.is_truthy())
+                    }
+                }
+            };
+
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let stop;
+            let mut hit_limit = false;
+            if from_end {
+                let mut right = end;
+                stop = start;
+                let mut fin_stop = None;
+                for idx in (start..end).rev() {
+                    if check_match(vm, &mut env, elems[idx])? {
+                        if !remove_empty || right > idx + 1 {
+                            if let Some(lim) = count_limit
+                                && ranges.len() as i64 >= lim
+                            {
+                                fin_stop = Some(right);
+                                hit_limit = true;
+                                break;
+                            }
+                            ranges.push((idx + 1, right));
+                        }
+                        right = idx;
+                    }
+                }
+                if !hit_limit {
+                    if let Some(lim) = count_limit
+                        && ranges.len() as i64 >= lim
+                    {
+                        fin_stop = Some(right);
+                    } else if !remove_empty || right > start {
+                        ranges.push((start, right));
+                    }
+                }
+                ranges.reverse();
+                let final_stop = fin_stop.unwrap_or(stop);
+                return finalize_split(vm, &elems, &ranges, final_stop, is_str, is_vec);
+            }
+
+            let mut cur = start;
+            let mut fin_stop = None;
+            for (i, &el) in elems.iter().enumerate().take(end).skip(start) {
+                if check_match(vm, &mut env, el)? {
+                    if !remove_empty || i > cur {
                         if let Some(lim) = count_limit
                             && ranges.len() as i64 >= lim
                         {
-                            stop = cur;
+                            fin_stop = Some(cur);
                             hit_limit = true;
                             break;
                         }
-                        let pos = cur + rel;
-                        if !remove_empty || pos > cur {
-                            ranges.push((cur, pos));
-                        }
-                        cur = pos + 1;
-                    }
-                    if !hit_limit {
-                        if let Some(lim) = count_limit
-                            && ranges.len() as i64 >= lim
-                        {
-                            stop = cur;
-                        } else if !remove_empty || end > cur {
-                            ranges.push((cur, end));
-                        }
-                    }
-                    return Ok(SplitStr::AsciiRanges(ranges, stop));
-                }
-                let chars: Vec<char> = s.chars().collect();
-                let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
-                Ok(SplitStr::Chars(chars, start, end))
-            }) {
-                match res? {
-                    SplitStr::AsciiRanges(ranges, stop) => {
-                        let list = vm
-                            .heap
-                            .alloc_str_ranges_list(seq, &ranges)
-                            .unwrap_or(Value::NIL);
-                        let stop_idx = Value::from_fixnum(stop as i64);
-                        vm.multiple_values.clear();
-                        vm.multiple_values.extend_from_slice(&[list, stop_idx]);
-                        return Ok(list);
-                    }
-                    SplitStr::Chars(chars, start, end) => {
-                        let delim_ch = delim.as_char().unwrap_or('\0');
-                        let mut subseqs = Vec::new();
-                        let mut cur = start;
-                        let mut i = start;
-                        let mut env = LexicalEnv::new();
-                        while i < end {
-                            if let Some(lim) = count_limit
-                                && subseqs.len() as i64 >= lim
-                            {
-                                break;
-                            }
-                            let is_match = if let Some(tf) = test_fn {
-                                vm.apply_function(
-                                    tf,
-                                    &[delim, Value::from_char(chars[i])],
-                                    &mut env,
-                                )?
-                                .is_truthy()
-                            } else {
-                                chars[i] == delim_ch
-                            };
-                            if is_match {
-                                if !remove_empty || i > cur {
-                                    let piece: String = chars[cur..i].iter().collect();
-                                    subseqs.push(vm.heap.alloc_str(&piece));
-                                }
-                                cur = i + 1;
-                            }
-                            i += 1;
-                        }
-                        let can_push_tail =
-                            count_limit.is_none_or(|lim| (subseqs.len() as i64) < lim);
-                        if can_push_tail && (!remove_empty || i > cur) {
-                            let piece: String = chars[cur..i].iter().collect();
-                            subseqs.push(vm.heap.alloc_str(&piece));
-                        }
-                        let list = vm.heap.list(&subseqs);
-                        let stop_idx = Value::from_fixnum(i as i64);
-                        vm.multiple_values.clear();
-                        vm.multiple_values.extend_from_slice(&[list, stop_idx]);
-                        return Ok(list);
-                    }
-                }
-            }
-
-            if seq.is_cons()
-                && test_fn.is_none()
-                && count_limit.is_none()
-                && lookup_kw(vm, &args[2..], "START").is_none()
-                && lookup_kw(vm, &args[2..], "END").is_none()
-            {
-                let mut subseqs = Vec::new();
-                let mut chunk_buf: Vec<Value> = Vec::with_capacity(8);
-                let mut cur = seq;
-                let mut idx: i64 = 0;
-                while let Some(cid) = cur.as_cons() {
-                    let v = vm.heap.conses.car(cid);
-                    if v == delim {
-                        if !remove_empty || !chunk_buf.is_empty() {
-                            subseqs.push(vm.heap.list(&chunk_buf));
-                        }
-                        chunk_buf.clear();
-                    } else {
-                        chunk_buf.push(v);
-                    }
-                    idx += 1;
-                    cur = vm.heap.conses.cdr(cid);
-                }
-                if !cur.is_nil() {
-                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
-                }
-                if !remove_empty || !chunk_buf.is_empty() {
-                    subseqs.push(vm.heap.list(&chunk_buf));
-                }
-                let list = vm.heap.list(&subseqs);
-                let stop_idx = Value::from_fixnum(idx);
-                vm.multiple_values.clear();
-                vm.multiple_values.extend_from_slice(&[list, stop_idx]);
-                return Ok(list);
-            }
-
-            let mut elems = Vec::new();
-            collect_seq_values(vm, seq, &mut elems)?;
-            let is_vec = seq.as_vector().is_some();
-            let (start, end) = parse_start_end(vm, &args[2..], elems.len())?;
-            let mut subseqs = Vec::new();
-            let mut cur = start;
-            let mut i = start;
-            let mut env = LexicalEnv::new();
-            while i < end {
-                if let Some(lim) = count_limit
-                    && subseqs.len() as i64 >= lim
-                {
-                    break;
-                }
-                let is_match = if let Some(tf) = test_fn {
-                    vm.apply_function(tf, &[delim, elems[i]], &mut env)?
-                        .is_truthy()
-                } else {
-                    elems[i] == delim
-                };
-                if is_match {
-                    if !remove_empty || i > cur {
-                        let chunk = if is_vec {
-                            vm.heap.alloc_vector(elems[cur..i].to_vec())
-                        } else {
-                            vm.heap.list(&elems[cur..i])
-                        };
-                        subseqs.push(chunk);
+                        ranges.push((cur, i));
                     }
                     cur = i + 1;
                 }
-                i += 1;
             }
-            let can_push_tail = count_limit.is_none_or(|lim| (subseqs.len() as i64) < lim);
-            if can_push_tail && (!remove_empty || i > cur) {
-                let chunk = if is_vec {
-                    vm.heap.alloc_vector(elems[cur..i].to_vec())
+            if !hit_limit {
+                if let Some(lim) = count_limit
+                    && ranges.len() as i64 >= lim
+                {
+                    fin_stop = Some(cur);
+                } else if !remove_empty || end > cur {
+                    ranges.push((cur, end));
+                }
+            }
+            let final_stop = fin_stop.unwrap_or(end);
+            finalize_split(vm, &elems, &ranges, final_stop, is_str, is_vec)
+        }
+
+        fn finalize_split(
+            vm: &mut Vm,
+            elems: &[Value],
+            ranges: &[(usize, usize)],
+            stop: usize,
+            is_str: bool,
+            is_vec: bool,
+        ) -> Result<Value, ControlSignal> {
+            let mut subseqs = Vec::with_capacity(ranges.len());
+            for &(a, b) in ranges {
+                let chunk = if is_str {
+                    let s: String = elems[a..b].iter().filter_map(|v| v.as_char()).collect();
+                    vm.heap.alloc_str(&s)
+                } else if is_vec {
+                    vm.heap.alloc_vector(elems[a..b].to_vec())
                 } else {
-                    vm.heap.list(&elems[cur..i])
+                    vm.heap.list(&elems[a..b])
                 };
                 subseqs.push(chunk);
             }
             let list = vm.heap.list(&subseqs);
-            let stop_idx = Value::from_fixnum(i as i64);
+            let stop_idx = Value::from_fixnum(stop as i64);
             vm.multiple_values.clear();
             vm.multiple_values.extend_from_slice(&[list, stop_idx]);
             Ok(list)
-        });
+        }
 
+        self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE", |vm, args| {
+            eval_split_common(vm, args, 0)
+        });
         self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE-IF", |vm, args| {
-            if args.len() < 2 {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "SPLIT-SEQUENCE-IF requires (pred sequence)",
-                    Value::NIL,
-                ));
-            }
-            let pred = args[0];
-            let seq = args[1];
-            let remove_empty =
-                lookup_kw(vm, &args[2..], "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
-            let mut elems = Vec::new();
-            collect_seq_values(vm, seq, &mut elems)?;
-            let (start, end) = parse_start_end(vm, &args[2..], elems.len())?;
-            let mut subseqs = Vec::new();
-            let mut cur = start;
-            let mut env = LexicalEnv::new();
-            for i in start..end {
-                if vm.apply_function(pred, &[elems[i]], &mut env)?.is_truthy() {
-                    if !remove_empty || i > cur {
-                        subseqs.push(vm.heap.list(&elems[cur..i]));
-                    }
-                    cur = i + 1;
-                }
-            }
-            if !remove_empty || end > cur {
-                subseqs.push(vm.heap.list(&elems[cur..end]));
-            }
-            let list = vm.heap.list(&subseqs);
-            let stop_idx = Value::from_fixnum(end as i64);
-            vm.multiple_values.clear();
-            vm.multiple_values.extend_from_slice(&[list, stop_idx]);
-            Ok(list)
+            eval_split_common(vm, args, 1)
+        });
+        self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE-IF-NOT", |vm, args| {
+            eval_split_common(vm, args, 2)
         });
 
         self.def_builtin_in_pkg("SERAPEUM", "BATCHES", |vm, args| {
