@@ -1354,9 +1354,12 @@ impl Heap {
             }
         }
         match key.tag() {
-            Tag::Fixnum | Tag::Symbol | Tag::Char | Tag::Unbound | Tag::Function | Tag::Instance => {
-                Self::mix64(key.0)
-            }
+            Tag::Fixnum
+            | Tag::Symbol
+            | Tag::Char
+            | Tag::Unbound
+            | Tag::Function
+            | Tag::Instance => Self::mix64(key.0),
             Tag::SingleFloat => {
                 let f = key.as_f32().unwrap_or(0.0);
                 Self::mix64(u64::from(f.to_bits()) ^ 0xF320_0001)
@@ -1376,7 +1379,12 @@ impl Heap {
                 };
                 match kind {
                     0 => {
-                        let bits = self.floats.get(idx as usize).copied().unwrap_or(0.0).to_bits();
+                        let bits = self
+                            .floats
+                            .get(idx as usize)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .to_bits();
                         Self::mix64(bits ^ 0xF640_0002)
                     }
                     1 => {
@@ -1466,9 +1474,7 @@ impl Heap {
         if matches!(test, HashTest::Eq) {
             return false;
         }
-        if !matches!(test, HashTest::Equalp)
-            && Self::is_eq_immediate(a)
-            && Self::is_eq_immediate(b)
+        if !matches!(test, HashTest::Equalp) && Self::is_eq_immediate(a) && Self::is_eq_immediate(b)
         {
             return false;
         }
@@ -1491,10 +1497,7 @@ impl Heap {
                 }
                 if let (Some(sa), Some(sb)) = (a.as_vector(), b.as_vector()) {
                     if sa.0 == 5 && sb.0 == 5 {
-                        if let (
-                            Some(SpecializedVector::U8(ba)),
-                            Some(SpecializedVector::U8(bb)),
-                        ) = (
+                        if let (Some(SpecializedVector::U8(ba)), Some(SpecializedVector::U8(bb))) = (
                             self.vectors.get(sa.1 as usize),
                             self.vectors.get(sb.1 as usize),
                         ) {
@@ -1502,7 +1505,9 @@ impl Heap {
                         }
                     }
                 }
-                if let Some(eq) = self.with_str(a, |sa| self.with_str(b, |sb| sa == sb).unwrap_or(false)) {
+                if let Some(eq) =
+                    self.with_str(a, |sa| self.with_str(b, |sb| sa == sb).unwrap_or(false))
+                {
                     return eq;
                 }
                 if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
@@ -1522,28 +1527,28 @@ impl Heap {
             }
             HashTest::Equalp => {
                 if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
-                    return ca.eq_ignore_ascii_case(&cb)
-                        || ca.to_lowercase().eq(cb.to_lowercase());
+                    return ca.eq_ignore_ascii_case(&cb) || ca.to_lowercase().eq(cb.to_lowercase());
                 }
                 if let (Some(fa), Some(fb)) = (self.get_real_f64(a), self.get_real_f64(b)) {
                     if let (Some(ia), Some(ib)) = (self.get_bigint(a), self.get_bigint(b)) {
                         return ia == ib;
                     }
-                    if let (Some(ra), Some(rb)) = (self.get_rational_big(a), self.get_rational_big(b))
+                    if let (Some(ra), Some(rb)) =
+                        (self.get_rational_big(a), self.get_rational_big(b))
                     {
                         return ra == rb;
                     }
                     return fa == fb;
                 }
-                if let (Some((ra, ia)), Some((rb, ib))) =
-                    (self.get_complex(a), self.get_complex(b))
+                if let (Some((ra, ia)), Some((rb, ib))) = (self.get_complex(a), self.get_complex(b))
                 {
                     return self.keys_match_slow(test, ra, rb, depth + 1)
                         && self.keys_match_slow(test, ia, ib, depth + 1);
                 }
-                if let Some(eq) =
-                    self.with_str(a, |sa| self.with_str(b, |sb| sa.eq_ignore_ascii_case(sb)).unwrap_or(false))
-                {
+                if let Some(eq) = self.with_str(a, |sa| {
+                    self.with_str(b, |sb| sa.eq_ignore_ascii_case(sb))
+                        .unwrap_or(false)
+                }) {
                     return eq;
                 }
                 if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
@@ -1568,9 +1573,10 @@ impl Heap {
                     return match (va, vb) {
                         (SpecializedVector::General(ea), SpecializedVector::General(eb)) => {
                             ea.len() == eb.len()
-                                && ea.iter().zip(eb.iter()).all(|(&xa, &xb)| {
-                                    self.keys_match_slow(test, xa, xb, depth + 1)
-                                })
+                                && ea
+                                    .iter()
+                                    .zip(eb.iter())
+                                    .all(|(&xa, &xb)| self.keys_match_slow(test, xa, xb, depth + 1))
                         }
                         (SpecializedVector::U8(ea), SpecializedVector::U8(eb)) => ea == eb,
                         (SpecializedVector::I32(ea), SpecializedVector::I32(eb)) => ea == eb,
@@ -1648,7 +1654,8 @@ impl Heap {
     }
 
     fn hash_table_insert_slot(ht: &mut LispHashTable, hash: u64, key: Value, val: Value) {
-        if ht.buckets.is_empty() || (ht.entries.len() + ht.tombstones + 1) * 10 >= ht.buckets.len() * 7
+        if ht.buckets.is_empty()
+            || (ht.entries.len() + ht.tombstones + 1) * 10 >= ht.buckets.len() * 7
         {
             let next_cap = (ht.entries.len() * 2 + 1).max(16);
             ht.rehash(next_cap);

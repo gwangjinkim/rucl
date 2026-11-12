@@ -395,6 +395,8 @@ pub struct BytecodeChunk {
     pub jit_code: Option<Arc<JitCode>>,
     /// Global callees `(sym, expected_fn_val)` depended on by `jit_code` (inlined or `CallExtern`).
     pub jit_callees: Vec<(SymbolId, Value)>,
+    /// Generic function epochs `(gf_idx, gf_epoch)` depended on by `jit_code` (`CallGeneric1`).
+    pub jit_gfs: Vec<(u32, u64)>,
     /// True if `jit_code` (or an inlined/external callee) may allocate `Cons` cells in nursery.
     pub jit_uses_cons: bool,
     /// True if `jit_code` (or a callee) may allocate `DoubleFloat` values in `heap.floats`.
@@ -6117,10 +6119,16 @@ impl Vm {
 
     #[inline]
     fn is_jit_valid(&self, bc_idx: u32) -> bool {
-        self.bytecode_chunks[bc_idx as usize]
+        let chunk = &self.bytecode_chunks[bc_idx as usize];
+        chunk
             .jit_callees
             .iter()
             .all(|&(sym, expected)| self.heap.symbols.get(sym).function == expected)
+            && chunk.jit_gfs.iter().all(|&(gf_idx, expected_epoch)| {
+                self.generics
+                    .get(gf_idx as usize)
+                    .is_some_and(|gf| gf.gf_epoch == expected_epoch)
+            })
     }
 
     fn invalidate_jit_idx(&mut self, bc_idx: u32) {
@@ -6128,10 +6136,14 @@ impl Vm {
         chunk.jit_code = None;
         chunk.jit_attempted = false;
         chunk.jit_callees.clear();
+        chunk.jit_gfs.clear();
         chunk.jit_uses_cons = false;
         chunk.jit_uses_floats = false;
         if (bc_idx as usize) < self.jit_entries.len() {
             self.jit_entries[bc_idx as usize] = 0;
+        }
+        if (bc_idx as usize) < self.jit_arities.len() {
+            self.jit_arities[bc_idx as usize] = 0;
         }
     }
 
@@ -6266,18 +6278,7 @@ impl Vm {
                         Value::from_symbol_raw(sym.0),
                     ));
                 }
-                match fn_val.as_function() {
-                    Some((1, idx)) => {
-                        self.clear_stale_mv();
-                        let (_, f) = self.builtins[idx as usize];
-                        f(self, args)
-                    }
-                    Some((2, idx)) => self.exec_bytecode_idx(idx, args),
-                    _ => {
-                        let mut env = LexicalEnv::new();
-                        self.apply_function(fn_val, args, &mut env)
-                    }
-                }
+                self.call_function_fast(fn_val, args)
             }
             host_op::CALL_BUILTIN => {
                 self.clear_stale_mv();
@@ -6293,22 +6294,7 @@ impl Vm {
                 } else {
                     raw_fn
                 };
-                match fn_val.as_function() {
-                    Some((1, idx)) => {
-                        self.clear_stale_mv();
-                        let (_, f) = self.builtins[idx as usize];
-                        f(self, call_args)
-                    }
-                    Some((2, idx)) => self.exec_bytecode_idx(idx, call_args),
-                    Some((0, idx)) if self.closures[idx as usize].compiled_bc.is_some() => {
-                        let bc_idx = self.closures[idx as usize].compiled_bc.unwrap();
-                        self.exec_bytecode_closure_idx(idx, bc_idx, call_args)
-                    }
-                    _ => {
-                        let mut env = LexicalEnv::new();
-                        self.apply_function(fn_val, call_args, &mut env)
-                    }
-                }
+                self.call_function_fast(fn_val, call_args)
             }
             host_op::CALL_SETF_FN => {
                 let sym = SymbolId(op_arg as u32);
@@ -6325,7 +6311,11 @@ impl Vm {
             host_op::MAKE_CLOSURE => {
                 let caller_bc = (op_arg >> 32) as usize;
                 let proto_idx = (op_arg & 0xFFFF_FFFF) as usize;
-                let proto = self.bytecode_chunks[caller_bc].closure_protos[proto_idx].clone();
+                let proto = &self.bytecode_chunks[caller_bc].closure_protos[proto_idx];
+                if proto.captures.is_empty() && proto.name.is_none() {
+                    return Ok(Value::from_function(2, proto.bc_idx));
+                }
+                let proto = proto.clone();
                 let mut upval_cells = Vec::with_capacity(proto.captures.len());
                 let mut local_i = 0_usize;
                 for &cap in &proto.captures {
@@ -6899,6 +6889,63 @@ impl Vm {
             sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
         }
         ctx.set_inst_descs(&self.jit_inst_descs);
+        ctx.set_jit_arities(&self.jit_arities);
+    }
+
+    fn call_closure_fast(&mut self, c_idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
+        let ci = c_idx as usize;
+        let bc_opt = if let Some(bc) = self.closures[ci].compiled_bc {
+            Some(bc)
+        } else if self.evaluator_mode() != crate::EvaluatorMode::Interpret {
+            self.closures[ci].call_count += 1;
+            self.compile_closure_idx(ci)?
+        } else {
+            None
+        };
+        if let Some(bc_idx) = bc_opt {
+            return self.exec_bytecode_closure_idx(c_idx, bc_idx, args);
+        }
+        let mut env = LexicalEnv::new();
+        self.apply_function(Value::from_function(0, c_idx), args, &mut env)
+    }
+
+    fn call_function_fast(
+        &mut self,
+        fn_val: Value,
+        args: &[Value],
+    ) -> Result<Value, ControlSignal> {
+        match fn_val.as_function() {
+            Some((1, idx)) => {
+                self.clear_stale_mv();
+                let (_, f) = self.builtins[idx as usize];
+                f(self, args)
+            }
+            Some((2, idx)) => self.exec_bytecode_idx(idx, args),
+            Some((0, idx)) => self.call_closure_fast(idx, args),
+            Some((3, gf_idx)) => match self.resolve_gf_dispatch(gf_idx, args, fn_val)? {
+                crate::CachedDispatch::SinglePrimary(m_fn) => match m_fn.as_function() {
+                    Some((1, idx)) => {
+                        self.clear_stale_mv();
+                        let (_, f) = self.builtins[idx as usize];
+                        f(self, args)
+                    }
+                    Some((2, idx)) => self.exec_bytecode_idx(idx, args),
+                    Some((0, idx)) => self.call_closure_fast(idx, args),
+                    _ => {
+                        let mut env = LexicalEnv::new();
+                        self.apply_function(m_fn, args, &mut env)
+                    }
+                },
+                crate::CachedDispatch::Steps(steps) => {
+                    let mut env = LexicalEnv::new();
+                    self.exec_next_method_chain(args, &steps, &mut env, fn_val)
+                }
+            },
+            _ => {
+                let mut env = LexicalEnv::new();
+                self.apply_function(fn_val, args, &mut env)
+            }
+        }
     }
 
     #[inline(always)]
@@ -7356,6 +7403,10 @@ impl Vm {
                             &self.bytecode_chunks[bi as usize].closure_protos[proto_idx as usize]
                         }
                     };
+                    if proto.captures.is_empty() && proto.name.is_none() {
+                        stack.push(Value::from_function(2, proto.bc_idx));
+                        continue;
+                    }
                     let mut upval_cells = Vec::with_capacity(proto.captures.len());
                     for &cap in &proto.captures {
                         let cid = match cap {
@@ -9363,11 +9414,20 @@ fn remap_jit_branch_target(op: &mut JitOp, new_target: u32) {
 struct LoweredJitOps {
     ops: Vec<JitOp>,
     callees: Vec<(SymbolId, Value)>,
+    gfs: Vec<(u32, u64)>,
     uses_cons: bool,
     uses_floats: bool,
 }
 
 fn merge_callees(dst: &mut Vec<(SymbolId, Value)>, items: &[(SymbolId, Value)]) {
+    for &entry in items {
+        if !dst.contains(&entry) {
+            dst.push(entry);
+        }
+    }
+}
+
+fn merge_gfs(dst: &mut Vec<(u32, u64)>, items: &[(u32, u64)]) {
     for &entry in items {
         if !dst.contains(&entry) {
             dst.push(entry);
@@ -9417,6 +9477,9 @@ impl crate::Vm {
         if self.jit_entries.len() < self.bytecode_chunks.len() {
             self.jit_entries.resize(self.bytecode_chunks.len(), 0);
         }
+        if self.jit_arities.len() < self.bytecode_chunks.len() {
+            self.jit_arities.resize(self.bytecode_chunks.len(), 0);
+        }
         if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() {
             if self.is_jit_valid(bc_idx) {
                 return true;
@@ -9450,17 +9513,81 @@ impl crate::Vm {
         if self.jit_entries.len() < self.bytecode_chunks.len() {
             self.jit_entries.resize(self.bytecode_chunks.len(), 0);
         }
-        self.jit_entries[bc_idx as usize] = if needs_prep {
-            0
+        if self.jit_arities.len() < self.bytecode_chunks.len() {
+            self.jit_arities.resize(self.bytecode_chunks.len(), 0);
+        }
+        let (entry_addr, packed_arity) = if needs_prep || max_arity > 8 {
+            (0, 0)
         } else {
-            jit.internal_entry_addr()
+            (
+                jit.internal_entry_addr(),
+                u32::from(min_arity) | (u32::from(max_arity) << 16),
+            )
         };
+        self.jit_entries[bc_idx as usize] = entry_addr;
+        self.jit_arities[bc_idx as usize] = packed_arity;
         let slot = &mut self.bytecode_chunks[bc_idx as usize];
         slot.jit_callees = lowered.callees;
+        slot.jit_gfs = lowered.gfs;
         slot.jit_uses_cons = lowered.uses_cons;
         slot.jit_uses_floats = lowered.uses_floats;
         slot.jit_code = Some(jit);
         true
+    }
+
+    fn resolve_direct_bc_idx(&mut self, fn_val: Value) -> Option<u32> {
+        match fn_val.as_function() {
+            Some((2, bc_idx)) => Some(bc_idx),
+            Some((0, c_idx)) => {
+                if !self.closures[c_idx as usize].upval_cells.is_empty() {
+                    return None;
+                }
+                if let Some(bc) = self.closures[c_idx as usize].compiled_bc {
+                    Some(bc)
+                } else {
+                    self.compile_closure_idx(c_idx as usize).ok().flatten()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn pick_monomorphic_gf1_target(&mut self, gf_idx: u32) -> Option<(u32, u32, u64)> {
+        let candidate = {
+            let gf = &self.generics[gf_idx as usize];
+            if gf.has_eql_specializers || gf.max_spec_len > 1 {
+                return None;
+            }
+            let cached = gf.dispatch_cache.iter().rev().find_map(|entry| {
+                if entry.key_len == 1
+                    && entry.key[0] != u32::MAX
+                    && let crate::CachedDispatch::SinglePrimary(m_fn) = entry.plan
+                {
+                    Some((entry.key[0], m_fn, gf.gf_epoch))
+                } else {
+                    None
+                }
+            });
+            cached.or_else(|| {
+                if gf.methods.len() == 1
+                    && gf.methods[0].qualifier == crate::MethodQualifier::Primary
+                    && gf.methods[0].specializers.len() == 1
+                    && let Some(req_cid) = gf.methods[0].specializers[0]
+                {
+                    Some((req_cid.0, gf.methods[0].closure, gf.gf_epoch))
+                } else {
+                    None
+                }
+            })
+        }?;
+        let callee_bc = self.resolve_direct_bc_idx(candidate.1)?;
+        let _ = u16::try_from(callee_bc).ok()?;
+        let (c_min, c_max) = jit_min_max_arity(&self.bytecode_chunks[callee_bc as usize])?;
+        if c_min <= 1 && c_max == 1 {
+            Some((candidate.0, callee_bc, candidate.2))
+        } else {
+            None
+        }
     }
 
     fn chunk_has_nested_non_local_return(&self, chunk: &BytecodeChunk) -> bool {
@@ -9517,6 +9644,7 @@ impl crate::Vm {
         let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
         let mut caller_jumps = Vec::new();
         let mut callees: Vec<(SymbolId, Value)> = Vec::new();
+        let mut gfs: Vec<(u32, u64)> = Vec::new();
         let mut uses_cons = false;
         let mut uses_floats = false;
 
@@ -9532,21 +9660,16 @@ impl crate::Vm {
                     && u16::from(argc) >= min_arity
                     && u16::from(argc) <= max_arity)
             {
-                let mut fn_val = self.heap.symbols.get(sym).function;
-                if let Some((0, c_idx)) = fn_val.as_function()
-                    && self.closures[c_idx as usize].compiled_bc.is_none()
-                    && let Ok(Some(_)) = self.compile_closure_idx(c_idx as usize)
-                {
-                    fn_val = self.heap.symbols.get(sym).function;
-                }
-                if let Some((2, callee_bc)) = fn_val.as_function()
+                let fn_val = self.heap.symbols.get(sym).function;
+                if let Some(callee_bc) = self.resolve_direct_bc_idx(fn_val)
                     && u16::try_from(callee_bc).is_ok()
                     && let Some((c_min, c_max)) =
                         jit_min_max_arity(&self.bytecode_chunks[callee_bc as usize])
                     && u16::from(argc) >= c_min
                     && u16::from(argc) <= c_max
                 {
-                    merge_callees(&mut callees, &[(sym, fn_val)]);
+                    let fresh_fn_val = self.heap.symbols.get(sym).function;
+                    merge_callees(&mut callees, &[(sym, fresh_fn_val)]);
 
                     let callee_len = self.bytecode_chunks[callee_bc as usize].code.len();
                     let callee_has_non_inlinable = self.bytecode_chunks[callee_bc as usize]
@@ -9581,6 +9704,7 @@ impl crate::Vm {
                         visiting.pop();
                         if let Some(sub) = inlined {
                             merge_callees(&mut callees, &sub.callees);
+                            merge_gfs(&mut gfs, &sub.gfs);
                             uses_cons |= sub.uses_cons;
                             uses_floats |= sub.uses_floats;
                             let base = d - u16::from(argc);
@@ -9594,9 +9718,11 @@ impl crate::Vm {
                         let _ = self.try_compile_chunk_jit_idx(callee_bc, visiting);
                         let callee_slot = &self.bytecode_chunks[callee_bc as usize];
                         let extra_callees = callee_slot.jit_callees.clone();
+                        let extra_gfs = callee_slot.jit_gfs.clone();
                         let extra_cons = callee_slot.jit_uses_cons;
                         let extra_floats = callee_slot.jit_uses_floats;
                         merge_callees(&mut callees, &extra_callees);
+                        merge_gfs(&mut gfs, &extra_gfs);
                         uses_cons |= extra_cons;
                         uses_floats |= extra_floats;
                     }
@@ -9613,6 +9739,34 @@ impl crate::Vm {
                         });
                     }
                     continue;
+                }
+                if argc == 1
+                    && let Some((3, gf_idx)) = fn_val.as_function()
+                    && let Some((expected_cid, callee_bc, gf_epoch)) =
+                        self.pick_monomorphic_gf1_target(gf_idx)
+                {
+                    let compiled = if !visiting.contains(&callee_bc) {
+                        self.try_compile_chunk_jit_idx(callee_bc, visiting)
+                    } else {
+                        self.bytecode_chunks[callee_bc as usize].jit_code.is_some()
+                    };
+                    if compiled {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
+                        merge_gfs(&mut gfs, &[(gf_idx, gf_epoch)]);
+                        let callee_slot = &self.bytecode_chunks[callee_bc as usize];
+                        let extra_callees = callee_slot.jit_callees.clone();
+                        let extra_gfs = callee_slot.jit_gfs.clone();
+                        merge_callees(&mut callees, &extra_callees);
+                        merge_gfs(&mut gfs, &extra_gfs);
+                        uses_cons = true;
+                        uses_floats = true;
+                        out_ops.push(JitOp::CallGeneric1 {
+                            expected_cid,
+                            callee_bc: callee_bc as u16,
+                            sym_raw: sym.0,
+                        });
+                        continue;
+                    }
                 }
                 if argc > 16 {
                     return None;
@@ -9733,6 +9887,14 @@ impl crate::Vm {
                 }),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
+                    if proto.captures.is_empty() && proto.name.is_none() {
+                        let p_bc = proto.bc_idx;
+                        if !visiting.contains(&p_bc) {
+                            let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
+                        }
+                        out_ops.push(JitOp::Const(Value::from_function(2, p_bc)));
+                        continue;
+                    }
                     let mut local_argc = 0_u8;
                     for &cap in &proto.captures {
                         if let CaptureSrc::LocalCell(s) = cap {
@@ -9757,15 +9919,20 @@ impl crate::Vm {
                     arg: 0,
                 }),
                 Op::CallIndirect(argc) => {
-                    if argc >= 16 {
+                    if argc <= 8 {
+                        uses_cons = true;
+                        uses_floats = true;
+                        out_ops.push(JitOp::CallIndirect(argc));
+                    } else if argc < 16 {
+                        out_ops.push(JitOp::HostCall {
+                            kind: host_op::CALL_INDIRECT as u16,
+                            argc: argc + 1,
+                            pushes: 1,
+                            arg: 0,
+                        });
+                    } else {
                         return None;
                     }
-                    out_ops.push(JitOp::HostCall {
-                        kind: host_op::CALL_INDIRECT as u16,
-                        argc: argc + 1,
-                        pushes: 1,
-                        arg: 0,
-                    });
                 }
                 Op::RaiseTypeError => {
                     out_ops.push(JitOp::HostCall {
@@ -10019,6 +10186,7 @@ impl crate::Vm {
         Some(LoweredJitOps {
             ops: out_ops,
             callees,
+            gfs,
             uses_cons,
             uses_floats,
         })

@@ -259,6 +259,7 @@ pub struct GenericFunction {
     pub max_spec_len: u8,
     pub has_eql_specializers: bool,
     pub dispatch_cache: Vec<EffectiveMethodCacheEntry>,
+    pub gf_epoch: u64,
 }
 
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
@@ -691,6 +692,8 @@ pub struct Vm {
     pub(crate) bc_stack_pool: Vec<BcStackPair>,
     /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
     pub(crate) jit_entries: Vec<usize>,
+    /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
+    pub(crate) jit_arities: Vec<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -780,6 +783,7 @@ impl Vm {
             cached_thread_tag: None,
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
+            jit_arities: Vec::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),
@@ -4797,6 +4801,7 @@ impl Vm {
         self.class_by_name.insert(class_sym, class_id);
         for gf in &mut self.generics {
             gf.dispatch_cache.clear();
+            gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
         }
         Ok(parts[0])
     }
@@ -4821,6 +4826,7 @@ impl Vm {
             max_spec_len: 0,
             has_eql_specializers: false,
             dispatch_cache: Vec::new(),
+            gf_epoch: 0,
         });
         self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
         gf_idx
@@ -4861,6 +4867,7 @@ impl Vm {
             .iter()
             .any(|m| m.eql_specializers.iter().any(Option::is_some));
         gf.dispatch_cache.clear();
+        gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
     }
 
     fn eval_defgeneric(
@@ -4996,6 +5003,7 @@ impl Vm {
                 closure: closure_val,
             },
         );
+        self.maybe_compile_closure_eager(closure_val);
         Ok(parts[0])
     }
 
@@ -12421,7 +12429,9 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
-            Ok(Value::from_fixnum(vm.heap.hash_tables[ht_id].capacity() as i64))
+            Ok(Value::from_fixnum(
+                vm.heap.hash_tables[ht_id].capacity() as i64
+            ))
         });
         self.def_builtin("GETHASH", |vm, args| {
             vm.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))

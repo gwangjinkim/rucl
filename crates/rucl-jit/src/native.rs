@@ -238,6 +238,12 @@ pub enum JitOp {
         argc: u8,
         pad_to: u8,
     },
+    CallIndirect(u8),
+    CallGeneric1 {
+        expected_cid: u32,
+        callee_bc: u16,
+        sym_raw: u32,
+    },
     Cons,
     Car,
     Cdr,
@@ -409,7 +415,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::InstanceSlotGet(_)
         | JitOp::InstanceOfP(_)
         | JitOp::JumpIfNil(_)
-        | JitOp::JumpIfTruthy(_) => d.saturating_sub(1),
+        | JitOp::JumpIfTruthy(_)
+        | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
         | JitOp::Mul2
@@ -429,6 +436,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Eql2
         | JitOp::Cons => d.saturating_sub(2),
         JitOp::SetElem(_) => d.saturating_sub(3),
+        JitOp::CallIndirect(argc) => d.saturating_sub(argc as u16 + 1),
         JitOp::CallSelf(argc)
         | JitOp::TailCallSelf(argc)
         | JitOp::CallExtern { argc, .. }
@@ -629,7 +637,8 @@ fn run_forward_masks(
             | JitOp::Listp
             | JitOp::Zerop
             | JitOp::Minusp
-            | JitOp::Plusp => {
+            | JitOp::Plusp
+            | JitOp::CallGeneric1 { .. } => {
                 st.clear_slot(d - 1);
                 push_edge(pc + 1, st);
             }
@@ -769,6 +778,12 @@ fn run_forward_masks(
                 st.truncate(base + 1);
                 push_edge(pc + 1, st);
             }
+            JitOp::CallIndirect(argc) => {
+                let base = d - 1 - u16::from(argc);
+                st.clear_slot(base);
+                st.truncate(base + 1);
+                push_edge(pc + 1, st);
+            }
             JitOp::HostCall { argc, pushes, .. } => {
                 let base = d - u16::from(argc);
                 if pushes > 0 {
@@ -813,7 +828,13 @@ fn compute_preheader_guards(
                 | JitOp::SubConstAssignLocal { imm: v, .. }
                 | JitOp::JumpIfNotCmpLocalConst { imm: v, .. }
                 if is_float_value(v)
-        ) || matches!(*op, JitOp::Div2 | JitOp::HostCall { .. })
+        ) || matches!(
+            *op,
+            JitOp::Div2
+                | JitOp::HostCall { .. }
+                | JitOp::CallIndirect(_)
+                | JitOp::CallGeneric1 { .. }
+        )
     }) {
         return vec![0_u64; len];
     }
@@ -1061,7 +1082,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::InstanceOfP(_)
             | JitOp::Zerop
             | JitOp::Minusp
-            | JitOp::Plusp => {
+            | JitOp::Plusp
+            | JitOp::CallGeneric1 { .. } => {
                 if d == 0 {
                     return None;
                 }
@@ -1145,6 +1167,12 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                     return None;
                 }
                 visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
+            }
+            JitOp::CallIndirect(argc) => {
+                if argc > 8 || d < u16::from(argc) + 1 {
+                    return None;
+                }
+                visit_edge(pc + 1, d - u16::from(argc), &mut depths, &mut work)?;
             }
             JitOp::TailCallSelf(argc) => {
                 if program.arity > 8
@@ -1365,6 +1393,8 @@ pub struct JitRuntimeCtx {
     pub inst_descs_len: u32,
     pub vec_fps_len: u32,
     pub vec_fps_ptr: *const i32,
+    pub jit_arities_ptr: *const u32,
+    pub jit_arities_len: u32,
 }
 
 impl JitRuntimeCtx {
@@ -1394,7 +1424,16 @@ impl JitRuntimeCtx {
             inst_descs_len: 0,
             vec_fps_len: 0,
             vec_fps_ptr: std::ptr::null(),
+            jit_arities_ptr: std::ptr::null(),
+            jit_arities_len: 0,
         }
+    }
+
+    /// Expose packed `(min_arity | (max_arity << 16))` array for direct native `CallIndirect`.
+    #[inline]
+    pub fn set_jit_arities(&mut self, arities: &[u32]) {
+        self.jit_arities_len = arities.len().min(u32::MAX as usize) as u32;
+        self.jit_arities_ptr = arities.as_ptr();
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).
@@ -1725,5 +1764,20 @@ pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Optio
     {
         let _ = layout;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JitRuntimeCtx;
+
+    #[test]
+    fn jit_runtime_ctx_field_offsets_match_arm64_codegen() {
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_entries_len), 28);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_entries_ptr), 32);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_len), 108);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_ptr), 112);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_ptr), 120);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
     }
 }

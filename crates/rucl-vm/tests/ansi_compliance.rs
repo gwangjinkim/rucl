@@ -3234,3 +3234,72 @@ fn ansi_p31_o1_hash_tables_tests_and_scale() {
         "((EQ EQL EQUAL EQUALP) T :FOUND-DBL 77 88 99 55 5000 50000000)"
     );
 }
+
+#[test]
+fn ansi_p31_jit_call_indirect_and_clos_dispatch() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p31-add-one (x) (+ x 1))
+               (defun p31-ho-sum (fn n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (funcall fn i)))))
+               (defclass p31-shape () ())
+               (defclass p31-rect (p31-shape)
+                 ((w :initarg :w :accessor p31-rect-w)
+                  (h :initarg :h :accessor p31-rect-h)))
+               (defclass p31-circle (p31-shape)
+                 ((r :initarg :r :accessor p31-circle-r)))
+               (defgeneric p31-area (shape))
+               (defmethod p31-area ((s p31-rect))
+                 (* (p31-rect-w s) (p31-rect-h s)))
+               (defmethod p31-area ((s p31-circle))
+                 (* 3 (p31-circle-r s) (p31-circle-r s)))
+               (defun p31-sum-areas (shape n)
+                 (let ((acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (p31-area shape)))))
+               (let* ((lam (lambda (x) (+ x 2)))
+                      (k 3)
+                      (cap (lambda (x) (+ x k)))
+                      (r (make-instance 'p31-rect :w 6 :h 7))
+                      (c (make-instance 'p31-circle :r 5))
+                      (s1 (p31-ho-sum #'p31-add-one 200))
+                      (s2 (p31-ho-sum lam 200))
+                      (s3 (p31-ho-sum cap 200))
+                      (a1 (p31-sum-areas r 200))
+                      (a2 (p31-sum-areas c 200)))
+                 ;; Redefine primary method dynamically -> must invalidate inline cache!
+                 (defmethod p31-area ((s p31-rect))
+                   (+ (p31-rect-w s) (p31-rect-h s)))
+                 ;; Warm cached GF caller + class redefinition epoch invalidation check
+                 (defun p31-sum-areas-cached (shape n)
+                   (let ((acc 0))
+                     (dotimes (i n acc)
+                       (incf acc (p31-area shape)))))
+                 (let ((a3 (p31-sum-areas r 10))
+                       (a4 (p31-sum-areas-cached r 10)))
+                   (defclass p31-rect (p31-shape)
+                     ((w :initarg :w :accessor p31-rect-w)
+                      (h :initarg :h :accessor p31-rect-h)))
+                   (defmethod p31-area ((s p31-rect))
+                     (* 10 (+ (p31-rect-w s) (p31-rect-h s))))
+                   (let ((a5 (p31-sum-areas-cached (make-instance 'p31-rect :w 6 :h 7) 10)))
+                     (list s1 s2 s3 a1 a2 a3 a4 a5
+                           (compiled-function-p lam)
+                           (compiled-function-p cap)
+                           (sb-ext:function-tier #'p31-ho-sum)
+                           (sb-ext:function-tier #'p31-sum-areas)
+                           (sb-ext:function-tier #'p31-sum-areas-cached)
+                           (sb-ext:function-tier lam)
+                           (sb-ext:function-tier cap))))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    let expected = format!(
+        "(20100 20300 20500 8400 15000 130 130 1300 T T {expected_tier} {expected_tier} {expected_tier} {expected_tier} {expected_tier})"
+    );
+    assert_eq!(vm.heap.prin1(res), expected);
+}
