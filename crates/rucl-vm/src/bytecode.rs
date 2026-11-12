@@ -8,7 +8,7 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    compile_jit_with_min_arity, host_op, sync_jit_vec_descs,
+    compile_jit_with_min_arity, host_op, sync_jit_inst_descs, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -211,6 +211,16 @@ pub enum Op {
     SetGethash,
     /// Mutate CLOS/struct slot by name: pops `[inst, val]`, pushes `val`.
     SlotSet(SymbolId),
+    /// Direct struct slot read (`RUCL-SLOT-REF obj const_idx`): pops `inst`, pushes slot or `NIL`.
+    InstanceSlotGet(u16),
+    /// Monomorphic struct slot write: pops `[inst, val]`, pushes `val`, falling back on subclass/mismatch.
+    InstanceSlotSet {
+        cid: u32,
+        slot_idx: u16,
+        slot_sym: SymbolId,
+    },
+    /// Struct/CLOS instance predicate (`RUCL-INSTANCE-OF-P obj const_cid`): pops `val`, pushes `T`/`NIL`.
+    InstanceOfP(u32),
     /// Call `(setf sym)` writer function on `[new_val, arg0..arg{argc-1}]` (`argc` excludes `new_val`).
     CallSetfFn {
         sym: SymbolId,
@@ -2643,10 +2653,20 @@ impl Vm {
                 chunk.emit(Op::GetLocal(val_slot));
                 chunk.emit(Op::SetGethash);
             }
-            PlacePlan::SlotAcc { slot_sym, .. } => {
+            PlacePlan::SlotAcc {
+                acc_sym, slot_sym, ..
+            } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::GetLocal(val_slot));
-                chunk.emit(Op::SlotSet(*slot_sym));
+                if let Some(&(cid, slot_idx, false)) = self.struct_accessors.get(acc_sym) {
+                    chunk.emit(Op::InstanceSlotSet {
+                        cid: cid.0,
+                        slot_idx,
+                        slot_sym: *slot_sym,
+                    });
+                } else {
+                    chunk.emit(Op::SlotSet(*slot_sym));
+                }
             }
             PlacePlan::SlotValue { .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -3151,6 +3171,35 @@ impl Vm {
                     }
                     scope.stack_depth = base_depth + 1;
                     return Ok(());
+                }
+                if !local_fn_shadowed && items.len() == 3 {
+                    match self.heap.symbols.name(sym) {
+                        "RUCL-SLOT-REF" => {
+                            if let Some(slot_idx) = items[2]
+                                .as_fixnum()
+                                .filter(|&n| (0..=i64::from(u16::MAX)).contains(&n))
+                            {
+                                let base_depth = scope.stack_depth;
+                                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                                chunk.emit(Op::InstanceSlotGet(slot_idx as u16));
+                                scope.stack_depth = base_depth + 1;
+                                return Ok(());
+                            }
+                        }
+                        "RUCL-INSTANCE-OF-P" => {
+                            if let Some(cid) = items[2]
+                                .as_fixnum()
+                                .filter(|&n| (0..=0x00FF_FFFF).contains(&n))
+                            {
+                                let base_depth = scope.stack_depth;
+                                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                                chunk.emit(Op::InstanceOfP(cid as u32));
+                                scope.stack_depth = base_depth + 1;
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if local_fn_shadowed
                     && matches!(
@@ -6544,6 +6593,15 @@ impl Vm {
                 Ok(Value::from_char(ch))
             }
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
+            host_op::RUCL_INSTANCE_OF_P => {
+                let expected_cid = rucl_core::ClassId(op_arg as u32);
+                let matched = args[0].as_instance().is_some_and(|(cid, _)| {
+                    self.classes
+                        .get(cid.0 as usize)
+                        .is_some_and(|meta| meta.cpl.contains(&expected_cid))
+                });
+                Ok(if matched { Value::T } else { Value::NIL })
+            }
             other => Err(self.make_error(
                 "SIMPLE-ERROR",
                 &format!("Unsupported JIT host operation kind {other}"),
@@ -6598,6 +6656,8 @@ impl Vm {
         let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
         sync_jit_vec_descs(&mut self.jit_vec_descs, items, dirty, &self.heap.vector_meta);
         ctx.set_vec_descs(&self.jit_vec_descs);
+        sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
+        ctx.set_inst_descs(&self.jit_inst_descs);
     }
 
     #[inline(always)]
@@ -8089,6 +8149,42 @@ impl Vm {
                     self.write_instance_slot(inst, slot_sym, new_val, new_val)?;
                     stack.push(new_val);
                 }
+                Op::InstanceSlotGet(slot_idx) => {
+                    let inst = stack.pop().unwrap_or(Value::NIL);
+                    let val = self
+                        .heap
+                        .instance_slot(inst, slot_idx as usize)
+                        .unwrap_or(Value::NIL);
+                    stack.push(val);
+                }
+                Op::InstanceSlotSet {
+                    cid,
+                    slot_idx,
+                    slot_sym,
+                } => {
+                    let new_val = stack.pop().unwrap_or(Value::NIL);
+                    let inst = stack.pop().unwrap_or(Value::NIL);
+                    if let Some((actual_cid, inst_idx)) = inst.as_instance()
+                        && actual_cid.0 == cid
+                        && let Some(slots) = self.heap.instances.get_mut(inst_idx as usize)
+                        && let Some(slot) = slots.get_mut(slot_idx as usize)
+                    {
+                        *slot = new_val;
+                    } else {
+                        self.write_instance_slot(inst, slot_sym, new_val, new_val)?;
+                    }
+                    stack.push(new_val);
+                }
+                Op::InstanceOfP(expected_cid) => {
+                    let val = stack.pop().unwrap_or(Value::NIL);
+                    let matched = val.as_instance().is_some_and(|(cid, _)| {
+                        cid.0 == expected_cid
+                            || self.classes.get(cid.0 as usize).is_some_and(|meta| {
+                                meta.cpl.contains(&rucl_core::ClassId(expected_cid))
+                            })
+                    });
+                    stack.push(if matched { Value::T } else { Value::NIL });
+                }
                 Op::CallSetfFn { sym, argc } => {
                     let total = argc as usize + 1;
                     let start = stack.len() - total;
@@ -8730,6 +8826,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetUpval(_)
             | Op::TypepConst(_)
             | Op::Length
+            | Op::InstanceSlotGet(_)
+            | Op::InstanceOfP(_)
             | Op::CollectMV
             | Op::NthValueConst(_) => {
                 if d == 0 {
@@ -8760,6 +8858,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetCar
             | Op::SetCdr
             | Op::SlotSet(_)
+            | Op::InstanceSlotSet { .. }
             | Op::SetFillPointer
             | Op::SetSymbolValue
             | Op::PopMV => {
@@ -9142,7 +9241,8 @@ impl crate::Vm {
                                     | Op::MakeClosure(_)
                             )
                         });
-                    let can_inline = inline_depth < 2
+                    let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
+                    let can_inline = inline_depth < max_inline_depth
                         && u16::from(argc) == c_max
                         && !visiting.contains(&callee_bc)
                         && callee_len <= 32
@@ -9380,6 +9480,17 @@ impl crate::Vm {
                     pushes: 1,
                     arg: u64::from(sym.0),
                 }),
+                Op::InstanceSlotGet(slot_idx) => out_ops.push(JitOp::InstanceSlotGet(slot_idx)),
+                Op::InstanceSlotSet {
+                    cid,
+                    slot_idx,
+                    slot_sym,
+                } => out_ops.push(JitOp::InstanceSlotSet {
+                    slot_idx,
+                    expected_cid: cid,
+                    slot_sym_raw: slot_sym.0,
+                }),
+                Op::InstanceOfP(cid) => out_ops.push(JitOp::InstanceOfP(cid)),
                 Op::CallSetfFn { sym, argc } => {
                     if argc >= 16 {
                         return None;

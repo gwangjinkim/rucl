@@ -51,6 +51,7 @@ pub mod host_op {
     pub const SET_SUBSEQ: u32 = 41;
     pub const TAKE_MV_PAIR: u32 = 42;
     pub const NTH_VALUE_CONST: u32 = 43;
+    pub const RUCL_INSTANCE_OF_P: u32 = 44;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -230,6 +231,13 @@ pub enum JitOp {
     Listp,
     Aref,
     SetElem(u8),
+    InstanceSlotGet(u16),
+    InstanceSlotSet {
+        slot_idx: u16,
+        expected_cid: u32,
+        slot_sym_raw: u32,
+    },
+    InstanceOfP(u32),
     HostCall {
         kind: u16,
         argc: u8,
@@ -381,6 +389,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Cdr
         | JitOp::Consp
         | JitOp::Listp
+        | JitOp::InstanceSlotGet(_)
+        | JitOp::InstanceOfP(_)
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_) => d.saturating_sub(1),
         JitOp::Add2
@@ -395,6 +405,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::CharEq2
         | JitOp::Schar
         | JitOp::Aref
+        | JitOp::InstanceSlotSet { .. }
         | JitOp::Cmp2(_)
         | JitOp::Eq2
         | JitOp::Eql2
@@ -571,9 +582,14 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::SetElem(_) => {
-                st.copy_slot(d - 1, d - 3);
-                st.truncate(d - 2);
+            JitOp::SetElem(_) | JitOp::InstanceSlotSet { .. } => {
+                let dst = if matches!(op, JitOp::SetElem(_)) {
+                    d - 3
+                } else {
+                    d - 2
+                };
+                st.copy_slot(d - 1, dst);
+                st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
             JitOp::Length => {
@@ -583,7 +599,9 @@ fn run_forward_masks(
                 st.truncate(d);
                 push_edge(pc + 1, st);
             }
-            JitOp::Not
+            JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
+            | JitOp::Not
             | JitOp::Consp
             | JitOp::Listp
             | JitOp::Zerop
@@ -989,6 +1007,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::CharEq2
             | JitOp::Schar
             | JitOp::Aref
+            | JitOp::InstanceSlotSet { .. }
             | JitOp::Cmp2(_)
             | JitOp::Eq2
             | JitOp::Eql2
@@ -1012,6 +1031,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::CharCode
             | JitOp::CodeChar
             | JitOp::Length
+            | JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp => {
@@ -1241,6 +1262,27 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
     }
 }
 
+/// Flat 16-byte instance storage descriptor exposed to Tier-2 ARM64 JIT (`InstanceSlotGet`/`Set`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct JitInstDesc {
+    pub ptr: *mut Value,
+    pub len: u64,
+}
+
+/// Incrementally synchronize instance descriptors against `instances` in `O(new)` time.
+pub fn sync_jit_inst_descs(descs: &mut Vec<JitInstDesc>, instances: &mut [Vec<Value>]) {
+    if descs.len() > instances.len() {
+        descs.clear();
+    }
+    for inst in &mut instances[descs.len()..] {
+        descs.push(JitInstDesc {
+            ptr: inst.as_mut_ptr(),
+            len: inst.len() as u64,
+        });
+    }
+}
+
 #[repr(C)]
 pub struct JitRuntimeCtx {
     pub nursery_ptr: *mut Cons,
@@ -1260,6 +1302,8 @@ pub struct JitRuntimeCtx {
     pub cur_closure_idx: u32,
     pub vec_descs_len: u32,
     pub vec_descs_ptr: *const JitVecDesc,
+    pub inst_descs_ptr: *const JitInstDesc,
+    pub inst_descs_len: u32,
 }
 
 impl JitRuntimeCtx {
@@ -1285,6 +1329,8 @@ impl JitRuntimeCtx {
             cur_closure_idx: closure_idx.unwrap_or(u32::MAX),
             vec_descs_len: 0,
             vec_descs_ptr: std::ptr::null(),
+            inst_descs_ptr: std::ptr::null(),
+            inst_descs_len: 0,
         }
     }
 
@@ -1293,6 +1339,13 @@ impl JitRuntimeCtx {
     pub fn set_vec_descs(&mut self, descs: &[JitVecDesc]) {
         self.vec_descs_len = descs.len().min(u32::MAX as usize) as u32;
         self.vec_descs_ptr = descs.as_ptr();
+    }
+
+    /// Expose flat `JitInstDesc` slice to Tier-2 ARM64 JIT (`InstanceSlotGet`, `InstanceSlotSet`).
+    #[inline]
+    pub fn set_inst_descs(&mut self, descs: &[JitInstDesc]) {
+        self.inst_descs_len = descs.len().min(u32::MAX as usize) as u32;
+        self.inst_descs_ptr = descs.as_ptr();
     }
 
     /// Flush any native JIT bump-allocated conses and floats back into VM heap vectors.
@@ -1412,25 +1465,7 @@ impl JitCode {
     #[inline]
     #[must_use]
     pub fn call(&self, args: &[Value]) -> Option<Value> {
-        let mut ctx = JitRuntimeCtx {
-            nursery_ptr: std::ptr::null_mut(),
-            nursery_len: 0,
-            nursery_cap: 0,
-            old_ptr: std::ptr::null(),
-            old_len: 0,
-            jit_entries_len: 0,
-            jit_entries_ptr: std::ptr::null(),
-            floats_ptr: std::ptr::null_mut(),
-            floats_len: 0,
-            floats_cap: 0,
-            host_ptr: std::ptr::null_mut(),
-            host_fn: 0,
-            host_status: 0,
-            mv_active: 0,
-            cur_closure_idx: u32::MAX,
-            vec_descs_len: 0,
-            vec_descs_ptr: std::ptr::null(),
-        };
+        let mut ctx = JitRuntimeCtx::new_empty(None);
         self.call_raw(args, &mut ctx)
     }
 
@@ -1471,25 +1506,7 @@ impl JitCode {
         if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
-        let mut ctx = JitRuntimeCtx {
-            nursery_ptr: std::ptr::null_mut(),
-            nursery_len: 0,
-            nursery_cap: 0,
-            old_ptr: std::ptr::null(),
-            old_len: 0,
-            jit_entries_len: 0,
-            jit_entries_ptr: std::ptr::null(),
-            floats_ptr: std::ptr::null_mut(),
-            floats_len: 0,
-            floats_cap: 0,
-            host_ptr: std::ptr::null_mut(),
-            host_fn: 0,
-            host_status: 0,
-            mv_active: 0,
-            cur_closure_idx: u32::MAX,
-            vec_descs_len: 0,
-            vec_descs_ptr: std::ptr::null(),
-        };
+        let mut ctx = JitRuntimeCtx::new_empty(None);
         ctx.refresh_from_vecs(nursery, old, floats, jit_entries);
         let val = self.call_raw(args, &mut ctx)?;
         ctx.sync_to_vecs(nursery, total_cons_allocated, floats);

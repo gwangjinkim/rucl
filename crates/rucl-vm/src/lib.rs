@@ -707,6 +707,10 @@ pub struct Vm {
     pub(crate) jit_mv_pair_stash: Value,
     /// Incremental flat vector/string descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_vec_descs: Vec<rucl_jit::JitVecDesc>,
+    /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
+    /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
+    pub(crate) struct_accessors: HashMap<SymbolId, (rucl_core::ClassId, u16, bool)>,
 }
 
 impl Default for Vm {
@@ -780,6 +784,8 @@ impl Vm {
             jit_mv_stash: Vec::new(),
             jit_mv_pair_stash: Value::NIL,
             jit_vec_descs: Vec::new(),
+            jit_inst_descs: Vec::new(),
+            struct_accessors: HashMap::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1217,12 +1223,14 @@ impl Vm {
                     // so for read-only queries we format or keep immediate.
                     self.heap.rollback(snap);
                     self.jit_vec_descs.clear();
+                    self.jit_inst_descs.clear();
                 }
                 Ok(val)
             }
             Err(sig) => {
                 self.heap.rollback(snap);
                 self.jit_vec_descs.clear();
+                self.jit_inst_descs.clear();
                 match sig {
                     ControlSignal::Condition(rep) => Err(rep),
                     other => Err(ConditionReport {
@@ -4510,11 +4518,13 @@ impl Vm {
 
         // 4. Accessors `<CONC-NAME><SLOT>` (and SETF registration for mutable slots)
         let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
-        for (slot_idx, &(slot_sym, _, _)) in parsed_slots.iter().enumerate() {
+        for (slot_idx, &(slot_sym, _, read_only)) in parsed_slots.iter().enumerate() {
             let slot_name = self.heap.symbols.name(slot_sym).to_string();
             let acc_name = format!("{conc_name}{slot_name}");
             let acc_sym = intern_sym_id(self, &acc_name);
             self.accessor_slots.insert(acc_sym, slot_sym);
+            self.struct_accessors
+                .insert(acc_sym, (class_id, slot_idx as u16, read_only));
             let acc_body = self.heap.list(&[
                 slot_ref_sym,
                 obj_sym_val,
@@ -4655,6 +4665,7 @@ impl Vm {
                 let reader_body = self.heap.list(&[sv_sym, obj_sym_val, quoted_slot]);
                 for acc_sym in accessors {
                     self.accessor_slots.insert(acc_sym, s_sym);
+                    self.struct_accessors.remove(&acc_sym);
                     let a_idx = self.closures.len() as u32;
                     self.closures.push(Closure {
                         name: Some(acc_sym),

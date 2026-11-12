@@ -2769,3 +2769,53 @@ fn ansi_p29_nth_value_zero_cons() {
         "expected zero-cons nth-value without CollectMV, got:\n{printed}"
     );
 }
+
+#[test]
+fn ansi_p29_jit_defstruct_slot_ref_and_set() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-box tag val (ro 7 :read-only t))
+               (defstruct (p29-subbox (:include p29-box)) extra)
+               (defstruct p29-other val)
+               (defun p29-box-bump (b n)
+                 (dotimes (i n (+ (p29-box-val b) (p29-box-ro b)))
+                   (when (p29-box-p b)
+                     (setf (p29-box-val b) (+ (p29-box-val b) (p29-box-tag b))))))
+               (let ((b (make-p29-box :tag 3 :val 10))
+                     (sub (make-p29-subbox :tag 2 :val 5 :extra 99))
+                     (oth (make-p29-other :val 42)))
+                 (dotimes (i 135)
+                   (p29-box-bump (make-p29-box :tag 1 :val 0) 2)
+                   (funcall #'p29-box-val b)
+                   (funcall #'p29-box-p b))
+                 (let ((r1 (p29-box-bump b 4))
+                       (r-sub (p29-box-bump sub 3))
+                       (is-oth (p29-box-p oth))
+                       (oth-v (p29-other-val oth))
+                       (ro-err (handler-case
+                                   (funcall (lambda (x) (setf (p29-box-ro x) 99)) b)
+                                 (error () :caught))))
+                   (list r1 r-sub (p29-subbox-extra sub) is-oth oth-v ro-err
+                         (sb-ext:function-tier #'p29-box-val)
+                         (sb-ext:function-tier #'p29-box-p)
+                         (sb-ext:function-tier #'p29-box-bump)
+                         (disassemble #'p29-box-val)
+                         (disassemble #'p29-box-p)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with("(29 18 99 NIL 42 :CAUGHT 2 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    assert!(
+        printed.contains("InstanceSlotGet(1)"),
+        "expected InstanceSlotGet(1) in accessor disassembly, got:\n{printed}"
+    );
+    assert!(
+        printed.contains("InstanceOfP("),
+        "expected InstanceOfP in predicate disassembly, got:\n{printed}"
+    );
+}

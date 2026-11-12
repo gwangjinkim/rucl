@@ -1232,3 +1232,128 @@ fn jit_inline_aref_schar_length_and_set_elem_fast_paths() {
         ]
     );
 }
+
+#[test]
+fn jit_inline_instance_slot_and_predicate() {
+    use rucl_core::{ClassId, Value};
+    use rucl_jit::{
+        JitHost, JitHostCallResult, JitInstDesc, JitOp, JitProgram, JitRuntimeCtx, compile_jit,
+        host_op, sync_jit_inst_descs,
+    };
+
+    struct InstFallbackHost {
+        fallbacks: Vec<(u32, u64)>,
+    }
+    impl JitHost for InstFallbackHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push((op_kind, op_arg));
+            match op_kind {
+                host_op::SLOT_SET => Some(args[1]),
+                host_op::RUCL_INSTANCE_OF_P => Some(Value::T),
+                _ => None,
+            }
+        }
+    }
+
+    let get_slot1 = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::InstanceSlotGet(1), JitOp::Return],
+    })
+    .unwrap();
+    let get_slot9 = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::InstanceSlotGet(9), JitOp::Return],
+    })
+    .unwrap();
+    let set_slot2 = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::InstanceSlotSet {
+                slot_idx: 2,
+                expected_cid: 42,
+                slot_sym_raw: 77,
+            },
+            JitOp::Return,
+        ],
+    })
+    .unwrap();
+    let pred = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::InstanceOfP(42), JitOp::Return],
+    })
+    .unwrap();
+
+    let mut instances = vec![
+        vec![
+            Value::from_fixnum(10),
+            Value::from_fixnum(20),
+            Value::from_fixnum(30),
+        ],
+        vec![Value::from_fixnum(1), Value::from_fixnum(2), Value::from_fixnum(3)],
+    ];
+    let mut descs: Vec<JitInstDesc> = Vec::new();
+    sync_jit_inst_descs(&mut descs, &mut instances);
+
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.set_inst_descs(&descs);
+    let mut host = InstFallbackHost {
+        fallbacks: Vec::new(),
+    };
+
+    let inst0 = Value::from_instance(ClassId(42), 0);
+    let sub_inst1 = Value::from_instance(ClassId(99), 1);
+
+    // Fast paths: ZERO host fallbacks!
+    assert_eq!(
+        get_slot1.call_with_ctx(&[inst0], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(20))
+    );
+    assert_eq!(
+        get_slot9.call_with_ctx(&[inst0], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        get_slot1.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        set_slot2.call_with_ctx(&[inst0, Value::from_fixnum(333)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(333))
+    );
+    assert_eq!(instances[0][2], Value::from_fixnum(333));
+    assert_eq!(
+        pred.call_with_ctx(&[inst0], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(
+        pred.call_with_ctx(&[Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert!(
+        host.fallbacks.is_empty(),
+        "expected zero fallbacks on fast paths, got {:?}",
+        host.fallbacks
+    );
+
+    // Subclass / mismatch fallbacks: must trigger cold host fallback!
+    assert_eq!(
+        set_slot2.call_with_ctx(&[sub_inst1, Value::from_fixnum(888)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(888))
+    );
+    assert_eq!(
+        pred.call_with_ctx(&[sub_inst1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![(host_op::SLOT_SET, 77), (host_op::RUCL_INSTANCE_OF_P, 42)]
+    );
+}

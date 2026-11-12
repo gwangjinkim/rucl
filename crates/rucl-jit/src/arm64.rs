@@ -158,6 +158,11 @@ mod enc {
     }
 
     #[inline]
+    pub fn mov_w_reg(wd: u8, wm: u8) -> u32 {
+        0x2a00_03e0 | (u32::from(wm) << 16) | u32::from(wd)
+    }
+
+    #[inline]
     pub fn movz(rd: u8, imm16: u16, hw: u8) -> u32 {
         0xd280_0000 | (u32::from(hw & 3) << 21) | (u32::from(imm16) << 5) | u32::from(rd)
     }
@@ -1388,6 +1393,152 @@ impl Arm64Assembler {
         self.code[br_done_f] = enc::b_off((done - br_done_f) as i32);
     }
 
+    /// Emit inline instance slot read (`InstanceSlotGet`) returning `NIL` on non-instance / OOB.
+    fn emit_instance_slot_get(&mut self, dst_slot: u16, slot_idx: u16) {
+        let ra = self.load_slot(dst_slot, 9);
+        self.emit(enc::and_imm_0xf(10, ra));
+        self.emit(enc::cmp_imm12(10, 6)); // TAG_INSTANCE
+        let br_tag = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(11, ra));
+        self.emit(enc::ldr_w_uimm(12, 28, 104)); // ctx.inst_descs_len
+        self.emit(enc::cmp_w_reg(11, 12));
+        let br_idx = self.here();
+        self.emit(0);
+        self.emit(enc::ldr_uimm(14, 28, 96)); // ctx.inst_descs_ptr
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldp_base(12, 13, 14, 0)); // x12 = ptr, x13 = len
+        if slot_idx < 4096 {
+            self.emit(enc::cmp_imm12(13, slot_idx));
+        } else {
+            self.emit_mov_imm64(14, u64::from(slot_idx));
+            self.emit(enc::cmp_reg(13, 14));
+        }
+        let br_slot = self.here();
+        self.emit(0);
+        let rd = Self::dst_reg(dst_slot, 15);
+        if slot_idx < 4096 {
+            self.emit(enc::ldr_uimm(rd, 12, slot_idx * 8));
+        } else {
+            self.emit_mov_imm64(14, u64::from(slot_idx));
+            self.emit(enc::ldr_x_reg_lsl3(rd, 12, 14));
+        }
+        self.finish_slot_write(dst_slot, rd);
+        let br_done = self.here();
+        self.emit(0);
+
+        let lbl_nil = self.here();
+        self.code[br_tag] = enc::b_cond_off(Cond::Ne, (lbl_nil - br_tag) as i32);
+        self.code[br_idx] = enc::b_cond_off(Cond::Hs, (lbl_nil - br_idx) as i32);
+        self.code[br_slot] = enc::b_cond_off(Cond::Ls, (lbl_nil - br_slot) as i32);
+        let rd_nil = Self::dst_reg(dst_slot, 15);
+        self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+        self.finish_slot_write(dst_slot, rd_nil);
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+    }
+
+    /// Emit monomorphic inline instance slot write with cold fallback for subclasses / errors.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_instance_slot_set(
+        &mut self,
+        inst_slot: u16,
+        val_slot: u16,
+        dst_slot: u16,
+        slot_idx: u16,
+        expected_cid: u32,
+        slot_sym_raw: u32,
+        return_pc: u32,
+    ) {
+        let ra = self.load_slot(inst_slot, 9);
+        let cold_id = self.push_cold(ColdStub::HostFallback {
+            kind: host_op::SLOT_SET,
+            op_arg: u64::from(slot_sym_raw),
+            arg0: Some(FallbackArg::Slot(inst_slot)),
+            arg1: Some(FallbackArg::Slot(val_slot)),
+            arg_base_range: None,
+            dst_slot: Some(dst_slot),
+            branch_after: None,
+            return_pc,
+        });
+        let fallback_target = BranchTarget::Cold(cold_id);
+        let expected_low32 = ((expected_cid & 0x00FF_FFFF) << 8) | 6;
+        self.emit(enc::mov_w_reg(10, ra));
+        self.emit(enc::movz(11, expected_low32 as u16, 0));
+        if expected_low32 > 0xFFFF {
+            self.emit(enc::movk(11, (expected_low32 >> 16) as u16, 1));
+        }
+        self.emit(enc::cmp_w_reg(10, 11));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(11, ra));
+        self.emit(enc::ldr_w_uimm(12, 28, 104)); // ctx.inst_descs_len
+        self.emit(enc::cmp_w_reg(11, 12));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        self.emit(enc::ldr_uimm(14, 28, 96)); // ctx.inst_descs_ptr
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldp_base(12, 13, 14, 0)); // x12 = ptr, x13 = len
+        if slot_idx < 4096 {
+            self.emit(enc::cmp_imm12(13, slot_idx));
+        } else {
+            self.emit_mov_imm64(14, u64::from(slot_idx));
+            self.emit(enc::cmp_reg(13, 14));
+        }
+        self.emit_branch(BranchKind::Cond(Cond::Ls), fallback_target);
+        let rb = self.load_slot(val_slot, 15);
+        if slot_idx < 4096 {
+            self.emit(enc::str_uimm(rb, 12, slot_idx * 8));
+        } else {
+            self.emit_mov_imm64(14, u64::from(slot_idx));
+            self.emit(enc::str_x_reg_lsl3(rb, 12, 14));
+        }
+        self.store_slot(dst_slot, rb);
+    }
+
+    /// Emit inline instance class check (`InstanceOfP`), handling exact class match & non-instances inline
+    /// and delegating possible subclasses to `host_op::RUCL_INSTANCE_OF_P`.
+    fn emit_instance_of_p(&mut self, dst_slot: u16, expected_cid: u32, return_pc: u32) {
+        let ra = self.load_slot(dst_slot, 9);
+        let cold_id = self.push_cold(ColdStub::HostFallback {
+            kind: host_op::RUCL_INSTANCE_OF_P,
+            op_arg: u64::from(expected_cid),
+            arg0: Some(FallbackArg::Slot(dst_slot)),
+            arg1: None,
+            arg_base_range: None,
+            dst_slot: Some(dst_slot),
+            branch_after: None,
+            return_pc,
+        });
+        let fallback_target = BranchTarget::Cold(cold_id);
+        self.emit(enc::and_imm_0xf(10, ra));
+        self.emit(enc::cmp_imm12(10, 6)); // TAG_INSTANCE
+        let br_not_inst = self.here();
+        self.emit(0);
+        let expected_low32 = ((expected_cid & 0x00FF_FFFF) << 8) | 6;
+        self.emit(enc::mov_w_reg(10, ra));
+        self.emit(enc::movz(11, expected_low32 as u16, 0));
+        if expected_low32 > 0xFFFF {
+            self.emit(enc::movk(11, (expected_low32 >> 16) as u16, 1));
+        }
+        self.emit(enc::cmp_w_reg(10, 11));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        let rd_t = Self::dst_reg(dst_slot, 11);
+        self.emit(enc::movz(rd_t, Value::T.0 as u16, 0));
+        self.emit(enc::movk(rd_t, ((Value::T.0 >> 32) & 0xFFFF) as u16, 2));
+        self.finish_slot_write(dst_slot, rd_t);
+        let br_done = self.here();
+        self.emit(0);
+
+        let lbl_nil = self.here();
+        self.code[br_not_inst] = enc::b_cond_off(Cond::Ne, (lbl_nil - br_not_inst) as i32);
+        let rd_nil = Self::dst_reg(dst_slot, 11);
+        self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+        self.finish_slot_write(dst_slot, rd_nil);
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+    }
+
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
     /// Clobbers `x11` (`desc.len`), `x12` (`desc.kind`), `x13` (`desc.ptr`), `x14`, `x15`.
     fn emit_load_vec_desc(&mut self, ra: u8, fallback_target: BranchTarget) {
@@ -2601,6 +2752,30 @@ pub(crate) fn compile_arm64(
             }
             JitOp::SetElem(elem_kind) => {
                 asm.emit_set_elem(d - 3, d - 2, d - 1, elem_kind, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::InstanceSlotGet(slot_idx) => {
+                asm.emit_instance_slot_get(d - 1, slot_idx);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::InstanceSlotSet {
+                slot_idx,
+                expected_cid,
+                slot_sym_raw,
+            } => {
+                asm.emit_instance_slot_set(
+                    d - 2,
+                    d - 1,
+                    d - 2,
+                    slot_idx,
+                    expected_cid,
+                    slot_sym_raw,
+                    next_pc,
+                );
+                asm.clear_mv_if_needed();
+            }
+            JitOp::InstanceOfP(expected_cid) => {
+                asm.emit_instance_of_p(d - 1, expected_cid, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::Length => {
