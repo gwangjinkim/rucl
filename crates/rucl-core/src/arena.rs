@@ -834,6 +834,49 @@ impl Heap {
             .is_some_and(|(_, idx)| self.vector_meta.get(&idx).is_some_and(|m| m.adjustable))
     }
 
+    /// Reverse a heap vector or string's active elements in-place for `CL:NREVERSE`.
+    pub fn reverse_vector_in_place(&mut self, val: Value) -> Option<Value> {
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 {
+            return None;
+        }
+        let meta_fp = self.vector_meta.get(&idx).and_then(|m| m.fill_pointer);
+        if let Some(meta) = self.vector_meta.get_mut(&idx)
+            && let Some(chars) = &mut meta.string_chars
+        {
+            let active = meta_fp.unwrap_or(meta.total_size).min(chars.len());
+            chars[..active].reverse();
+            self.sync_char_prefix(idx);
+            self.vectors.mark_dirty(idx);
+            return Some(val);
+        }
+        let vec = self.vectors.get_mut(idx as usize)?;
+        match vec {
+            SpecializedVector::General(v) => {
+                let end = meta_fp.unwrap_or(v.len()).min(v.len());
+                v[..end].reverse();
+            }
+            SpecializedVector::F64(v) => {
+                let end = meta_fp.unwrap_or(v.len()).min(v.len());
+                v[..end].reverse();
+            }
+            SpecializedVector::I32(v) => {
+                let end = meta_fp.unwrap_or(v.len()).min(v.len());
+                v[..end].reverse();
+            }
+            SpecializedVector::U8(v) => {
+                let end = meta_fp.unwrap_or(v.len()).min(v.len());
+                v[..end].reverse();
+            }
+            SpecializedVector::String(s) => {
+                let rev: String = s.chars().rev().collect();
+                *s = rev;
+            }
+        }
+        self.vectors.mark_dirty(idx);
+        Some(val)
+    }
+
     fn sync_char_prefix(&mut self, idx: u32) {
         if let Some(meta) = self.vector_meta.get(&idx)
             && let Some(chars) = &meta.string_chars

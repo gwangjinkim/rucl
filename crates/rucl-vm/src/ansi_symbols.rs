@@ -6,7 +6,7 @@
 //! character/string predicates, sequence/set/tree operations, hash-table utilities,
 //! CLOS helpers, and pathname/environment functions bound and executable.
 
-use crate::{LexicalEnv, SpecializedVector, Vm};
+use crate::{SpecializedVector, Vm};
 use rucl_core::{BigInt, SymbolId, Tag, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1616,10 +1616,21 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(args[1]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[1]));
             };
-            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id].iter().collect();
-            let mut env = LexicalEnv::new();
-            for (k, v) in entries {
-                let _ = vm.apply_function(fn_val, &[k, v], &mut env)?;
+            let mut entries = std::mem::take(&mut vm.maphash_scratch);
+            entries.clear();
+            entries.extend(vm.heap.hash_tables[ht_id].iter());
+            for &(k, v) in &entries {
+                if let Err(err) = vm.call_function_fast(fn_val, &[k, v]) {
+                    entries.clear();
+                    if entries.capacity() >= vm.maphash_scratch.capacity() {
+                        vm.maphash_scratch = entries;
+                    }
+                    return Err(err);
+                }
+            }
+            entries.clear();
+            if entries.capacity() >= vm.maphash_scratch.capacity() {
+                vm.maphash_scratch = entries;
             }
             Ok(Value::NIL)
         });
@@ -2547,16 +2558,62 @@ impl Vm {
         });
         self.def_builtin("NREVERSE", |vm, args| {
             let seq = args.first().copied().unwrap_or(Value::NIL);
-            if let Some(s) = vm.heap.get_str(seq) {
-                let rev: String = s.chars().rev().collect();
+            if seq.is_nil() {
+                return Ok(Value::NIL);
+            }
+            if seq.is_cons() {
+                let mut prev = Value::NIL;
+                let mut cur = seq;
+                while let Some(cid) = cur.as_cons() {
+                    let next = vm.heap.conses.cdr(cid);
+                    vm.heap.conses.set_cdr(cid, prev);
+                    prev = cur;
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    let mut tail = cur;
+                    while let Some(cid) = prev.as_cons() {
+                        let back = vm.heap.conses.cdr(cid);
+                        vm.heap.conses.set_cdr(cid, tail);
+                        tail = prev;
+                        prev = back;
+                    }
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                return Ok(prev);
+            }
+            if seq.as_short_str_bytes().is_some()
+                && let Some(rev) = vm
+                    .heap
+                    .with_str(seq, |s| s.chars().rev().collect::<String>())
+            {
                 return Ok(vm.heap.alloc_str(&rev));
             }
-            let mut items = vm
-                .heap
-                .list_to_vec(seq)
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
-            items.reverse();
-            Ok(vm.heap.list(&items))
+            if let Some(v) = vm.heap.reverse_vector_in_place(seq) {
+                return Ok(v);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
+        });
+        self.def_builtin("COPY-LIST", |vm, args| {
+            let mut cur = args.first().copied().unwrap_or(Value::NIL);
+            let Some(first_cid) = cur.as_cons() else {
+                return Ok(cur);
+            };
+            let head = vm.heap.cons(vm.heap.conses.car(first_cid), Value::NIL);
+            let mut tail_cid = head.as_cons().expect("fresh cons");
+            cur = vm.heap.conses.cdr(first_cid);
+            while let Some(cid) = cur.as_cons() {
+                let next_car = vm.heap.conses.car(cid);
+                let next_cdr = vm.heap.conses.cdr(cid);
+                let cell = vm.heap.cons(next_car, Value::NIL);
+                vm.heap.conses.set_cdr(tail_cid, cell);
+                tail_cid = cell.as_cons().expect("fresh cons");
+                cur = next_cdr;
+            }
+            if !cur.is_nil() {
+                vm.heap.conses.set_cdr(tail_cid, cur);
+            }
+            Ok(head)
         });
 
         // 5. Bootstrap Lisp implementations for CxR, Lists, Trees, Sets, Combinators & Macros
@@ -2607,11 +2664,6 @@ impl Vm {
                 (dotimes (i (- len n) (reverse acc))
                   (push (car cur) acc)
                   (setq cur (cdr cur)))))
-
-            (defun copy-list (list)
-              (let ((acc nil))
-                (dolist (x list (reverse acc))
-                  (push x acc))))
 
             (defun copy-tree (tree)
               (if (consp tree)
@@ -2797,53 +2849,19 @@ impl Vm {
             Ok(if ok { Value::T } else { Value::NIL })
         }
 
-        fn cmp_strs<const OP: u8, const CI: bool>(
-            vm: &mut Vm,
-            args: &[Value],
-        ) -> Result<Value, crate::ControlSignal> {
-            let s1: Vec<char> = vm.string_designator_exact(args[0])?.chars().collect();
-            let s2: Vec<char> = vm.string_designator_exact(args[1])?.chars().collect();
-            let mut st1 = 0usize;
-            let mut en1 = s1.len();
-            let mut st2 = 0usize;
-            let mut en2 = s2.len();
-            for pair in args.get(2..).unwrap_or(&[]).chunks(2) {
-                if pair.len() != 2 {
-                    break;
-                }
-                let val_u = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize);
-                match vm.designator_str(pair[0]).as_str() {
-                    "START1" => {
-                        if let Some(n) = val_u {
-                            st1 = n.min(s1.len());
-                        }
-                    }
-                    "END1" => {
-                        if let Some(n) = val_u {
-                            en1 = n.min(s1.len());
-                        }
-                    }
-                    "START2" => {
-                        if let Some(n) = val_u {
-                            st2 = n.min(s2.len());
-                        }
-                    }
-                    "END2" => {
-                        if let Some(n) = val_u {
-                            en2 = n.min(s2.len());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let a = &s1[st1..en1.max(st1)];
-            let b = &s2[st2..en2.max(st2)];
+        #[inline]
+        fn cmp_slices<T: Copy + Ord, const OP: u8>(
+            a: &[T],
+            b: &[T],
+            st1: usize,
+            norm: fn(T) -> T,
+        ) -> Value {
             let min_len = a.len().min(b.len());
             let mut mm = None;
             let mut ord = std::cmp::Ordering::Equal;
             for i in 0..min_len {
-                let ca = if CI { a[i].to_ascii_uppercase() } else { a[i] };
-                let cb = if CI { b[i].to_ascii_uppercase() } else { b[i] };
+                let ca = norm(a[i]);
+                let cb = norm(b[i]);
                 match ca.cmp(&cb) {
                     std::cmp::Ordering::Equal => {}
                     o => {
@@ -2860,7 +2878,7 @@ impl Vm {
                 }
             }
             let end_pos = st1 + min_len;
-            Ok(match OP {
+            match OP {
                 CMP_EQ => {
                     if ord == std::cmp::Ordering::Equal {
                         Value::T
@@ -2898,7 +2916,123 @@ impl Vm {
                     }
                 }
                 _ => Value::NIL,
-            })
+            }
+        }
+
+        fn parse_str_cmp_bounds(
+            vm: &mut Vm,
+            rest: &[Value],
+            len1: usize,
+            len2: usize,
+        ) -> (usize, usize, usize, usize) {
+            let (mut st1, mut en1, mut st2, mut en2) = (0usize, len1, 0usize, len2);
+            for pair in rest.chunks(2) {
+                if pair.len() != 2 {
+                    break;
+                }
+                let val_u = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize);
+                match vm.designator_str(pair[0]).as_str() {
+                    "START1" => {
+                        if let Some(n) = val_u {
+                            st1 = n.min(len1);
+                        }
+                    }
+                    "END1" => {
+                        if let Some(n) = val_u {
+                            en1 = n.min(len1);
+                        }
+                    }
+                    "START2" => {
+                        if let Some(n) = val_u {
+                            st2 = n.min(len2);
+                        }
+                    }
+                    "END2" => {
+                        if let Some(n) = val_u {
+                            en2 = n.min(len2);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (st1, en1.max(st1), st2, en2.max(st2))
+        }
+
+        fn cmp_strs<const OP: u8, const CI: bool>(
+            vm: &mut Vm,
+            args: &[Value],
+        ) -> Result<Value, crate::ControlSignal> {
+            if !CI
+                && OP == CMP_EQ
+                && args.len() == 2
+                && args[0] == args[1]
+                && vm.heap.is_str(args[0])
+            {
+                return Ok(Value::T);
+            }
+            if args.len() == 2
+                && !CI
+                && OP == CMP_EQ
+                && let Some(eq) = vm
+                    .heap
+                    .with_str(args[0], |a| vm.heap.with_str(args[1], |b| a == b))
+                    .flatten()
+            {
+                return Ok(if eq { Value::T } else { Value::NIL });
+            }
+            if let Some(ascii_lens) = vm
+                .heap
+                .with_str(args[0], |a| {
+                    vm.heap.with_str(args[1], |b| {
+                        (a.is_ascii() && b.is_ascii()).then_some((a.len(), b.len()))
+                    })
+                })
+                .flatten()
+                .flatten()
+            {
+                let (st1, en1, st2, en2) = parse_str_cmp_bounds(
+                    vm,
+                    args.get(2..).unwrap_or(&[]),
+                    ascii_lens.0,
+                    ascii_lens.1,
+                );
+                let norm: fn(u8) -> u8 = if CI {
+                    |b: u8| b.to_ascii_uppercase()
+                } else {
+                    |b: u8| b
+                };
+                if let Some(out) = vm
+                    .heap
+                    .with_str(args[0], |a| {
+                        vm.heap.with_str(args[1], |b| {
+                            cmp_slices::<u8, OP>(
+                                &a.as_bytes()[st1..en1],
+                                &b.as_bytes()[st2..en2],
+                                st1,
+                                norm,
+                            )
+                        })
+                    })
+                    .flatten()
+                {
+                    return Ok(out);
+                }
+            }
+            let s1: Vec<char> = vm.string_designator_exact(args[0])?.chars().collect();
+            let s2: Vec<char> = vm.string_designator_exact(args[1])?.chars().collect();
+            let (st1, en1, st2, en2) =
+                parse_str_cmp_bounds(vm, args.get(2..).unwrap_or(&[]), s1.len(), s2.len());
+            let norm: fn(char) -> char = if CI {
+                |c: char| c.to_ascii_uppercase()
+            } else {
+                |c: char| c
+            };
+            Ok(cmp_slices::<char, OP>(
+                &s1[st1..en1],
+                &s2[st2..en2],
+                st1,
+                norm,
+            ))
         }
 
         let specs: [(&str, crate::BuiltinFn); 24] = [

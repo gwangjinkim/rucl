@@ -694,6 +694,8 @@ pub struct Vm {
     pub(crate) jit_entries: Vec<usize>,
     /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
     pub(crate) jit_arities: Vec<u32>,
+    /// Flat `Closure -> Option<bc_idx>` (`u32::MAX` if None) map for native ARM64 `CallIndirect`.
+    pub(crate) jit_closure_bcs: Vec<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -714,6 +716,8 @@ pub struct Vm {
     pub(crate) jit_vec_fps: Vec<i32>,
     /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
+    /// Reusable entry buffer for `CL:MAPHASH` to avoid heap allocations per call.
+    pub(crate) maphash_scratch: Vec<(Value, Value)>,
     /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
     pub(crate) struct_accessors: HashMap<SymbolId, (rucl_core::ClassId, u16, bool)>,
     /// Direct struct predicate metadata: `pred_sym -> ClassId.0`.
@@ -784,6 +788,7 @@ impl Vm {
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
             jit_arities: Vec::new(),
+            jit_closure_bcs: Vec::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),
@@ -794,6 +799,7 @@ impl Vm {
             jit_vec_descs: Vec::new(),
             jit_vec_fps: Vec::new(),
             jit_inst_descs: Vec::new(),
+            maphash_scratch: Vec::new(),
             struct_accessors: HashMap::new(),
             struct_predicates: HashMap::new(),
         };
@@ -10316,26 +10322,51 @@ impl Vm {
             Ok(acc)
         });
         self.def_builtin("REVERSE", |vm, args| {
-            let items = vm
-                .heap
-                .list_to_vec(args[0])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
-            let mut acc = Value::NIL;
-            for item in items {
-                acc = vm.heap.cons(item, acc);
+            let seq = args[0];
+            if seq.is_nil() {
+                return Ok(Value::NIL);
             }
-            Ok(acc)
+            if seq.is_cons() {
+                let mut cur = seq;
+                let mut acc = Value::NIL;
+                while let Some(cid) = cur.as_cons() {
+                    let car = vm.heap.conses.car(cid);
+                    cur = vm.heap.conses.cdr(cid);
+                    acc = vm.heap.cons(car, acc);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                return Ok(acc);
+            }
+            if let Some(rev) = vm
+                .heap
+                .with_str(seq, |s| s.chars().rev().collect::<String>())
+            {
+                return Ok(vm.heap.alloc_str(&rev));
+            }
+            let mut items = vm.sequence_elements(seq)?;
+            items.reverse();
+            Ok(vm.heap.alloc_vector(items))
         });
         self.def_builtin("LENGTH", |vm, args| vm.seq_length(args[0]));
         self.def_builtin("NTH", |vm, args| {
-            let n = args[0]
-                .as_fixnum()
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer index", args[0]))?;
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            Ok(items.get(n as usize).copied().unwrap_or(Value::NIL))
+            let n = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected non-negative integer index", args[0])
+            })?;
+            let mut cur = args[1];
+            for _ in 0..n {
+                if let Some(cid) = cur.as_cons() {
+                    cur = vm.heap.conses.cdr(cid);
+                } else if cur.is_nil() {
+                    return Ok(Value::NIL);
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected LIST", args[1]));
+                }
+            }
+            vm.heap
+                .car(cur)
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))
         });
 
         // Type Predicates & Equality
@@ -13218,11 +13249,30 @@ impl Vm {
                 .get(2)
                 .and_then(|v| v.as_fixnum())
                 .map(|n| n.max(0) as usize);
-            if let Some(s) = vm.heap.get_str(seq) {
-                let chars: Vec<char> = s.chars().collect();
-                let end = end_opt.unwrap_or(chars.len()).min(chars.len()).max(start);
-                let sub: String = chars[start.min(chars.len())..end].iter().collect();
-                Ok(vm.heap.alloc_str(&sub))
+            if let Some((b_start, b_end)) = vm.heap.with_str(seq, |s| {
+                if s.is_ascii() {
+                    let st = start.min(s.len());
+                    let en = end_opt.unwrap_or(s.len()).min(s.len()).max(st);
+                    (st, en)
+                } else {
+                    let mut st = s.len();
+                    let mut en = s.len();
+                    for (count, (idx, _)) in s.char_indices().enumerate() {
+                        if count == start {
+                            st = idx;
+                        }
+                        if Some(count) == end_opt {
+                            en = idx;
+                            break;
+                        }
+                    }
+                    (st, en.max(st))
+                }
+            }) {
+                Ok(vm
+                    .heap
+                    .alloc_substr(seq, b_start, b_end)
+                    .unwrap_or_else(|| vm.heap.alloc_str("")))
             } else if seq.is_list() {
                 let items = vm
                     .heap
@@ -13239,11 +13289,15 @@ impl Vm {
             }
         });
         self.def_builtin("CONCATENATE", |vm, args| {
-            let mut out = String::new();
+            let mut total_bytes = 0usize;
             for &a in &args[1..] {
-                if let Some(s) = vm.heap.get_str(a) {
-                    out.push_str(&s);
+                if let Some(len) = vm.heap.with_str(a, str::len) {
+                    total_bytes += len;
                 }
+            }
+            let mut out = String::with_capacity(total_bytes);
+            for &a in &args[1..] {
+                let _ = vm.heap.with_str(a, |s| out.push_str(s));
             }
             Ok(vm.heap.alloc_str(&out))
         });

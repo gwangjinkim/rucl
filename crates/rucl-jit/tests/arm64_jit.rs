@@ -2187,3 +2187,284 @@ fn jit_fused_boolean_predicate_branches() {
     assert_eq!(host.calls.len(), 1);
     assert_eq!(host.calls[0].0, host_op::FALLBACK_CMP_LT);
 }
+
+#[test]
+fn inline_clear_mv_bind_mv_1_and_nursery_set_car_cdr() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct MvSetHost {
+        calls: Vec<u32>,
+        mv_override: Option<Value>,
+    }
+
+    impl JitHost for MvSetHost {
+        fn host_call(
+            &mut self,
+            ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push(op_kind);
+            match op_kind {
+                host_op::BIND_MV_1 => {
+                    ctx.mv_active = 0;
+                    Some(self.mv_override.take().unwrap_or(args[0]))
+                }
+                host_op::SET_CAR | host_op::SET_CDR => {
+                    if args[0].as_cons().is_none() {
+                        None
+                    } else {
+                        Some(args[1])
+                    }
+                }
+                _ => Some(Value::NIL),
+            }
+        }
+    }
+
+    // 1. ClearMV zeroes ctx.mv_active directly with zero host calls.
+    let clear_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::ClearMV, JitOp::GetLocal(0), JitOp::Return],
+    })
+    .expect("compile ClearMV");
+
+    // 2. BindMV1 skips BIND_MV_1 when mv_active == 0 and takes host fallback when mv_active != 0.
+    let bind1_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::BindMV1, JitOp::Return],
+    })
+    .expect("compile BindMV1");
+
+    // 3. SetCar / SetCdr mutate nursery conses inline and fall back on non-cons/old-gen.
+    let set_car_cdr_prog = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::SetCar,
+            JitOp::Pop,
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(2),
+            JitOp::SetCdr,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile SetCar/SetCdr");
+
+    let mut arena = ConsArena::with_nursery_capacity(64);
+    let cell = arena.cons(Value::from_fixnum(1), Value::from_fixnum(2));
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = MvSetHost {
+        calls: Vec::new(),
+        mv_override: None,
+    };
+
+    ctx.mv_active = 1;
+    assert_eq!(
+        clear_prog.call_with_ctx(&[Value::from_fixnum(42)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(42))
+    );
+    assert_eq!(ctx.mv_active, 0);
+    assert_eq!(host.calls, Vec::new());
+
+    // BindMV1 fast path (mv_active == 0): zero host calls.
+    assert_eq!(
+        bind1_prog.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(7))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    // BindMV1 slow path (mv_active != 0): invokes BIND_MV_1 and clears mv_active.
+    ctx.mv_active = 1;
+    host.mv_override = Some(Value::from_fixnum(99));
+    assert_eq!(
+        bind1_prog.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(99))
+    );
+    assert_eq!(ctx.mv_active, 0);
+    assert_eq!(host.calls, vec![host_op::BIND_MV_1]);
+    host.calls.clear();
+
+    // SetCar + SetCdr inline nursery mutation: zero host calls.
+    assert_eq!(
+        set_car_cdr_prog.call_with_ctx(
+            &[cell, Value::from_fixnum(10), Value::from_fixnum(20)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(20))
+    );
+    assert_eq!(host.calls, Vec::new());
+    let mut total = 0;
+    let (nursery_mut, _, _) = arena.jit_buffers_mut(0);
+    ctx.sync_to_vecs(nursery_mut, &mut total, &mut floats);
+    let cid = cell.as_cons().expect("cell is cons");
+    assert_eq!(arena.car(cid), Value::from_fixnum(10));
+    assert_eq!(arena.cdr(cid), Value::from_fixnum(20));
+
+    // SetCar fallback on non-cons triggers host error via SET_CAR.
+    let (nursery_ref, old_ref, _) = arena.jit_buffers_mut(0);
+    ctx.refresh_from_vecs(nursery_ref, old_ref, &mut floats, &entries);
+    assert_eq!(
+        set_car_cdr_prog.call_with_ctx(
+            &[Value::NIL, Value::from_fixnum(10), Value::from_fixnum(20)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::HostError
+    );
+    assert_eq!(host.calls, vec![host_op::SET_CAR]);
+}
+
+#[test]
+fn jit_indirect_closure_dispatch_and_ctx_save_restore() {
+    use rucl_core::Value;
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct ClosureHost {
+        calls: Vec<(u32, u32)>, // (op_kind, ctx.cur_closure_idx seen during host call)
+    }
+    impl JitHost for ClosureHost {
+        fn host_call(
+            &mut self,
+            ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push((op_kind, ctx.cur_closure_idx));
+            match op_kind {
+                host_op::GET_UPVAL => {
+                    // closure 0 -> upval 100, closure 2 -> upval 200
+                    let base = match (ctx.cur_closure_idx, op_arg) {
+                        (0, 0) => 100,
+                        (2, 0) => 200,
+                        _ => -1,
+                    };
+                    Some(Value::from_fixnum(base))
+                }
+                host_op::RAISE_TYPE_ERROR => None,
+                host_op::CALL_INDIRECT => Some(Value::from_fixnum(-77 + args.len() as i64)),
+                _ => Some(Value::NIL),
+            }
+        }
+    }
+
+    // bc 0: callee closure (x) -> (+ (GET_UPVAL 0) x)
+    let callee_closure = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::HostCall {
+                kind: host_op::GET_UPVAL as u16,
+                argc: 0,
+                pushes: 1,
+                arg: 0,
+            },
+            JitOp::GetLocal(0),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile callee closure");
+
+    // Wait: make clean deopt-or-error test:
+    // bc 1: (fn arg) -> if arg == 'b -> HostError; else call (funcall fn arg) + (GET_UPVAL 0)
+    let outer_closure = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::CallIndirect(1),
+            JitOp::HostCall {
+                kind: host_op::GET_UPVAL as u16,
+                argc: 0,
+                pushes: 1,
+                arg: 0,
+            },
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile outer closure");
+
+    // bc 2: closure that raises HostError via RAISE_TYPE_ERROR
+    let err_callee = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::HostCall {
+                kind: host_op::RAISE_TYPE_ERROR as u16,
+                argc: 1,
+                pushes: 0,
+                arg: 0,
+            },
+            JitOp::Nil,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile err callee");
+
+    // closure 0 -> bc 0, closure 1 -> u32::MAX (interpreted/uncompiled), closure 2 -> bc 1, closure 3 -> bc 2
+    let closure_bcs = vec![0_u32, u32::MAX, 1_u32, 2_u32];
+    let entries = vec![
+        callee_closure.internal_entry_addr(),
+        outer_closure.internal_entry_addr(),
+        err_callee.internal_entry_addr(),
+    ];
+    let arities = vec![
+        1_u32 | (1_u32 << 16),
+        2_u32 | (2_u32 << 16),
+        1_u32 | (1_u32 << 16),
+    ];
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(Some(2));
+    ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &entries);
+    ctx.set_jit_arities(&arities);
+    ctx.set_closure_bcs(&closure_bcs);
+
+    let mut host = ClosureHost { calls: Vec::new() };
+    let clo0 = Value::from_function(0, 0);
+    let clo1 = Value::from_function(0, 1);
+    let clo3 = Value::from_function(0, 3);
+
+    // Outer closure 2 calls closure 0: callee sees cur_closure_idx == 0, caller restores 2 before its own GET_UPVAL!
+    assert_eq!(
+        outer_closure.call_with_ctx(&[clo0, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(305))
+    );
+    assert_eq!(ctx.cur_closure_idx, 2);
+    // Notice: ZERO host CALL_INDIRECT calls! Only GET_UPVAL inside clo0 (cur=0) then outer (cur=2).
+    assert_eq!(
+        host.calls,
+        vec![(host_op::GET_UPVAL, 0), (host_op::GET_UPVAL, 2)]
+    );
+    host.calls.clear();
+
+    // Closure 1 has bc_idx == u32::MAX -> misses to CALL_INDIRECT preserving caller's cur_closure_idx == 2.
+    assert_eq!(
+        outer_closure.call_with_ctx(&[clo1, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(125)) // (-77 + 2 args [clo1, 5]) + 200
+    );
+    assert_eq!(ctx.cur_closure_idx, 2);
+    assert_eq!(
+        host.calls,
+        vec![(host_op::CALL_INDIRECT, 2), (host_op::GET_UPVAL, 2)]
+    );
+    host.calls.clear();
+
+    // Callee HostError restores caller's cur_closure_idx == 2 before unwinding HostError.
+    assert_eq!(
+        outer_closure.call_with_ctx(&[clo3, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::HostError
+    );
+    assert_eq!(ctx.cur_closure_idx, 2);
+    assert_eq!(host.calls, vec![(host_op::RAISE_TYPE_ERROR, 3)]);
+}

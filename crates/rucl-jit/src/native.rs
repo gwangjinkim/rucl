@@ -124,6 +124,7 @@ pub mod host_op {
                 | CALL_BC
                 | CALL_INDIRECT
                 | CALL_SETF_FN
+                | MAKE_CLOSURE
                 | COLLECT_MV
                 | PUSH_MV
                 | APPLY_COLLECTED_MV
@@ -297,6 +298,10 @@ pub enum JitOp {
         pushes: u8,
         arg: u64,
     },
+    ClearMV,
+    BindMV1,
+    SetCar,
+    SetCdr,
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -428,6 +433,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::AddAssignLocal { .. }
         | JitOp::AddConstAssignLocal { .. }
         | JitOp::SubConstAssignLocal { .. }
+        | JitOp::ClearMV
         | JitOp::Return => d,
         JitOp::Pop
         | JitOp::PopSetLocal(_)
@@ -448,6 +454,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::InstanceOfP(_)
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_)
+        | JitOp::BindMV1
         | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
@@ -463,6 +470,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
+        | JitOp::SetCar
+        | JitOp::SetCdr
         | JitOp::Cmp2(_)
         | JitOp::Eq2
         | JitOp::Eql2
@@ -645,7 +654,7 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::SetElem(_) | JitOp::InstanceSlotSet { .. } => {
+            JitOp::SetElem(_) | JitOp::InstanceSlotSet { .. } | JitOp::SetCar | JitOp::SetCdr => {
                 let dst = if matches!(op, JitOp::SetElem(_)) {
                     d - 3
                 } else {
@@ -655,6 +664,9 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
+            JitOp::ClearMV => {
+                push_edge(pc + 1, st);
+            }
             JitOp::Length | JitOp::FillPointer => {
                 st.clear_slot(d - 1);
                 st.fixnum |= TypeMasks::bit(d - 1);
@@ -662,7 +674,8 @@ fn run_forward_masks(
                 st.truncate(d);
                 push_edge(pc + 1, st);
             }
-            JitOp::InstanceSlotGet(_)
+            JitOp::BindMV1
+            | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
             | JitOp::Not
             | JitOp::Consp
@@ -1085,6 +1098,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Schar
             | JitOp::Aref
             | JitOp::InstanceSlotSet { .. }
+            | JitOp::SetCar
+            | JitOp::SetCdr
             | JitOp::Cmp2(_)
             | JitOp::Eq2
             | JitOp::Eql2
@@ -1115,10 +1130,14 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::BindMV1
             | JitOp::CallGeneric1 { .. } => {
                 if d == 0 {
                     return None;
                 }
+                visit_edge(pc + 1, d, &mut depths, &mut work)?;
+            }
+            JitOp::ClearMV => {
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
             }
             JitOp::HostCall { argc, pushes, .. } => {
@@ -1427,6 +1446,8 @@ pub struct JitRuntimeCtx {
     pub vec_fps_ptr: *const i32,
     pub jit_arities_ptr: *const u32,
     pub jit_arities_len: u32,
+    pub closure_bcs_len: u32,
+    pub closure_bcs_ptr: *const u32,
 }
 
 impl JitRuntimeCtx {
@@ -1458,6 +1479,8 @@ impl JitRuntimeCtx {
             vec_fps_ptr: std::ptr::null(),
             jit_arities_ptr: std::ptr::null(),
             jit_arities_len: 0,
+            closure_bcs_len: 0,
+            closure_bcs_ptr: std::ptr::null(),
         }
     }
 
@@ -1466,6 +1489,13 @@ impl JitRuntimeCtx {
     pub fn set_jit_arities(&mut self, arities: &[u32]) {
         self.jit_arities_len = arities.len().min(u32::MAX as usize) as u32;
         self.jit_arities_ptr = arities.as_ptr();
+    }
+
+    /// Expose flat `Closure -> Option<bc_idx>` (`u32::MAX` if None) map for inline closure dispatch.
+    #[inline]
+    pub fn set_closure_bcs(&mut self, bcs: &[u32]) {
+        self.closure_bcs_len = bcs.len().min(u32::MAX as usize) as u32;
+        self.closure_bcs_ptr = bcs.as_ptr();
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).
@@ -1807,10 +1837,14 @@ mod tests {
     fn jit_runtime_ctx_field_offsets_match_arm64_codegen() {
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_entries_len), 28);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_entries_ptr), 32);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, mv_active), 76);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, cur_closure_idx), 80);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_len), 108);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_ptr), 112);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_ptr), 120);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_len), 132);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_ptr), 136);
     }
 
     #[test]

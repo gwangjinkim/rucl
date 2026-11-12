@@ -875,7 +875,7 @@ impl<'a> LoopExpander<'a> {
         };
 
         let let_sym = self.cl_sym("LET");
-        let list_sym = self.cl_sym("LIST");
+        let cons_sym = self.cl_sym("CONS");
         let if_sym = self.cl_sym("IF");
         let setf_sym = self.cl_sym("SETF");
         let cdr_sym = self.cl_sym("CDR");
@@ -884,7 +884,7 @@ impl<'a> LoopExpander<'a> {
         match kind {
             ListAccKind::Collect => {
                 let cell_var = self.vm.gensym_val("CELL");
-                let new_cell = self.vm.heap.list(&[list_sym, expr]);
+                let new_cell = self.vm.heap.list(&[cons_sym, expr, Value::NIL]);
                 let binding = self.single_binding(cell_var, new_cell);
                 let tail_cdr = self.vm.heap.list(&[cdr_sym, tail_var]);
                 let link_tail = self.vm.heap.list(&[setf_sym, tail_cdr, cell_var]);

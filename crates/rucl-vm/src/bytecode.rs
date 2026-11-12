@@ -692,6 +692,7 @@ enum CompileOp {
     Typep,
     Not,
     Cons,
+    List,
     Car,
     Cdr,
     Consp,
@@ -798,6 +799,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
+        "LIST" => CompileOp::List,
         "CAR" => CompileOp::Car,
         "CDR" => CompileOp::Cdr,
         "CONSP" => CompileOp::Consp,
@@ -3354,6 +3356,7 @@ impl Vm {
                             | CompileOp::Typep
                             | CompileOp::Not
                             | CompileOp::Cons
+                            | CompileOp::List
                             | CompileOp::Car
                             | CompileOp::Cdr
                             | CompileOp::Consp
@@ -3381,6 +3384,12 @@ impl Vm {
                             | CompileOp::Plusp
                             | CompileOp::ListHof(_)
                     )
+                {
+                    compile_op = CompileOp::Call;
+                }
+                if matches!(compile_op, CompileOp::List)
+                    && (items.len() > 5
+                        || self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg)
                 {
                     compile_op = CompileOp::Call;
                 }
@@ -4961,6 +4970,17 @@ impl Vm {
                         chunk.emit(Op::Cons);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::List if items.len() <= 5 => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        chunk.emit(Op::Nil);
+                        scope.stack_depth += 1;
+                        for _ in 1..items.len() {
+                            chunk.emit(Op::Cons);
+                            scope.stack_depth -= 1;
+                        }
+                    }
                     CompileOp::Car if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Car);
@@ -5535,6 +5555,7 @@ impl Vm {
                 | CompileOp::Typep
                 | CompileOp::Not
                 | CompileOp::Cons
+                | CompileOp::List
                 | CompileOp::Car
                 | CompileOp::Cdr
                 | CompileOp::Consp
@@ -7235,6 +7256,15 @@ impl Vm {
         }
         ctx.set_inst_descs(&self.jit_inst_descs);
         ctx.set_jit_arities(&self.jit_arities);
+        if self.jit_closure_bcs.len() < self.closures.len() {
+            let start = self.jit_closure_bcs.len();
+            self.jit_closure_bcs.extend(
+                self.closures[start..]
+                    .iter()
+                    .map(|c| c.compiled_bc.unwrap_or(u32::MAX)),
+            );
+        }
+        ctx.set_closure_bcs(&self.jit_closure_bcs);
     }
 
     fn call_closure_fast(&mut self, c_idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
@@ -9165,6 +9195,9 @@ impl Vm {
                 let bc_idx = compiled.bc_idx;
                 self.closures[c_idx].upval_cells = seeded_cids;
                 self.closures[c_idx].compiled_bc = Some(bc_idx);
+                if c_idx < self.jit_closure_bcs.len() {
+                    self.jit_closure_bcs[c_idx] = bc_idx;
+                }
                 if let Some(fn_sym) = closure.name
                     && closure.upval_cells.is_empty()
                     && closure.env.is_empty()
@@ -10524,19 +10557,10 @@ impl crate::Vm {
                 }),
                 Op::BindMultipleValues(n_vars) => {
                     if n_vars == 0 {
-                        out_ops.push(JitOp::HostCall {
-                            kind: host_op::CLEAR_MV as u16,
-                            argc: 1,
-                            pushes: 0,
-                            arg: 0,
-                        });
+                        out_ops.push(JitOp::ClearMV);
+                        out_ops.push(JitOp::Pop);
                     } else if n_vars == 1 {
-                        out_ops.push(JitOp::HostCall {
-                            kind: host_op::BIND_MV_1 as u16,
-                            argc: 1,
-                            pushes: 1,
-                            arg: 0,
-                        });
+                        out_ops.push(JitOp::BindMV1);
                     } else {
                         out_ops.push(JitOp::HostCall {
                             kind: host_op::BIND_MV_STASH as u16,
@@ -10596,11 +10620,11 @@ impl crate::Vm {
                 }),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
+                    let p_bc = proto.bc_idx;
+                    if !visiting.contains(&p_bc) {
+                        let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
+                    }
                     if proto.captures.is_empty() && proto.name.is_none() {
-                        let p_bc = proto.bc_idx;
-                        if !visiting.contains(&p_bc) {
-                            let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
-                        }
                         out_ops.push(JitOp::Const(Value::from_function(2, p_bc)));
                         continue;
                     }
@@ -10621,12 +10645,7 @@ impl crate::Vm {
                         arg: (u64::from(bc_idx) << 32) | u64::from(p_idx),
                     });
                 }
-                Op::ClearMV => out_ops.push(JitOp::HostCall {
-                    kind: host_op::CLEAR_MV as u16,
-                    argc: 0,
-                    pushes: 0,
-                    arg: 0,
-                }),
+                Op::ClearMV => out_ops.push(JitOp::ClearMV),
                 Op::CallIndirect(argc) => {
                     if argc <= 8 {
                         uses_cons = true;
@@ -10653,18 +10672,14 @@ impl crate::Vm {
                     out_ops.push(JitOp::Nil);
                     out_ops.push(JitOp::Return);
                 }
-                Op::SetCar => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_CAR as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
-                Op::SetCdr => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_CDR as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
+                Op::SetCar => {
+                    uses_cons = true;
+                    out_ops.push(JitOp::SetCar);
+                }
+                Op::SetCdr => {
+                    uses_cons = true;
+                    out_ops.push(JitOp::SetCdr);
+                }
                 Op::SetGethash => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_GETHASH as u16,
                     argc: 3,
@@ -11598,5 +11613,52 @@ mod tests {
             ctx.vec_descs_len, sentinel,
             "FALLBACK_CONS must refresh JitRuntimeCtx"
         );
+    }
+
+    #[test]
+    fn list_small_arity_and_loop_collect_inline_cons() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun p33-mksingle (x) (list x))
+                   (defun p33-mkpair (a b) (list a b))
+                   (defun p33-loop-col (n) (loop for k from 0 below n collect (* k 2)))
+                   (list (p33-mksingle 9) (p33-mkpair 1 2) (p33-loop-col 4)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "((9) (1 2) (0 2 4 6))");
+
+        let list_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_pkg, "LIST")
+            .unwrap();
+        for name in ["P33-MKSINGLE", "P33-MKPAIR", "P33-LOOP-COL"] {
+            let sym = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_user_pkg, name)
+                .unwrap();
+            let bc = match vm.heap.symbols.get(sym).function.as_function().unwrap() {
+                (2, bc) => bc,
+                (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+                (k, i) => panic!("Unexpected fn {k}:{i}"),
+            };
+            let chunk = &vm.bytecode_chunks[bc as usize];
+            assert!(
+                chunk.code.iter().any(|op| matches!(op, Op::Cons)),
+                "{name} should emit Op::Cons directly: {:?}",
+                chunk.code
+            );
+            assert!(
+                !chunk
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, Op::CallGlobal { sym: s, .. } if *s == list_sym)),
+                "{name} should not emit CallGlobal CL:LIST: {:?}",
+                chunk.code
+            );
+        }
     }
 }
