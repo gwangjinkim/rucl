@@ -443,6 +443,8 @@ pub struct Vm {
     cached_thread_tag: Option<Value>,
     /// Recycled Tier-1 VM `(stack, frames)` pairs to eliminate `Vec` heap allocation per call.
     pub(crate) bc_stack_pool: Vec<BcStackPair>,
+    /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
+    pub(crate) jit_entries: Vec<usize>,
 }
 
 impl Default for Vm {
@@ -488,6 +490,7 @@ impl Vm {
             cached_anon_thread_name: None,
             cached_thread_tag: None,
             bc_stack_pool: Vec::new(),
+            jit_entries: Vec::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.register_core_primitives();

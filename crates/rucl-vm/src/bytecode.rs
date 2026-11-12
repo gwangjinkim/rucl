@@ -217,6 +217,10 @@ pub struct BytecodeChunk {
     pub jit_attempted: bool,
     /// Optional native ARM64 JIT machine code compiled from this chunk.
     pub jit_code: Option<Arc<JitCode>>,
+    /// Global callees `(sym, expected_fn_val)` depended on by `jit_code` (inlined or `CallExtern`).
+    pub jit_callees: Vec<(SymbolId, Value)>,
+    /// True if `jit_code` (or an inlined/external callee) may allocate `Cons` cells in nursery.
+    pub jit_uses_cons: bool,
 }
 
 impl BytecodeChunk {
@@ -1343,10 +1347,12 @@ impl Vm {
         if self.fuel_remaining.is_none()
             && chunk.has_loop
             && let Some(jit) = compile_chunk_to_jit(chunk)
-            && let Some(val) = jit.call(initial_args)
         {
-            self.clear_stale_mv();
-            return Ok(val);
+            let uses_cons = chunk.code.iter().any(|op| matches!(op, Op::Cons));
+            if let Some(val) = self.call_jit_with_vm(&jit, initial_args, uses_cons, true) {
+                self.clear_stale_mv();
+                return Ok(val);
+            }
         }
         self.exec_bytecode_inner(Some(chunk), None, initial_args)
     }
@@ -1363,10 +1369,53 @@ impl Vm {
         self.exec_bytecode_inner(None, Some(bc_idx), initial_args)
     }
 
+    #[inline(always)]
+    fn call_jit_with_vm(
+        &mut self,
+        jit: &JitCode,
+        args: &[Value],
+        uses_cons: bool,
+        has_loop: bool,
+    ) -> Option<Value> {
+        let min_spare = if uses_cons {
+            if has_loop { 65_536 } else { 16 }
+        } else {
+            0
+        };
+        let jit_entries = &self.jit_entries;
+        let (nursery, old, total) = self.heap.conses.jit_buffers_mut(min_spare);
+        jit.call_with_arena(args, nursery, old, total, jit_entries)
+    }
+
+    #[inline]
+    fn is_jit_valid(&self, bc_idx: u32) -> bool {
+        self.bytecode_chunks[bc_idx as usize]
+            .jit_callees
+            .iter()
+            .all(|&(sym, expected)| self.heap.symbols.get(sym).function == expected)
+    }
+
+    fn invalidate_jit_idx(&mut self, bc_idx: u32) {
+        let chunk = &mut self.bytecode_chunks[bc_idx as usize];
+        chunk.jit_code = None;
+        chunk.jit_attempted = false;
+        chunk.jit_callees.clear();
+        chunk.jit_uses_cons = false;
+        if (bc_idx as usize) < self.jit_entries.len() {
+            self.jit_entries[bc_idx as usize] = 0;
+        }
+    }
+
     #[inline]
     fn maybe_try_jit_idx(&mut self, bc_idx: u32, args: &[Value]) -> Option<Value> {
         if self.fuel_remaining.is_some() {
             return None;
+        }
+        if self.jit_entries.len() < self.bytecode_chunks.len() {
+            self.jit_entries.resize(self.bytecode_chunks.len(), 0);
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() && !self.is_jit_valid(bc_idx) {
+            self.invalidate_jit_idx(bc_idx);
         }
         let is_compile_mode = matches!(self.evaluator_mode(), crate::EvaluatorMode::Compile);
         let chunk = &mut self.bytecode_chunks[bc_idx as usize];
@@ -1374,17 +1423,18 @@ impl Vm {
         if chunk.jit_code.is_none() && !chunk.jit_attempted {
             let threshold = if is_compile_mode { 2 } else { 128 };
             if chunk.has_loop || chunk.exec_count >= threshold {
-                chunk.jit_attempted = true;
-                if let Some(jit) = compile_chunk_to_jit(chunk) {
-                    chunk.jit_code = Some(jit);
-                }
+                let mut visiting = Vec::with_capacity(8);
+                self.try_compile_chunk_jit_idx(bc_idx, &mut visiting);
             }
         }
-        if let Some(jit) = self.bytecode_chunks[bc_idx as usize].jit_code.clone()
-            && let Some(val) = jit.call(args)
-        {
-            self.clear_stale_mv();
-            return Some(val);
+        let chunk = &self.bytecode_chunks[bc_idx as usize];
+        if let Some(jit) = chunk.jit_code.clone() {
+            let uses_cons = chunk.jit_uses_cons;
+            let has_loop = chunk.has_loop;
+            if let Some(val) = self.call_jit_with_vm(&jit, args, uses_cons, has_loop) {
+                self.clear_stale_mv();
+                return Some(val);
+            }
         }
         None
     }
@@ -2057,6 +2107,513 @@ const fn is_inline_jit_const(v: Value) -> bool {
     )
 }
 
+fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
+    let const_inline = |idx: u32| -> Option<Value> {
+        let v = *chunk.consts.get(idx as usize)?;
+        is_inline_jit_const(v).then_some(v)
+    };
+    Some(match op {
+        Op::Const(idx) => JitOp::Const(const_inline(idx)?),
+        Op::Nil => JitOp::Nil,
+        Op::True => JitOp::True,
+        Op::Dup => JitOp::Dup,
+        Op::Pop => JitOp::Pop,
+        Op::GetLocal(s) => JitOp::GetLocal(s),
+        Op::SetLocal(s) => JitOp::SetLocal(s),
+        Op::PopSetLocal(s) => JitOp::PopSetLocal(s),
+        Op::Jump(t) => JitOp::Jump(t),
+        Op::JumpIfNil(t) => JitOp::JumpIfNil(t),
+        Op::JumpIfTruthy(t) => JitOp::JumpIfTruthy(t),
+        Op::Add2 => JitOp::Add2,
+        Op::Sub2 => JitOp::Sub2,
+        Op::Mul2 => JitOp::Mul2,
+        Op::NumEq2 => JitOp::Cmp2(JitCmp::NumEq),
+        Op::Lt2 => JitOp::Cmp2(JitCmp::Lt),
+        Op::Gt2 => JitOp::Cmp2(JitCmp::Gt),
+        Op::Le2 => JitOp::Cmp2(JitCmp::Le),
+        Op::Ge2 => JitOp::Cmp2(JitCmp::Ge),
+        Op::Eq2 => JitOp::Eq2,
+        Op::Not => JitOp::Not,
+        Op::Cons => JitOp::Cons,
+        Op::Car => JitOp::Car,
+        Op::Cdr => JitOp::Cdr,
+        Op::AddLocalLocal { lhs, rhs } => JitOp::AddLocalLocal { lhs, rhs },
+        Op::SubLocalLocal { lhs, rhs } => JitOp::SubLocalLocal { lhs, rhs },
+        Op::AddLocalConst { slot, const_idx } => JitOp::AddLocalConst {
+            slot,
+            imm: const_inline(const_idx)?,
+        },
+        Op::SubLocalConst { slot, const_idx } => JitOp::SubLocalConst {
+            slot,
+            imm: const_inline(const_idx)?,
+        },
+        Op::AddAssignLocal { dst, rhs } => JitOp::AddAssignLocal { dst, rhs },
+        Op::AddConstAssignLocal { dst, const_idx } => JitOp::AddConstAssignLocal {
+            dst,
+            imm: const_inline(const_idx)?,
+        },
+        Op::SubConstAssignLocal { dst, const_idx } => JitOp::SubConstAssignLocal {
+            dst,
+            imm: const_inline(const_idx)?,
+        },
+        Op::JumpIfNotLeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Le,
+            lhs,
+            rhs,
+            target,
+        },
+        Op::JumpIfNotLtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Lt,
+            lhs,
+            rhs,
+            target,
+        },
+        Op::JumpIfNotGeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Ge,
+            lhs,
+            rhs,
+            target,
+        },
+        Op::JumpIfNotGtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Gt,
+            lhs,
+            rhs,
+            target,
+        },
+        Op::JumpIfNotLeLocalConst {
+            lhs,
+            const_idx,
+            target,
+        } => JitOp::JumpIfNotCmpLocalConst {
+            cmp: JitCmp::Le,
+            lhs,
+            imm: const_inline(const_idx)?,
+            target,
+        },
+        Op::JumpIfNotLtLocalConst {
+            lhs,
+            const_idx,
+            target,
+        } => JitOp::JumpIfNotCmpLocalConst {
+            cmp: JitCmp::Lt,
+            lhs,
+            imm: const_inline(const_idx)?,
+            target,
+        },
+        Op::JumpIfNotGeLocalConst {
+            lhs,
+            const_idx,
+            target,
+        } => JitOp::JumpIfNotCmpLocalConst {
+            cmp: JitCmp::Ge,
+            lhs,
+            imm: const_inline(const_idx)?,
+            target,
+        },
+        Op::JumpIfNotGtLocalConst {
+            lhs,
+            const_idx,
+            target,
+        } => JitOp::JumpIfNotCmpLocalConst {
+            cmp: JitCmp::Gt,
+            lhs,
+            imm: const_inline(const_idx)?,
+            target,
+        },
+        Op::CallGlobal { sym, argc }
+            if chunk.name == Some(sym) && u16::from(argc) == chunk.arity =>
+        {
+            JitOp::CallSelf(argc)
+        }
+        Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
+        Op::TrimLocals(k) => JitOp::TrimLocals(k),
+        Op::Truncate(k) => JitOp::Truncate(k),
+        Op::Return => JitOp::Return,
+        _ => return None,
+    })
+}
+
+fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
+    if code.is_empty() || arity > 8 {
+        return None;
+    }
+    let mut depths = vec![None; code.len()];
+    let mut work = Vec::with_capacity(16);
+    depths[0] = Some(arity);
+    work.push((0_usize, arity));
+
+    let visit =
+        |target: usize, d: u16, depths: &mut [Option<u16>], work: &mut Vec<(usize, u16)>| {
+            if target >= depths.len() {
+                return None;
+            }
+            match depths[target] {
+                Some(prev) if prev != d => return None,
+                Some(_) => {}
+                None => {
+                    depths[target] = Some(d);
+                    work.push((target, d));
+                }
+            }
+            Some(())
+        };
+
+    while let Some((pc, d)) = work.pop() {
+        match code[pc] {
+            Op::Const(_)
+            | Op::Nil
+            | Op::True
+            | Op::Dup
+            | Op::GetLocal(_)
+            | Op::AddLocalLocal { .. }
+            | Op::SubLocalLocal { .. }
+            | Op::AddLocalConst { .. }
+            | Op::SubLocalConst { .. } => {
+                visit(pc + 1, d + 1, &mut depths, &mut work)?;
+            }
+            Op::Pop | Op::PopSetLocal(_) => {
+                visit(pc + 1, d.checked_sub(1)?, &mut depths, &mut work)?;
+            }
+            Op::SetLocal(_)
+            | Op::Not
+            | Op::Car
+            | Op::Cdr
+            | Op::AddAssignLocal { .. }
+            | Op::AddConstAssignLocal { .. }
+            | Op::SubConstAssignLocal { .. } => {
+                if d == 0 {
+                    return None;
+                }
+                visit(pc + 1, d, &mut depths, &mut work)?;
+            }
+            Op::Add2
+            | Op::Sub2
+            | Op::Mul2
+            | Op::NumEq2
+            | Op::Lt2
+            | Op::Gt2
+            | Op::Le2
+            | Op::Ge2
+            | Op::Eq2
+            | Op::Cons => {
+                if d < 2 {
+                    return None;
+                }
+                visit(pc + 1, d - 1, &mut depths, &mut work)?;
+            }
+            Op::Jump(t) => visit(t as usize, d, &mut depths, &mut work)?,
+            Op::JumpIfNil(t) | Op::JumpIfTruthy(t) => {
+                let nd = d.checked_sub(1)?;
+                visit(pc + 1, nd, &mut depths, &mut work)?;
+                visit(t as usize, nd, &mut depths, &mut work)?;
+            }
+            Op::JumpIfNotLeLocal { target, .. }
+            | Op::JumpIfNotLtLocal { target, .. }
+            | Op::JumpIfNotGeLocal { target, .. }
+            | Op::JumpIfNotGtLocal { target, .. }
+            | Op::JumpIfNotLeLocalConst { target, .. }
+            | Op::JumpIfNotLtLocalConst { target, .. }
+            | Op::JumpIfNotGeLocalConst { target, .. }
+            | Op::JumpIfNotGtLocalConst { target, .. } => {
+                visit(pc + 1, d, &mut depths, &mut work)?;
+                visit(target as usize, d, &mut depths, &mut work)?;
+            }
+            Op::CallGlobal { argc, .. } => {
+                let nd = d.checked_sub(u16::from(argc))? + 1;
+                visit(pc + 1, nd, &mut depths, &mut work)?;
+            }
+            Op::TailCallSelf(argc) => {
+                if d < u16::from(argc) {
+                    return None;
+                }
+            }
+            Op::TrimLocals(k) => {
+                if d < k + 1 {
+                    return None;
+                }
+                visit(pc + 1, k + 1, &mut depths, &mut work)?;
+            }
+            Op::Truncate(k) => {
+                if d < k {
+                    return None;
+                }
+                visit(pc + 1, k, &mut depths, &mut work)?;
+            }
+            Op::Return => {
+                if d == 0 {
+                    return None;
+                }
+            }
+            Op::GetGlobal(_)
+            | Op::SetGlobal(_)
+            | Op::GetGlobalFn(_)
+            | Op::BindMultipleValues(_) => return None,
+        }
+    }
+    Some(depths)
+}
+
+const fn relocate_jit_op_slots(op: JitOp, base: u16) -> JitOp {
+    match op {
+        JitOp::GetLocal(s) => JitOp::GetLocal(s + base),
+        JitOp::SetLocal(s) => JitOp::SetLocal(s + base),
+        JitOp::PopSetLocal(s) => JitOp::PopSetLocal(s + base),
+        JitOp::AddLocalLocal { lhs, rhs } => JitOp::AddLocalLocal {
+            lhs: lhs + base,
+            rhs: rhs + base,
+        },
+        JitOp::SubLocalLocal { lhs, rhs } => JitOp::SubLocalLocal {
+            lhs: lhs + base,
+            rhs: rhs + base,
+        },
+        JitOp::AddLocalConst { slot, imm } => JitOp::AddLocalConst {
+            slot: slot + base,
+            imm,
+        },
+        JitOp::SubLocalConst { slot, imm } => JitOp::SubLocalConst {
+            slot: slot + base,
+            imm,
+        },
+        JitOp::AddAssignLocal { dst, rhs } => JitOp::AddAssignLocal {
+            dst: dst + base,
+            rhs: rhs + base,
+        },
+        JitOp::AddConstAssignLocal { dst, imm } => JitOp::AddConstAssignLocal {
+            dst: dst + base,
+            imm,
+        },
+        JitOp::SubConstAssignLocal { dst, imm } => JitOp::SubConstAssignLocal {
+            dst: dst + base,
+            imm,
+        },
+        JitOp::JumpIfNotCmpLocal {
+            cmp,
+            lhs,
+            rhs,
+            target,
+        } => JitOp::JumpIfNotCmpLocal {
+            cmp,
+            lhs: lhs + base,
+            rhs: rhs + base,
+            target,
+        },
+        JitOp::JumpIfNotCmpLocalConst {
+            cmp,
+            lhs,
+            imm,
+            target,
+        } => JitOp::JumpIfNotCmpLocalConst {
+            cmp,
+            lhs: lhs + base,
+            imm,
+            target,
+        },
+        JitOp::TrimLocals(k) => JitOp::TrimLocals(k + base),
+        JitOp::Truncate(k) => JitOp::Truncate(k + base),
+        other => other,
+    }
+}
+
+fn remap_jit_branch_target(op: &mut JitOp, new_target: u32) {
+    let (JitOp::Jump(t)
+    | JitOp::JumpIfNil(t)
+    | JitOp::JumpIfTruthy(t)
+    | JitOp::JumpIfNotCmpLocal { target: t, .. }
+    | JitOp::JumpIfNotCmpLocalConst { target: t, .. }) = op
+    else {
+        return;
+    };
+    *t = new_target;
+}
+
+struct LoweredJitOps {
+    ops: Vec<JitOp>,
+    callees: Vec<(SymbolId, Value)>,
+    uses_cons: bool,
+}
+
+fn merge_callees(dst: &mut Vec<(SymbolId, Value)>, items: &[(SymbolId, Value)]) {
+    for &entry in items {
+        if !dst.contains(&entry) {
+            dst.push(entry);
+        }
+    }
+}
+
+/// Splice lowered acyclic callee ops inline into `out_ops`, shifting locals by `base`,
+/// rewriting `Return` to `TrimLocals(base)` + exit branch, and relocating internal branches.
+fn splice_inlined_jit_ops(sub_ops: &[JitOp], base: u16, out_ops: &mut Vec<JitOp>) -> Option<()> {
+    let mut sub_pc_to_out = vec![0_u32; sub_ops.len() + 1];
+    let mut sub_internal_jumps = Vec::new();
+    let mut sub_exit_jumps = Vec::new();
+    for (spc, &sop) in sub_ops.iter().enumerate() {
+        sub_pc_to_out[spc] = out_ops.len() as u32;
+        match sop {
+            JitOp::Return => {
+                out_ops.push(JitOp::TrimLocals(base));
+                if spc + 1 != sub_ops.len() {
+                    sub_exit_jumps.push(out_ops.len());
+                    out_ops.push(JitOp::Jump(0));
+                }
+            }
+            other => {
+                if other.branch_target().is_some() {
+                    sub_internal_jumps.push(out_ops.len());
+                }
+                out_ops.push(relocate_jit_op_slots(other, base));
+            }
+        }
+    }
+    let after_inline = out_ops.len() as u32;
+    sub_pc_to_out[sub_ops.len()] = after_inline;
+    for j in sub_internal_jumps {
+        let old_t = out_ops[j].branch_target()? as usize;
+        let new_t = *sub_pc_to_out.get(old_t)?;
+        remap_jit_branch_target(&mut out_ops[j], new_t);
+    }
+    for j in sub_exit_jumps {
+        out_ops[j] = JitOp::Jump(after_inline);
+    }
+    Some(())
+}
+
+impl crate::Vm {
+    fn try_compile_chunk_jit_idx(&mut self, bc_idx: u32, visiting: &mut Vec<u32>) -> bool {
+        if self.jit_entries.len() < self.bytecode_chunks.len() {
+            self.jit_entries.resize(self.bytecode_chunks.len(), 0);
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() {
+            if self.is_jit_valid(bc_idx) {
+                return true;
+            }
+            self.invalidate_jit_idx(bc_idx);
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_attempted || visiting.contains(&bc_idx) {
+            return false;
+        }
+        self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
+        visiting.push(bc_idx);
+        let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let lowered = self.lower_chunk_to_jit_ops(&chunk, 0, visiting);
+        visiting.pop();
+
+        let Some(lowered) = lowered else {
+            return false;
+        };
+        let Some(jit) = compile_jit(&JitProgram {
+            arity: chunk.arity,
+            ops: lowered.ops,
+        }) else {
+            return false;
+        };
+        if self.jit_entries.len() < self.bytecode_chunks.len() {
+            self.jit_entries.resize(self.bytecode_chunks.len(), 0);
+        }
+        self.jit_entries[bc_idx as usize] = jit.internal_entry_addr();
+        let slot = &mut self.bytecode_chunks[bc_idx as usize];
+        slot.jit_callees = lowered.callees;
+        slot.jit_uses_cons = lowered.uses_cons;
+        slot.jit_code = Some(jit);
+        true
+    }
+
+    fn lower_chunk_to_jit_ops(
+        &mut self,
+        chunk: &BytecodeChunk,
+        inline_depth: u8,
+        visiting: &mut Vec<u32>,
+    ) -> Option<LoweredJitOps> {
+        let depths = compute_chunk_depths(&chunk.code, chunk.arity)?;
+        let mut out_ops = Vec::with_capacity(chunk.code.len());
+        let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
+        let mut caller_jumps = Vec::new();
+        let mut callees: Vec<(SymbolId, Value)> = Vec::new();
+        let mut uses_cons = false;
+
+        for (pc, &op) in chunk.code.iter().enumerate() {
+            pc_to_out[pc] = out_ops.len() as u32;
+            let Some(d) = depths[pc] else {
+                continue;
+            };
+            if let Op::CallGlobal { sym, argc } = op
+                && !(chunk.name == Some(sym) && u16::from(argc) == chunk.arity)
+            {
+                let mut fn_val = self.heap.symbols.get(sym).function;
+                if let Some((0, c_idx)) = fn_val.as_function()
+                    && self.closures[c_idx as usize].compiled_bc.is_none()
+                    && let Ok(Some(_)) = self.compile_closure_idx(c_idx as usize)
+                {
+                    fn_val = self.heap.symbols.get(sym).function;
+                }
+                let Some((2, callee_bc)) = fn_val.as_function() else {
+                    return None;
+                };
+                if callee_bc > u32::from(u16::MAX)
+                    || self.bytecode_chunks[callee_bc as usize].arity != u16::from(argc)
+                {
+                    return None;
+                }
+                merge_callees(&mut callees, &[(sym, fn_val)]);
+
+                let can_inline = inline_depth < 2
+                    && !visiting.contains(&callee_bc)
+                    && self.bytecode_chunks[callee_bc as usize].code.len() <= 32
+                    && !self.bytecode_chunks[callee_bc as usize].has_backward_jump();
+                if can_inline {
+                    visiting.push(callee_bc);
+                    let callee_chunk = self.bytecode_chunks[callee_bc as usize].clone();
+                    let inlined =
+                        self.lower_chunk_to_jit_ops(&callee_chunk, inline_depth + 1, visiting);
+                    visiting.pop();
+                    if let Some(sub) = inlined {
+                        merge_callees(&mut callees, &sub.callees);
+                        uses_cons |= sub.uses_cons;
+                        let base = d - u16::from(argc);
+                        splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
+                        continue;
+                    }
+                }
+
+                // Fallback to direct cross-chunk BLR (`CallExtern`): eagerly JIT callee!
+                if !visiting.contains(&callee_bc) {
+                    let _ = self.try_compile_chunk_jit_idx(callee_bc, visiting);
+                    let callee_slot = &self.bytecode_chunks[callee_bc as usize];
+                    let extra_callees = callee_slot.jit_callees.clone();
+                    let extra_cons = callee_slot.jit_uses_cons;
+                    merge_callees(&mut callees, &extra_callees);
+                    uses_cons |= extra_cons;
+                }
+                out_ops.push(JitOp::CallExtern {
+                    callee_idx: callee_bc as u16,
+                    argc,
+                });
+                continue;
+            }
+
+            let jit_op = map_simple_jit_op(chunk, op)?;
+            if matches!(jit_op, JitOp::Cons) {
+                uses_cons = true;
+            }
+            if jit_op.branch_target().is_some() {
+                caller_jumps.push(out_ops.len());
+            }
+            out_ops.push(jit_op);
+        }
+
+        pc_to_out[chunk.code.len()] = out_ops.len() as u32;
+        for j in caller_jumps {
+            let old_t = out_ops[j].branch_target()? as usize;
+            let new_t = *pc_to_out.get(old_t)?;
+            remap_jit_branch_target(&mut out_ops[j], new_t);
+        }
+        Some(LoweredJitOps {
+            ops: out_ops,
+            callees,
+            uses_cons,
+        })
+    }
+}
+
 /// Lower a pure Tier-1 `BytecodeChunk` into native executable machine code via `rucl-jit`.
 ///
 /// Returns `None` cleanly whenever an opcode or constant requires Tier-1 runtime/heap support.
@@ -2065,129 +2622,9 @@ pub fn compile_chunk_to_jit(chunk: &BytecodeChunk) -> Option<Arc<JitCode>> {
     if chunk.arity > 8 || chunk.code.is_empty() {
         return None;
     }
-    let const_inline = |idx: u32| -> Option<Value> {
-        let v = *chunk.consts.get(idx as usize)?;
-        is_inline_jit_const(v).then_some(v)
-    };
     let mut ops = Vec::with_capacity(chunk.code.len());
     for &op in &chunk.code {
-        let jit_op = match op {
-            Op::Const(idx) => JitOp::Const(const_inline(idx)?),
-            Op::Nil => JitOp::Nil,
-            Op::True => JitOp::True,
-            Op::Dup => JitOp::Dup,
-            Op::Pop => JitOp::Pop,
-            Op::GetLocal(s) => JitOp::GetLocal(s),
-            Op::SetLocal(s) => JitOp::SetLocal(s),
-            Op::PopSetLocal(s) => JitOp::PopSetLocal(s),
-            Op::Jump(t) => JitOp::Jump(t),
-            Op::JumpIfNil(t) => JitOp::JumpIfNil(t),
-            Op::JumpIfTruthy(t) => JitOp::JumpIfTruthy(t),
-            Op::Add2 => JitOp::Add2,
-            Op::Sub2 => JitOp::Sub2,
-            Op::Mul2 => JitOp::Mul2,
-            Op::NumEq2 => JitOp::Cmp2(JitCmp::NumEq),
-            Op::Lt2 => JitOp::Cmp2(JitCmp::Lt),
-            Op::Gt2 => JitOp::Cmp2(JitCmp::Gt),
-            Op::Le2 => JitOp::Cmp2(JitCmp::Le),
-            Op::Ge2 => JitOp::Cmp2(JitCmp::Ge),
-            Op::Eq2 => JitOp::Eq2,
-            Op::Not => JitOp::Not,
-            Op::AddLocalLocal { lhs, rhs } => JitOp::AddLocalLocal { lhs, rhs },
-            Op::SubLocalLocal { lhs, rhs } => JitOp::SubLocalLocal { lhs, rhs },
-            Op::AddLocalConst { slot, const_idx } => JitOp::AddLocalConst {
-                slot,
-                imm: const_inline(const_idx)?,
-            },
-            Op::SubLocalConst { slot, const_idx } => JitOp::SubLocalConst {
-                slot,
-                imm: const_inline(const_idx)?,
-            },
-            Op::AddAssignLocal { dst, rhs } => JitOp::AddAssignLocal { dst, rhs },
-            Op::AddConstAssignLocal { dst, const_idx } => JitOp::AddConstAssignLocal {
-                dst,
-                imm: const_inline(const_idx)?,
-            },
-            Op::SubConstAssignLocal { dst, const_idx } => JitOp::SubConstAssignLocal {
-                dst,
-                imm: const_inline(const_idx)?,
-            },
-            Op::JumpIfNotLeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
-                cmp: JitCmp::Le,
-                lhs,
-                rhs,
-                target,
-            },
-            Op::JumpIfNotLtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
-                cmp: JitCmp::Lt,
-                lhs,
-                rhs,
-                target,
-            },
-            Op::JumpIfNotGeLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
-                cmp: JitCmp::Ge,
-                lhs,
-                rhs,
-                target,
-            },
-            Op::JumpIfNotGtLocal { lhs, rhs, target } => JitOp::JumpIfNotCmpLocal {
-                cmp: JitCmp::Gt,
-                lhs,
-                rhs,
-                target,
-            },
-            Op::JumpIfNotLeLocalConst {
-                lhs,
-                const_idx,
-                target,
-            } => JitOp::JumpIfNotCmpLocalConst {
-                cmp: JitCmp::Le,
-                lhs,
-                imm: const_inline(const_idx)?,
-                target,
-            },
-            Op::JumpIfNotLtLocalConst {
-                lhs,
-                const_idx,
-                target,
-            } => JitOp::JumpIfNotCmpLocalConst {
-                cmp: JitCmp::Lt,
-                lhs,
-                imm: const_inline(const_idx)?,
-                target,
-            },
-            Op::JumpIfNotGeLocalConst {
-                lhs,
-                const_idx,
-                target,
-            } => JitOp::JumpIfNotCmpLocalConst {
-                cmp: JitCmp::Ge,
-                lhs,
-                imm: const_inline(const_idx)?,
-                target,
-            },
-            Op::JumpIfNotGtLocalConst {
-                lhs,
-                const_idx,
-                target,
-            } => JitOp::JumpIfNotCmpLocalConst {
-                cmp: JitCmp::Gt,
-                lhs,
-                imm: const_inline(const_idx)?,
-                target,
-            },
-            Op::CallGlobal { sym, argc }
-                if chunk.name == Some(sym) && u16::from(argc) == chunk.arity =>
-            {
-                JitOp::CallSelf(argc)
-            }
-            Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
-            Op::TrimLocals(k) => JitOp::TrimLocals(k),
-            Op::Truncate(k) => JitOp::Truncate(k),
-            Op::Return => JitOp::Return,
-            _ => return None,
-        };
-        ops.push(jit_op);
+        ops.push(map_simple_jit_op(chunk, op)?);
     }
     compile_jit(&JitProgram {
         arity: chunk.arity,

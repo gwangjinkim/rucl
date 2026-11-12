@@ -269,3 +269,178 @@ fn jit_arithmetic_overflow_and_spilled_slots_deopt_soundly() {
     );
     assert_eq!(cmp_code.call(&[Value::from_fixnum(5), Value::T]), None);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_compiles_cons_car_cdr_list_loop_and_deopt_rollback() {
+    use rucl_core::ConsArena;
+    use rucl_jit::{JitCmp, JitOp, JitProgram, compile_jit};
+
+    // Build linked list of n integers `(0..n)` in nursery, then sum all cars via Car/Cdr loop:
+    // slots: 0 = n, 1 = lst, 2 = i, 3 = sum
+    let list_sum = JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Nil,                          // 0: lst
+            JitOp::Const(Value::from_fixnum(0)), // 1: i
+            JitOp::Const(Value::from_fixnum(0)), // 2: sum
+            JitOp::JumpIfNotCmpLocal {
+                // 3: while i < n
+                cmp: JitCmp::Lt,
+                lhs: 2,
+                rhs: 0,
+                target: 10,
+            },
+            JitOp::GetLocal(2),    // 4
+            JitOp::GetLocal(1),    // 5
+            JitOp::Cons,           // 6
+            JitOp::PopSetLocal(1), // 7: lst = (cons i lst)
+            JitOp::AddConstAssignLocal {
+                // 8
+                dst: 2,
+                imm: Value::from_fixnum(1),
+            },
+            JitOp::Jump(3),        // 9
+            JitOp::GetLocal(1),    // 10: while lst != nil
+            JitOp::JumpIfNil(21),  // 11
+            JitOp::GetLocal(1),    // 12
+            JitOp::Car,            // 13
+            JitOp::GetLocal(3),    // 14
+            JitOp::Add2,           // 15
+            JitOp::PopSetLocal(3), // 16
+            JitOp::GetLocal(1),    // 17
+            JitOp::Cdr,            // 18
+            JitOp::PopSetLocal(1), // 19
+            JitOp::Jump(10),       // 20
+            JitOp::GetLocal(3),    // 21
+            JitOp::Return,         // 22
+        ],
+    };
+    let code = compile_jit(&list_sum).expect("compile list_sum");
+
+    let mut arena = ConsArena::with_nursery_capacity(1024);
+    let n = Value::from_fixnum(100);
+    let res = {
+        let (nursery, old, total) = arena.jit_buffers_mut(0);
+        code.call_with_arena(&[n], nursery, old, total, &[])
+    };
+    assert_eq!(res, Some(Value::from_fixnum(4950)));
+    assert_eq!(arena.nursery_len(), 100);
+    assert_eq!(arena.total_cons_allocated, 100);
+
+    // Exhausting nursery capacity must deopt cleanly AND leave nursery rolled back atomically!
+    let mut tiny = ConsArena::with_nursery_capacity(10);
+    let tiny_res = {
+        let (nursery, old, total) = tiny.jit_buffers_mut(0);
+        code.call_with_arena(&[Value::from_fixnum(50)], nursery, old, total, &[])
+    };
+    assert_eq!(tiny_res, None);
+    assert_eq!(tiny.nursery_len(), 0);
+    assert_eq!(tiny.total_cons_allocated, 0);
+
+    // Car/Cdr NIL semantics, Old-gen read, and TYPE-ERROR deopt on non-list
+    let car_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Car, JitOp::Return],
+    })
+    .expect("compile car");
+    let cdr_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Cdr, JitOp::Return],
+    })
+    .expect("compile cdr");
+
+    let old_cell = arena.cons_old(Value::from_fixnum(77), Value::from_fixnum(88));
+    let (nursery, old, total) = arena.jit_buffers_mut(0);
+    assert_eq!(
+        car_fn.call_with_arena(&[Value::NIL], nursery, old, total, &[]),
+        Some(Value::NIL)
+    );
+    assert_eq!(
+        cdr_fn.call_with_arena(&[Value::NIL], nursery, old, total, &[]),
+        Some(Value::NIL)
+    );
+    assert_eq!(
+        car_fn.call_with_arena(&[old_cell], nursery, old, total, &[]),
+        Some(Value::from_fixnum(77))
+    );
+    assert_eq!(
+        cdr_fn.call_with_arena(&[old_cell], nursery, old, total, &[]),
+        Some(Value::from_fixnum(88))
+    );
+    assert_eq!(
+        car_fn.call_with_arena(&[Value::from_fixnum(42)], nursery, old, total, &[]),
+        None
+    );
+    assert_eq!(
+        cdr_fn.call_with_arena(&[Value::from_fixnum(42)], nursery, old, total, &[]),
+        None
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_compiles_external_cross_chunk_call_and_deopt() {
+    use rucl_core::ConsArena;
+    use rucl_jit::{JitCmp, JitOp, JitProgram, compile_jit};
+
+    let step = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::Const(Value::from_fixnum(1)),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile step");
+
+    // Loop 0..n calling external step(s): slots 0=n, 1=s, 2=i
+    let caller = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Const(Value::from_fixnum(0)), // 0: s
+            JitOp::Const(Value::from_fixnum(0)), // 1: i
+            JitOp::JumpIfNotCmpLocal {
+                // 2: while i < n
+                cmp: JitCmp::Lt,
+                lhs: 2,
+                rhs: 0,
+                target: 8,
+            },
+            JitOp::GetLocal(1), // 3
+            JitOp::CallExtern {
+                callee_idx: 0,
+                argc: 1,
+            }, // 4
+            JitOp::PopSetLocal(1), // 5
+            JitOp::AddConstAssignLocal {
+                // 6
+                dst: 2,
+                imm: Value::from_fixnum(1),
+            },
+            JitOp::Jump(2),     // 7
+            JitOp::GetLocal(1), // 8
+            JitOp::Return,      // 9
+        ],
+    })
+    .expect("compile caller");
+
+    let mut arena = ConsArena::with_nursery_capacity(64);
+    let entries = [step.internal_entry_addr()];
+    let (nursery, old, total) = arena.jit_buffers_mut(0);
+
+    assert_eq!(
+        caller.call_with_arena(&[Value::from_fixnum(1000)], nursery, old, total, &entries),
+        Some(Value::from_fixnum(1000))
+    );
+    // Uncompiled entry (0) or missing index -> clean deopt (None)
+    assert_eq!(
+        caller.call_with_arena(&[Value::from_fixnum(10)], nursery, old, total, &[0]),
+        None
+    );
+    assert_eq!(
+        caller.call_with_arena(&[Value::from_fixnum(10)], nursery, old, total, &[]),
+        None
+    );
+}

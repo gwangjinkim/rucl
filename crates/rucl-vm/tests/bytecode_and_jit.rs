@@ -208,3 +208,107 @@ fn phase2_sandboxed_fuel_bypasses_jit_cleanly() {
         .expect_err("sandboxed call must bypass Tier-2 JIT and hit fuel limit");
     assert_eq!(err.condition_type, "RESOURCE-LIMIT-EXCEEDED");
 }
+
+#[test]
+fn p19_cross_function_inlining_and_redefinition_soundness() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun p19-leaf (x) (+ x 1))
+               (defun p19-mid (x) (p19-leaf (+ x 2)))
+               (defun p19-outer (n)
+                 (let ((s 0))
+                   (dotimes (i n s)
+                     (setq s (p19-mid s)))))
+               ;; Non-inlined looping callee (has_backward_jump) -> exercises CallExtern BLR
+               (defun p19-big-step (x)
+                 (dotimes (i 1 (+ x 4))))
+               (defun p19-big-caller (n)
+                 (let ((s 0))
+                   (dotimes (i n s)
+                     (setq s (p19-big-step s)))))
+               (let ((r1 (p19-outer 100))
+                     (t1 (sb-ext:function-tier #'p19-outer))
+                     (r-big (p19-big-caller 100))
+                     (t-big (sb-ext:function-tier #'p19-big-caller)))
+                 (defun p19-leaf (x) (+ x 10))
+                 (defun p19-big-step (x) (+ x 5))
+                 (let ((r2 (p19-outer 100))
+                       (r-big2 (p19-big-caller 100)))
+                   (list r1 t1 r2 r-big t-big r-big2))))",
+        )
+        .expect("cross-function JIT test failed");
+
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let expected_tier = if cfg!(target_arch = "aarch64") {
+        "2"
+    } else {
+        "1"
+    };
+    assert_eq!(vm.heap.prin1(items[0]), "300");
+    assert_eq!(vm.heap.prin1(items[1]), expected_tier, "p19-outer tier");
+    assert_eq!(
+        vm.heap.prin1(items[2]),
+        "1200",
+        "redefined transitive leaf must invalidate outer JIT"
+    );
+    assert_eq!(vm.heap.prin1(items[3]), "400");
+    assert_eq!(
+        vm.heap.prin1(items[4]),
+        expected_tier,
+        "p19-big-caller tier"
+    );
+    assert_eq!(
+        vm.heap.prin1(items[5]),
+        "500",
+        "redefined CallExtern callee must invalidate caller JIT"
+    );
+}
+
+#[test]
+fn p19_list_cons_car_cdr_jit_and_type_error_deopt() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun p19-list-sum (n)
+                 (let ((lst nil) (sum 0))
+                   (dotimes (i n) (push i lst))
+                   (dolist (x lst sum) (setq sum (+ sum x)))))
+               (defun p19-car (x) (car x))
+               (defun p19-cdr (x) (cdr x))
+               (list (p19-list-sum 1000)
+                     (sb-ext:function-tier #'p19-list-sum)
+                     (p19-car nil)
+                     (p19-cdr nil)))",
+        )
+        .expect("list JIT test failed");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let expected_tier = if cfg!(target_arch = "aarch64") {
+        "2"
+    } else {
+        "1"
+    };
+    assert_eq!(vm.heap.prin1(items[0]), "499500");
+    assert_eq!(vm.heap.prin1(items[1]), expected_tier, "p19-list-sum tier");
+    assert_eq!(vm.heap.prin1(items[2]), "NIL");
+    assert_eq!(vm.heap.prin1(items[3]), "NIL");
+
+    // Non-list argument to JITted car/cdr must deopt cleanly and raise TYPE-ERROR!
+    let err = vm
+        .eval_str("(p19-car 42)")
+        .expect_err("car of integer must signal TYPE-ERROR");
+    match err {
+        rucl_vm::ControlSignal::Condition(rep) => assert_eq!(rep.condition_type, "TYPE-ERROR"),
+        other => panic!("expected TYPE-ERROR Condition, got {other:?}"),
+    }
+
+    // Sandboxed fuel limit must still catch list JIT functions!
+    let err = vm
+        .eval_sandboxed("(p19-list-sum 100000)", 250, false)
+        .expect_err("sandbox must bypass list JIT and respect fuel");
+    assert_eq!(err.condition_type, "RESOURCE-LIMIT-EXCEEDED");
+}

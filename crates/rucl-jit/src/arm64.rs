@@ -1,4 +1,4 @@
-use crate::native::{JitCmp, JitCode, JitOp, JitProgram, VerifiedLayout};
+use crate::native::{JitCmp, JitCode, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout};
 use rucl_core::Value;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 enum Cond {
     Eq = 0x0,
     Ne = 0x1,
+    Hs = 0x2,
     Vs = 0x6,
     Ge = 0xA,
     Lt = 0xB,
@@ -189,6 +190,71 @@ mod enc {
     }
 
     #[inline]
+    pub fn and_imm_0xf(rd: u8, rn: u8) -> u32 {
+        0x9240_0c00 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn tst_imm16(rn: u8) -> u32 {
+        0xf27c_001f | (u32::from(rn) << 5)
+    }
+
+    #[inline]
+    pub fn lsr_32(rd: u8, rn: u8) -> u32 {
+        0xd360_fc00 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn lsl_32(rd: u8, rn: u8) -> u32 {
+        0xd360_7c00 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn add_lsl(rd: u8, rn: u8, rm: u8, shift: u8) -> u32 {
+        0x8b00_0000
+            | (u32::from(rm) << 16)
+            | (u32::from(shift) << 10)
+            | (u32::from(rn) << 5)
+            | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn ldr_w_uimm(rt: u8, rn: u8, byte_off: u16) -> u32 {
+        0xb940_0000 | (u32::from(byte_off >> 2) << 10) | (u32::from(rn) << 5) | u32::from(rt)
+    }
+
+    #[inline]
+    pub fn str_w_uimm(rt: u8, rn: u8, byte_off: u16) -> u32 {
+        0xb900_0000 | (u32::from(byte_off >> 2) << 10) | (u32::from(rn) << 5) | u32::from(rt)
+    }
+
+    #[inline]
+    pub fn stp_base(rt1: u8, rt2: u8, rn: u8, byte_off: u16) -> u32 {
+        let imm7 = u32::from((byte_off >> 3) & 0x7f);
+        0xa900_0000 | (imm7 << 15) | (u32::from(rt2) << 10) | (u32::from(rn) << 5) | u32::from(rt1)
+    }
+
+    #[inline]
+    pub fn cmp_w_reg(rn: u8, rm: u8) -> u32 {
+        0x6b00_001f | (u32::from(rm) << 16) | (u32::from(rn) << 5)
+    }
+
+    #[inline]
+    pub fn add_w_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
+        0x1100_0000 | (u32::from(imm12 & 0xfff) << 10) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn add_x_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
+        0x9100_0000 | (u32::from(imm12 & 0xfff) << 10) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn blr_reg(rn: u8) -> u32 {
+        0xd63f_0000 | (u32::from(rn) << 5)
+    }
+
+    #[inline]
     pub fn b_off(diff: i32) -> u32 {
         0x1400_0000 | ((diff as u32) & 0x03ff_ffff)
     }
@@ -257,12 +323,13 @@ impl Arm64Assembler {
 
     #[inline]
     fn spill_offset(&self, slot: u16) -> u16 {
-        self.spill_base + (slot - 10) * 8
+        self.spill_base + (slot - 9) * 8
     }
 
     #[inline]
     const fn slot_reg(slot: u16) -> Option<u8> {
-        if slot < 10 {
+        // Reserve x28 across all frames for `ctx: *mut JitRuntimeCtx`; slots 0..9 sit in x19..x27.
+        if slot < 9 {
             Some(19 + slot as u8)
         } else {
             None
@@ -401,17 +468,87 @@ impl Arm64Assembler {
             self.move_slot_to_reg(first_arg_slot + i, i as u8);
         }
     }
+
+    fn emit_call_return_check(&mut self, dst_slot: u16) {
+        self.emit(enc::cmp_imm12(0, Value::UNBOUND.0 as u16));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Deopt);
+        self.store_slot(dst_slot, 0);
+    }
+
+    fn emit_cons(&mut self, car_slot: u16, cdr_slot: u16, dst_slot: u16) {
+        let r_car = self.load_slot(car_slot, 9);
+        let r_cdr = self.load_slot(cdr_slot, 10);
+        let rd = Self::dst_reg(dst_slot, 14);
+        self.emit(enc::ldr_w_uimm(11, 28, 8)); // nursery_len
+        self.emit(enc::ldr_w_uimm(12, 28, 12)); // nursery_cap
+        self.emit(enc::cmp_w_reg(11, 12));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Deopt);
+        self.emit(enc::ldr_uimm(13, 28, 0)); // nursery_ptr
+        self.emit(enc::add_lsl(13, 13, 11, 4)); // &nursery[nursery_len]
+        self.emit(enc::stp_base(r_car, r_cdr, 13, 0));
+        self.emit(enc::lsl_32(15, 11));
+        self.emit(enc::add_x_imm12(rd, 15, 0x11)); // TAG_CONS | NURSERY_BIT
+        self.emit(enc::add_w_imm12(11, 11, 1));
+        self.emit(enc::str_w_uimm(11, 28, 8));
+        self.finish_slot_write(dst_slot, rd);
+    }
+
+    fn emit_cons_field(&mut self, val_slot: u16, field_byte_off: u16) {
+        let r_val = self.load_slot(val_slot, 9);
+        let rd = Self::dst_reg(val_slot, 9);
+
+        // (car/cdr NIL) -> NIL
+        self.emit(enc::cmp_imm12(r_val, 2));
+        let br_not_nil = self.here();
+        self.emit(0);
+        self.emit(enc::movz(rd, 2, 0));
+        let br_done_nil = self.here();
+        self.emit(0);
+
+        let check_cons = self.here();
+        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (check_cons - br_not_nil) as i32);
+        self.emit(enc::and_imm_0xf(15, r_val));
+        self.emit(enc::cmp_imm12(15, 1));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Deopt);
+        self.emit(enc::lsr_32(10, r_val));
+        self.emit(enc::tst_imm16(r_val));
+        let br_old = self.here();
+        self.emit(0);
+
+        // Shared indexed bounds-checked field load for both nursery (off 8/0) and old (off 24/16).
+        let emit_arena_load = |asm: &mut Self, len_off: u16, ptr_off: u16| {
+            asm.emit(enc::ldr_w_uimm(11, 28, len_off));
+            asm.emit(enc::cmp_w_reg(10, 11));
+            asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Deopt);
+            asm.emit(enc::ldr_uimm(12, 28, ptr_off));
+            asm.emit(enc::add_lsl(12, 12, 10, 4));
+            asm.emit(enc::ldr_uimm(rd, 12, field_byte_off));
+        };
+
+        emit_arena_load(self, 8, 0);
+        let br_done_nursery = self.here();
+        self.emit(0);
+
+        let old_branch = self.here();
+        self.code[br_old] = enc::b_cond_off(Cond::Eq, (old_branch - br_old) as i32);
+        emit_arena_load(self, 24, 16);
+
+        let done = self.here();
+        self.code[br_done_nil] = enc::b_off((done - br_done_nil) as i32);
+        self.code[br_done_nursery] = enc::b_off((done - br_done_nursery) as i32);
+        self.finish_slot_write(val_slot, rd);
+    }
 }
 
 pub(crate) fn compile_arm64(program: &JitProgram, layout: &VerifiedLayout) -> Option<Arc<JitCode>> {
     // Frame capacity bound keeps all save pairs within STP/LDP imm7 range (`<= 504` bytes).
-    if layout.max_slots > 58 || program.arity > 8 {
+    if layout.max_slots > 57 || program.arity > 8 {
         return None;
     }
 
-    let reg_slots = layout.max_slots.min(10);
+    let reg_slots = layout.max_slots.min(9);
     let save_pairs = reg_slots.div_ceil(2);
-    let spill_slots = layout.max_slots.saturating_sub(10);
+    let spill_slots = layout.max_slots.saturating_sub(9);
     let spill_base = 16 + save_pairs * 16;
     let frame_bytes = i32::from(spill_base + spill_slots.div_ceil(2) * 16);
     if frame_bytes > 504 {
@@ -420,13 +557,19 @@ pub(crate) fn compile_arm64(program: &JitProgram, layout: &VerifiedLayout) -> Op
 
     let mut asm = Arm64Assembler::new(spill_base);
 
-    // 1. C-ABI trampoline (`args_ptr: *const u64 -> u64`) falls straight into `internal_entry`.
+    // 1. C-ABI trampoline (`args_ptr: *const u64, ctx: *mut JitRuntimeCtx -> u64`).
+    // Preserve host `x28` + `x30` once on entry and pin `x28 = ctx` for all inner JIT frames.
+    asm.emit(enc::stp_pre_sp(28, 30, -16));
+    asm.emit(enc::mov_reg(28, 1));
     if program.arity > 0 {
         asm.emit(enc::mov_reg(9, 0));
         for i in 0..program.arity {
             asm.emit(enc::ldr_uimm(i as u8, 9, i * 8));
         }
     }
+    asm.emit_branch(BranchKind::CallBL, BranchTarget::InternalEntry);
+    asm.emit(enc::ldp_post_sp(28, 30, 16));
+    asm.emit(enc::ret());
 
     // 2. Internal recursive ABI entry (`x0..x(arity-1) -> x0`).
     let internal_entry = asm.here();
@@ -595,15 +738,31 @@ pub(crate) fn compile_arm64(program: &JitProgram, layout: &VerifiedLayout) -> Op
                 let arg_base = d - u16::from(argc);
                 asm.emit_setup_args(arg_base, argc);
                 asm.emit_branch(BranchKind::CallBL, BranchTarget::InternalEntry);
-                asm.emit(enc::cmp_imm12(0, Value::UNBOUND.0 as u16));
-                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Deopt);
-                asm.store_slot(arg_base, 0);
+                asm.emit_call_return_check(arg_base);
             }
             JitOp::TailCallSelf(argc) => {
                 let arg_base = d - u16::from(argc);
                 asm.emit_setup_args(arg_base, argc);
                 asm.emit_branch(BranchKind::UncondB, BranchTarget::InternalLoop);
             }
+            JitOp::CallExtern { callee_idx, argc } => {
+                let arg_base = d - u16::from(argc);
+                asm.emit_setup_args(arg_base, argc);
+                asm.emit(enc::movz(9, callee_idx, 0));
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Deopt);
+                asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
+                asm.emit(enc::add_lsl(15, 15, 9, 3));
+                asm.emit(enc::ldr_uimm(15, 15, 0));
+                asm.emit(enc::cmp_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Deopt);
+                asm.emit(enc::blr_reg(15));
+                asm.emit_call_return_check(arg_base);
+            }
+            JitOp::Cons => asm.emit_cons(d - 2, d - 1, d - 2),
+            JitOp::Car => asm.emit_cons_field(d - 1, 0),
+            JitOp::Cdr => asm.emit_cons_field(d - 1, 8),
             JitOp::TrimLocals(keep) => {
                 asm.move_slot_to_slot(d - 1, keep);
             }
@@ -660,11 +819,38 @@ pub(crate) fn compile_arm64(program: &JitProgram, layout: &VerifiedLayout) -> Op
         asm.code[patch.word_idx] = word;
     }
 
-    alloc_and_seal_jit(program.arity, &asm.code)
+    alloc_and_seal_jit(program.arity, internal_entry, &asm.code)
+}
+
+unsafe fn build_jit_code(
+    ptr: *mut c_void,
+    alloc_len: usize,
+    arity: u16,
+    internal_entry_word: usize,
+    code_bytes: usize,
+) -> Option<Arc<JitCode>> {
+    // SAFETY: Caller sealed `ptr..ptr+alloc_len` as executable and flushed i-cache.
+    unsafe {
+        let entry: unsafe extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64 =
+            std::mem::transmute(ptr);
+        let internal_entry = ptr.cast::<u32>().add(internal_entry_word) as usize;
+        Some(Arc::new(JitCode {
+            ptr,
+            len: alloc_len,
+            arity,
+            entry,
+            internal_entry,
+            code_bytes,
+        }))
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn alloc_and_seal_jit(arity: u16, words: &[u32]) -> Option<Arc<JitCode>> {
+fn alloc_and_seal_jit(
+    arity: u16,
+    internal_entry_word: usize,
+    words: &[u32],
+) -> Option<Arc<JitCode>> {
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
@@ -708,19 +894,16 @@ fn alloc_and_seal_jit(arity: u16, words: &[u32]) -> Option<Arc<JitCode>> {
         std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(ptr, code_bytes);
-        let entry: unsafe extern "C" fn(*const u64) -> u64 = std::mem::transmute(ptr);
-        Some(Arc::new(JitCode {
-            ptr,
-            len: alloc_len,
-            arity,
-            entry,
-            code_bytes,
-        }))
+        build_jit_code(ptr, alloc_len, arity, internal_entry_word, code_bytes)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn alloc_and_seal_jit(arity: u16, words: &[u32]) -> Option<Arc<JitCode>> {
+fn alloc_and_seal_jit(
+    arity: u16,
+    internal_entry_word: usize,
+    words: &[u32],
+) -> Option<Arc<JitCode>> {
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
@@ -765,14 +948,7 @@ fn alloc_and_seal_jit(arity: u16, words: &[u32]) -> Option<Arc<JitCode>> {
             return None;
         }
         __clear_cache(ptr, ptr.cast::<u8>().add(code_bytes).cast::<c_void>());
-        let entry: unsafe extern "C" fn(*const u64) -> u64 = std::mem::transmute(ptr);
-        Some(Arc::new(JitCode {
-            ptr,
-            len: alloc_len,
-            arity,
-            entry,
-            code_bytes,
-        }))
+        build_jit_code(ptr, alloc_len, arity, internal_entry_word, code_bytes)
     }
 }
 

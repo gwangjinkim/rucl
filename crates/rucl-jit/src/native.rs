@@ -1,4 +1,4 @@
-use rucl_core::Value;
+use rucl_core::{Cons, Value};
 use std::sync::Arc;
 
 /// Integer / numeric comparison kind supported by the Tier-2 JIT.
@@ -73,6 +73,13 @@ pub enum JitOp {
     },
     CallSelf(u8),
     TailCallSelf(u8),
+    CallExtern {
+        callee_idx: u16,
+        argc: u8,
+    },
+    Cons,
+    Car,
+    Cdr,
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -173,13 +180,13 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 | JitOp::Cmp2(_) | JitOp::Eq2 => {
+            JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 | JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Cons => {
                 if d < 2 {
                     return None;
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::Not => {
+            JitOp::Not | JitOp::Car | JitOp::Cdr => {
                 if d == 0 {
                     return None;
                 }
@@ -250,6 +257,12 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
                     return None;
                 }
             }
+            JitOp::CallExtern { argc, .. } => {
+                if argc > 8 || d < u16::from(argc) {
+                    return None;
+                }
+                visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
+            }
             JitOp::TrimLocals(keep) => {
                 if d < keep + 1 {
                     return None;
@@ -270,10 +283,23 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
         }
     }
 
-    if max_slots > 64 {
+    if max_slots > 57 {
         return None;
     }
     Some(VerifiedLayout { depths, max_slots })
+}
+
+/// Shared execution context passed in `x28` across native JIT frames for L2 nursery
+/// allocation, cons inspection, and direct cross-chunk calls.
+#[repr(C)]
+pub struct JitRuntimeCtx {
+    pub nursery_ptr: *mut Cons,
+    pub nursery_len: u32,
+    pub nursery_cap: u32,
+    pub old_ptr: *const Cons,
+    pub old_len: u32,
+    pub jit_entries_len: u32,
+    pub jit_entries_ptr: *const usize,
 }
 
 /// Native compiled code handle backed by executable memory.
@@ -283,7 +309,8 @@ pub struct JitCode {
     pub(crate) ptr: *mut std::ffi::c_void,
     pub(crate) len: usize,
     pub(crate) arity: u16,
-    pub(crate) entry: unsafe extern "C" fn(*const u64) -> u64,
+    pub(crate) entry: unsafe extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64,
+    pub(crate) internal_entry: usize,
     pub(crate) code_bytes: usize,
 }
 
@@ -305,17 +332,79 @@ impl JitCode {
     #[inline]
     #[must_use]
     pub fn call(&self, args: &[Value]) -> Option<Value> {
+        let mut ctx = JitRuntimeCtx {
+            nursery_ptr: std::ptr::null_mut(),
+            nursery_len: 0,
+            nursery_cap: 0,
+            old_ptr: std::ptr::null(),
+            old_len: 0,
+            jit_entries_len: 0,
+            jit_entries_ptr: std::ptr::null(),
+        };
+        self.call_raw(args, &mut ctx)
+    }
+
+    /// Execute native code with direct L2-cache nursery access and cross-chunk JIT call table.
+    #[inline]
+    #[must_use]
+    pub fn call_with_arena(
+        &self,
+        args: &[Value],
+        nursery: &mut Vec<Cons>,
+        old: &[Cons],
+        total_cons_allocated: &mut u64,
+        jit_entries: &[usize],
+    ) -> Option<Value> {
         if args.len() != usize::from(self.arity) {
             return None;
         }
-        // SAFETY: `Value` is `#[repr(transparent)]` around `u64` and `self.entry` expects `arity` elements.
-        let raw = unsafe { (self.entry)(args.as_ptr().cast::<u64>()) };
+        let orig_len = nursery.len().min(u32::MAX as usize) as u32;
+        let cap = nursery.capacity().min(u32::MAX as usize) as u32;
+        let old_len = old.len().min(u32::MAX as usize) as u32;
+        let entries_len = jit_entries.len().min(u32::MAX as usize) as u32;
+        let mut ctx = JitRuntimeCtx {
+            nursery_ptr: nursery.as_mut_ptr(),
+            nursery_len: orig_len,
+            nursery_cap: cap,
+            old_ptr: old.as_ptr(),
+            old_len,
+            jit_entries_len: entries_len,
+            jit_entries_ptr: jit_entries.as_ptr(),
+        };
+        let val = self.call_raw(args, &mut ctx)?;
+        let final_len = ctx.nursery_len;
+        debug_assert!(final_len >= orig_len && final_len <= cap);
+        if final_len > orig_len && final_len <= cap {
+            let added = u64::from(final_len - orig_len);
+            // SAFETY: Native `Cons` path initialized every cell in `orig_len..final_len`.
+            unsafe {
+                nursery.set_len(final_len as usize);
+            }
+            *total_cons_allocated += added;
+        }
+        Some(val)
+    }
+
+    #[inline(always)]
+    fn call_raw(&self, args: &[Value], ctx: &mut JitRuntimeCtx) -> Option<Value> {
+        if args.len() != usize::from(self.arity) {
+            return None;
+        }
+        // SAFETY: `Value` is `#[repr(transparent)]` around `u64`, `args` has `arity` elements,
+        // and `ctx` points to valid buffers matching `orig_len..cap` and `old_len`/`jit_entries_len`.
+        let raw = unsafe { (self.entry)(args.as_ptr().cast::<u64>(), ctx) };
         let val = Value(raw);
         if val == Value::UNBOUND {
             None
         } else {
             Some(val)
         }
+    }
+
+    /// Direct internal entry address (`x28 = ctx` already live) for cross-chunk `BLR` calls.
+    #[must_use]
+    pub const fn internal_entry_addr(&self) -> usize {
+        self.internal_entry
     }
 
     /// Machine code size in bytes.

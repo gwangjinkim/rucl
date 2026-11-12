@@ -282,6 +282,22 @@ impl ConsArena {
         self.nursery.len()
     }
 
+    /// Remaining capacity before the current nursery allocation buffer grows.
+    #[inline(always)]
+    pub fn nursery_spare(&self) -> usize {
+        self.nursery.capacity().saturating_sub(self.nursery.len())
+    }
+
+    /// Expose the contiguous nursery buffer (reserving `min_spare` free slots),
+    /// read-only old generation slice, and allocation counter for Tier-2 JIT execution.
+    #[inline]
+    pub fn jit_buffers_mut(&mut self, min_spare: usize) -> (&mut Vec<Cons>, &[Cons], &mut u64) {
+        if self.nursery_spare() < min_spare {
+            self.nursery.reserve(min_spare);
+        }
+        (&mut self.nursery, &self.old, &mut self.total_cons_allocated)
+    }
+
     pub fn old_len(&self) -> usize {
         self.old.len() - self.old_free.len()
     }
