@@ -2172,67 +2172,72 @@ impl Vm {
                     .is_none_or(|m| m.displaced_to.is_none())
             });
             if not_displaced
-                && let Some(ascii_res) = vm.heap.with_str(args[0], |s| -> Option<(Option<i64>, bool, usize)> {
-                    if !s.is_ascii() {
-                        return None;
-                    }
-                    let b = s.as_bytes();
-                    let end = end_arg.unwrap_or(b.len()).min(b.len());
-                    let mut idx = start.min(end);
-                    while idx < end && b[idx].is_ascii_whitespace() {
-                        idx += 1;
-                    }
-                    let mut neg = false;
-                    if idx < end {
-                        if b[idx] == b'-' {
-                            neg = true;
-                            idx += 1;
-                        } else if b[idx] == b'+' {
-                            idx += 1;
-                        }
-                    }
-                    let digit_start = idx;
-                    let mut acc: i128 = 0;
-                    let mut fits_i64 = true;
-                    while idx < end {
-                        let Some(d) = (b[idx] as char).to_digit(radix) else {
-                            break;
-                        };
-                        if fits_i64 {
-                            if let Some(next) = acc
-                                .checked_mul(i128::from(radix))
-                                .and_then(|v| v.checked_add(i128::from(d)))
-                                && next <= i128::from(Value::MOST_POSITIVE_FIXNUM) + i128::from(neg)
-                            {
-                                acc = next;
-                            } else {
-                                fits_i64 = false;
+                && let Some(ascii_res) =
+                    vm.heap
+                        .with_str(args[0], |s| -> Option<(Option<i64>, bool, usize)> {
+                            if !s.is_ascii() {
+                                return None;
                             }
-                        }
-                        idx += 1;
-                    }
-                    let had_digits = idx > digit_start;
-                    let mut after = idx;
-                    if !junk_allowed {
-                        while after < end && b[after].is_ascii_whitespace() {
-                            after += 1;
-                        }
-                        if !had_digits || after < end {
-                            return Some((None, false, usize::MAX));
-                        }
-                    }
-                    if !had_digits {
-                        return Some((None, false, idx));
-                    }
-                    let ret_pos = if junk_allowed { idx } else { after };
-                    if fits_i64 {
-                        let signed = if neg { -acc } else { acc } as i64;
-                        return Some((Some(signed), false, ret_pos));
-                    }
-                    Some((None, true, ret_pos))
-                })
+                            let b = s.as_bytes();
+                            let end = end_arg.unwrap_or(b.len()).min(b.len());
+                            let mut idx = start.min(end);
+                            while idx < end && b[idx].is_ascii_whitespace() {
+                                idx += 1;
+                            }
+                            let mut neg = false;
+                            if idx < end {
+                                if b[idx] == b'-' {
+                                    neg = true;
+                                    idx += 1;
+                                } else if b[idx] == b'+' {
+                                    idx += 1;
+                                }
+                            }
+                            let digit_start = idx;
+                            let mut acc: i128 = 0;
+                            let mut fits_i64 = true;
+                            while idx < end {
+                                let Some(d) = (b[idx] as char).to_digit(radix) else {
+                                    break;
+                                };
+                                if fits_i64 {
+                                    if let Some(next) = acc
+                                        .checked_mul(i128::from(radix))
+                                        .and_then(|v| v.checked_add(i128::from(d)))
+                                        && next
+                                            <= i128::from(Value::MOST_POSITIVE_FIXNUM)
+                                                + i128::from(neg)
+                                    {
+                                        acc = next;
+                                    } else {
+                                        fits_i64 = false;
+                                    }
+                                }
+                                idx += 1;
+                            }
+                            let had_digits = idx > digit_start;
+                            let mut after = idx;
+                            if !junk_allowed {
+                                while after < end && b[after].is_ascii_whitespace() {
+                                    after += 1;
+                                }
+                                if !had_digits || after < end {
+                                    return Some((None, false, usize::MAX));
+                                }
+                            }
+                            if !had_digits {
+                                return Some((None, false, idx));
+                            }
+                            let ret_pos = if junk_allowed { idx } else { after };
+                            if fits_i64 {
+                                let signed = if neg { -acc } else { acc } as i64;
+                                return Some((Some(signed), false, ret_pos));
+                            }
+                            Some((None, true, ret_pos))
+                        })
             {
-                let (fix_opt, overflowed, ret_pos) = ascii_res.unwrap_or((None, false, usize::MAX - 1));
+                let (fix_opt, overflowed, ret_pos) =
+                    ascii_res.unwrap_or((None, false, usize::MAX - 1));
                 if ret_pos == usize::MAX {
                     return Err(vm.make_error("PARSE-ERROR", "Invalid integer syntax", args[0]));
                 }
