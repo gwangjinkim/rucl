@@ -115,6 +115,8 @@ pub struct Closure {
     pub docstring: Option<String>,
     pub call_count: u32,
     pub compiled_bc: Option<u32>,
+    /// Captured `Vm::lexical_cells` indices for Tier-1 bytecode closures.
+    pub upval_cells: Vec<u32>,
 }
 
 /// CLOS / `defstruct` Class Metadata using RUCL's 24-bit inline `ClassId`.
@@ -161,7 +163,7 @@ pub struct GenericFunction {
 }
 
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
-pub(crate) type BcFrame = (Option<u32>, usize, usize);
+pub(crate) type BcFrame = (Option<u32>, usize, usize, Option<u32>);
 pub(crate) type BcStackPair = (Vec<Value>, Vec<BcFrame>);
 
 /// Native zero-AST-overhead combinator closure (`Function` kind `4`).
@@ -173,6 +175,10 @@ pub enum NativeClosure {
     RCurry { func: Value, fixed: Rc<[Value]> },
     Compose2 { outer: Value, inner: Value },
     Compose { funcs: Rc<[Value]> },
+    Conjoin2 { p1: Value, p2: Value },
+    Conjoin { preds: Rc<[Value]> },
+    Disjoin2 { p1: Value, p2: Value },
+    Disjoin { preds: Rc<[Value]> },
 }
 
 /// Non-local control transfer or structured Condition signal in the VM.
@@ -306,12 +312,13 @@ pub(crate) enum SpecialOp {
     Decf,
     Push,
     Pop,
-    Case,
+    Case { exhaustive: bool },
     Typecase,
     DestructuringBind,
     Defpackage,
     InPackage,
     WithMutex,
+    Declaim,
 }
 
 #[inline]
@@ -382,12 +389,14 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "DECF" => SpecialOp::Decf,
         "PUSH" => SpecialOp::Push,
         "POP" => SpecialOp::Pop,
-        "CASE" | "ECASE" => SpecialOp::Case,
+        "CASE" => SpecialOp::Case { exhaustive: false },
+        "ECASE" => SpecialOp::Case { exhaustive: true },
         "TYPECASE" | "ETYPECASE" => SpecialOp::Typecase,
         "DESTRUCTURING-BIND" => SpecialOp::DestructuringBind,
         "DEFPACKAGE" => SpecialOp::Defpackage,
         "IN-PACKAGE" => SpecialOp::InPackage,
         "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => SpecialOp::WithMutex,
+        "DECLAIM" => SpecialOp::Declaim,
         _ => return None,
     })
 }
@@ -445,6 +454,8 @@ pub struct Vm {
     pub(crate) bc_stack_pool: Vec<BcStackPair>,
     /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
     pub(crate) jit_entries: Vec<usize>,
+    /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
+    pub(crate) lexical_cells: Vec<Value>,
 }
 
 impl Default for Vm {
@@ -491,6 +502,7 @@ impl Vm {
             cached_thread_tag: None,
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
+            lexical_cells: Vec::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.register_core_primitives();
@@ -1538,7 +1550,10 @@ impl Vm {
                     Some(SpecialOp::Decf) => self.eval_incf_decf(tail, env, -1, form),
                     Some(SpecialOp::Push) => self.eval_push(tail, env, form),
                     Some(SpecialOp::Pop) => self.eval_pop(tail, env, form),
-                    Some(SpecialOp::Case) => self.eval_case(tail, env, form),
+                    Some(SpecialOp::Case { exhaustive }) => {
+                        self.eval_case(tail, env, exhaustive, form)
+                    }
+                    Some(SpecialOp::Declaim) => Ok(Value::NIL),
                     Some(SpecialOp::Typecase) => self.eval_typecase(tail, env, form),
                     Some(SpecialOp::DestructuringBind) => {
                         self.eval_destructuring_bind(tail, env, form)
@@ -1919,6 +1934,7 @@ impl Vm {
             docstring,
             call_count: 0,
             compiled_bc: None,
+            upval_cells: Vec::new(),
         });
         Ok(Value::from_function(0, idx))
     }
@@ -2909,6 +2925,7 @@ impl Vm {
             docstring: None,
             call_count: 0,
             compiled_bc: None,
+            upval_cells: Vec::new(),
         });
         self.heap.symbols.get_mut(make_sym).function = Value::from_function(0, c_idx);
 
@@ -2938,6 +2955,7 @@ impl Vm {
             docstring: None,
             call_count: 0,
             compiled_bc: None,
+            upval_cells: Vec::new(),
         });
         self.heap.symbols.get_mut(pred_sym).function = Value::from_function(0, p_idx);
 
@@ -2968,6 +2986,7 @@ impl Vm {
                 docstring: None,
                 call_count: 0,
                 compiled_bc: None,
+                upval_cells: Vec::new(),
             });
             self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
         }
@@ -3092,6 +3111,7 @@ impl Vm {
                         docstring: None,
                         call_count: 0,
                         compiled_bc: None,
+                        upval_cells: Vec::new(),
                     });
                     self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
                 }
@@ -3275,6 +3295,7 @@ impl Vm {
                         let f_opt = new_val
                             .as_fixnum()
                             .map(|n| n as f64)
+                            .or_else(|| new_val.as_f32().map(|f| f as f64))
                             .or_else(|| self.heap.get_f64(new_val));
                         if let Some((_, v_idx)) = arr.as_vector() {
                             match &mut self.heap.vectors[v_idx as usize] {
@@ -3457,6 +3478,7 @@ impl Vm {
         &mut self,
         tail: Value,
         env: &mut LexicalEnv,
+        exhaustive: bool,
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let args = self
@@ -3473,23 +3495,38 @@ impl Vm {
                 continue;
             }
             let keys = parts[0];
-            let is_otherwise = keys.as_symbol_raw().is_some_and(|s| {
-                let n = self.heap.symbols.name(SymbolId(s));
-                n == "OTHERWISE" || n == "T"
-            });
+            let is_otherwise = !exhaustive
+                && keys.as_symbol_raw().is_some_and(|s| {
+                    let n = self.heap.symbols.name(SymbolId(s));
+                    n == "OTHERWISE" || n == "T"
+                });
             let matched = if is_otherwise {
                 true
             } else if keys.is_cons() {
                 let klist = self.heap.list_to_vec(keys).unwrap_or_default();
-                klist.contains(&key_val)
+                klist.iter().any(|&k| self.values_eql(k, key_val))
             } else {
-                keys == key_val
+                self.values_eql(keys, key_val)
             };
             if matched {
                 return self.eval_body(&parts[1..], env);
             }
         }
+        if exhaustive {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                &format!("{} fell through ECASE expression", self.heap.prin1(key_val)),
+                key_val,
+            ));
+        }
         Ok(Value::NIL)
+    }
+
+    #[inline]
+    pub(crate) fn values_eql(&self, a: Value, b: Value) -> bool {
+        a == b
+            || (self.heap.get_double_f64(a).is_some()
+                && self.heap.get_double_f64(a) == self.heap.get_double_f64(b))
     }
 
     fn eval_typecase(
@@ -3518,7 +3555,9 @@ impl Vm {
             let matched = match ty_name {
                 "T" | "OTHERWISE" => true,
                 "INTEGER" | "FIXNUM" => target.is_fixnum(),
-                "FLOAT" | "DOUBLE-FLOAT" | "SINGLE-FLOAT" => self.heap.get_f64(target).is_some(),
+                "FLOAT" => self.heap.get_f64(target).is_some(),
+                "DOUBLE-FLOAT" => self.heap.get_double_f64(target).is_some(),
+                "SINGLE-FLOAT" => target.as_f32().is_some(),
                 "NUMBER" => target.is_fixnum() || self.heap.get_f64(target).is_some(),
                 "STRING" => self.heap.get_str(target).is_some(),
                 "SYMBOL" => target.is_symbol(),
@@ -3863,6 +3902,41 @@ impl Vm {
                 }
                 Ok(acc)
             }
+            NativeClosure::Conjoin2 { p1, p2 } => {
+                let v = self.apply_function(p1, args, caller_env)?;
+                if v.is_nil() {
+                    Ok(Value::NIL)
+                } else {
+                    self.apply_function(p2, args, caller_env)
+                }
+            }
+            NativeClosure::Disjoin2 { p1, p2 } => {
+                let v = self.apply_function(p1, args, caller_env)?;
+                if v.is_truthy() {
+                    Ok(v)
+                } else {
+                    self.apply_function(p2, args, caller_env)
+                }
+            }
+            NativeClosure::Conjoin { preds } => {
+                let mut last = Value::T;
+                for &p in preds.iter() {
+                    last = self.apply_function(p, args, caller_env)?;
+                    if last.is_nil() {
+                        return Ok(Value::NIL);
+                    }
+                }
+                Ok(last)
+            }
+            NativeClosure::Disjoin { preds } => {
+                for &p in preds.iter() {
+                    let v = self.apply_function(p, args, caller_env)?;
+                    if v.is_truthy() {
+                        return Ok(v);
+                    }
+                }
+                Ok(Value::NIL)
+            }
         }
     }
 
@@ -3888,14 +3962,14 @@ impl Vm {
                 // Automatic Hot-Function Tier Promotion (Tier-0 AST -> Tier-1 Bytecode on 1st call)
                 let c_idx = idx as usize;
                 if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
-                    return self.exec_bytecode_idx(bc_idx, args);
+                    return self.exec_bytecode_closure_idx(idx, bc_idx, args);
                 }
                 if self.evaluator_mode() != EvaluatorMode::Interpret {
                     self.closures[c_idx].call_count += 1;
                     if self.closures[c_idx].call_count == 1
                         && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
                     {
-                        return self.exec_bytecode_idx(bc_idx, args);
+                        return self.exec_bytecode_closure_idx(idx, bc_idx, args);
                     }
                 }
 
@@ -4163,6 +4237,9 @@ impl Vm {
     }
 
     pub fn num_to_f64(&self, val: Value) -> Result<f64, ControlSignal> {
+        if let Some(f) = val.as_f32() {
+            return Ok(f as f64);
+        }
         if let Some(f) = self.heap.get_f64(val) {
             return Ok(f);
         }
@@ -4170,6 +4247,34 @@ impl Vm {
             return Ok((num as f64) / (den as f64));
         }
         Err(self.make_error("TYPE-ERROR", "Expected a REAL NUMBER", val))
+    }
+
+    #[inline]
+    fn use_single_float(&self, a: Value, b: Value) -> bool {
+        self.heap.get_double_f64(a).is_none()
+            && self.heap.get_double_f64(b).is_none()
+            && (a.as_f32().is_some() || b.as_f32().is_some())
+    }
+
+    fn float_bin_op<F32, F64>(
+        &mut self,
+        a: Value,
+        b: Value,
+        op32: F32,
+        op64: F64,
+    ) -> Result<Value, ControlSignal>
+    where
+        F32: FnOnce(f32, f32) -> f32,
+        F64: FnOnce(f64, f64) -> f64,
+    {
+        if self.use_single_float(a, b) {
+            let fa = self.num_to_f64(a)? as f32;
+            let fb = self.num_to_f64(b)? as f32;
+            return Ok(Value::from_f32(op32(fa, fb)));
+        }
+        let fa = self.num_to_f64(a)?;
+        let fb = self.num_to_f64(b)?;
+        Ok(self.heap.alloc_f64(op64(fa, fb)))
     }
 
     pub fn num_add(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
@@ -4204,9 +4309,7 @@ impl Vm {
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
         // Float contagion
-        let fa = self.num_to_f64(a)?;
-        let fb = self.num_to_f64(b)?;
-        Ok(self.heap.alloc_f64(fa + fb))
+        self.float_bin_op(a, b, |x, y| x + y, |x, y| x + y)
     }
 
     pub fn num_sub(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
@@ -4237,9 +4340,7 @@ impl Vm {
                 .alloc_ratio(n1 * d2 - n2 * d1, d1 * d2)
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
-        let fa = self.num_to_f64(a)?;
-        let fb = self.num_to_f64(b)?;
-        Ok(self.heap.alloc_f64(fa - fb))
+        self.float_bin_op(a, b, |x, y| x - y, |x, y| x - y)
     }
 
     pub fn num_mul(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
@@ -4275,9 +4376,7 @@ impl Vm {
                 .alloc_ratio(n1 * n2, d1 * d2)
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
-        let fa = self.num_to_f64(a)?;
-        let fb = self.num_to_f64(b)?;
-        Ok(self.heap.alloc_f64(fa * fb))
+        self.float_bin_op(a, b, |x, y| x * y, |x, y| x * y)
     }
 
     pub fn num_div(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
@@ -4306,21 +4405,35 @@ impl Vm {
                 b,
             ));
         }
-        Ok(self.heap.alloc_f64(fa / fb))
+        if self.use_single_float(a, b) {
+            Ok(Value::from_f32((fa as f32) / (fb as f32)))
+        } else {
+            Ok(self.heap.alloc_f64(fa / fb))
+        }
     }
 
-    pub fn num_cmp(&self, a: Value, b: Value) -> Result<std::cmp::Ordering, ControlSignal> {
+    pub fn num_partial_cmp(
+        &self,
+        a: Value,
+        b: Value,
+    ) -> Result<Option<std::cmp::Ordering>, ControlSignal> {
         if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
-            return Ok(x.cmp(&y));
+            return Ok(Some(x.cmp(&y)));
         }
         if let (Some((n1, d1)), Some((n2, d2))) =
             (self.heap.get_rational(a), self.heap.get_rational(b))
         {
-            return Ok((n1 * d2).cmp(&(n2 * d1)));
+            return Ok(Some((n1 * d2).cmp(&(n2 * d1))));
         }
         let fa = self.num_to_f64(a)?;
         let fb = self.num_to_f64(b)?;
-        Ok(fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal))
+        Ok(fa.partial_cmp(&fb))
+    }
+
+    pub fn num_cmp(&self, a: Value, b: Value) -> Result<std::cmp::Ordering, ControlSignal> {
+        Ok(self
+            .num_partial_cmp(a, b)?
+            .unwrap_or(std::cmp::Ordering::Equal))
     }
 
     /// Recursive ANSI Common Lisp `FORMAT` engine supporting `~A`, `~S`, `~D`, `~X`, `~B`, `~O`,
@@ -4593,8 +4706,8 @@ impl Vm {
         });
         self.def_builtin("EQL", |vm, args| {
             let eq = args[0] == args[1]
-                || (vm.heap.get_f64(args[0]).is_some()
-                    && vm.heap.get_f64(args[0]) == vm.heap.get_f64(args[1]));
+                || (vm.heap.get_double_f64(args[0]).is_some()
+                    && vm.heap.get_double_f64(args[0]) == vm.heap.get_double_f64(args[1]));
             Ok(if eq { Value::T } else { Value::NIL })
         });
         self.def_builtin("EQUAL", |vm, args| {
@@ -4668,15 +4781,18 @@ impl Vm {
             })
         });
         self.def_builtin("FLOATP", |vm, args| {
-            Ok(if vm.heap.get_f64(args[0]).is_some() {
-                Value::T
-            } else {
-                Value::NIL
-            })
+            Ok(
+                if args[0].as_f32().is_some() || vm.heap.get_f64(args[0]).is_some() {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
         });
         self.def_builtin("REALP", |vm, args| {
-            let is_real =
-                vm.heap.get_rational(args[0]).is_some() || vm.heap.get_f64(args[0]).is_some();
+            let is_real = args[0].as_f32().is_some()
+                || vm.heap.get_rational(args[0]).is_some()
+                || vm.heap.get_f64(args[0]).is_some();
             Ok(if is_real { Value::T } else { Value::NIL })
         });
         self.def_builtin("COMPLEXP", |vm, args| {
@@ -5040,14 +5156,14 @@ impl Vm {
                 if let (Some((r1, i1)), Some((r2, i2))) =
                     (vm.heap.get_complex(w[0]), vm.heap.get_complex(w[1]))
                 {
-                    if vm.num_cmp(r1, r2)? != std::cmp::Ordering::Equal
-                        || vm.num_cmp(i1, i2)? != std::cmp::Ordering::Equal
+                    if vm.num_partial_cmp(r1, r2)? != Some(std::cmp::Ordering::Equal)
+                        || vm.num_partial_cmp(i1, i2)? != Some(std::cmp::Ordering::Equal)
                     {
                         return Ok(Value::NIL);
                     }
                 } else if vm.heap.get_complex(w[0]).is_some()
                     || vm.heap.get_complex(w[1]).is_some()
-                    || vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Equal
+                    || vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Equal)
                 {
                     return Ok(Value::NIL);
                 }
@@ -5056,7 +5172,7 @@ impl Vm {
         });
         self.def_builtin("<", |vm, args| {
             for w in args.windows(2) {
-                if vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Less {
+                if vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Less) {
                     return Ok(Value::NIL);
                 }
             }
@@ -5064,7 +5180,10 @@ impl Vm {
         });
         self.def_builtin("<=", |vm, args| {
             for w in args.windows(2) {
-                if vm.num_cmp(w[0], w[1])? == std::cmp::Ordering::Greater {
+                if !matches!(
+                    vm.num_partial_cmp(w[0], w[1])?,
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ) {
                     return Ok(Value::NIL);
                 }
             }
@@ -5072,7 +5191,7 @@ impl Vm {
         });
         self.def_builtin(">", |vm, args| {
             for w in args.windows(2) {
-                if vm.num_cmp(w[0], w[1])? != std::cmp::Ordering::Greater {
+                if vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Greater) {
                     return Ok(Value::NIL);
                 }
             }
@@ -5080,7 +5199,10 @@ impl Vm {
         });
         self.def_builtin(">=", |vm, args| {
             for w in args.windows(2) {
-                if vm.num_cmp(w[0], w[1])? == std::cmp::Ordering::Less {
+                if !matches!(
+                    vm.num_partial_cmp(w[0], w[1])?,
+                    Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                ) {
                     return Ok(Value::NIL);
                 }
             }
@@ -5119,6 +5241,21 @@ impl Vm {
         self.def_builtin("EVAL", |vm, args| {
             let form = args.first().copied().unwrap_or(Value::NIL);
             vm.eval_toplevel(form)
+        });
+        self.def_builtin("PROCLAIM", |vm, args| {
+            if let Some(&spec) = args.first()
+                && spec.is_cons()
+                && let Ok(items) = vm.heap.list_to_vec(spec)
+                && let Some(sr) = items.first().and_then(|v| v.as_symbol_raw())
+                && vm.heap.symbols.name(SymbolId(sr)) == "SPECIAL"
+            {
+                for &v in &items[1..] {
+                    if let Some(s) = v.as_symbol_raw() {
+                        vm.heap.symbols.get_mut(SymbolId(s)).is_special = true;
+                    }
+                }
+            }
+            Ok(Value::NIL)
         });
         self.def_builtin("VALUES", |vm, args| {
             vm.multiple_values = args.to_vec();
@@ -5391,6 +5528,7 @@ impl Vm {
                 let f = a
                     .as_fixnum()
                     .map(|n| n as f64)
+                    .or_else(|| a.as_f32().map(|v| v as f64))
                     .or_else(|| vm.heap.get_f64(a))
                     .ok_or_else(|| {
                         vm.make_error("TYPE-ERROR", "Expected number for F64 array", a)
@@ -5569,7 +5707,9 @@ impl Vm {
                 "INTEGER" => vm.heap.get_int(target).is_some(),
                 "FIXNUM" => target.is_fixnum(),
                 "RATIONAL" => vm.heap.get_rational(target).is_some(),
-                "FLOAT" | "DOUBLE-FLOAT" | "SINGLE-FLOAT" => vm.heap.get_f64(target).is_some(),
+                "FLOAT" => vm.heap.get_f64(target).is_some(),
+                "SINGLE-FLOAT" => target.as_f32().is_some(),
+                "DOUBLE-FLOAT" => vm.heap.get_double_f64(target).is_some(),
                 "COMPLEX" => vm.heap.get_complex(target).is_some(),
                 "NUMBER" => {
                     vm.heap.get_rational(target).is_some()
@@ -5778,7 +5918,8 @@ impl Vm {
                 return Ok(if n == 0 { Value::T } else { Value::NIL });
             }
             Ok(
-                if vm.num_cmp(v, Value::from_fixnum(0))? == std::cmp::Ordering::Equal {
+                if vm.num_partial_cmp(v, Value::from_fixnum(0))? == Some(std::cmp::Ordering::Equal)
+                {
                     Value::T
                 } else {
                     Value::NIL
@@ -5791,7 +5932,9 @@ impl Vm {
                 return Ok(if n > 0 { Value::T } else { Value::NIL });
             }
             Ok(
-                if vm.num_cmp(v, Value::from_fixnum(0))? == std::cmp::Ordering::Greater {
+                if vm.num_partial_cmp(v, Value::from_fixnum(0))?
+                    == Some(std::cmp::Ordering::Greater)
+                {
                     Value::T
                 } else {
                     Value::NIL
@@ -5804,7 +5947,7 @@ impl Vm {
                 return Ok(if n < 0 { Value::T } else { Value::NIL });
             }
             Ok(
-                if vm.num_cmp(v, Value::from_fixnum(0))? == std::cmp::Ordering::Less {
+                if vm.num_partial_cmp(v, Value::from_fixnum(0))? == Some(std::cmp::Ordering::Less) {
                     Value::T
                 } else {
                     Value::NIL
@@ -6165,7 +6308,19 @@ impl Vm {
                         Ok(val)
                     }
                 }
-                "FLOAT" | "DOUBLE-FLOAT" => {
+                "FLOAT" => {
+                    if val.as_f32().is_some() || vm.heap.get_f64(val).is_some() {
+                        Ok(val)
+                    } else {
+                        let f = vm.num_to_f64(val)?;
+                        Ok(Value::from_f32(f as f32))
+                    }
+                }
+                "SINGLE-FLOAT" | "SHORT-FLOAT" => {
+                    let f = vm.num_to_f64(val)?;
+                    Ok(Value::from_f32(f as f32))
+                }
+                "DOUBLE-FLOAT" | "LONG-FLOAT" => {
                     let f = vm.num_to_f64(val)?;
                     Ok(vm.heap.alloc_f64(f))
                 }

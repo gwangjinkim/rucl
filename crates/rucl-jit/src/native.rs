@@ -80,6 +80,8 @@ pub enum JitOp {
     Cons,
     Car,
     Cdr,
+    Consp,
+    Listp,
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -97,6 +99,11 @@ impl JitOp {
             _ => None,
         }
     }
+
+    #[must_use]
+    const fn falls_through(&self) -> bool {
+        !matches!(self, Self::Jump(_) | Self::TailCallSelf(_) | Self::Return)
+    }
 }
 
 /// Pure function chunk lowered for native Tier-2 compilation.
@@ -106,11 +113,538 @@ pub struct JitProgram {
     pub ops: Vec<JitOp>,
 }
 
-/// Verified operand stack depth at every instruction plus maximum frame slot usage.
+/// Verified operand stack depth at every instruction plus maximum frame slot usage
+/// and per-PC sound type/tag facts from forward dataflow + preheader hoisting.
 #[derive(Clone, Debug)]
 pub struct VerifiedLayout {
     pub depths: Vec<Option<u16>>,
     pub max_slots: u16,
+    pub fixnum_masks: Vec<u64>,
+    pub non_nil_masks: Vec<u64>,
+    pub cons_masks: Vec<u64>,
+    pub preheader_fixnum_guards: Vec<u64>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+struct TypeMasks {
+    fixnum: u64,
+    non_nil: u64,
+    cons: u64,
+}
+
+impl TypeMasks {
+    #[inline]
+    const fn bit(slot: u16) -> u64 {
+        if slot < 64 { 1_u64 << slot } else { 0 }
+    }
+
+    #[inline]
+    const fn copy_slot(&mut self, src: u16, dst: u16) {
+        let sb = Self::bit(src);
+        let db = Self::bit(dst);
+        if db == 0 {
+            return;
+        }
+        if (self.fixnum & sb) != 0 {
+            self.fixnum |= db;
+        } else {
+            self.fixnum &= !db;
+        }
+        if (self.non_nil & sb) != 0 {
+            self.non_nil |= db;
+        } else {
+            self.non_nil &= !db;
+        }
+        if (self.cons & sb) != 0 {
+            self.cons |= db;
+        } else {
+            self.cons &= !db;
+        }
+    }
+
+    #[inline]
+    const fn clear_slot(&mut self, slot: u16) {
+        let b = !Self::bit(slot);
+        self.fixnum &= b;
+        self.non_nil &= b;
+        self.cons &= b;
+    }
+
+    #[inline]
+    const fn truncate(&mut self, depth: u16) {
+        let keep = if depth >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << depth) - 1
+        };
+        self.fixnum &= keep;
+        self.non_nil &= keep;
+        self.cons &= keep;
+    }
+
+    #[inline]
+    const fn intersect(self, other: Self) -> Self {
+        Self {
+            fixnum: self.fixnum & other.fixnum,
+            non_nil: self.non_nil & other.non_nil,
+            cons: self.cons & other.cons,
+        }
+    }
+}
+
+#[must_use]
+const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
+    let unaffected_limit = match op {
+        JitOp::Const(_)
+        | JitOp::Nil
+        | JitOp::True
+        | JitOp::Dup
+        | JitOp::GetLocal(_)
+        | JitOp::AddLocalLocal { .. }
+        | JitOp::SubLocalLocal { .. }
+        | JitOp::AddLocalConst { .. }
+        | JitOp::SubLocalConst { .. }
+        | JitOp::Jump(_)
+        | JitOp::JumpIfNotCmpLocal { .. }
+        | JitOp::JumpIfNotCmpLocalConst { .. }
+        | JitOp::SetLocal(_)
+        | JitOp::AddAssignLocal { .. }
+        | JitOp::AddConstAssignLocal { .. }
+        | JitOp::SubConstAssignLocal { .. }
+        | JitOp::Return => d,
+        JitOp::Pop
+        | JitOp::PopSetLocal(_)
+        | JitOp::Not
+        | JitOp::Car
+        | JitOp::Cdr
+        | JitOp::Consp
+        | JitOp::Listp
+        | JitOp::JumpIfNil(_)
+        | JitOp::JumpIfTruthy(_) => d.saturating_sub(1),
+        JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 | JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Cons => {
+            d.saturating_sub(2)
+        }
+        JitOp::CallSelf(argc) | JitOp::TailCallSelf(argc) | JitOp::CallExtern { argc, .. } => {
+            d.saturating_sub(argc as u16)
+        }
+        JitOp::TrimLocals(keep) | JitOp::Truncate(keep) => keep,
+    };
+    if slot >= unaffected_limit {
+        return true;
+    }
+    match op {
+        JitOp::SetLocal(dst)
+        | JitOp::PopSetLocal(dst)
+        | JitOp::AddAssignLocal { dst, .. }
+        | JitOp::AddConstAssignLocal { dst, .. }
+        | JitOp::SubConstAssignLocal { dst, .. } => dst == slot,
+        _ => false,
+    }
+}
+
+fn run_forward_masks(
+    program: &JitProgram,
+    depths: &[Option<u16>],
+    branch_targets: &[bool],
+    extra_fixnum: &[u64],
+) -> Vec<TypeMasks> {
+    let len = program.ops.len();
+    let mut states: Vec<Option<TypeMasks>> = vec![None; len];
+    states[0] = Some(TypeMasks {
+        fixnum: extra_fixnum[0],
+        non_nil: extra_fixnum[0],
+        cons: 0,
+    });
+    let mut work = vec![0_usize];
+
+    while let Some(pc) = work.pop() {
+        let Some(d) = depths[pc] else {
+            continue;
+        };
+        let Some(mut st) = states[pc] else {
+            continue;
+        };
+        st.fixnum |= extra_fixnum[pc];
+        st.non_nil |= extra_fixnum[pc];
+
+        let mut push_edge = |target: usize, mut edge_st: TypeMasks| {
+            if target >= len || depths[target].is_none() {
+                return;
+            }
+            edge_st.fixnum |= extra_fixnum[target];
+            edge_st.non_nil |= extra_fixnum[target];
+            match states[target] {
+                None => {
+                    states[target] = Some(edge_st);
+                    work.push(target);
+                }
+                Some(prev) => {
+                    let mut joined = prev.intersect(edge_st);
+                    joined.fixnum |= extra_fixnum[target];
+                    joined.non_nil |= extra_fixnum[target];
+                    if joined != prev {
+                        states[target] = Some(joined);
+                        work.push(target);
+                    }
+                }
+            }
+        };
+
+        let op = program.ops[pc];
+        let prev_get_local = if pc > 0 && !branch_targets[pc] {
+            if let JitOp::GetLocal(s) = program.ops[pc - 1] {
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let prev_consp_local = if pc > 1 && !branch_targets[pc] && !branch_targets[pc - 1] {
+            if let (JitOp::GetLocal(s), JitOp::Consp) = (program.ops[pc - 2], program.ops[pc - 1]) {
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match op {
+            JitOp::Const(v) => {
+                st.clear_slot(d);
+                let b = TypeMasks::bit(d);
+                if v.as_fixnum().is_some() {
+                    st.fixnum |= b;
+                }
+                if v != Value::NIL {
+                    st.non_nil |= b;
+                }
+                if v.as_cons().is_some() {
+                    st.cons |= b;
+                }
+                push_edge(pc + 1, st);
+            }
+            JitOp::Nil => {
+                st.clear_slot(d);
+                push_edge(pc + 1, st);
+            }
+            JitOp::True => {
+                st.clear_slot(d);
+                st.non_nil |= TypeMasks::bit(d);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Dup => {
+                st.copy_slot(d - 1, d);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Pop => {
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::GetLocal(s) => {
+                st.copy_slot(s, d);
+                push_edge(pc + 1, st);
+            }
+            JitOp::SetLocal(s) => {
+                st.copy_slot(d - 1, s);
+                push_edge(pc + 1, st);
+            }
+            JitOp::PopSetLocal(s) => {
+                st.copy_slot(d - 1, s);
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 => {
+                let b_lhs = TypeMasks::bit(d - 2);
+                let b_rhs = TypeMasks::bit(d - 1);
+                let is_fix = (st.fixnum & (b_lhs | b_rhs)) != 0;
+                st.clear_slot(d - 2);
+                st.non_nil |= b_lhs;
+                if is_fix {
+                    st.fixnum |= b_lhs;
+                }
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Cmp2(_) | JitOp::Eq2 => {
+                st.clear_slot(d - 2);
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Not | JitOp::Consp | JitOp::Listp => {
+                st.clear_slot(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Car | JitOp::Cdr => {
+                let top_bit = TypeMasks::bit(d - 1);
+                let was_non_nil = (st.non_nil & top_bit) != 0;
+                if was_non_nil {
+                    if let Some(s) = prev_get_local {
+                        if s < d - 1 {
+                            st.cons |= TypeMasks::bit(s);
+                            st.non_nil |= TypeMasks::bit(s);
+                        }
+                    }
+                }
+                st.clear_slot(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Cons => {
+                let res_b = TypeMasks::bit(d - 2);
+                st.clear_slot(d - 2);
+                st.non_nil |= res_b;
+                st.cons |= res_b;
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
+                let known_fix = (st.fixnum & (TypeMasks::bit(lhs) | TypeMasks::bit(rhs))) != 0;
+                if known_fix {
+                    st.fixnum |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
+                }
+                st.non_nil |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
+                st.clear_slot(d);
+                st.non_nil |= TypeMasks::bit(d);
+                if known_fix {
+                    st.fixnum |= TypeMasks::bit(d);
+                }
+                push_edge(pc + 1, st);
+            }
+            JitOp::AddLocalConst { slot, imm } | JitOp::SubLocalConst { slot, imm } => {
+                st.clear_slot(d);
+                st.non_nil |= TypeMasks::bit(d) | TypeMasks::bit(slot);
+                if imm.as_fixnum().is_some() {
+                    st.fixnum |= TypeMasks::bit(slot) | TypeMasks::bit(d);
+                }
+                push_edge(pc + 1, st);
+            }
+            JitOp::AddAssignLocal { dst, rhs } => {
+                let known_fix = (st.fixnum & (TypeMasks::bit(dst) | TypeMasks::bit(rhs))) != 0;
+                st.clear_slot(dst);
+                st.non_nil |= TypeMasks::bit(dst) | TypeMasks::bit(rhs);
+                if known_fix {
+                    st.fixnum |= TypeMasks::bit(dst) | TypeMasks::bit(rhs);
+                }
+                push_edge(pc + 1, st);
+            }
+            JitOp::AddConstAssignLocal { dst, imm } | JitOp::SubConstAssignLocal { dst, imm } => {
+                st.clear_slot(dst);
+                st.non_nil |= TypeMasks::bit(dst);
+                if imm.as_fixnum().is_some() {
+                    st.fixnum |= TypeMasks::bit(dst);
+                }
+                push_edge(pc + 1, st);
+            }
+            JitOp::Jump(target) => {
+                push_edge(target as usize, st);
+            }
+            JitOp::JumpIfNil(target) => {
+                st.truncate(d - 1);
+                push_edge(target as usize, st);
+                let mut fall = st;
+                if let Some(s) = prev_get_local
+                    && s < d - 1
+                {
+                    fall.non_nil |= TypeMasks::bit(s);
+                }
+                if let Some(s) = prev_consp_local
+                    && s < d - 1
+                {
+                    fall.non_nil |= TypeMasks::bit(s);
+                    fall.cons |= TypeMasks::bit(s);
+                }
+                push_edge(pc + 1, fall);
+            }
+            JitOp::JumpIfTruthy(target) => {
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+                let mut taken = st;
+                if let Some(s) = prev_get_local
+                    && s < d - 1
+                {
+                    taken.non_nil |= TypeMasks::bit(s);
+                }
+                if let Some(s) = prev_consp_local
+                    && s < d - 1
+                {
+                    taken.non_nil |= TypeMasks::bit(s);
+                    taken.cons |= TypeMasks::bit(s);
+                }
+                push_edge(target as usize, taken);
+            }
+            JitOp::JumpIfNotCmpLocal {
+                lhs, rhs, target, ..
+            } => {
+                let known_fix = (st.fixnum & (TypeMasks::bit(lhs) | TypeMasks::bit(rhs))) != 0;
+                if known_fix {
+                    st.fixnum |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
+                }
+                st.non_nil |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
+                push_edge(pc + 1, st);
+                push_edge(target as usize, st);
+            }
+            JitOp::JumpIfNotCmpLocalConst {
+                lhs, imm, target, ..
+            } => {
+                st.non_nil |= TypeMasks::bit(lhs);
+                if imm.as_fixnum().is_some() {
+                    st.fixnum |= TypeMasks::bit(lhs);
+                }
+                push_edge(pc + 1, st);
+                push_edge(target as usize, st);
+            }
+            JitOp::CallSelf(argc) | JitOp::CallExtern { argc, .. } => {
+                let base = d - u16::from(argc);
+                st.clear_slot(base);
+                st.truncate(base + 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::TailCallSelf(_) | JitOp::Return => {}
+            JitOp::TrimLocals(keep) => {
+                st.copy_slot(d - 1, keep);
+                st.truncate(keep + 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Truncate(keep) => {
+                st.truncate(keep);
+                push_edge(pc + 1, st);
+            }
+        }
+    }
+
+    states.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+fn compute_preheader_guards(
+    program: &JitProgram,
+    depths: &[Option<u16>],
+    masks: &[TypeMasks],
+) -> Vec<u64> {
+    let len = program.ops.len();
+    let mut max_backedge: Vec<Option<usize>> = vec![None; len];
+    let mut forward_branch_to_pc = vec![false; len];
+
+    for (src, &op) in program.ops.iter().enumerate() {
+        if depths[src].is_none() {
+            continue;
+        }
+        if let Some(t) = op.branch_target() {
+            let dst = t as usize;
+            if dst < len && depths[dst].is_some() {
+                if dst <= src {
+                    max_backedge[dst] = Some(max_backedge[dst].map_or(src, |cur| cur.max(src)));
+                } else {
+                    forward_branch_to_pc[dst] = true;
+                }
+            }
+        }
+    }
+
+    let mut guards = vec![0_u64; len];
+    for (h, loop_end_opt) in max_backedge.iter().enumerate() {
+        let Some(loop_end) = *loop_end_opt else {
+            continue;
+        };
+        let Some(d_h) = depths[h] else {
+            continue;
+        };
+        // Preheader sits right before `op_offsets[h]`: only valid if initial entry falls through
+        // cleanly from `h - 1` (or `h == 0`) with NO forward jump skipping the preheader.
+        let entry_falls_through =
+            h == 0 || (depths[h - 1].is_some() && program.ops[h - 1].falls_through());
+        if !entry_falls_through || forward_branch_to_pc[h] {
+            continue;
+        }
+
+        // Require single-entry region `h..=loop_end`: no external edge enters `(h + 1)..=loop_end`.
+        let mut single_entry = true;
+        for (src, &op) in program.ops.iter().enumerate() {
+            if (src < h || src > loop_end) && depths[src].is_some() {
+                if let Some(t) = op.branch_target() {
+                    let dst = t as usize;
+                    if dst > h && dst <= loop_end {
+                        single_entry = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !single_entry {
+            continue;
+        }
+
+        let candidates: Vec<u16> = match program.ops[h] {
+            JitOp::JumpIfNotCmpLocal { lhs, rhs, .. } => {
+                let lhs_fix = (masks[h].fixnum & TypeMasks::bit(lhs)) != 0;
+                let rhs_fix = (masks[h].fixnum & TypeMasks::bit(rhs)) != 0;
+                if lhs_fix && !rhs_fix {
+                    vec![rhs]
+                } else if rhs_fix && !lhs_fix {
+                    vec![lhs]
+                } else {
+                    vec![]
+                }
+            }
+            JitOp::JumpIfNotCmpLocalConst { lhs, imm, .. } => {
+                if imm.as_fixnum().is_some() && (masks[h].fixnum & TypeMasks::bit(lhs)) == 0 {
+                    vec![lhs]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![],
+        };
+
+        for s in candidates {
+            if s >= d_h || s >= 64 {
+                continue;
+            }
+            let invariant = (h..=loop_end)
+                .all(|pc| depths[pc].is_none_or(|dp| !slot_modified_by_op(program.ops[pc], dp, s)));
+            if invariant {
+                guards[h] |= TypeMasks::bit(s);
+            }
+        }
+    }
+    guards
+}
+
+fn analyze_dataflow(
+    program: &JitProgram,
+    depths: &[Option<u16>],
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let len = program.ops.len();
+    let mut branch_targets = vec![false; len];
+    for (src, &op) in program.ops.iter().enumerate() {
+        if depths[src].is_none() {
+            continue;
+        }
+        if let Some(t) = op.branch_target()
+            && (t as usize) < len
+        {
+            branch_targets[t as usize] = true;
+        }
+    }
+
+    let zero_extra = vec![0_u64; len];
+    let pass1 = run_forward_masks(program, depths, &branch_targets, &zero_extra);
+    let preheader_fixnum_guards = compute_preheader_guards(program, depths, &pass1);
+    let final_masks = if preheader_fixnum_guards.iter().any(|&g| g != 0) {
+        run_forward_masks(program, depths, &branch_targets, &preheader_fixnum_guards)
+    } else {
+        pass1
+    };
+
+    let fixnum_masks = final_masks.iter().map(|m| m.fixnum).collect();
+    let non_nil_masks = final_masks.iter().map(|m| m.non_nil).collect();
+    let cons_masks = final_masks.iter().map(|m| m.cons).collect();
+    (
+        fixnum_masks,
+        non_nil_masks,
+        cons_masks,
+        preheader_fixnum_guards,
+    )
 }
 
 /// Compute static stack depths across branches and fail cleanly on uneven joins or invalid stacks.
@@ -186,7 +720,7 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::Not | JitOp::Car | JitOp::Cdr => {
+            JitOp::Not | JitOp::Car | JitOp::Cdr | JitOp::Consp | JitOp::Listp => {
                 if d == 0 {
                     return None;
                 }
@@ -286,7 +820,16 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
     if max_slots > 57 {
         return None;
     }
-    Some(VerifiedLayout { depths, max_slots })
+    let (fixnum_masks, non_nil_masks, cons_masks, preheader_fixnum_guards) =
+        analyze_dataflow(program, &depths);
+    Some(VerifiedLayout {
+        depths,
+        max_slots,
+        fixnum_masks,
+        non_nil_masks,
+        cons_masks,
+        preheader_fixnum_guards,
+    })
 }
 
 /// Shared execution context passed in `x28` across native JIT frames for L2 nursery

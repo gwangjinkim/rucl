@@ -312,3 +312,228 @@ fn p19_list_cons_car_cdr_jit_and_type_error_deopt() {
         .expect_err("sandbox must bypass list JIT and respect fuel");
     assert_eq!(err.condition_type, "RESOURCE-LIMIT-EXCEEDED");
 }
+
+#[test]
+fn p20_tagbody_loop_inversion_single_float_and_predicates() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun p20-ftak (x y z)
+                 (if (<= x y)
+                     z
+                     (p20-ftak (p20-ftak (- x 1.0) y z)
+                               (p20-ftak (- y 1.0) z x)
+                               (p20-ftak (- z 1.0) x y))))
+               (defun p20-fadd (x y) (+ x y))
+               (defun p20-consp-count (lst)
+                 (let ((c 0))
+                   (tagbody
+                     loop
+                     (when (consp lst)
+                       (setq c (+ c 1))
+                       (setq lst (cdr lst))
+                       (go loop)))
+                   c))
+               (defun p20-listp-fn (x) (listp x))
+               (defun p20-dotimes-sum (n)
+                 (let ((s 0))
+                   (dotimes (i n s)
+                     (setq s (+ s i)))))
+               (let ((ft (p20-ftak 12.0 6.0 3.0))
+                     (f1 (p20-fadd 1.5 2.5))
+                     (f2 (p20-fadd 1.5 2))
+                     (f3 (p20-fadd 10 20))
+                     (cc (p20-consp-count '(a b c d)))
+                     (ds (p20-dotimes-sum 100))
+                     (l1 (p20-listp-fn nil))
+                     (l2 (p20-listp-fn 42))
+                     (l3 (p20-listp-fn '(1)))
+                     (nan-cmp (let ((big 1.0e38))
+                                (let ((inf (- (* big 10.0) (* big 10.0))))
+                                  (list (< inf 1.0) (>= inf 1.0))))))
+                 (list ft
+                       (sb-ext:function-tier #'p20-ftak)
+                       f1 f2 f3 cc ds
+                       (sb-ext:function-tier #'p20-consp-count)
+                       (sb-ext:function-tier #'p20-dotimes-sum)
+                       l1 l2 l3 nan-cmp)))",
+        )
+        .expect("p20 test failed");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let expected_tier = if cfg!(target_arch = "aarch64") {
+        "2"
+    } else {
+        "1"
+    };
+    assert_eq!(vm.heap.prin1(items[0]), "4.0");
+    assert_eq!(vm.heap.prin1(items[1]), expected_tier, "p20-ftak tier");
+    assert_eq!(vm.heap.prin1(items[2]), "4.0");
+    assert_eq!(vm.heap.prin1(items[3]), "3.5");
+    assert_eq!(vm.heap.prin1(items[4]), "30");
+    assert_eq!(vm.heap.prin1(items[5]), "4");
+    assert_eq!(vm.heap.prin1(items[6]), "4950");
+    assert_eq!(
+        vm.heap.prin1(items[7]),
+        expected_tier,
+        "p20-consp-count tier"
+    );
+    assert_eq!(
+        vm.heap.prin1(items[8]),
+        expected_tier,
+        "p20-dotimes-sum tier"
+    );
+    assert_eq!(vm.heap.prin1(items[9]), "T");
+    assert_eq!(vm.heap.prin1(items[10]), "NIL");
+    assert_eq!(vm.heap.prin1(items[11]), "T");
+    assert_eq!(vm.heap.prin1(items[12]), "(NIL NIL)");
+
+    let err = vm
+        .eval_str("(p20-fadd \"bad\" 1)")
+        .expect_err("type error expected");
+    match err {
+        rucl_vm::ControlSignal::Condition(rep) => assert_eq!(rep.condition_type, "TYPE-ERROR"),
+        other => panic!("expected TYPE-ERROR Condition, got {other:?}"),
+    }
+}
+
+#[test]
+fn p20b_optional_key_rest_closures_flet_labels_case_do_and_funcall() {
+    let mut vm = Vm::new();
+    let expected_jit_tier = if cfg!(target_arch = "aarch64") {
+        "2"
+    } else {
+        "1"
+    };
+
+    let res = vm
+        .eval_str(
+            "(progn
+               (declaim (optimize (speed 3) (safety 0)))
+               (defun p20b-opt (a &optional (b 10 b-p) (c (+ a b)))
+                 (list a b b-p c))
+               (defun p20b-kr (x &rest r &key (scale 2) (bias 0))
+                 (list x r (+ (* x scale) bias)))
+               (defun p20b-mv ()
+                 (let ((stale (values 99 88)))
+                   (list
+                     (multiple-value-bind (a b) stale (list a b))
+                     (multiple-value-bind (q r) (truncate 17 5) (list q r)))))
+               (defun p20b-case (k)
+                 (case k
+                   (:a 10)
+                   ((:b :c) 20)
+                   (otherwise 30)))
+               (defun p20b-ecase (x)
+                 (ecase x
+                   (1 :one)
+                   (2 :two)))
+               (defun p20b-do-sum (n)
+                 (declare (type fixnum n))
+                 (do ((i 0 (the fixnum (1+ i)))
+                      (s 0 (the fixnum (+ s i))))
+                     ((>= i n) s)
+                   (declare (type fixnum i s))))
+               (defun p20b-do-parallel (n)
+                 (do ((i 0 (1+ i))
+                      (a 1 b)
+                      (b 2 a))
+                     ((= i n) (list a b))))
+               (defun p20b-dostar (n)
+                 (do* ((i 0 (1+ i))
+                       (j (* i 10) (* i 10)))
+                      ((= i n) j)
+                   (when (= i 3) (return (+ i j)))))
+               (defun p20b-call-twice (f x)
+                 (funcall f (funcall f x)))
+               (defun p20b-closure-counter (start)
+                 (let ((c start))
+                   (list
+                     (lambda (d) (setq c (+ c d)) c)
+                     (lambda () c))))
+               (defun p20b-flet-labels (n)
+                 (labels ((even-p (k) (if (= k 0) t (odd-p (1- k))))
+                          (odd-p (k) (if (= k 0) nil (even-p (1- k))))
+                          (rec (k acc) (if (<= k 0) acc (rec (1- k) (+ acc k)))))
+                   (flet ((bump (x) (+ x 100)))
+                     (list (even-p n)
+                           (bump (rec n 0))
+                           (mapcar #'bump '(1 2 3))))))
+               (defun p20b-decl-dotimes (n)
+                 (declare (type fixnum n))
+                 (let ((s 0))
+                   (declare (type fixnum s))
+                   (dotimes (i n s)
+                     (declare (type fixnum i))
+                     (setq s (the fixnum (+ s i))))))
+               (let* ((pair (p20b-closure-counter 10))
+                      (inc-fn (car pair))
+                      (get-fn (cadr pair))
+                      (conj (alex:conjoin #'plusp #'evenp))
+                      (disj (alex:disjoin #'minusp #'evenp)))
+                 (list
+                   (p20b-opt 5)
+                   (p20b-opt 5 20)
+                   (p20b-opt 5 20 100)
+                   (p20b-kr 5)
+                   (p20b-kr 5 :bias 3 :scale 4)
+                   (p20b-mv)
+                   (list (p20b-case :a) (p20b-case :b) (p20b-case :c) (p20b-case :z))
+                   (p20b-ecase 2)
+                   (p20b-do-sum 100)
+                   (p20b-do-parallel 3)
+                   (p20b-dostar 5)
+                   (p20b-call-twice (lambda (v) (+ v 7)) 1)
+                   ((lambda (y) (* y 3)) 14)
+                   (list (funcall inc-fn 5) (funcall inc-fn 2) (funcall get-fn))
+                   (p20b-flet-labels 6)
+                   (p20b-decl-dotimes 100)
+                   (list (funcall conj 4) (funcall conj -4) (funcall disj -3) (funcall disj 3))
+                   (sb-ext:function-tier #'p20b-opt)
+                   (sb-ext:function-tier #'p20b-kr)
+                   (sb-ext:function-tier #'p20b-case)
+                   (sb-ext:function-tier #'p20b-do-sum)
+                   (sb-ext:function-tier #'p20b-call-twice)
+                   (sb-ext:function-tier #'p20b-closure-counter)
+                   (sb-ext:function-tier #'p20b-flet-labels)
+                   (sb-ext:function-tier #'p20b-decl-dotimes))))",
+        )
+        .expect("p20b eval failed");
+
+    let items = vm.heap.list_to_vec(res).expect("list");
+    assert_eq!(vm.heap.prin1(items[0]), "(5 10 NIL 15)");
+    assert_eq!(vm.heap.prin1(items[1]), "(5 20 T 25)");
+    assert_eq!(vm.heap.prin1(items[2]), "(5 20 T 100)");
+    assert_eq!(vm.heap.prin1(items[3]), "(5 NIL 10)");
+    assert_eq!(vm.heap.prin1(items[4]), "(5 (:BIAS 3 :SCALE 4) 23)");
+    assert_eq!(vm.heap.prin1(items[5]), "((99 NIL) (3 2))");
+    assert_eq!(vm.heap.prin1(items[6]), "(10 20 20 30)");
+    assert_eq!(vm.heap.prin1(items[7]), ":TWO");
+    assert_eq!(vm.heap.prin1(items[8]), "4950");
+    assert_eq!(vm.heap.prin1(items[9]), "(2 1)");
+    assert_eq!(vm.heap.prin1(items[10]), "33");
+    assert_eq!(vm.heap.prin1(items[11]), "15");
+    assert_eq!(vm.heap.prin1(items[12]), "42");
+    assert_eq!(vm.heap.prin1(items[13]), "(15 17 17)");
+    assert_eq!(vm.heap.prin1(items[14]), "(T 121 (101 102 103))");
+    assert_eq!(vm.heap.prin1(items[15]), "4950");
+    assert_eq!(vm.heap.prin1(items[16]), "(T NIL T NIL)");
+
+    assert!(vm.heap.prin1(items[17]).parse::<u32>().unwrap() >= 1);
+    assert!(vm.heap.prin1(items[18]).parse::<u32>().unwrap() >= 1);
+    assert!(vm.heap.prin1(items[19]).parse::<u32>().unwrap() >= 1);
+    assert_eq!(vm.heap.prin1(items[20]), expected_jit_tier);
+    assert!(vm.heap.prin1(items[21]).parse::<u32>().unwrap() >= 1);
+    assert!(vm.heap.prin1(items[22]).parse::<u32>().unwrap() >= 1);
+    assert!(vm.heap.prin1(items[23]).parse::<u32>().unwrap() >= 1);
+    assert_eq!(vm.heap.prin1(items[24]), expected_jit_tier);
+
+    let ecase_err = vm
+        .eval_str("(p20b-ecase 99)")
+        .expect_err("ecase unmatched must error");
+    match ecase_err {
+        rucl_vm::ControlSignal::Condition(rep) => assert_eq!(rep.condition_type, "TYPE-ERROR"),
+        other => panic!("expected TYPE-ERROR for ecase, got {other:?}"),
+    }
+}

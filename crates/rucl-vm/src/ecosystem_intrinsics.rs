@@ -108,6 +108,13 @@ impl Vm {
             }))
         });
 
+        self.def_builtin_in_pkg("ALEXANDRIA", "CONJOIN", |vm, args| {
+            make_pred_combinator(vm, args, true)
+        });
+        self.def_builtin_in_pkg("ALEXANDRIA", "DISJOIN", |vm, args| {
+            make_pred_combinator(vm, args, false)
+        });
+
         self.def_builtin_in_pkg("ALEXANDRIA", "FLATTEN", |vm, args| {
             let tree = args.first().copied().unwrap_or(Value::NIL);
             let mut out = Vec::new();
@@ -953,26 +960,32 @@ impl Vm {
                     let bytes = s.as_bytes();
                     let mut ranges = Vec::new();
                     let mut cur = start;
-                    let mut i = start;
-                    while i < end {
+                    let mut stop = end;
+                    let mut hit_limit = false;
+                    while let Some(rel) = bytes[cur..end].iter().position(|&b| b == delim_b) {
                         if let Some(lim) = count_limit
                             && ranges.len() as i64 >= lim
                         {
+                            stop = cur;
+                            hit_limit = true;
                             break;
                         }
-                        if bytes[i] == delim_b {
-                            if !remove_empty || i > cur {
-                                ranges.push((cur, i));
-                            }
-                            cur = i + 1;
+                        let pos = cur + rel;
+                        if !remove_empty || pos > cur {
+                            ranges.push((cur, pos));
                         }
-                        i += 1;
+                        cur = pos + 1;
                     }
-                    let can_push_tail = count_limit.is_none_or(|lim| (ranges.len() as i64) < lim);
-                    if can_push_tail && (!remove_empty || i > cur) {
-                        ranges.push((cur, i));
+                    if !hit_limit {
+                        if let Some(lim) = count_limit
+                            && ranges.len() as i64 >= lim
+                        {
+                            stop = cur;
+                        } else if !remove_empty || end > cur {
+                            ranges.push((cur, end));
+                        }
                     }
-                    return Ok(SplitStr::AsciiRanges(ranges, i));
+                    return Ok(SplitStr::AsciiRanges(ranges, stop));
                 }
                 let chars: Vec<char> = s.chars().collect();
                 let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
@@ -1033,6 +1046,42 @@ impl Vm {
                         return Ok(list);
                     }
                 }
+            }
+
+            if seq.is_cons()
+                && test_fn.is_none()
+                && count_limit.is_none()
+                && lookup_kw(vm, &args[2..], "START").is_none()
+                && lookup_kw(vm, &args[2..], "END").is_none()
+            {
+                let mut subseqs = Vec::new();
+                let mut chunk_buf: Vec<Value> = Vec::with_capacity(8);
+                let mut cur = seq;
+                let mut idx: i64 = 0;
+                while let Some(cid) = cur.as_cons() {
+                    let v = vm.heap.conses.car(cid);
+                    if v == delim {
+                        if !remove_empty || !chunk_buf.is_empty() {
+                            subseqs.push(vm.heap.list(&chunk_buf));
+                        }
+                        chunk_buf.clear();
+                    } else {
+                        chunk_buf.push(v);
+                    }
+                    idx += 1;
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                if !remove_empty || !chunk_buf.is_empty() {
+                    subseqs.push(vm.heap.list(&chunk_buf));
+                }
+                let list = vm.heap.list(&subseqs);
+                let stop_idx = Value::from_fixnum(idx);
+                vm.multiple_values.clear();
+                vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                return Ok(list);
             }
 
             let mut elems = Vec::new();
@@ -1347,7 +1396,11 @@ fn classify_fast_predicate(vm: &Vm, pred: Value) -> Option<FastPred> {
     None
 }
 
+#[inline]
 fn lookup_kw(vm: &Vm, kw_args: &[Value], name: &str) -> Option<Value> {
+    if kw_args.len() < 2 {
+        return None;
+    }
     for pair in kw_args.as_chunks::<2>().0 {
         if let Some(sr) = pair[0].as_symbol_raw()
             && vm.heap.symbols.name(SymbolId(sr)) == name
@@ -1358,11 +1411,15 @@ fn lookup_kw(vm: &Vm, kw_args: &[Value], name: &str) -> Option<Value> {
     None
 }
 
+#[inline]
 fn parse_start_end(
     vm: &Vm,
     kw_args: &[Value],
     len: usize,
 ) -> Result<(usize, usize), ControlSignal> {
+    if kw_args.len() < 2 {
+        return Ok((0, len));
+    }
     let start = lookup_kw(vm, kw_args, "START")
         .and_then(Value::as_fixnum)
         .unwrap_or(0)
@@ -1412,6 +1469,38 @@ fn num_cmp_fast(vm: &Vm, a: Value, b: Value) -> Result<Ordering, ControlSignal> 
         return Ok(fa.cmp(&fb));
     }
     vm.num_cmp(a, b)
+}
+
+fn make_pred_combinator(
+    vm: &mut Vm,
+    args: &[Value],
+    is_conjoin: bool,
+) -> Result<Value, ControlSignal> {
+    if args.len() == 1 {
+        return vm.resolve_callable(args[0]);
+    }
+    if args.len() == 2 {
+        let p1 = vm.resolve_callable(args[0])?;
+        let p2 = vm.resolve_callable(args[1])?;
+        return Ok(vm.alloc_native_closure(if is_conjoin {
+            NativeClosure::Conjoin2 { p1, p2 }
+        } else {
+            NativeClosure::Disjoin2 { p1, p2 }
+        }));
+    }
+    let mut preds = Vec::with_capacity(args.len());
+    for &p in args {
+        preds.push(vm.resolve_callable(p)?);
+    }
+    Ok(vm.alloc_native_closure(if is_conjoin {
+        NativeClosure::Conjoin {
+            preds: preds.into(),
+        }
+    } else {
+        NativeClosure::Disjoin {
+            preds: preds.into(),
+        }
+    }))
 }
 
 #[inline]

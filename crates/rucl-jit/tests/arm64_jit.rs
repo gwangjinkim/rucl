@@ -444,3 +444,274 @@ fn jit_compiles_external_cross_chunk_call_and_deopt() {
         None
     );
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_hoists_loop_guards_and_eliminates_redundant_checks_plus_consp_listp() {
+    use rucl_core::ConsArena;
+    use rucl_jit::{JitCmp, JitOp, JitProgram, compile_jit};
+
+    // 1. Consp / Listp predicate test on nil, fixnum, symbol, nursery cons, old cons
+    let pred_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::Consp,
+            JitOp::GetLocal(0),
+            JitOp::Listp,
+            JitOp::Cons,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile consp/listp");
+
+    let mut arena = ConsArena::with_nursery_capacity(64);
+    let old_pair = arena.cons_old(Value::from_fixnum(2), Value::NIL);
+    let n2 = arena.cons(Value::from_fixnum(3), old_pair);
+    let sym = Value::from_symbol_raw(7);
+
+    let mut expected_pairs = Vec::new();
+    for &input in &[Value::NIL, Value::from_fixnum(42), sym, old_pair, n2] {
+        let (nursery, old, total) = arena.jit_buffers_mut(0);
+        let res = pred_prog
+            .call_with_arena(&[input], nursery, old, total, &[])
+            .expect("consp/listp must not deopt");
+        let cid = res.as_cons().expect("result cons");
+        expected_pairs.push((arena.car(cid) == Value::T, arena.cdr(cid) == Value::T));
+    }
+    assert_eq!(
+        expected_pairs,
+        vec![
+            (false, true),  // NIL: consp=nil, listp=t
+            (false, false), // 42:  consp=nil, listp=nil
+            (false, false), // sym: consp=nil, listp=nil
+            (true, true),   // old cons
+            (true, true),   // nursery cons
+        ]
+    );
+
+    // 2. dolist + dotimes invariant-bound loop to exercise preheader guard hoisting,
+    // branch fallthrough inversion (JumpIfNotCmpLocal -> Jump), and non-nil/cons mask elimination.
+    // Slots: 0 = lst, 1 = limit, 2 = sum, 3 = i, 4 = cur
+    let clean_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::Const(Value::from_fixnum(0)), // 0: slot 2 = sum
+            JitOp::Const(Value::from_fixnum(0)), // 1: slot 3 = i
+            JitOp::GetLocal(0),                  // 2: slot 4 = cur
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Lt,
+                lhs: 3,
+                rhs: 1,
+                target: 7,
+            }, // 3
+            JitOp::AddConstAssignLocal {
+                dst: 2,
+                imm: Value::from_fixnum(1),
+            }, // 4
+            JitOp::AddConstAssignLocal {
+                dst: 3,
+                imm: Value::from_fixnum(1),
+            }, // 5
+            JitOp::Jump(3),                      // 6
+            JitOp::GetLocal(4),                  // 7
+            JitOp::JumpIfNil(18),                // 8
+            JitOp::GetLocal(2),                  // 9
+            JitOp::GetLocal(4),                  // 10
+            JitOp::Car,                          // 11
+            JitOp::Add2,                         // 12
+            JitOp::PopSetLocal(2),               // 13
+            JitOp::GetLocal(4),                  // 14
+            JitOp::Cdr,                          // 15
+            JitOp::PopSetLocal(4),               // 16
+            JitOp::Jump(7),                      // 17
+            JitOp::GetLocal(2),                  // 18
+            JitOp::Return,                       // 19
+        ],
+    })
+    .expect("compile hoisted loop");
+
+    let mut list = Value::NIL;
+    for k in 1..=10 {
+        list = arena.cons(Value::from_fixnum(k), list);
+    }
+    let (nursery, old, total) = arena.jit_buffers_mut(0);
+    // sum = 100 + (1+..+10) = 155
+    assert_eq!(
+        clean_prog.call_with_arena(&[list, Value::from_fixnum(100)], nursery, old, total, &[]),
+        Some(Value::from_fixnum(155))
+    );
+    // Non-fixnum limit with empty list (0 iterations): preheader guard MUST deopt BEFORE skipping!
+    assert_eq!(
+        clean_prog.call_with_arena(&[Value::NIL, Value::NIL], nursery, old, total, &[]),
+        None
+    );
+    // Negative limit (0 iterations) with fixnum limit: returns 0 without deopt
+    assert_eq!(
+        clean_prog.call_with_arena(
+            &[Value::NIL, Value::from_fixnum(-5)],
+            nursery,
+            old,
+            total,
+            &[]
+        ),
+        Some(Value::from_fixnum(0))
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn jit_supports_single_float_arith_cmp_and_nan_deopt() {
+    use rucl_jit::{JitCmp, JitOp, JitProgram, compile_jit};
+
+    let arith = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            // ((x + y) - 1.25) * z
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Add2,
+            JitOp::Const(Value::from_f32(1.25)),
+            JitOp::Sub2,
+            JitOp::GetLocal(2),
+            JitOp::Mul2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile single-float arith");
+
+    let mut scratch = Vec::new();
+    let mut total = 0_u64;
+    let res = arith
+        .call_with_arena(
+            &[
+                Value::from_f32(2.0),
+                Value::from_f32(3.25),
+                Value::from_f32(2.0),
+            ],
+            &mut scratch,
+            &[],
+            &mut total,
+            &[],
+        )
+        .expect("single float arith result");
+    assert_eq!(res.as_f32(), Some(8.0_f32));
+
+    // Mixed float + fixnum must deopt cleanly!
+    assert_eq!(
+        arith.call_with_arena(
+            &[
+                Value::from_f32(2.0),
+                Value::from_fixnum(3),
+                Value::from_f32(2.0)
+            ],
+            &mut scratch,
+            &[],
+            &mut total,
+            &[],
+        ),
+        None
+    );
+
+    // Check all 5 comparisons including NaN behavior
+    for (cmp, expect_1_2, expect_2_2) in [
+        (JitCmp::Lt, true, false),
+        (JitCmp::Le, true, true),
+        (JitCmp::Gt, false, false),
+        (JitCmp::Ge, false, true),
+        (JitCmp::NumEq, false, true),
+    ] {
+        let p = compile_jit(&JitProgram {
+            arity: 2,
+            ops: vec![
+                JitOp::GetLocal(0),
+                JitOp::GetLocal(1),
+                JitOp::Cmp2(cmp),
+                JitOp::Return,
+            ],
+        })
+        .expect("compile float cmp");
+        assert_eq!(
+            p.call_with_arena(
+                &[Value::from_f32(1.0), Value::from_f32(2.0)],
+                &mut scratch,
+                &[],
+                &mut total,
+                &[]
+            ),
+            Some(if expect_1_2 { Value::T } else { Value::NIL }),
+            "1.0 vs 2.0 for {cmp:?}"
+        );
+        assert_eq!(
+            p.call_with_arena(
+                &[Value::from_f32(2.0), Value::from_f32(2.0)],
+                &mut scratch,
+                &[],
+                &mut total,
+                &[]
+            ),
+            Some(if expect_2_2 { Value::T } else { Value::NIL }),
+            "2.0 vs 2.0 for {cmp:?}"
+        );
+        assert_eq!(
+            p.call_with_arena(
+                &[Value::from_f32(f32::NAN), Value::from_f32(1.0)],
+                &mut scratch,
+                &[],
+                &mut total,
+                &[],
+            ),
+            Some(Value::NIL),
+            "NaN must compare false for {cmp:?}"
+        );
+        // Mixed fixnum + float in Cmp2 must deopt cleanly
+        assert_eq!(
+            p.call_with_arena(
+                &[Value::from_fixnum(1), Value::from_f32(2.0)],
+                &mut scratch,
+                &[],
+                &mut total,
+                &[]
+            ),
+            None
+        );
+    }
+
+    // Also test JumpIfNotCmpLocal on floats and NaN (NaN must jump!)
+    let branch_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Lt,
+                lhs: 0,
+                rhs: 1,
+                target: 3,
+            },
+            JitOp::Const(Value::from_fixnum(11)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(22)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile float branch");
+    assert_eq!(
+        branch_prog.call_with_arena(
+            &[Value::from_f32(1.0), Value::from_f32(2.0)],
+            &mut scratch,
+            &[],
+            &mut total,
+            &[]
+        ),
+        Some(Value::from_fixnum(11))
+    );
+    assert_eq!(
+        branch_prog.call_with_arena(
+            &[Value::from_f32(f32::NAN), Value::from_f32(2.0)],
+            &mut scratch,
+            &[],
+            &mut total,
+            &[]
+        ),
+        Some(Value::from_fixnum(22))
+    );
+}

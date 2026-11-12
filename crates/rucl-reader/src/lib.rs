@@ -597,14 +597,21 @@ impl<'a> Reader<'a> {
                 return Ok(ratio_val);
             }
             // Check Common Lisp float markers (`1.5`, `1.5d0`, `1.5f0`, `1e-3`)
+            let is_double = raw_tok.contains('D') || raw_tok.contains('L');
             let normalized = raw_tok.replace(['D', 'F', 'S', 'L'], "E");
-            if (raw_tok.contains('.')
+            if raw_tok.contains('.')
                 || raw_tok.contains('D')
                 || raw_tok.contains('F')
-                || raw_tok.contains('E'))
-                && let Ok(f) = normalized.parse::<f64>()
+                || raw_tok.contains('S')
+                || raw_tok.contains('E')
             {
-                return Ok(heap.alloc_f64(f));
+                if is_double {
+                    if let Ok(f) = normalized.parse::<f64>() {
+                        return Ok(heap.alloc_f64(f));
+                    }
+                } else if let Ok(f) = normalized.parse::<f32>() {
+                    return Ok(Value::from_f32(f));
+                }
             }
         }
         Ok(heap.symbols.intern(&raw_tok))

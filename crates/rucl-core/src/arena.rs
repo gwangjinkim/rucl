@@ -629,16 +629,21 @@ impl Heap {
         Value::from_heap_number(0, idx)
     }
 
-    pub fn get_f64(&self, val: Value) -> Option<f64> {
-        if let Some(f) = val.as_f32() {
-            return Some(f as f64);
-        }
+    #[inline]
+    pub fn get_double_f64(&self, val: Value) -> Option<f64> {
         let (kind, idx) = val.as_heap_number()?;
         if kind == 0 {
             self.floats.get(idx as usize).copied()
         } else {
             None
         }
+    }
+
+    pub fn get_f64(&self, val: Value) -> Option<f64> {
+        if let Some(f) = val.as_f32() {
+            return Some(f as f64);
+        }
+        self.get_double_f64(val)
     }
 
     /// Allocate an exact integer: immediate `Fixnum` if it fits in 61 signed bits,
