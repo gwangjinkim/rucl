@@ -17,7 +17,7 @@ impl Vm {
     /// and mark those packages so Lisp `DEFUN` forms preserve native `kind == 1` intrinsics.
     pub(crate) fn register_ecosystem_intrinsics(&mut self) {
         let cl = self.heap.symbols.cl_pkg;
-        let specs: [(&str, &[&str]); 7] = [
+        let specs: [(&str, &[&str]); 11] = [
             ("ALEXANDRIA", &["ALEX"]),
             ("CL-PPCRE", &["PPCRE"]),
             ("CL-WHO", &["WHO"]),
@@ -25,6 +25,10 @@ impl Vm {
             ("CL-FAD", &["FAD"]),
             ("SPLIT-SEQUENCE", &[]),
             ("SERAPEUM", &[]),
+            ("CL-BASE64", &["BASE64"]),
+            ("ORG.MAPCAR.PARSE-NUMBER", &["PARSE-NUMBER"]),
+            ("CL-UTILITIES", &[]),
+            ("GRAPH-DB", &["GEOHASH"]),
         ];
         for (name, nicks) in specs {
             let pkg_id: PackageId = self.heap.symbols.make_package(name, nicks, &[cl]);
@@ -37,6 +41,10 @@ impl Vm {
         self.register_ppcre_intrinsics();
         self.register_who_flex_fad_intrinsics();
         self.register_split_serapeum_intrinsics();
+        self.register_cl_base64_intrinsics();
+        self.register_parse_number_intrinsics();
+        self.register_cl_utilities_intrinsics();
+        self.register_geohash_intrinsics();
     }
 
     fn register_alexandria_intrinsics(&mut self) {
@@ -1849,10 +1857,12 @@ fn lookup_kw(vm: &Vm, kw_args: &[Value], name: &str) -> Option<Value> {
         return None;
     }
     for pair in kw_args.as_chunks::<2>().0 {
-        if let Some(sr) = pair[0].as_symbol_raw()
-            && vm.heap.symbols.name(SymbolId(sr)) == name
-        {
-            return Some(pair[1]);
+        if let Some(sr) = pair[0].as_symbol_raw() {
+            let sname = vm.heap.symbols.name(SymbolId(sr));
+            let stripped = sname.strip_prefix(':').unwrap_or(sname);
+            if stripped.eq_ignore_ascii_case(name) {
+                return Some(pair[1]);
+            }
         }
     }
     None
@@ -3267,5 +3277,716 @@ impl RegexText for CharSlice<'_> {
         for &ch in &self.0[start..end] {
             out.push(ch);
         }
+    }
+}
+
+// ============================================================================
+// CL-BASE64, PARSE-NUMBER, CL-UTILITIES, and GEOHASH Native Safe-Rust Intrinsics
+// ============================================================================
+
+fn encode_base64(bytes: &[u8], uri: bool, columns: usize) -> String {
+    let table: &[u8; 64] = if uri {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    };
+    let pad_char = b'=';
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + 16);
+    let mut col = 0;
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+
+        let c0 = table[(b0 >> 2) as usize];
+        let c1 = table[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize];
+        let c2 = if chunk.len() > 1 {
+            table[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize]
+        } else {
+            pad_char
+        };
+        let c3 = if chunk.len() > 2 {
+            table[(b2 & 0x3F) as usize]
+        } else {
+            pad_char
+        };
+        for &ch in &[c0, c1, c2, c3] {
+            if columns > 0 && col == columns {
+                out.push('\n');
+                col = 0;
+            }
+            out.push(ch as char);
+            col += 1;
+        }
+    }
+    out
+}
+
+fn decode_base64(s: &str, uri: bool) -> Result<Vec<u8>, &'static str> {
+    let mut rev_table = [0xFF_u8; 256];
+    let table = if uri {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    };
+    for (i, &b) in table.iter().enumerate() {
+        rev_table[b as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0_u32;
+    let mut bits = 0;
+    for &b in s.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = rev_table[b as usize];
+        if val == 0xFF {
+            return Err("Bad character in Base64 data");
+        }
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn bigint_mod_pow(
+    base: &rucl_core::BigInt,
+    exp: &rucl_core::BigInt,
+    modulus: &rucl_core::BigInt,
+) -> Option<rucl_core::BigInt> {
+    if modulus.is_zero() || modulus.is_negative() {
+        return None;
+    }
+    if exp.is_zero() {
+        return Some(rucl_core::BigInt::one());
+    }
+    let (_, mut base_rem) = base.div_rem(modulus)?;
+    if base_rem.is_negative() {
+        base_rem = base_rem.add(modulus);
+    }
+    let mut res = rucl_core::BigInt::one();
+    let mut e = exp.clone();
+    while !e.is_zero() {
+        if e.test_bit(0) {
+            let prod = res.mul(&base_rem);
+            let (_, rem) = prod.div_rem(modulus)?;
+            res = rem;
+        }
+        let b_sqr = base_rem.mul(&base_rem);
+        let (_, rem) = b_sqr.div_rem(modulus)?;
+        base_rem = rem;
+        e = e.shr_bits(1);
+    }
+    Some(res)
+}
+
+impl Vm {
+    fn register_cl_base64_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("CL-BASE64", "STRING-TO-BASE64-STRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "STRING-TO-BASE64-STRING requires input",
+                    Value::NIL,
+                ));
+            }
+            let input_val = args[0];
+            let uri = lookup_kw(vm, &args[1..], "URI").is_some_and(Value::is_truthy);
+            let columns = lookup_kw(vm, &args[1..], "COLUMNS")
+                .and_then(Value::as_fixnum)
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            let s_opt = vm.heap.get_str(input_val);
+            let bytes_vec;
+            let bytes: &[u8] = if let Some(ref s) = s_opt {
+                s.as_bytes()
+            } else if let Some((_, v_idx)) = input_val.as_vector() {
+                match &vm.heap.vectors[v_idx as usize] {
+                    SpecializedVector::String(s) => s.as_bytes(),
+                    SpecializedVector::U8(u) => u.as_slice(),
+                    SpecializedVector::General(g) => {
+                        bytes_vec = g
+                            .iter()
+                            .map(|v| v.as_fixnum().unwrap_or(0) as u8)
+                            .collect::<Vec<u8>>();
+                        &bytes_vec
+                    }
+                    _ => {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Expected string or byte vector",
+                            input_val,
+                        ));
+                    }
+                }
+            } else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected string or byte vector",
+                    input_val,
+                ));
+            };
+
+            let encoded = encode_base64(bytes, uri, columns);
+            Ok(vm.heap.alloc_str(&encoded))
+        });
+
+        self.def_builtin_in_pkg("CL-BASE64", "BASE64-STRING-TO-STRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BASE64-STRING-TO-STRING requires input",
+                    Value::NIL,
+                ));
+            }
+            let input_val = args[0];
+            let uri = lookup_kw(vm, &args[1..], "URI").is_some_and(Value::is_truthy);
+            let Some(s) = vm.heap.get_str(input_val) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected string input", input_val));
+            };
+            let decoded_bytes = decode_base64(s.as_str(), uri)
+                .map_err(|msg| vm.make_error("BASE64-ERROR", msg, input_val))?;
+            let dec_str = String::from_utf8_lossy(&decoded_bytes).into_owned();
+            Ok(vm.heap.alloc_str(&dec_str))
+        });
+
+        self.def_builtin_in_pkg("CL-BASE64", "INTEGER-TO-BASE64-STRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "INTEGER-TO-BASE64-STRING requires integer",
+                    Value::NIL,
+                ));
+            }
+            let uri = lookup_kw(vm, &args[1..], "URI").is_some_and(Value::is_truthy);
+            let n = vm
+                .heap
+                .get_int(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer", args[0]))?;
+            let mut val = n.unsigned_abs();
+            let mut bytes = Vec::new();
+            if val == 0 {
+                bytes.push(0);
+            } else {
+                while val > 0 {
+                    bytes.push((val & 0xFF) as u8);
+                    val >>= 8;
+                }
+                bytes.reverse();
+            }
+            let encoded = encode_base64(&bytes, uri, 0);
+            Ok(vm.heap.alloc_str(&encoded))
+        });
+    }
+
+    fn register_parse_number_intrinsics(&mut self) {
+        fn eval_parse_number(
+            vm: &mut Vm,
+            args: &[Value],
+            allow_neg: bool,
+        ) -> Result<Value, ControlSignal> {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARSE-NUMBER requires string",
+                    Value::NIL,
+                ));
+            }
+            let input_val = args[0];
+            let Some(raw_s) = vm.heap.get_str(input_val) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected string input", input_val));
+            };
+            let kw = &args[1..];
+            let start = lookup_kw(vm, kw, "START")
+                .and_then(Value::as_fixnum)
+                .unwrap_or(0)
+                .max(0) as usize;
+            let end = lookup_kw(vm, kw, "END")
+                .and_then(Value::as_fixnum)
+                .map_or(raw_s.len(), |n| (n.max(0) as usize).min(raw_s.len()))
+                .max(start);
+            let radix = lookup_kw(vm, kw, "RADIX")
+                .and_then(Value::as_fixnum)
+                .unwrap_or(10)
+                .clamp(2, 36) as u32;
+            let float_format_kw = lookup_kw(vm, kw, "FLOAT-FORMAT");
+
+            let slice = &raw_s[start..end];
+            let trimmed = slice.trim_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.is_empty() {
+                return Err(vm.make_error("INVALID-NUMBER", "Empty number string", input_val));
+            }
+            // Check internal whitespace
+            if trimmed.chars().any(|c| c.is_ascii_whitespace()) {
+                return Err(vm.make_error(
+                    "INVALID-NUMBER",
+                    "Whitespace inside the number",
+                    input_val,
+                ));
+            }
+
+            let is_neg = trimmed.starts_with('-');
+            if is_neg && !allow_neg {
+                return Err(vm.make_error("INVALID-NUMBER", "Invalid usage of -", input_val));
+            }
+            let rest = if trimmed.starts_with('-') || trimmed.starts_with('+') {
+                &trimmed[1..]
+            } else {
+                trimmed
+            };
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(vm.make_error("INVALID-NUMBER", "Invalid number syntax", input_val));
+            }
+
+            // Check ratio: e.g. "22/7"
+            if let Some((num_s, den_s)) = rest.split_once('/') {
+                if den_s.contains('/')
+                    || den_s.is_empty()
+                    || den_s.starts_with('+')
+                    || den_s.starts_with('-')
+                {
+                    return Err(vm.make_error("INVALID-NUMBER", "Invalid ratio syntax", input_val));
+                }
+                let num_i = i128::from_str_radix(num_s, radix).map_err(|_| {
+                    vm.make_error("INVALID-NUMBER", "Invalid ratio numerator", input_val)
+                })?;
+                let den_i = i128::from_str_radix(den_s, radix).map_err(|_| {
+                    vm.make_error("INVALID-NUMBER", "Invalid ratio denominator", input_val)
+                })?;
+                if den_i == 0 {
+                    return Err(vm.make_error(
+                        "DIVISION-BY-ZERO",
+                        "Zero ratio denominator",
+                        input_val,
+                    ));
+                }
+                let signed_num = if is_neg { -num_i } else { num_i };
+                let ratio_val = vm
+                    .heap
+                    .alloc_ratio(signed_num, den_i)
+                    .map_err(|e| vm.make_error("ARITHMETIC-ERROR", &e, input_val))?;
+                return Ok(ratio_val);
+            }
+
+            // Check float: decimal point '.' or exponent marker ('d','e','f','s','l')
+            let has_dot = rest.contains('.');
+            let exp_idx = rest.find(|c: char| {
+                matches!(c, 'd' | 'D' | 'e' | 'E' | 'f' | 'F' | 's' | 'S' | 'l' | 'L')
+            });
+            if has_dot || exp_idx.is_some() {
+                if radix != 10 {
+                    return Err(vm.make_error(
+                        "INVALID-NUMBER",
+                        "Only decimal numbers can contain exponent markers or dots",
+                        input_val,
+                    ));
+                }
+                let exp_char = exp_idx.map(|idx| rest.as_bytes()[idx] as char);
+                let actual_exp_idx = exp_idx.map(|idx| {
+                    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+                        idx + 1
+                    } else {
+                        idx
+                    }
+                });
+                let mut norm = String::with_capacity(trimmed.len());
+                for (i, ch) in trimmed.chars().enumerate() {
+                    if Some(i) == actual_exp_idx {
+                        norm.push('e');
+                    } else {
+                        norm.push(ch);
+                    }
+                }
+                let f_val: f64 = norm.parse().map_err(|_| {
+                    vm.make_error("INVALID-NUMBER", "Invalid float format", input_val)
+                })?;
+                let is_double = match exp_char {
+                    Some('d' | 'D') => true,
+                    Some('f' | 'F' | 's' | 'S') => false,
+                    _ => {
+                        if let Some(ff) = float_format_kw {
+                            let sym_name = vm
+                                .heap
+                                .symbols
+                                .name(SymbolId(ff.as_symbol_raw().unwrap_or(0)));
+                            matches!(sym_name, "DOUBLE-FLOAT" | "LONG-FLOAT")
+                        } else {
+                            false
+                        }
+                    }
+                };
+                return Ok(if is_double {
+                    vm.heap.alloc_f64(f_val)
+                } else {
+                    Value::from_f32(f_val as f32)
+                });
+            }
+
+            // Integer
+            let int_res = if radix == 10 {
+                if let Ok(n) = trimmed.parse::<i64>() {
+                    Some(vm.heap.alloc_int(n as i128))
+                } else if let Ok(n) = i128::from_str_radix(trimmed, radix) {
+                    Some(vm.heap.alloc_int(n))
+                } else {
+                    None
+                }
+            } else {
+                i128::from_str_radix(trimmed, radix)
+                    .ok()
+                    .map(|n| vm.heap.alloc_int(n))
+            };
+            if let Some(v) = int_res {
+                return Ok(v);
+            }
+            let bn = rucl_core::BigInt::from_str_radix(trimmed, radix)
+                .ok_or_else(|| vm.make_error("INVALID-NUMBER", "Invalid integer", input_val))?;
+            Ok(vm.heap.alloc_bigint(bn))
+        }
+
+        self.def_builtin_in_pkg("ORG.MAPCAR.PARSE-NUMBER", "PARSE-NUMBER", |vm, args| {
+            eval_parse_number(vm, args, true)
+        });
+        self.def_builtin_in_pkg(
+            "ORG.MAPCAR.PARSE-NUMBER",
+            "PARSE-REAL-NUMBER",
+            |vm, args| eval_parse_number(vm, args, true),
+        );
+        self.def_builtin_in_pkg(
+            "ORG.MAPCAR.PARSE-NUMBER",
+            "PARSE-POSITIVE-REAL-NUMBER",
+            |vm, args| eval_parse_number(vm, args, false),
+        );
+    }
+
+    fn register_cl_utilities_intrinsics(&mut self) {
+        self.def_builtin_in_pkg("CL-UTILITIES", "EXPT-MOD", |vm, args| {
+            if args.len() < 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "EXPT-MOD requires (n exponent modulus)",
+                    Value::NIL,
+                ));
+            }
+            let base_bn = vm
+                .heap
+                .get_bigint(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer base", args[0]))?;
+            let exp_bn = vm
+                .heap
+                .get_bigint(args[1])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer exponent", args[1]))?;
+            let mod_bn = vm
+                .heap
+                .get_bigint(args[2])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected integer modulus", args[2]))?;
+
+            if mod_bn.is_zero() {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "Modulus cannot be zero", args[2]));
+            }
+
+            // Fast path: fits in u64 / u128
+            if let (Some(b), Some(e), Some(m)) =
+                (base_bn.to_i64(), exp_bn.to_i64(), mod_bn.to_i64())
+                && b >= 0
+                && e >= 0
+                && m > 0
+            {
+                let mut res = 1_u128;
+                let mut cur = (b as u128) % (m as u128);
+                let mut p = e as u64;
+                let m_128 = m as u128;
+                while p > 0 {
+                    if (p & 1) == 1 {
+                        res = (res * cur) % m_128;
+                    }
+                    cur = (cur * cur) % m_128;
+                    p >>= 1;
+                }
+                return Ok(vm.heap.alloc_int(res as i128));
+            }
+
+            let res = bigint_mod_pow(&base_bn, &exp_bn, &mod_bn).ok_or_else(|| {
+                vm.make_error("ARITHMETIC-ERROR", "Modular exponentiation error", args[2])
+            })?;
+            Ok(vm.heap.alloc_bigint(res))
+        });
+    }
+
+    fn register_geohash_intrinsics(&mut self) {
+        const GEOHASH_BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+
+        fn encode_gh(lat: f64, lon: f64, precision: usize) -> String {
+            let mut lat_lo = -90.0_f64;
+            let mut lat_hi = 90.0_f64;
+            let mut lon_lo = -180.0_f64;
+            let mut lon_hi = 180.0_f64;
+            let mut even_bit = true;
+            let mut bit = 0;
+            let mut idx = 0_usize;
+            let mut chars = String::with_capacity(precision);
+            while chars.len() < precision {
+                if even_bit {
+                    let mid = f64::midpoint(lon_lo, lon_hi);
+                    if lon >= mid {
+                        idx = (idx << 1) | 1;
+                        lon_lo = mid;
+                    } else {
+                        idx <<= 1;
+                        lon_hi = mid;
+                    }
+                } else {
+                    let mid = f64::midpoint(lat_lo, lat_hi);
+                    if lat >= mid {
+                        idx = (idx << 1) | 1;
+                        lat_lo = mid;
+                    } else {
+                        idx <<= 1;
+                        lat_hi = mid;
+                    }
+                }
+                even_bit = !even_bit;
+                bit += 1;
+                if bit == 5 {
+                    chars.push(GEOHASH_BASE32[idx] as char);
+                    bit = 0;
+                    idx = 0;
+                }
+            }
+            chars
+        }
+
+        fn bbox_gh(hash: &str) -> Option<(f64, f64, f64, f64)> {
+            let mut lat_lo = -90.0_f64;
+            let mut lat_hi = 90.0_f64;
+            let mut lon_lo = -180.0_f64;
+            let mut lon_hi = 180.0_f64;
+            let mut even_bit = true;
+            for ch in hash.chars() {
+                let low = ch.to_ascii_lowercase();
+                let cd = GEOHASH_BASE32.iter().position(|&c| c as char == low)?;
+                for mask in [16, 8, 4, 2, 1] {
+                    if even_bit {
+                        let mid = f64::midpoint(lon_lo, lon_hi);
+                        if (cd & mask) != 0 {
+                            lon_lo = mid;
+                        } else {
+                            lon_hi = mid;
+                        }
+                    } else {
+                        let mid = f64::midpoint(lat_lo, lat_hi);
+                        if (cd & mask) != 0 {
+                            lat_lo = mid;
+                        } else {
+                            lat_hi = mid;
+                        }
+                    }
+                    even_bit = !even_bit;
+                }
+            }
+            Some((lon_lo, lat_lo, lon_hi, lat_hi))
+        }
+
+        fn cell_size_gh(precision: usize) -> (f64, f64) {
+            let lon_bits = (5 * precision).div_ceil(2);
+            let lat_bits = (5 * precision) / 2;
+            (
+                360.0 / (1_u64 << lon_bits) as f64,
+                180.0 / (1_u64 << lat_bits) as f64,
+            )
+        }
+
+        fn neighbor_gh(cell: &str, dlon: f64, dlat: f64) -> Option<String> {
+            let precision = cell.len();
+            let (min_lon, min_lat, max_lon, max_lat) = bbox_gh(cell)?;
+            let (lw, lh) = cell_size_gh(precision);
+            let nlat = f64::midpoint(min_lat, max_lat) + dlat * lh;
+            let mut nlon = f64::midpoint(min_lon, max_lon) + dlon * lw;
+            if !(-90.0..=90.0).contains(&nlat) {
+                return None;
+            }
+            nlon = ((nlon + 180.0).rem_euclid(360.0)) - 180.0;
+            Some(encode_gh(nlat, nlon, precision))
+        }
+
+        self.def_builtin_in_pkg("GRAPH-DB", "GEOHASH-ENCODE", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GEOHASH-ENCODE requires (lat lon [precision])",
+                    Value::NIL,
+                ));
+            }
+            let lat = vm
+                .heap
+                .get_f64(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real lat", args[0]))?;
+            let lon = vm
+                .heap
+                .get_f64(args[1])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real lon", args[1]))?;
+            let precision = args
+                .get(2)
+                .copied()
+                .and_then(Value::as_fixnum)
+                .unwrap_or(12)
+                .clamp(1, 22) as usize;
+            let s = encode_gh(lat, lon, precision);
+            Ok(vm.heap.alloc_str(&s))
+        });
+
+        self.def_builtin_in_pkg("GRAPH-DB", "GEOHASH-BBOX", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GEOHASH-BBOX requires hash string",
+                    Value::NIL,
+                ));
+            }
+            let Some(hash) = vm.heap.get_str(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected hash string", args[0]));
+            };
+            let (min_lon, min_lat, max_lon, max_lat) = bbox_gh(&hash).ok_or_else(|| {
+                vm.make_error("PROGRAM-ERROR", "Invalid geohash character", args[0])
+            })?;
+            let v_min_lon = vm.heap.alloc_f64(min_lon);
+            let v_min_lat = vm.heap.alloc_f64(min_lat);
+            let v_max_lon = vm.heap.alloc_f64(max_lon);
+            let v_max_lat = vm.heap.alloc_f64(max_lat);
+            vm.multiple_values.clear();
+            vm.multiple_values
+                .extend_from_slice(&[v_min_lon, v_min_lat, v_max_lon, v_max_lat]);
+            Ok(v_min_lon)
+        });
+
+        self.def_builtin_in_pkg("GRAPH-DB", "GEOHASH-DECODE", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GEOHASH-DECODE requires hash string",
+                    Value::NIL,
+                ));
+            }
+            let Some(hash) = vm.heap.get_str(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected hash string", args[0]));
+            };
+            let (min_lon, min_lat, max_lon, max_lat) = bbox_gh(&hash).ok_or_else(|| {
+                vm.make_error("PROGRAM-ERROR", "Invalid geohash character", args[0])
+            })?;
+            let center_lat = f64::midpoint(min_lat, max_lat);
+            let center_lon = f64::midpoint(min_lon, max_lon);
+            let v_lat = vm.heap.alloc_f64(center_lat);
+            let v_lon = vm.heap.alloc_f64(center_lon);
+            vm.multiple_values.clear();
+            vm.multiple_values.extend_from_slice(&[v_lat, v_lon]);
+            Ok(v_lat)
+        });
+
+        self.def_builtin_in_pkg("GRAPH-DB", "GEOHASH-NEIGHBORS", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GEOHASH-NEIGHBORS requires cell string",
+                    Value::NIL,
+                ));
+            }
+            let Some(cell) = vm.heap.get_str(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected cell string", args[0]));
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut neighbors = Vec::with_capacity(8);
+            for dlat in [-1.0, 0.0, 1.0] {
+                for dlon in [-1.0, 0.0, 1.0] {
+                    if dlat == 0.0 && dlon == 0.0 {
+                        continue;
+                    }
+                    if let Some(nb) = neighbor_gh(&cell, dlon, dlat) {
+                        if nb != cell && seen.insert(nb.clone()) {
+                            neighbors.push(vm.heap.alloc_str(&nb));
+                        }
+                    }
+                }
+            }
+            Ok(vm.heap.list(&neighbors))
+        });
+
+        self.def_builtin_in_pkg("GRAPH-DB", "GEOHASH-COVERING", |vm, args| {
+            if args.len() < 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GEOHASH-COVERING requires min-lon min-lat max-lon max-lat",
+                    Value::NIL,
+                ));
+            }
+            let min_lon = vm
+                .heap
+                .get_f64(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real min-lon", args[0]))?
+                .clamp(-180.0, 180.0);
+            let min_lat = vm
+                .heap
+                .get_f64(args[1])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real min-lat", args[1]))?
+                .clamp(-90.0, 90.0);
+            let max_lon = vm
+                .heap
+                .get_f64(args[2])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real max-lon", args[2]))?
+                .clamp(-180.0, 180.0);
+            let max_lat = vm
+                .heap
+                .get_f64(args[3])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected real max-lat", args[3]))?
+                .clamp(-90.0, 90.0);
+
+            let kw = &args[4..];
+            let max_cells = lookup_kw(vm, kw, "MAX-CELLS")
+                .and_then(Value::as_fixnum)
+                .unwrap_or(256)
+                .max(1) as usize;
+            let explicit_prec = lookup_kw(vm, kw, "PRECISION")
+                .and_then(Value::as_fixnum)
+                .map(|n| n.clamp(1, 12) as usize);
+
+            let dlon = (max_lon - min_lon).max(0.0);
+            let dlat = (max_lat - min_lat).max(0.0);
+
+            let mut fits = 1;
+            for p in 1..=12 {
+                let (lw, lh) = cell_size_gh(p);
+                let count = (1 + (dlon / lw).ceil() as usize) * (1 + (dlat / lh).ceil() as usize);
+                if count <= max_cells {
+                    fits = p;
+                } else {
+                    break;
+                }
+            }
+            let prec = explicit_prec.map_or(fits, |ep| ep.min(fits));
+            let (lw, lh) = cell_size_gh(prec);
+            let nlon = 1 + (dlon / lw).ceil() as usize;
+            let nlat = 1 + (dlat / lh).ceil() as usize;
+
+            let mut seen = std::collections::HashSet::new();
+            let mut cells = Vec::new();
+            for i in 0..=nlon {
+                let lon = max_lon.min(min_lon + (i as f64) * lw);
+                for j in 0..=nlat {
+                    let lat = max_lat.min(min_lat + (j as f64) * lh);
+                    let cell = encode_gh(lat, lon, prec);
+                    if seen.insert(cell.clone()) {
+                        cells.push(vm.heap.alloc_str(&cell));
+                    }
+                }
+            }
+            Ok(vm.heap.list(&cells))
+        });
     }
 }
