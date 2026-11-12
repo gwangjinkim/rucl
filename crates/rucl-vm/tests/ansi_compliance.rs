@@ -3508,3 +3508,51 @@ fn ansi_p32_inline_list_hof_transforms() {
         )
     );
 }
+
+#[test]
+fn ansi_p33_zero_copy_string_inplace_nreverse_and_fast_maphash() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(let* ((c (cons 1 (cons 2 (cons 3 nil))))
+                    (rev-c (nreverse c))
+                    (orig-d (cons 1 (cons 2 99)))
+                    (d-err (handler-case (progn (nreverse orig-d) :no-err) (error () :type-err)))
+                    (cp (copy-list (cons 1 (cons 2 99))))
+                    (ht (make-hash-table))
+                    (ht2 (make-hash-table))
+                    (sum 0))
+               (setf (gethash :a ht) 10 (gethash :b ht) 20 (gethash :c ht) 30)
+               (setf (gethash :x ht2) 5)
+               (maphash (lambda (k v)
+                          (declare (ignore k))
+                          (maphash (lambda (k2 v2)
+                                     (declare (ignore k2))
+                                     (incf sum (+ v v2)))
+                                   ht2))
+                        ht)
+               (list rev-c
+                     (eq c (cddr rev-c))
+                     d-err
+                     (and (eql (car orig-d) 1) (eql (cadr orig-d) 2) (eql (cddr orig-d) 99))
+                     (and (not (eq cp (cdr cp))) (equal cp (cons 1 (cons 2 99))))
+                     (nreverse (copy-list nil))
+                     (nreverse \"abcd\")
+                     (nreverse (vector 1 2 3))
+                     (reverse (vector 4 5 6))
+                     (string= \"alpha\" \"alpha\")
+                     (string= \"alpha\" \"alphabet\" :end2 5)
+                     (string-equal 'abc \"AbC\")
+                     (string< \"ab\" \"ac\")
+                     (string= \"café\" \"café\")
+                     (subseq \"abcdef\" 1 4)
+                     (subseq \"héllo\" 1 4)
+                     (concatenate 'string \"\" \"alpha\" \"::\" \"beta\")
+                     sum))",
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "((3 2 1) T :TYPE-ERR T T NIL \"dcba\" #(3 2 1) #(6 5 4) T T T 1 T \"bcd\" \"éll\" \"alpha::beta\" 75)"
+    );
+}

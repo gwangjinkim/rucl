@@ -692,6 +692,7 @@ enum CompileOp {
     Typep,
     Not,
     Cons,
+    List,
     Car,
     Cdr,
     Consp,
@@ -798,6 +799,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
+        "LIST" => CompileOp::List,
         "CAR" => CompileOp::Car,
         "CDR" => CompileOp::Cdr,
         "CONSP" => CompileOp::Consp,
@@ -3354,6 +3356,7 @@ impl Vm {
                             | CompileOp::Typep
                             | CompileOp::Not
                             | CompileOp::Cons
+                            | CompileOp::List
                             | CompileOp::Car
                             | CompileOp::Cdr
                             | CompileOp::Consp
@@ -3381,6 +3384,12 @@ impl Vm {
                             | CompileOp::Plusp
                             | CompileOp::ListHof(_)
                     )
+                {
+                    compile_op = CompileOp::Call;
+                }
+                if matches!(compile_op, CompileOp::List)
+                    && (items.len() > 5
+                        || self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg)
                 {
                     compile_op = CompileOp::Call;
                 }
@@ -4961,6 +4970,17 @@ impl Vm {
                         chunk.emit(Op::Cons);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::List if items.len() <= 5 => {
+                        for &arg in &items[1..] {
+                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                        }
+                        chunk.emit(Op::Nil);
+                        scope.stack_depth += 1;
+                        for _ in 1..items.len() {
+                            chunk.emit(Op::Cons);
+                            scope.stack_depth -= 1;
+                        }
+                    }
                     CompileOp::Car if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Car);
@@ -5535,6 +5555,7 @@ impl Vm {
                 | CompileOp::Typep
                 | CompileOp::Not
                 | CompileOp::Cons
+                | CompileOp::List
                 | CompileOp::Car
                 | CompileOp::Cdr
                 | CompileOp::Consp
@@ -11598,5 +11619,52 @@ mod tests {
             ctx.vec_descs_len, sentinel,
             "FALLBACK_CONS must refresh JitRuntimeCtx"
         );
+    }
+
+    #[test]
+    fn list_small_arity_and_loop_collect_inline_cons() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun p33-mksingle (x) (list x))
+                   (defun p33-mkpair (a b) (list a b))
+                   (defun p33-loop-col (n) (loop for k from 0 below n collect (* k 2)))
+                   (list (p33-mksingle 9) (p33-mkpair 1 2) (p33-loop-col 4)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "((9) (1 2) (0 2 4 6))");
+
+        let list_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_pkg, "LIST")
+            .unwrap();
+        for name in ["P33-MKSINGLE", "P33-MKPAIR", "P33-LOOP-COL"] {
+            let sym = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_user_pkg, name)
+                .unwrap();
+            let bc = match vm.heap.symbols.get(sym).function.as_function().unwrap() {
+                (2, bc) => bc,
+                (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap(),
+                (k, i) => panic!("Unexpected fn {k}:{i}"),
+            };
+            let chunk = &vm.bytecode_chunks[bc as usize];
+            assert!(
+                chunk.code.iter().any(|op| matches!(op, Op::Cons)),
+                "{name} should emit Op::Cons directly: {:?}",
+                chunk.code
+            );
+            assert!(
+                !chunk
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, Op::CallGlobal { sym: s, .. } if *s == list_sym)),
+                "{name} should not emit CallGlobal CL:LIST: {:?}",
+                chunk.code
+            );
+        }
     }
 }
