@@ -1049,3 +1049,186 @@ fn jit_large_frame_over_60_slots() {
         Some(Value::from_fixnum(69))
     );
 }
+
+#[test]
+fn jit_inline_aref_schar_length_and_set_elem_fast_paths() {
+    use rucl_core::Value;
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, JitVecDesc, host_op};
+
+    struct CountedHost {
+        fallbacks: Vec<u32>,
+    }
+    impl JitHost for CountedHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push(op_kind);
+            match op_kind {
+                host_op::FALLBACK_SCHAR => Some(Value::from_char('?')),
+                host_op::FALLBACK_LENGTH => Some(Value::from_fixnum(999)),
+                host_op::AREF => Some(Value::from_fixnum(-1)),
+                host_op::SET_ELEM => Some(Value::T),
+                _ => None,
+            }
+        }
+    }
+
+    let get_aref = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Aref,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Aref");
+    let get_schar = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Schar,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Schar");
+    let get_len = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Length, JitOp::Return],
+    })
+    .expect("compile Length");
+    let set_elem_arr = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::GetLocal(2),
+            JitOp::SetElem(0),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile SetElem(0)");
+    let set_elem_char = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::GetLocal(2),
+            JitOp::SetElem(1),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile SetElem(1)");
+
+    let mut vec_elems = vec![Value::from_fixnum(10), Value::from_fixnum(20), Value::from_fixnum(30)];
+    let mut ascii_bytes = *b"hello-world";
+    let descs = [
+        JitVecDesc {
+            ptr: vec_elems.as_mut_ptr().cast::<u8>(),
+            len: vec_elems.len() as u32,
+            kind: JitVecDesc::KIND_GENERAL,
+        },
+        JitVecDesc {
+            ptr: ascii_bytes.as_mut_ptr(),
+            len: ascii_bytes.len() as u32,
+            kind: JitVecDesc::KIND_ASCII_STR,
+        },
+        JitVecDesc {
+            ptr: std::ptr::null_mut(),
+            len: 4,
+            kind: JitVecDesc::KIND_INELIGIBLE,
+        },
+    ];
+
+    let v_gen = Value::from_vector(0, 0);
+    let v_str = Value::from_vector(1, 1);
+    let v_inelig = Value::from_vector(1, 2);
+
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut host = CountedHost { fallbacks: vec![] };
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &[]);
+    ctx.set_vec_descs(&descs);
+
+    // Fast path: 0 fallbacks for in-bounds General, heap ASCII String, Length!
+    assert_eq!(
+        get_aref.call_with_ctx(&[v_gen, Value::from_fixnum(2)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(30))
+    );
+    assert_eq!(
+        get_aref.call_with_ctx(&[v_str, Value::from_fixnum(6)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_char('w'))
+    );
+    assert_eq!(
+        get_schar.call_with_ctx(&[v_str, Value::from_fixnum(1)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_char('e'))
+    );
+    assert_eq!(
+        get_len.call_with_ctx(&[v_gen], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(3))
+    );
+    assert_eq!(
+        get_len.call_with_ctx(&[v_str], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(11))
+    );
+    assert_eq!(
+        set_elem_arr.call_with_ctx(
+            &[v_gen, Value::from_fixnum(1), Value::from_fixnum(77)],
+            &mut ctx,
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(77))
+    );
+    assert_eq!(
+        set_elem_char.call_with_ctx(
+            &[v_str, Value::from_fixnum(0), Value::from_char('H')],
+            &mut ctx,
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_char('H'))
+    );
+    assert_eq!(vec_elems[1], Value::from_fixnum(77));
+    assert_eq!(&ascii_bytes, b"Hello-world");
+    assert!(
+        host.fallbacks.is_empty(),
+        "fast paths must trigger zero host fallbacks, got {:?}",
+        host.fallbacks
+    );
+
+    // Fallback paths: out-of-bounds, negative index, ineligible vector (kind=0), non-ASCII char!
+    assert_eq!(
+        get_aref.call_with_ctx(&[v_gen, Value::from_fixnum(99)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-1))
+    );
+    assert_eq!(
+        get_schar.call_with_ctx(&[v_inelig, Value::from_fixnum(0)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_char('?'))
+    );
+    assert_eq!(
+        get_len.call_with_ctx(&[v_inelig], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(999))
+    );
+    assert_eq!(
+        set_elem_char.call_with_ctx(
+            &[v_str, Value::from_fixnum(0), Value::from_char('λ')],
+            &mut ctx,
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![
+            host_op::AREF,
+            host_op::FALLBACK_SCHAR,
+            host_op::FALLBACK_LENGTH,
+            host_op::SET_ELEM,
+        ]
+    );
+}

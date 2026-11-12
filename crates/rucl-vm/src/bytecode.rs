@@ -8,7 +8,7 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    compile_jit_with_min_arity, host_op,
+    compile_jit_with_min_arity, host_op, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -5807,10 +5807,7 @@ impl Vm {
             self.heap.floats.reserve(min_float_spare);
         }
         let mut ctx = JitRuntimeCtx::new_empty(closure_idx);
-        {
-            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare);
-            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
-        }
+        self.refresh_jit_ctx(&mut ctx, min_spare);
         let dyn_mark = self.jit_dyn_saves.len();
         let outcome = jit.call_with_ctx(args, &mut ctx, self);
         {
@@ -6528,10 +6525,7 @@ impl JitHost for Vm {
             self.clear_stale_mv();
         }
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
-        {
-            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
-            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
-        }
+        self.refresh_jit_ctx(ctx, 0);
         match res {
             Ok(val) => {
                 if host_op::may_produce_mv(op_kind) {
@@ -6551,6 +6545,17 @@ impl JitHost for Vm {
 }
 
 impl Vm {
+    #[inline]
+    fn refresh_jit_ctx(&mut self, ctx: &mut JitRuntimeCtx, min_spare: usize) {
+        {
+            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare);
+            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
+        }
+        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+        sync_jit_vec_descs(&mut self.jit_vec_descs, items, dirty, &self.heap.vector_meta);
+        ctx.set_vec_descs(&self.jit_vec_descs);
+    }
+
     #[inline(always)]
     fn clear_stale_mv(&mut self) {
         if !self.multiple_values.is_empty() {
@@ -8431,6 +8436,8 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Consp => JitOp::Consp,
         Op::Listp => JitOp::Listp,
         Op::Schar => JitOp::Schar,
+        Op::Aref => JitOp::Aref,
+        Op::SetElem(k) => JitOp::SetElem(k),
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
@@ -9237,12 +9244,6 @@ impl crate::Vm {
                     out_ops.push(JitOp::Nil);
                     out_ops.push(JitOp::Return);
                 }
-                Op::Aref => out_ops.push(JitOp::HostCall {
-                    kind: host_op::AREF as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
                 Op::SetCar => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_CAR as u16,
                     argc: 2,
@@ -9254,12 +9255,6 @@ impl crate::Vm {
                     argc: 2,
                     pushes: 1,
                     arg: 0,
-                }),
-                Op::SetElem(k) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_ELEM as u16,
-                    argc: 3,
-                    pushes: 1,
-                    arg: u64::from(k),
                 }),
                 Op::SetGethash => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_GETHASH as u16,

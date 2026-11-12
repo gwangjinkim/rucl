@@ -2659,3 +2659,64 @@ fn ansi_p29_inline_non_escaping_flet_and_labels() {
         );
     }
 }
+
+#[test]
+fn ansi_p29_jit_aref_and_set_elem() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-str-xor (s key)
+                 (let* ((n (length s))
+                        (out (make-string n)))
+                   (dotimes (i n out)
+                     (let ((c (code-char (logxor (char-code (schar s i)) key))))
+                       (setf (schar out i) c)))))
+               (defun p29-vec-sum-and-bump (v)
+                 (let ((n (length v))
+                       (sum 0))
+                   (dotimes (i n)
+                     (let ((x (aref v i)))
+                       (incf sum x)
+                       (setf (aref v i) (+ x 1))))
+                   sum))
+               (defun p29-edge-cases ()
+                 (let* ((sv (vector 10 20 30))
+                        (hs (make-string 10 :initial-element #\\a))
+                        (bv (make-array 4 :element-type 'bit :initial-contents '(1 0 1 0)))
+                        (fp (make-array 4 :fill-pointer 2 :initial-contents '(7 8 9 10)))
+                        (disp (make-array 2 :displaced-to sv :displaced-index-offset 1))
+                        (res nil))
+                   ;; Mutate heap string with ASCII in fast path then Unicode via fallback
+                   (setf (schar hs 1) #\\B)
+                   (setf (aref hs 2) (code-char #x03BB))
+                   (let ((s1 (char hs 1))
+                         (s2 (schar hs 2))
+                         (s3 (schar hs 3))
+                         (hlen (length hs))
+                         (fp-len (length fp))
+                         (fp-3 (aref fp 3))
+                         (disp-0 (aref disp 0))
+                         (bv-0 (aref bv 0))
+                         (bv-1 (aref bv 1)))
+                     (setf (aref disp 1) 99)
+                     (list (p29-str-xor \"hello-world!\" 1)
+                           (p29-vec-sum-and-bump sv)
+                           (aref sv 0) (aref sv 2)
+                           s1 s2 s3 hlen fp-len fp-3 disp-0 bv-0 bv-1))))
+               (defun p29-oob ()
+                 (handler-case (schar \"abc\" 5) (condition () :caught)))
+               (dotimes (k 130) (p29-edge-cases))
+               (list (p29-edge-cases)
+                     (p29-oob)
+                     (sb-ext:function-tier #'p29-str-xor)
+                     (sb-ext:function-tier #'p29-vec-sum-and-bump)
+                     (sb-ext:function-tier #'p29-edge-cases)))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert_eq!(
+        printed,
+        "((\"idmmn,vnsme \" 129 11 100 #\\B #\\λ #\\a 10 2 10 20 1 0) :CAUGHT 2 2 2)"
+    );
+}

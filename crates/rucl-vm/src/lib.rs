@@ -705,6 +705,8 @@ pub struct Vm {
     pub(crate) jit_mv_stash: Vec<Value>,
     /// Short-lived second-return stash bridging `PUSH_MV` / `SET_SUBSEQ` -> `TAKE_MV_PAIR`.
     pub(crate) jit_mv_pair_stash: Value,
+    /// Incremental flat vector/string descriptor cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_vec_descs: Vec<rucl_jit::JitVecDesc>,
 }
 
 impl Default for Vm {
@@ -777,6 +779,7 @@ impl Vm {
             jit_last_signal: None,
             jit_mv_stash: Vec::new(),
             jit_mv_pair_stash: Value::NIL,
+            jit_vec_descs: Vec::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1213,11 +1216,13 @@ impl Vm {
                     // Notice: if we rollback, only immediates/symbols remain valid unless promoted,
                     // so for read-only queries we format or keep immediate.
                     self.heap.rollback(snap);
+                    self.jit_vec_descs.clear();
                 }
                 Ok(val)
             }
             Err(sig) => {
                 self.heap.rollback(snap);
+                self.jit_vec_descs.clear();
                 match sig {
                     ControlSignal::Condition(rep) => Err(rep),
                     other => Err(ConditionReport {
