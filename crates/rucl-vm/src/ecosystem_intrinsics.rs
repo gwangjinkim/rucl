@@ -652,6 +652,22 @@ impl Vm {
             Ok(first)
         });
 
+        type ScanHit<'a> = (usize, usize, &'a [(Option<usize>, Option<usize>)]);
+
+        fn emit_scan_mv(vm: &mut Vm, hit: Option<ScanHit<'_>>) -> Value {
+            let Some((ms, me, caps)) = hit else {
+                vm.multiple_values.clear();
+                return Value::NIL;
+            };
+            let (rs_vec, re_vec) = build_reg_vecs(vm, caps);
+            let sv = Value::from_fixnum(ms as i64);
+            let ev = Value::from_fixnum(me as i64);
+            vm.multiple_values.clear();
+            vm.multiple_values
+                .extend_from_slice(&[sv, ev, rs_vec, re_vec]);
+            sv
+        }
+
         self.def_builtin_in_pkg("CL-PPCRE", "SCAN", |vm, args| {
             if args.len() < 2 {
                 return Err(vm.make_error(
@@ -661,34 +677,61 @@ impl Vm {
                 ));
             }
             let scanner = resolve_scanner(vm, args[0])?;
-            let found = match scanner {
-                CompiledOrFn::Regex(regex) => with_str_arg(vm, args[1], |target| {
-                    let char_len = if target.is_ascii() {
-                        target.len()
-                    } else {
-                        target.chars().count()
-                    };
-                    let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
-                    Ok(regex.find_in(target, start, end))
-                })??,
+            match scanner {
+                CompiledOrFn::Regex(regex) if regex.num_captures <= 16 => {
+                    let res = with_str_arg(vm, args[1], |target| {
+                        let mut caps = [(None, None); 16];
+                        let n = regex.num_captures;
+                        let hit = if target.is_ascii() {
+                            let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                            regex.find_into_slice(
+                                &AsciiSlice(target.as_bytes()),
+                                start,
+                                end,
+                                &mut caps[..n],
+                            )
+                        } else {
+                            let chars: Vec<char> = target.chars().collect();
+                            let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                            regex.find_into_slice(&CharSlice(&chars), start, end, &mut caps[..n])
+                        };
+                        Ok(hit.map(|(ms, me)| (ms, me, caps, n)))
+                    })??;
+                    Ok(emit_scan_mv(
+                        vm,
+                        res.as_ref()
+                            .map(|(ms, me, caps, n)| (*ms, *me, &caps[..*n])),
+                    ))
+                }
+                CompiledOrFn::Regex(regex) => {
+                    let found = with_str_arg(vm, args[1], |target| {
+                        let char_len = if target.is_ascii() {
+                            target.len()
+                        } else {
+                            target.chars().count()
+                        };
+                        let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
+                        Ok(regex.find_in(target, start, end))
+                    })??;
+                    Ok(emit_scan_mv(
+                        vm,
+                        found
+                            .as_ref()
+                            .map(|m| (m.start, m.end, m.captures.as_slice())),
+                    ))
+                }
                 CompiledOrFn::Fn(fn_val) => {
                     let char_len = with_str_arg(vm, args[1], |target| target.chars().count())?;
                     let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
-                    invoke_fn_scanner(vm, fn_val, args[1], start, end)?
+                    let found = invoke_fn_scanner(vm, fn_val, args[1], start, end)?;
+                    Ok(emit_scan_mv(
+                        vm,
+                        found
+                            .as_ref()
+                            .map(|m| (m.start, m.end, m.captures.as_slice())),
+                    ))
                 }
-            };
-            let Some(m) = found else {
-                vm.multiple_values.clear();
-                return Ok(Value::NIL);
-            };
-
-            let (rs_vec, re_vec) = build_reg_vecs(vm, &m.captures);
-            let sv = Value::from_fixnum(m.start as i64);
-            let ev = Value::from_fixnum(m.end as i64);
-            vm.multiple_values.clear();
-            vm.multiple_values
-                .extend_from_slice(&[sv, ev, rs_vec, re_vec]);
-            Ok(sv)
+            }
         });
 
         self.def_builtin_in_pkg("CL-PPCRE", "SCAN-TO-STRINGS", |vm, args| {
@@ -2105,16 +2148,42 @@ fn expand_replacement_template<T: RegexText + ?Sized>(
 // Pure Safe-Rust Backtracking PCRE-Compatible Regex Engine
 // ============================================================================
 
+#[inline(always)]
+fn mask_set_byte(mask: &mut [u64; 2], b: u8) {
+    if b < 128 {
+        mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+}
+
+#[inline(always)]
+fn mask_has_byte(mask: [u64; 2], b: u8) -> bool {
+    b < 128 && ((mask[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+}
+
+#[inline(always)]
+fn mask_matches_char(mask: [u64; 2], ch: char) -> bool {
+    let u = ch as u32;
+    u < 128 && ((mask[(u >> 6) as usize] >> (u & 63)) & 1) != 0
+}
+
+#[inline(always)]
+fn masks_disjoint(a: [u64; 2], b: [u64; 2]) -> bool {
+    (a[0] & b[0]) == 0 && (a[1] & b[1]) == 0
+}
+
 #[derive(Clone, Debug)]
 struct CharClass {
     negated: bool,
     ranges: Vec<(char, char)>,
     chars: Vec<char>,
     shortcut_mask: u8,
+    lut_cs: [u64; 2],
+    lut_ci: [u64; 2],
+    has_non_ascii: bool,
 }
 
 impl CharClass {
-    fn matches(&self, ch: char, ci: bool) -> bool {
+    fn matches_uncached(&self, ch: char, ci: bool) -> bool {
         let mut hit = ((self.shortcut_mask & 1) != 0 && ch.is_ascii_digit())
             || ((self.shortcut_mask & 2) != 0 && (ch.is_ascii_alphanumeric() || ch == '_'))
             || ((self.shortcut_mask & 4) != 0 && ch.is_ascii_whitespace());
@@ -2130,6 +2199,32 @@ impl CharClass {
             });
         }
         if self.negated { !hit } else { hit }
+    }
+
+    fn build_luts(&mut self) {
+        self.lut_cs = [0; 2];
+        self.lut_ci = [0; 2];
+        for b in 0u8..128u8 {
+            let ch = b as char;
+            if self.matches_uncached(ch, false) {
+                mask_set_byte(&mut self.lut_cs, b);
+            }
+            if self.matches_uncached(ch, true) {
+                mask_set_byte(&mut self.lut_ci, b);
+            }
+        }
+        self.has_non_ascii = self.negated
+            || self.chars.iter().any(|&c| (c as u32) >= 128)
+            || self.ranges.iter().any(|&(_, hi)| (hi as u32) >= 128);
+    }
+
+    #[inline(always)]
+    fn matches(&self, ch: char, ci: bool) -> bool {
+        if (ch as u32) < 128 {
+            let lut = if ci { self.lut_ci } else { self.lut_cs };
+            return mask_has_byte(lut, ch as u8);
+        }
+        self.matches_uncached(ch, ci)
     }
 }
 
@@ -2158,10 +2253,244 @@ enum RegexNode {
 
 type CaptureSnap = Vec<(Option<usize>, Option<usize>)>;
 
+type AsciiMask = [u64; 2];
+
+const INLINE_CAPTURE_CAP: usize = 8;
+
+#[allow(clippy::large_enum_variant)]
+enum CaptureSave {
+    Inline([(Option<usize>, Option<usize>); INLINE_CAPTURE_CAP], usize),
+    Heap(CaptureSnap),
+}
+
+impl CaptureSave {
+    #[inline]
+    fn save(caps: &[(Option<usize>, Option<usize>)]) -> Self {
+        if caps.len() <= INLINE_CAPTURE_CAP {
+            let mut arr = [(None, None); INLINE_CAPTURE_CAP];
+            arr[..caps.len()].copy_from_slice(caps);
+            Self::Inline(arr, caps.len())
+        } else {
+            Self::Heap(caps.to_vec())
+        }
+    }
+
+    #[inline]
+    fn restore(&self, caps: &mut [(Option<usize>, Option<usize>)]) {
+        match self {
+            Self::Inline(arr, len) => caps.copy_from_slice(&arr[..*len]),
+            Self::Heap(vec) => caps.copy_from_slice(vec),
+        }
+    }
+}
+
 struct CompiledRegex {
     nodes: Vec<RegexNode>,
     num_captures: usize,
     case_insensitive: bool,
+    anchored_start: bool,
+    start_mask: Option<AsciiMask>,
+    disjoint_prefix: Option<(usize, AsciiMask, AsciiMask)>,
+}
+
+struct RegexHints {
+    anchored_start: bool,
+    start_mask: Option<AsciiMask>,
+    disjoint_prefix: Option<(usize, AsciiMask, AsciiMask)>,
+}
+
+fn node_ascii_mask(node: &RegexNode, ci: bool) -> Option<([u64; 2], bool)> {
+    let mut mask = [0u64; 2];
+    match node {
+        RegexNode::Literal(ch) => {
+            if (*ch as u32) < 128 {
+                let b = *ch as u8;
+                mask_set_byte(&mut mask, b);
+                if ci {
+                    mask_set_byte(&mut mask, b.to_ascii_lowercase());
+                    mask_set_byte(&mut mask, b.to_ascii_uppercase());
+                }
+                Some((mask, false))
+            } else {
+                Some((mask, true))
+            }
+        }
+        RegexNode::Any => {
+            for b in 0u8..128u8 {
+                if b != b'\n' {
+                    mask_set_byte(&mut mask, b);
+                }
+            }
+            Some((mask, true))
+        }
+        RegexNode::Digit(neg) => {
+            for b in b'0'..=b'9' {
+                mask_set_byte(&mut mask, b);
+            }
+            if *neg {
+                mask[0] = !mask[0];
+                mask[1] = !mask[1];
+                Some((mask, true))
+            } else {
+                Some((mask, false))
+            }
+        }
+        RegexNode::Space(neg) => {
+            for b in 0u8..128u8 {
+                if (b as char).is_ascii_whitespace() {
+                    mask_set_byte(&mut mask, b);
+                }
+            }
+            if *neg {
+                mask[0] = !mask[0];
+                mask[1] = !mask[1];
+                Some((mask, true))
+            } else {
+                Some((mask, false))
+            }
+        }
+        RegexNode::Word(neg) => {
+            for b in 0u8..128u8 {
+                let c = b as char;
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    mask_set_byte(&mut mask, b);
+                }
+            }
+            if *neg {
+                mask[0] = !mask[0];
+                mask[1] = !mask[1];
+                Some((mask, true))
+            } else {
+                Some((mask, false))
+            }
+        }
+        RegexNode::Class(cls) => {
+            Some((if ci { cls.lut_ci } else { cls.lut_cs }, cls.has_non_ascii))
+        }
+        _ => None,
+    }
+}
+
+fn first_mandatory_ascii_mask(seq: &[RegexNode], ci: bool) -> Option<(AsciiMask, bool)> {
+    for node in seq {
+        match node {
+            RegexNode::CaptureStart(_)
+            | RegexNode::CaptureEnd(_)
+            | RegexNode::StartAnchor
+            | RegexNode::EndAnchor
+            | RegexNode::WordBoundary(_) => {}
+            RegexNode::Seq(inner) => {
+                return first_mandatory_ascii_mask(inner, ci);
+            }
+            RegexNode::Alt(branches) => {
+                let mut acc = [0u64; 2];
+                let mut non_ascii = false;
+                for br in branches {
+                    let (m, na) = first_mandatory_ascii_mask(br, ci)?;
+                    acc[0] |= m[0];
+                    acc[1] |= m[1];
+                    non_ascii |= na;
+                }
+                return Some((acc, non_ascii));
+            }
+            RegexNode::Repeat { inner, min, .. } => {
+                if *min == 0 {
+                    return None;
+                }
+                return match inner.as_ref() {
+                    RegexNode::Seq(inner_seq) => first_mandatory_ascii_mask(inner_seq, ci),
+                    other => node_ascii_mask(other, ci),
+                };
+            }
+            other => return node_ascii_mask(other, ci),
+        }
+    }
+    None
+}
+
+fn next_mandatory_ascii_mask(
+    tail: &[RegexNode],
+    rest: &[&[RegexNode]],
+    ci: bool,
+) -> Option<(AsciiMask, bool)> {
+    for (idx, node) in tail.iter().enumerate() {
+        match node {
+            RegexNode::CaptureStart(_) | RegexNode::CaptureEnd(_) => {}
+            _ => return first_mandatory_ascii_mask(&tail[idx..], ci),
+        }
+    }
+    for &seg in rest {
+        if let Some(res) = first_mandatory_ascii_mask(seg, ci) {
+            return Some(res);
+        }
+        let captures_only = seg
+            .iter()
+            .all(|n| matches!(n, RegexNode::CaptureStart(_) | RegexNode::CaptureEnd(_)));
+        if !captures_only {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_disjoint_prefix(
+    seq: &[RegexNode],
+    rest: &[&[RegexNode]],
+    ci: bool,
+) -> Option<(usize, AsciiMask, AsciiMask)> {
+    for (idx, node) in seq.iter().enumerate() {
+        match node {
+            RegexNode::CaptureStart(_) | RegexNode::CaptureEnd(_) => {}
+            RegexNode::Seq(inner) => {
+                let mut next_rest = Vec::with_capacity(rest.len() + 1);
+                next_rest.push(&seq[idx + 1..]);
+                next_rest.extend_from_slice(rest);
+                return find_disjoint_prefix(inner, &next_rest, ci);
+            }
+            RegexNode::Repeat {
+                inner,
+                min,
+                max: None,
+                greedy: true,
+            } if *min >= 1 => {
+                if let Some((atom_m, false)) = node_ascii_mask(inner, ci)
+                    && let Some((next_m, false)) =
+                        next_mandatory_ascii_mask(&seq[idx + 1..], rest, ci)
+                    && masks_disjoint(atom_m, next_m)
+                {
+                    return Some((*min, atom_m, next_m));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn compute_regex_hints(nodes: &[RegexNode], ci: bool) -> RegexHints {
+    let mut anchored_start = false;
+    for node in nodes {
+        match node {
+            RegexNode::CaptureStart(_) | RegexNode::CaptureEnd(_) => {}
+            RegexNode::StartAnchor => {
+                anchored_start = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let start_mask = first_mandatory_ascii_mask(nodes, ci).map(|(m, _)| m);
+    let disjoint_prefix = if anchored_start {
+        None
+    } else {
+        find_disjoint_prefix(nodes, &[], ci)
+    };
+    RegexHints {
+        anchored_start,
+        start_mask,
+        disjoint_prefix,
+    }
 }
 
 struct RegexMatch {
@@ -2208,10 +2537,14 @@ impl RegexParser {
 
     fn parse(mut self) -> Result<CompiledRegex, String> {
         let nodes = self.parse_alt(false)?;
+        let hints = compute_regex_hints(&nodes, self.case_insensitive);
         Ok(CompiledRegex {
             nodes,
             num_captures: self.num_captures,
             case_insensitive: self.case_insensitive,
+            anchored_start: hints.anchored_start,
+            start_mask: hints.start_mask,
+            disjoint_prefix: hints.disjoint_prefix,
         })
     }
 
@@ -2331,6 +2664,9 @@ impl RegexParser {
             ranges: Vec::new(),
             chars: Vec::new(),
             shortcut_mask: 0,
+            lut_cs: [0; 2],
+            lut_ci: [0; 2],
+            has_non_ascii: false,
         };
         if self.peek() == Some('^') {
             self.next();
@@ -2339,6 +2675,7 @@ impl RegexParser {
         let mut first = true;
         while let Some(c) = self.next() {
             if c == ']' && !first {
+                cls.build_luts();
                 return Ok(RegexNode::Class(cls));
             }
             first = false;
@@ -2463,7 +2800,42 @@ impl CompiledRegex {
         end: usize,
         captures: &mut [(Option<usize>, Option<usize>)],
     ) -> Option<(usize, usize)> {
-        for try_pos in start..=end {
+        if self.anchored_start && start > 0 {
+            return None;
+        }
+        let max_try = if self.anchored_start { start } else { end };
+        if let Some(bytes) = text.ascii_bytes() {
+            let mut try_pos = start;
+            while try_pos <= max_try {
+                if let Some(sm) = self.start_mask {
+                    while try_pos < end && try_pos <= max_try && !mask_has_byte(sm, bytes[try_pos])
+                    {
+                        try_pos += 1;
+                    }
+                    if try_pos >= end || try_pos > max_try {
+                        break;
+                    }
+                }
+                if let Some((min_rep, atom_m, next_m)) = self.disjoint_prefix {
+                    let mut p = try_pos;
+                    while p < end && mask_has_byte(atom_m, bytes[p]) {
+                        p += 1;
+                    }
+                    if p - try_pos < min_rep || p >= end || !mask_has_byte(next_m, bytes[p]) {
+                        try_pos = p + 1;
+                        continue;
+                    }
+                }
+                captures.fill((None, None));
+                if let Some(m_end) = self.match_seq(&self.nodes, &[], text, try_pos, end, captures)
+                {
+                    return Some((try_pos, m_end));
+                }
+                try_pos += 1;
+            }
+            return None;
+        }
+        for try_pos in start..=max_try {
             captures.fill((None, None));
             if let Some(m_end) = self.match_seq(&self.nodes, &[], text, try_pos, end, captures) {
                 return Some((try_pos, m_end));
@@ -2613,12 +2985,14 @@ impl CompiledRegex {
                 let mut next_rest = Vec::with_capacity(rest.len() + 1);
                 next_rest.push(&seq[1..]);
                 next_rest.extend_from_slice(rest);
+                let snap = (!caps.is_empty()).then(|| CaptureSave::save(caps));
                 for br in branches {
-                    let snap = caps.to_vec();
                     if let Some(m) = self.match_seq(br, &next_rest, text, pos, end, caps) {
                         return Some(m);
                     }
-                    caps.copy_from_slice(&snap);
+                    if let Some(ref s) = snap {
+                        s.restore(caps);
+                    }
                 }
                 None
             }
@@ -2626,11 +3000,13 @@ impl CompiledRegex {
                 let mut next_rest = Vec::with_capacity(rest.len() + 1);
                 next_rest.push(&seq[1..]);
                 next_rest.extend_from_slice(rest);
-                let snap = caps.to_vec();
+                let snap = (!caps.is_empty()).then(|| CaptureSave::save(caps));
                 if let Some(m) = self.match_seq(inner, &next_rest, text, pos, end, caps) {
                     return Some(m);
                 }
-                caps.copy_from_slice(&snap);
+                if let Some(ref s) = snap {
+                    s.restore(caps);
+                }
                 None
             }
             RegexNode::CaptureStart(id) => {
@@ -2708,15 +3084,41 @@ impl CompiledRegex {
             {
                 max_pos += 1;
             }
+            let next_m = next_mandatory_ascii_mask(tail, rest, self.case_insensitive);
+            let atom_m = node_ascii_mask(atom, self.case_insensitive);
+            let disjoint_next = matches!(
+                (atom_m, next_m),
+                (Some((am, false)), Some((nm, false))) if masks_disjoint(am, nm)
+            );
+            if disjoint_next && let Some((nm, false)) = next_m {
+                if max_pos >= end || !mask_matches_char(nm, text.char_at(max_pos)) {
+                    return None;
+                }
+                return self.match_seq(tail, rest, text, max_pos, end, caps);
+            }
             if caps.is_empty() {
+                let next_mask_strict = match next_m {
+                    Some((nm, false)) => Some(nm),
+                    _ => None,
+                };
                 if greedy {
                     for p in (cur..=max_pos).rev() {
+                        if let Some(nm) = next_mask_strict
+                            && (p >= end || !mask_matches_char(nm, text.char_at(p)))
+                        {
+                            continue;
+                        }
                         if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
                             return Some(m);
                         }
                     }
                 } else {
                     for p in cur..=max_pos {
+                        if let Some(nm) = next_mask_strict
+                            && (p >= end || !mask_matches_char(nm, text.char_at(p)))
+                        {
+                            continue;
+                        }
                         if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
                             return Some(m);
                         }
@@ -2724,20 +3126,34 @@ impl CompiledRegex {
                 }
                 return None;
             }
-            let snap = caps.to_vec();
+            let snap = CaptureSave::save(caps);
+            let next_mask_strict = match next_m {
+                Some((nm, false)) => Some(nm),
+                _ => None,
+            };
             if greedy {
                 for p in (cur..=max_pos).rev() {
+                    if let Some(nm) = next_mask_strict
+                        && (p >= end || !mask_matches_char(nm, text.char_at(p)))
+                    {
+                        continue;
+                    }
                     if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
                         return Some(m);
                     }
-                    caps.copy_from_slice(&snap);
+                    snap.restore(caps);
                 }
             } else {
                 for p in cur..=max_pos {
+                    if let Some(nm) = next_mask_strict
+                        && (p >= end || !mask_matches_char(nm, text.char_at(p)))
+                    {
+                        continue;
+                    }
                     if let Some(m) = self.match_seq(tail, rest, text, p, end, caps) {
                         return Some(m);
                     }
-                    caps.copy_from_slice(&snap);
+                    snap.restore(caps);
                 }
             }
             return None;
@@ -2810,6 +3226,7 @@ impl CompiledRegex {
 
 trait RegexText {
     fn char_at(&self, idx: usize) -> char;
+    fn ascii_bytes(&self) -> Option<&[u8]>;
     fn push_range(&self, start: usize, end: usize, out: &mut String);
 }
 
@@ -2818,6 +3235,11 @@ impl RegexText for AsciiSlice<'_> {
     #[inline(always)]
     fn char_at(&self, idx: usize) -> char {
         self.0[idx] as char
+    }
+
+    #[inline(always)]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        Some(self.0)
     }
 
     #[inline]
@@ -2833,6 +3255,11 @@ impl RegexText for CharSlice<'_> {
     #[inline(always)]
     fn char_at(&self, idx: usize) -> char {
         self.0[idx]
+    }
+
+    #[inline(always)]
+    fn ascii_bytes(&self) -> Option<&[u8]> {
+        None
     }
 
     #[inline]
