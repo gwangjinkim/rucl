@@ -87,6 +87,7 @@ pub mod host_op {
     pub const FALLBACK_CHAR_DOWNCASE: u32 = 0x801B;
     pub const FALLBACK_CHAR_UPCASE: u32 = 0x801C;
     pub const FALLBACK_POSITION2: u32 = 0x801D;
+    pub const FALLBACK_STR_EQ2: u32 = 0x801E;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -212,6 +213,7 @@ pub enum JitOp {
     CharCode,
     CodeChar,
     CharEq2,
+    StrEq2,
     CharCase {
         up: bool,
     },
@@ -475,6 +477,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::CharEq2
+        | JitOp::StrEq2
         | JitOp::Position2
         | JitOp::Schar
         | JitOp::Aref
@@ -651,6 +654,7 @@ fn run_forward_masks(
             | JitOp::Eq2
             | JitOp::Eql2
             | JitOp::CharEq2
+            | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
@@ -1109,6 +1113,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::CharEq2
+            | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Schar
             | JitOp::Aref
@@ -1781,6 +1786,50 @@ impl JitCode {
         } else {
             JitHostCallResult::Deopt
         }
+    }
+
+    /// Execute a compiled 2-argument function across `(k, v)` pairs while hoisting
+    /// `host_ptr`/`host_fn` setup across the entire batch.
+    #[inline]
+    pub fn call_2arg_batch(
+        &self,
+        pairs: &[(Value, Value)],
+        ctx: &mut JitRuntimeCtx,
+        mut host: &mut dyn JitHost,
+    ) -> Result<(), (usize, JitHostCallResult)> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if self.min_arity > 2 || self.max_arity < 2 {
+            return Err((0, JitHostCallResult::Deopt));
+        }
+        let host_fat_ptr: *mut &mut dyn JitHost = &raw mut host;
+        ctx.host_ptr = host_fat_ptr.cast::<c_void>();
+        ctx.host_fn = jit_host_trampoline as *const () as usize;
+        let mut padded = [Value::UNBOUND; 8];
+        let mut idx = 0usize;
+        while idx < pairs.len() {
+            let (k, v) = pairs[idx];
+            padded[0] = k;
+            padded[1] = v;
+            ctx.host_status = 0;
+            ctx.mv_active = 0;
+            // SAFETY: `padded` has length 8 (`>= max_arity`) with `k, v` in slots 0..2 and
+            // `Value::UNBOUND` for any omitted `&optional` slots; `ctx` points to valid runtime buffers.
+            let raw = unsafe { (self.entry)(padded.as_ptr().cast::<u64>(), ctx) };
+            let val = Value(raw);
+            if ctx.host_status != 0 {
+                ctx.host_ptr = std::ptr::null_mut();
+                return Err((idx, JitHostCallResult::HostError));
+            }
+            if val == Value::UNBOUND {
+                ctx.host_ptr = std::ptr::null_mut();
+                return Err((idx, JitHostCallResult::Deopt));
+            }
+            idx += 1;
+        }
+        ctx.host_ptr = std::ptr::null_mut();
+        Ok(())
     }
 
     /// Execute native code with host bridge, active closure index, and multiple-value flag tracking.

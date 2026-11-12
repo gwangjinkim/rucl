@@ -13255,30 +13255,8 @@ impl Vm {
                 .get(2)
                 .and_then(|v| v.as_fixnum())
                 .map(|n| n.max(0) as usize);
-            if let Some((b_start, b_end)) = vm.heap.with_str(seq, |s| {
-                if s.is_ascii() {
-                    let st = start.min(s.len());
-                    let en = end_opt.unwrap_or(s.len()).min(s.len()).max(st);
-                    (st, en)
-                } else {
-                    let mut st = s.len();
-                    let mut en = s.len();
-                    for (count, (idx, _)) in s.char_indices().enumerate() {
-                        if count == start {
-                            st = idx;
-                        }
-                        if Some(count) == end_opt {
-                            en = idx;
-                            break;
-                        }
-                    }
-                    (st, en.max(st))
-                }
-            }) {
-                Ok(vm
-                    .heap
-                    .alloc_substr(seq, b_start, b_end)
-                    .unwrap_or_else(|| vm.heap.alloc_str("")))
+            if let Some(sub) = vm.heap.alloc_subseq_str(seq, start, end_opt) {
+                Ok(sub)
             } else if seq.is_list() {
                 let items = vm
                     .heap
@@ -13301,11 +13279,28 @@ impl Vm {
                     total_bytes += len;
                 }
             }
+            if total_bytes <= 6 {
+                let mut buf = [0u8; 6];
+                let mut pos = 0usize;
+                for &a in &args[1..] {
+                    let _ = vm.heap.with_str(a, |s| {
+                        let end = (pos + s.len()).min(6);
+                        buf[pos..end].copy_from_slice(&s.as_bytes()[..(end - pos)]);
+                        pos = end;
+                    });
+                }
+                if let Some(short) = std::str::from_utf8(&buf[..pos])
+                    .ok()
+                    .and_then(Value::from_short_str)
+                {
+                    return Ok(short);
+                }
+            }
             let mut out = String::with_capacity(total_bytes);
             for &a in &args[1..] {
                 let _ = vm.heap.with_str(a, |s| out.push_str(s));
             }
-            Ok(vm.heap.alloc_str(&out))
+            Ok(vm.heap.alloc_owned_str(out))
         });
 
         self.register_sbcl_compat_packages();

@@ -2578,3 +2578,141 @@ fn inline_lexical_cells_and_upvals() {
     );
     assert_eq!(host.bridge_val, Value::from_fixnum(905));
 }
+
+#[test]
+fn jit_2arg_batch_and_inline_str_eq2() {
+    use rucl_core::Value;
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct StrBatchHost {
+        calls: Vec<u32>,
+    }
+    impl JitHost for StrBatchHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push(op_kind);
+            if op_kind == host_op::FALLBACK_STR_EQ2 {
+                // Distinct heap string / symbol fallback returns NIL in mock unless equal raw
+                Some(if args[0] == args[1] {
+                    Value::T
+                } else {
+                    Value::NIL
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    let str_eq_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::StrEq2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile StrEq2");
+
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &[]);
+    let mut host = StrBatchHost { calls: Vec::new() };
+
+    let s_beta1 = Value::from_short_str("beta").unwrap();
+    let s_beta2 = Value::from_short_str("beta").unwrap();
+    let s_alph = Value::from_short_str("alph").unwrap();
+    let heap_a = Value::from_vector(1, 0);
+    let heap_b = Value::from_vector(1, 1);
+
+    // Inline ShortStr equality/inequality & identical heap-string check: 0 host calls!
+    assert_eq!(
+        str_eq_prog.call_with_ctx(&[s_beta1, s_beta2], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(
+        str_eq_prog.call_with_ctx(&[s_beta1, s_alph], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        str_eq_prog.call_with_ctx(&[heap_a, heap_a], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    // Distinct heap strings fall back to FALLBACK_STR_EQ2 cleanly.
+    assert_eq!(
+        str_eq_prog.call_with_ctx(&[heap_a, heap_b], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(host.calls, vec![host_op::FALLBACK_STR_EQ2]);
+    host.calls.clear();
+
+    // Fused StrEq2 + JumpIfNil works for ShortStr, identical heap strings, and fallback.
+    let fused_str_eq_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::StrEq2,
+            JitOp::JumpIfNil(6),
+            JitOp::Const(Value::from_fixnum(111)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(222)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile fused StrEq2");
+    assert_eq!(
+        fused_str_eq_prog.call_with_ctx(&[s_beta1, s_beta2], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(111))
+    );
+    assert_eq!(
+        fused_str_eq_prog.call_with_ctx(&[s_beta1, s_alph], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(222))
+    );
+    assert_eq!(
+        fused_str_eq_prog.call_with_ctx(&[heap_a, heap_a], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(111))
+    );
+    assert_eq!(host.calls, Vec::new());
+    assert_eq!(
+        fused_str_eq_prog.call_with_ctx(&[heap_a, heap_b], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(222))
+    );
+    assert_eq!(host.calls, vec![host_op::FALLBACK_STR_EQ2]);
+    host.calls.clear();
+
+    // call_2arg_batch runs fixnum 2-arg function cleanly and stops on HostError index.
+    let add_prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Add2");
+    let ok_pairs: Vec<(Value, Value)> = (0..10)
+        .map(|i| (Value::from_fixnum(i), Value::from_fixnum(i * 2)))
+        .collect();
+    assert_eq!(
+        add_prog.call_2arg_batch(&ok_pairs, &mut ctx, &mut host),
+        Ok(())
+    );
+
+    let mut mixed_pairs = ok_pairs;
+    mixed_pairs.push((Value::NIL, Value::from_fixnum(1)));
+    assert_eq!(
+        add_prog.call_2arg_batch(&mixed_pairs, &mut ctx, &mut host),
+        Err((10, JitHostCallResult::HostError))
+    );
+}

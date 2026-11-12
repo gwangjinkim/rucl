@@ -3605,3 +3605,48 @@ fn ansi_p33_jit_capturing_closure_calls() {
         )
     );
 }
+
+#[test]
+fn ansi_p34_jit_maphash_batch_and_inline_string_eq() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p34-eq-check (a b)
+                 (and (string= a b)
+                      (string= \"hello\" a)
+                      (not (string= \"hello\" \"world\"))
+                      (string= \"longer-heap-string\" \"longer-heap-string\")
+                      (not (string= \"longer-heap-string-1\" \"longer-heap-string-2\"))))
+               (defun p34-maphash-run ()
+                 (let ((ht (make-hash-table :test #'equal))
+                       (sum 0)
+                       (hits 0))
+                   (dotimes (i 25)
+                     (setf (gethash (format nil \"k-~D\" i) ht) i))
+                   (maphash (lambda (k v)
+                              (incf sum v)
+                              (when (string= k \"k-10\")
+                                (incf hits)))
+                            ht)
+                   ;; Verify dynamic-extent / unwind still works cleanly in batch maphash
+                   (let ((early
+                           (block done
+                             (maphash (lambda (k v)
+                                        (when (= v 12)
+                                          (return-from done k)))
+                                      ht)
+                             nil)))
+                     (list sum hits early (p34-eq-check \"hello\" (subseq \"zzhellozz\" 2 7))
+                           (sb-ext:function-tier #'p34-eq-check)))))
+               (dotimes (_ 140)
+                 (p34-eq-check \"hello\" \"hello\"))
+               (p34-maphash-run))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!("(300 1 \"k-12\" T {expected_tier})")
+    );
+}
