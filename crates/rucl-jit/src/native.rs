@@ -124,6 +124,7 @@ pub mod host_op {
                 | CALL_BC
                 | CALL_INDIRECT
                 | CALL_SETF_FN
+                | MAKE_CLOSURE
                 | COLLECT_MV
                 | PUSH_MV
                 | APPLY_COLLECTED_MV
@@ -1445,6 +1446,8 @@ pub struct JitRuntimeCtx {
     pub vec_fps_ptr: *const i32,
     pub jit_arities_ptr: *const u32,
     pub jit_arities_len: u32,
+    pub closure_bcs_len: u32,
+    pub closure_bcs_ptr: *const u32,
 }
 
 impl JitRuntimeCtx {
@@ -1476,6 +1479,8 @@ impl JitRuntimeCtx {
             vec_fps_ptr: std::ptr::null(),
             jit_arities_ptr: std::ptr::null(),
             jit_arities_len: 0,
+            closure_bcs_len: 0,
+            closure_bcs_ptr: std::ptr::null(),
         }
     }
 
@@ -1484,6 +1489,13 @@ impl JitRuntimeCtx {
     pub fn set_jit_arities(&mut self, arities: &[u32]) {
         self.jit_arities_len = arities.len().min(u32::MAX as usize) as u32;
         self.jit_arities_ptr = arities.as_ptr();
+    }
+
+    /// Expose flat `Closure -> Option<bc_idx>` (`u32::MAX` if None) map for inline closure dispatch.
+    #[inline]
+    pub fn set_closure_bcs(&mut self, bcs: &[u32]) {
+        self.closure_bcs_len = bcs.len().min(u32::MAX as usize) as u32;
+        self.closure_bcs_ptr = bcs.as_ptr();
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).
@@ -1831,6 +1843,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_ptr), 112);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_ptr), 120);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_len), 132);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_ptr), 136);
     }
 
     #[test]

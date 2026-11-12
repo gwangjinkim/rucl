@@ -694,6 +694,8 @@ pub struct Vm {
     pub(crate) jit_entries: Vec<usize>,
     /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
     pub(crate) jit_arities: Vec<u32>,
+    /// Flat `Closure -> Option<bc_idx>` (`u32::MAX` if None) map for native ARM64 `CallIndirect`.
+    pub(crate) jit_closure_bcs: Vec<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -786,6 +788,7 @@ impl Vm {
             bc_stack_pool: Vec::new(),
             jit_entries: Vec::new(),
             jit_arities: Vec::new(),
+            jit_closure_bcs: Vec::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),

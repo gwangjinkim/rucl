@@ -3556,3 +3556,52 @@ fn ansi_p33_zero_copy_string_inplace_nreverse_and_fast_maphash() {
         "((3 2 1) T :TYPE-ERR T T NIL \"dcba\" #(3 2 1) #(6 5 4) T T T 1 T \"bcd\" \"éll\" \"alpha::beta\" 75)"
     );
 }
+
+#[test]
+fn ansi_p33_jit_capturing_closure_calls() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p33-make-adder (x) (lambda (y) (+ x y)))
+               (defun p33-nested-closure (a)
+                 (let ((inner (lambda (b) (incf a b))))
+                   (lambda (n)
+                     (let ((s 0))
+                       (dotimes (i n)
+                         (incf s (funcall inner i)))
+                       (cons s a)))))
+               (defun p33-err-closure (k)
+                 (let ((bad (lambda (z) (if (= z 0) (error \"boom\") (+ k z))))
+                       (good (lambda (z) (+ k z))))
+                   (list
+                     (handler-case (funcall bad 0)
+                       (error () (funcall good 5)))
+                     (funcall good 7))))
+               (defun p33-run ()
+                 (let ((f10 (p33-make-adder 10))
+                       (f20 (p33-make-adder 20))
+                       (c1 (p33-nested-closure 100))
+                       (c2 (p33-nested-closure 1000))
+                       (sum 0))
+                   (dotimes (i 150)
+                     (incf sum (funcall f10 i))
+                     (incf sum (funcall f20 i)))
+                   (list sum
+                         (funcall c1 5)
+                         (funcall c2 4)
+                         (funcall c1 2)
+                         (p33-err-closure 30)
+                         (sb-ext:function-tier f10)
+                         (sb-ext:function-tier #'p33-run))))
+               (p33-run))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!(
+            "(26850 (520 . 110) (4010 . 1006) (221 . 111) (35 37) {expected_tier} {expected_tier})"
+        )
+    );
+}

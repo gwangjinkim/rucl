@@ -7256,6 +7256,15 @@ impl Vm {
         }
         ctx.set_inst_descs(&self.jit_inst_descs);
         ctx.set_jit_arities(&self.jit_arities);
+        if self.jit_closure_bcs.len() < self.closures.len() {
+            let start = self.jit_closure_bcs.len();
+            self.jit_closure_bcs.extend(
+                self.closures[start..]
+                    .iter()
+                    .map(|c| c.compiled_bc.unwrap_or(u32::MAX)),
+            );
+        }
+        ctx.set_closure_bcs(&self.jit_closure_bcs);
     }
 
     fn call_closure_fast(&mut self, c_idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
@@ -9186,6 +9195,9 @@ impl Vm {
                 let bc_idx = compiled.bc_idx;
                 self.closures[c_idx].upval_cells = seeded_cids;
                 self.closures[c_idx].compiled_bc = Some(bc_idx);
+                if c_idx < self.jit_closure_bcs.len() {
+                    self.jit_closure_bcs[c_idx] = bc_idx;
+                }
                 if let Some(fn_sym) = closure.name
                     && closure.upval_cells.is_empty()
                     && closure.env.is_empty()
@@ -10608,11 +10620,11 @@ impl crate::Vm {
                 }),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
+                    let p_bc = proto.bc_idx;
+                    if !visiting.contains(&p_bc) {
+                        let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
+                    }
                     if proto.captures.is_empty() && proto.name.is_none() {
-                        let p_bc = proto.bc_idx;
-                        if !visiting.contains(&p_bc) {
-                            let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
-                        }
                         out_ops.push(JitOp::Const(Value::from_function(2, p_bc)));
                         continue;
                     }
