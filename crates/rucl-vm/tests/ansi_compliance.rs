@@ -3396,3 +3396,115 @@ fn ansi_p31_jit_list_length_and_call_builtin_invalidation() {
         format!("(0 4 90 :DOTTED-ERR 7 107 {expected_tier})")
     );
 }
+
+#[test]
+fn ansi_p32_native_closure_fast_and_fused_predicates() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p32-pred-branches (x y c)
+                 (let ((score 0))
+                   (when (consp x) (incf score 1))
+                   (unless (listp x) (incf score 2))
+                   (when (eq x y) (incf score 4))
+                   (when (not (consp y)) (incf score 8))
+                   (when (char= c #\\a) (incf score 16))
+                   (when (< 1.5 (if (numberp y) y 0.0)) (incf score 32))
+                   score))
+               (defun p32-combinator-driver (n)
+                 (let ((c1 (alexandria:curry #'+ 10))
+                       (c2 (alexandria:rcurry #'- 3))
+                       (comp (alexandria:compose #'1+ (alexandria:curry #'* 2)))
+                       (conj (alexandria:conjoin #'integerp #'plusp))
+                       (disj (alexandria:disjoin #'stringp #'symbolp))
+                       (k (constantly 7))
+                       (acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (+ (funcall c1 i)
+                                  (funcall c2 i)
+                                  (funcall comp i)
+                                  (if (funcall conj i) 1 0)
+                                  (if (funcall disj (if (evenp i) :ok 1)) 1 0)
+                                  (funcall k i))))))
+               (dotimes (i 200)
+                 (p32-pred-branches '(1) nil #\\b))
+               (list
+                 (p32-pred-branches '(1) '(2) #\\a)
+                 (p32-pred-branches 5 5 #\\b)
+                 (p32-pred-branches nil nil #\\a)
+                 (p32-combinator-driver 10)
+                 (sb-ext:function-tier #'p32-pred-branches)
+                 (sb-ext:function-tier #'p32-combinator-driver)))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    // p32-pred-branches('(1), '(2), #\a) = 1 + 16 = 17
+    // p32-pred-branches(5, 5, #\b) = 2 + 4 + 8 + 32 = 46
+    // p32-pred-branches(nil, nil, #\a) = 4 + 8 + 16 = 28
+    // p32-combinator-driver(10):
+    //   sum(i+10) = 45 + 100 = 145
+    //   sum(i-3) = 45 - 30 = 15
+    //   sum(2i+1) = 90 + 10 = 100
+    //   conj(i) for 1..9 = 9
+    //   disj(:ok on evens) = 5
+    //   k = 70 -> total = 344
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!("(17 46 28 344 {expected_tier} {expected_tier})")
+    );
+}
+
+#[test]
+fn ansi_p32_inline_list_hof_transforms() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p32-map-bias (bias xs)
+                 (incf bias 5)
+                 (mapcar (lambda (x) (+ x bias)) xs))
+               (defun p32-keep-eq (item seq)
+                 (remove-if-not (lambda (x) (eql x item)) seq))
+               (defun p32-drop-even (seq)
+                 (remove-if #'evenp seq))
+               (defun p32-all-pos (seq)
+                 (every #'plusp seq))
+               (defun p32-any-big (xs)
+                 (some (lambda (x) (and (> x 10) (* x 2))) xs))
+               (let ((order nil))
+                 (let ((m-res (p32-map-bias 5 '(1 2 3)))
+                       (m-nil (mapcar #'1+ nil))
+                       (k-list (p32-keep-eq 2 '(1 2 3 2 4)))
+                       (k-vec (p32-keep-eq 2 #(1 2 3 2)))
+                       (d-list (p32-drop-even '(1 2 3 4 5)))
+                       (d-str (remove-if (lambda (c) (digit-char-p c)) \"a1b2\"))
+                       (e1 (p32-all-pos '(1 2 3)))
+                       (e2 (p32-all-pos '(1 0 3)))
+                       (e3 (p32-all-pos nil))
+                       (e4 (every #'plusp #(1 2 3)))
+                       (s1 (p32-any-big '(1 5 12 20)))
+                       (s2 (some #'evenp #(1 3 4 5)))
+                       (dotted-err (handler-case (mapcar #'1+ '(1 . 2))
+                                     (type-error () :dotted-err)))
+                       (ord-res (mapcar (progn (push :fn order) #'1+)
+                                        (progn (push :seq order) '(10 20))))
+                       (shadow-res (flet ((mapcar (f s) (list :shadow (funcall f (car s)))))
+                                     (mapcar #'1+ '(9)))))
+                   (dotimes (i 200)
+                     (p32-keep-eq 2 '(1 2 3 2 4))
+                     (p32-all-pos '(1 2 3)))
+                   (list m-res m-nil k-list k-vec d-list d-str e1 e2 e3 e4 s1 s2
+                         dotted-err ord-res (nreverse order) shadow-res
+                         (sb-ext:function-tier #'p32-keep-eq)
+                         (sb-ext:function-tier #'p32-all-pos)))))",
+        )
+        .unwrap();
+    let expected_tier = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
+    assert_eq!(
+        vm.heap.prin1(res),
+        format!(
+            "((11 12 13) NIL (2 2) #(2 2) (1 3 5) \"ab\" T NIL T T 24 T :DOTTED-ERR (11 21) (:FN :SEQ) (:SHADOW 10) {expected_tier} {expected_tier})"
+        )
+    );
+}

@@ -1986,3 +1986,204 @@ fn jit_inline_proper_list_length_and_fallbacks() {
         ]
     );
 }
+
+#[test]
+fn jit_fused_boolean_predicate_branches() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitCmp, JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct FusedHost {
+        calls: Vec<(u32, Value, Value)>,
+    }
+    impl JitHost for FusedHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push((op_kind, args[0], args[1]));
+            if op_kind == host_op::FALLBACK_CMP_LT {
+                // Float 1.5 < 2.5 -> T
+                let a = args[0].as_f32().unwrap_or(0.0);
+                let b = args[1].as_f32().unwrap_or(0.0);
+                Some(if a < b { Value::T } else { Value::NIL })
+            } else {
+                Some(Value::NIL)
+            }
+        }
+    }
+
+    // Fused Consp + JumpIfNil and JumpIfTruthy
+    let consp_br = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::Consp,
+            JitOp::JumpIfNil(5),
+            JitOp::Const(Value::from_fixnum(100)),
+            JitOp::Return,
+            JitOp::GetLocal(0),
+            JitOp::Listp,
+            JitOp::JumpIfTruthy(10),
+            JitOp::Const(Value::from_fixnum(300)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(200)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile consp/listp fused");
+
+    // Fused Not + JumpIfNil, Eq2 + JumpIfTruthy, CharEq2 + JumpIfNil, Cmp2(Lt) + JumpIfNil
+    let multi_br = compile_jit(&JitProgram {
+        arity: 4,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::Not,
+            JitOp::JumpIfNil(5),
+            JitOp::Const(Value::from_fixnum(1)),
+            JitOp::Return,
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Eq2,
+            JitOp::JumpIfTruthy(11),
+            JitOp::Const(Value::from_fixnum(2)),
+            JitOp::Return,
+            JitOp::GetLocal(2),
+            JitOp::Const(Value::from_char('a')),
+            JitOp::CharEq2,
+            JitOp::JumpIfNil(17),
+            JitOp::Const(Value::from_fixnum(3)),
+            JitOp::Return,
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Cmp2(JitCmp::Lt),
+            JitOp::JumpIfNil(23),
+            JitOp::Const(Value::from_fixnum(4)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(5)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile multi fused");
+
+    let mut arena = ConsArena::with_nursery_capacity(128);
+    let cell = arena.cons(Value::from_fixnum(1), Value::NIL);
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = FusedHost { calls: Vec::new() };
+
+    assert_eq!(
+        consp_br.call_with_ctx(&[cell], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(100))
+    );
+    assert_eq!(
+        consp_br.call_with_ctx(&[Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(200))
+    );
+    assert_eq!(
+        consp_br.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(300))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    assert_eq!(
+        multi_br.call_with_ctx(
+            &[
+                Value::NIL,
+                Value::from_fixnum(0),
+                Value::from_char('b'),
+                Value::NIL
+            ],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(1))
+    );
+    assert_eq!(
+        multi_br.call_with_ctx(
+            &[
+                Value::from_fixnum(5),
+                Value::from_fixnum(6),
+                Value::from_char('b'),
+                Value::NIL
+            ],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(2))
+    );
+    assert_eq!(
+        multi_br.call_with_ctx(
+            &[
+                Value::from_fixnum(5),
+                Value::from_fixnum(5),
+                Value::from_char('a'),
+                Value::NIL
+            ],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(3))
+    );
+    assert_eq!(
+        multi_br.call_with_ctx(
+            &[
+                Value::from_fixnum(5),
+                Value::from_fixnum(5),
+                Value::from_char('z'),
+                Value::NIL
+            ],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(5))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    let cmp_br = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Cmp2(JitCmp::Lt),
+            JitOp::JumpIfNil(6),
+            JitOp::Const(Value::from_fixnum(4)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(5)),
+            JitOp::Return,
+        ],
+    })
+    .expect("compile cmp_br fused");
+
+    // Float fallback through fused Cmp2(Lt) + JumpIfNil
+    assert_eq!(
+        cmp_br.call_with_ctx(
+            &[Value::from_f32(1.5), Value::from_f32(2.5)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(4))
+    );
+    assert_eq!(
+        cmp_br.call_with_ctx(
+            &[Value::from_f32(3.5), Value::from_f32(2.5)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(5))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    let sym = Value::from_symbol_raw(7);
+    assert_eq!(
+        cmp_br.call_with_ctx(&[sym, Value::from_fixnum(1)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(5))
+    );
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(host.calls[0].0, host_op::FALLBACK_CMP_LT);
+}

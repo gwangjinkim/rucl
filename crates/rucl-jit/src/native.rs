@@ -111,6 +111,38 @@ pub mod host_op {
     pub const fn preserves_mv(kind: u32) -> bool {
         matches!(kind, UNBIND_DYNAMIC)
     }
+
+    /// Returns `true` if `kind` may allocate/mutate `conses`, `floats`, `vectors`,
+    /// `instances`, or `jit_entries` (or invoke arbitrary Lisp handlers), requiring
+    /// `refresh_jit_ctx` before resuming native JIT execution.
+    #[must_use]
+    pub const fn may_reallocate_jit_ctx(kind: u32) -> bool {
+        matches!(
+            kind,
+            CALL_GLOBAL
+                | CALL_BUILTIN
+                | CALL_BC
+                | CALL_INDIRECT
+                | CALL_SETF_FN
+                | COLLECT_MV
+                | PUSH_MV
+                | APPLY_COLLECTED_MV
+                | SET_ELEM
+                | SET_FILL_POINTER
+                | TYPEP_CONST
+                | ASSERT_FAIL
+                | SIGNAL_CONDITION
+                | SET_SUBSEQ
+                | VECTOR_PUSH2
+                | VECTOR_PUSH_EXTEND
+                | FALLBACK_ADD2
+                | FALLBACK_SUB2
+                | FALLBACK_MUL2
+                | FALLBACK_DIV2
+                | FALLBACK_MOD2
+                | FALLBACK_CONS
+        )
+    }
 }
 
 /// Safe callback trait implemented by `Vm` for host-assisted Tier-2 JIT operations.
@@ -1779,5 +1811,20 @@ mod tests {
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_ptr), 112);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_ptr), 120);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
+    }
+
+    #[test]
+    fn host_op_may_reallocate_jit_ctx_matches_classification() {
+        use super::host_op;
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_GLOBAL));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_GLOBAL_FN));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::GETHASH));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::SET_GETHASH));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_CELL));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::AREF));
+        assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_GLOBAL));
+        assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_INDIRECT));
+        assert!(host_op::may_reallocate_jit_ctx(host_op::FALLBACK_CONS));
+        assert!(host_op::may_reallocate_jit_ctx(host_op::VECTOR_PUSH_EXTEND));
     }
 }
