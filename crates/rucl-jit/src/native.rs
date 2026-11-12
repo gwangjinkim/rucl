@@ -50,6 +50,7 @@ pub mod host_op {
     pub const GET_CONST: u32 = 40;
     pub const SET_SUBSEQ: u32 = 41;
     pub const TAKE_MV_PAIR: u32 = 42;
+    pub const NTH_VALUE_CONST: u32 = 43;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;

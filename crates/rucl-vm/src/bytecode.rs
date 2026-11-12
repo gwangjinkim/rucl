@@ -218,6 +218,8 @@ pub enum Op {
     },
     /// Collect primary value + `multiple_values` into a list: pops `primary`, pushes list.
     CollectMV,
+    /// Extract `idx`-th value from `(primary, multiple_values...)` without consing, clearing `multiple_values`: pops `primary`, pushes value.
+    NthValueConst(u16),
     /// Check `(typep val consts[type_const])`: pops `val`, pushes `T`/`NIL`.
     TypepConst(u32),
     /// Raise assertion failure `"The assertion <form> failed."` for `consts[form_const]`.
@@ -3119,6 +3121,37 @@ impl Vm {
                 let local_fn_shadowed = scope.resolve_local_fn(sym).is_some()
                     || scope.self_fn_sym == Some(sym)
                     || scope.has_outer_local_fn(sym);
+                if !local_fn_shadowed
+                    && self.heap.symbols.name(sym) == "NTH"
+                    && items.len() == 3
+                    && let Some(idx) = items[1].as_fixnum()
+                    && (0..=i64::from(u16::MAX)).contains(&idx)
+                    && let Ok(mvl_items) = self.heap.list_to_vec(items[2])
+                    && mvl_items.len() == 2
+                    && let Some(mvl_raw) = mvl_items[0].as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(mvl_raw)) == "MULTIPLE-VALUE-LIST"
+                    && scope.resolve_local_fn(SymbolId(mvl_raw)).is_none()
+                    && scope.self_fn_sym != Some(SymbolId(mvl_raw))
+                    && !scope.has_outer_local_fn(SymbolId(mvl_raw))
+                {
+                    let mv_form = mvl_items[1];
+                    let base_depth = scope.stack_depth;
+                    let single_val = is_obviously_single_value(mv_form, &self.heap);
+                    if !single_val {
+                        chunk.emit(Op::ClearMV);
+                    }
+                    self.compile_expr(mv_form, chunk, scope, macro_env)?;
+                    if idx == 0 {
+                        chunk.emit(Op::ClearMV);
+                    } else {
+                        if single_val {
+                            chunk.emit(Op::ClearMV);
+                        }
+                        chunk.emit(Op::NthValueConst(idx as u16));
+                    }
+                    scope.stack_depth = base_depth + 1;
+                    return Ok(());
+                }
                 if local_fn_shadowed
                     && matches!(
                         compile_op,
@@ -5895,16 +5928,18 @@ impl Vm {
             let uses_floats = chunk.jit_uses_floats;
             let has_loop = chunk.has_loop;
             if needs_prep {
-                let mut prep = Vec::with_capacity(eff_arity as usize);
-                prep.extend_from_slice(args);
-                if let Err(sig) =
-                    self.enter_chunk_frame(&mut prep, 0, args.len(), bc_idx, Value::NIL)
-                {
+                let mut prep_buf = [Value::UNBOUND; 64];
+                if let Err(sig) = self.prepare_chunk_slots(
+                    args,
+                    &mut prep_buf[..eff_arity as usize],
+                    bc_idx,
+                    Value::NIL,
+                ) {
                     return Some(Err(sig));
                 }
                 return self.call_jit_with_vm(
                     &jit,
-                    &prep,
+                    &prep_buf[..eff_arity as usize],
                     closure_idx,
                     uses_cons,
                     uses_floats,
@@ -6132,6 +6167,15 @@ impl Vm {
                     let mvs = std::mem::take(&mut self.multiple_values);
                     self.heap.list(&mvs)
                 })
+            }
+            host_op::NTH_VALUE_CONST => {
+                let idx = op_arg as usize;
+                if self.multiple_values.is_empty() {
+                    Ok(if idx == 0 { args[0] } else { Value::NIL })
+                } else {
+                    let mvs = std::mem::take(&mut self.multiple_values);
+                    Ok(mvs.get(idx).copied().unwrap_or(Value::NIL))
+                }
             }
             host_op::BIND_MV_1 => {
                 let primary = args[0];
@@ -6563,6 +6607,133 @@ impl Vm {
         }
     }
 
+    /// Fill `out` (`len == eff_arity`) from raw call `args` according to `bytecode_chunks[bc_idx]`'s lambda list.
+    fn prepare_chunk_slots(
+        &mut self,
+        args: &[Value],
+        out: &mut [Value],
+        bc_idx: u32,
+        callee_sym_val: Value,
+    ) -> Result<(), ControlSignal> {
+        let argc = args.len();
+        let Some(ref spec) = self.bytecode_chunks[bc_idx as usize].param_spec else {
+            let expected = self.bytecode_chunks[bc_idx as usize].arity;
+            if argc != expected as usize {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Expected {expected} arguments, got {argc}"),
+                    callee_sym_val,
+                ));
+            }
+            out[..argc].copy_from_slice(args);
+            return Ok(());
+        };
+        let min_a = spec.min_arity as usize;
+        if argc < min_a {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Expected at least {min_a} arguments, got {argc}"),
+                callee_sym_val,
+            ));
+        }
+        let has_rest = spec.has_rest;
+        let has_keys = spec.has_keys;
+        let allow_other_keys = spec.allow_other_keys;
+        let opt_len = spec.opt_supplied_p.len();
+        let key_len = spec.keys.len();
+        if !has_rest
+            && !has_keys
+            && let Some(max_a) = spec.max_arity
+            && argc > max_a as usize
+        {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Expected at most {max_a} arguments, got {argc}"),
+                callee_sym_val,
+            ));
+        }
+        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+            out[..argc].copy_from_slice(args);
+            out[argc..].fill(Value::UNBOUND);
+            return Ok(());
+        }
+        let mut arg_idx = min_a;
+        out[..min_a].copy_from_slice(&args[..min_a]);
+        let mut out_idx = min_a;
+        for i in 0..opt_len {
+            let has_sp = self.bytecode_chunks[bc_idx as usize]
+                .param_spec
+                .as_ref()
+                .unwrap()
+                .opt_supplied_p[i];
+            if arg_idx < args.len() {
+                out[out_idx] = args[arg_idx];
+                out_idx += 1;
+                arg_idx += 1;
+                if has_sp {
+                    out[out_idx] = Value::T;
+                    out_idx += 1;
+                }
+            } else {
+                out[out_idx] = Value::UNBOUND;
+                out_idx += 1;
+                if has_sp {
+                    out[out_idx] = Value::NIL;
+                    out_idx += 1;
+                }
+            }
+        }
+        if has_rest {
+            out[out_idx] = if arg_idx < args.len() {
+                self.heap.list(&args[arg_idx..])
+            } else {
+                Value::NIL
+            };
+            out_idx += 1;
+        }
+        if has_keys {
+            let key_slice = &args[arg_idx..];
+            let spec_keys = &self.bytecode_chunks[bc_idx as usize]
+                .param_spec
+                .as_ref()
+                .unwrap()
+                .keys;
+            Self::check_keyword_pairs(
+                &self.heap,
+                self.kw_allow_other_keys,
+                key_slice,
+                spec_keys,
+                allow_other_keys,
+                callee_sym_val,
+            )?;
+            for i in 0..key_len {
+                let spec_ref = self.bytecode_chunks[bc_idx as usize]
+                    .param_spec
+                    .as_ref()
+                    .unwrap();
+                let kw_sym = spec_ref.keys[i];
+                let has_sp = spec_ref.key_supplied_p[i];
+                let kw_val = Value::from_symbol_raw(kw_sym.0);
+                if let Some(v) = Self::lookup_keyword_pair(key_slice, kw_val) {
+                    out[out_idx] = v;
+                    out_idx += 1;
+                    if has_sp {
+                        out[out_idx] = Value::T;
+                        out_idx += 1;
+                    }
+                } else {
+                    out[out_idx] = Value::UNBOUND;
+                    out_idx += 1;
+                    if has_sp {
+                        out[out_idx] = Value::NIL;
+                        out_idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Prepare frame slots at `stack[frame_base..]` for `bytecode_chunks[bc_idx]`
     /// given `argc` pushed arguments. Fast no-op when fixed arity matches.
     fn enter_chunk_frame(
@@ -6592,24 +6763,18 @@ impl Vm {
                 callee_sym_val,
             ));
         }
-        let has_rest = spec.has_rest;
-        let has_keys = spec.has_keys;
-        let allow_other_keys = spec.allow_other_keys;
-        let opt_len = spec.opt_supplied_p.len();
-        let key_len = spec.keys.len();
-        if !has_rest
-            && !has_keys
-            && let Some(max_a) = spec.max_arity
-            && argc > max_a as usize
-        {
-            return Err(self.make_error(
-                "PROGRAM-ERROR",
-                &format!("Expected at most {max_a} arguments, got {argc}"),
-                callee_sym_val,
-            ));
-        }
-        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
-            stack.resize(frame_base + spec.total_param_slots as usize, Value::UNBOUND);
+        let total_slots = spec.total_param_slots as usize;
+        if !spec.has_rest && !spec.has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
+            if let Some(max_a) = spec.max_arity
+                && argc > max_a as usize
+            {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Expected at most {max_a} arguments, got {argc}"),
+                    callee_sym_val,
+                ));
+            }
+            stack.resize(frame_base + total_slots, Value::UNBOUND);
             return Ok(());
         }
         let mut buf = [Value::NIL; 16];
@@ -6621,77 +6786,13 @@ impl Vm {
             heap_buf.extend_from_slice(&stack[frame_base..frame_base + argc]);
             &heap_buf
         };
-        stack.truncate(frame_base);
-        let mut arg_idx = 0usize;
-        for _ in 0..min_a {
-            stack.push(args[arg_idx]);
-            arg_idx += 1;
-        }
-        for i in 0..opt_len {
-            let has_sp = self.bytecode_chunks[bc_idx as usize]
-                .param_spec
-                .as_ref()
-                .unwrap()
-                .opt_supplied_p[i];
-            if arg_idx < args.len() {
-                stack.push(args[arg_idx]);
-                arg_idx += 1;
-                if has_sp {
-                    stack.push(Value::T);
-                }
-            } else {
-                stack.push(Value::UNBOUND);
-                if has_sp {
-                    stack.push(Value::NIL);
-                }
-            }
-        }
-        if has_rest {
-            let rest_list = if arg_idx < args.len() {
-                self.heap.list(&args[arg_idx..])
-            } else {
-                Value::NIL
-            };
-            stack.push(rest_list);
-        }
-        if has_keys {
-            let key_slice = &args[arg_idx..];
-            let spec_keys = &self.bytecode_chunks[bc_idx as usize]
-                .param_spec
-                .as_ref()
-                .unwrap()
-                .keys;
-            Self::check_keyword_pairs(
-                &self.heap,
-                self.kw_allow_other_keys,
-                key_slice,
-                spec_keys,
-                allow_other_keys,
-                callee_sym_val,
-            )?;
-            for i in 0..key_len {
-                let spec_ref = self.bytecode_chunks[bc_idx as usize]
-                    .param_spec
-                    .as_ref()
-                    .unwrap();
-                let kw_sym = spec_ref.keys[i];
-                let has_sp = spec_ref.key_supplied_p[i];
-                let kw_val = Value::from_symbol_raw(kw_sym.0);
-                let found = Self::lookup_keyword_pair(key_slice, kw_val);
-                if let Some(v) = found {
-                    stack.push(v);
-                    if has_sp {
-                        stack.push(Value::T);
-                    }
-                } else {
-                    stack.push(Value::UNBOUND);
-                    if has_sp {
-                        stack.push(Value::NIL);
-                    }
-                }
-            }
-        }
-        Ok(())
+        stack.resize(frame_base + total_slots, Value::UNBOUND);
+        self.prepare_chunk_slots(
+            args,
+            &mut stack[frame_base..frame_base + total_slots],
+            bc_idx,
+            callee_sym_val,
+        )
     }
 
     fn exec_bytecode_inner(
@@ -8013,6 +8114,16 @@ impl Vm {
                     };
                     stack.push(list_val);
                 }
+                Op::NthValueConst(idx) => {
+                    let primary = stack.pop().unwrap_or(Value::NIL);
+                    let val = if self.multiple_values.is_empty() {
+                        if idx == 0 { primary } else { Value::NIL }
+                    } else {
+                        let mvs = std::mem::take(&mut self.multiple_values);
+                        mvs.get(idx as usize).copied().unwrap_or(Value::NIL)
+                    };
+                    stack.push(val);
+                }
                 Op::TypepConst(type_const_idx) => {
                     self.clear_stale_mv();
                     let val = stack.pop().unwrap_or(Value::NIL);
@@ -8619,7 +8730,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetUpval(_)
             | Op::TypepConst(_)
             | Op::Length
-            | Op::CollectMV => {
+            | Op::CollectMV
+            | Op::NthValueConst(_) => {
                 if d == 0 {
                     return None;
                 }
@@ -9284,6 +9396,12 @@ impl crate::Vm {
                     argc: 1,
                     pushes: 1,
                     arg: 0,
+                }),
+                Op::NthValueConst(idx) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::NTH_VALUE_CONST as u16,
+                    argc: 1,
+                    pushes: 1,
+                    arg: u64::from(idx),
                 }),
                 Op::TypepConst(idx) => out_ops.push(JitOp::HostCall {
                     kind: host_op::TYPEP_CONST as u16,

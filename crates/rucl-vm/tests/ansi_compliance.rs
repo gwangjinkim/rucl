@@ -2720,3 +2720,52 @@ fn ansi_p29_jit_aref_and_set_elem() {
         "((\"idmmn,vnsme \" 129 11 100 #\\B #\\λ #\\a 10 2 10 20 1 0) :CAUGHT 2 2 2)"
     );
 }
+
+#[test]
+fn ansi_p29_nth_value_zero_cons() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p29-nv-const (a b ht &optional (k 1))
+                 (list (nth-value 0 (truncate a b))
+                       (multiple-value-list (nth-value 0 (truncate a b)))
+                       (nth-value 1 (truncate a b))
+                       (multiple-value-list (nth-value 1 (truncate a b)))
+                       (nth-value 1 (gethash 'missing ht))
+                       (nth-value 1 (gethash 'nil-val ht))
+                       (nth-value 4 (values 1 2))
+                       (nth-value 1 42)
+                       (nth-value k (truncate a b))))
+               (defun p29-nv-loop (n ht)
+                 (let ((hits 0))
+                   (dotimes (i n hits)
+                     (when (nth-value 1 (gethash (logand i 3) ht))
+                       (incf hits)))))
+               (let ((ht (make-hash-table :test #'eq)))
+                 (setf (gethash 'nil-val ht) nil)
+                 (setf (gethash 0 ht) :zero)
+                 (setf (gethash 2 ht) nil)
+                 (dotimes (i 135) (p29-nv-const 17 5 ht))
+                 (list (p29-nv-const 17 5 ht)
+                       (p29-nv-const 17 5 ht 0)
+                       (p29-nv-loop 200 ht)
+                       (sb-ext:function-tier #'p29-nv-const)
+                       (sb-ext:function-tier #'p29-nv-loop)
+                       (disassemble #'p29-nv-loop))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with("((3 (3) 2 (2) NIL T NIL NIL 2) (3 (3) 2 (2) NIL T NIL NIL 3) 100 2 2 "),
+        "unexpected eval result: {printed}"
+    );
+    assert!(
+        printed.contains("NthValueConst(1)"),
+        "expected NthValueConst(1) in disassembly, got:\n{printed}"
+    );
+    assert!(
+        !printed.contains("CollectMV"),
+        "expected zero-cons nth-value without CollectMV, got:\n{printed}"
+    );
+}
