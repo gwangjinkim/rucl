@@ -6950,7 +6950,7 @@ impl Vm {
         self.apply_function(Value::from_function(0, c_idx), args, &mut env)
     }
 
-    fn call_function_fast(
+    pub(crate) fn call_function_fast(
         &mut self,
         fn_val: Value,
         args: &[Value],
@@ -6982,6 +6982,7 @@ impl Vm {
                     self.exec_next_method_chain(args, &steps, &mut env, fn_val)
                 }
             },
+            Some((4, idx)) => self.apply_native_closure_fast(idx, args),
             _ => {
                 let mut env = LexicalEnv::new();
                 self.apply_function(fn_val, args, &mut env)

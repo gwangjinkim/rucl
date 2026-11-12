@@ -8315,107 +8315,110 @@ impl Vm {
         }
     }
 
-    fn apply_native_closure(
+    pub(crate) fn apply_native_closure_fast(
         &mut self,
         idx: u32,
         args: &[Value],
-        caller_env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
-        match self.native_closures[idx as usize].clone() {
-            NativeClosure::Curry1 { func, arg } => {
+        let mut combined_buf = [Value::NIL; 16];
+        match &self.native_closures[idx as usize] {
+            &NativeClosure::Curry1 { func, arg } => {
                 if args.len() == 1 {
                     let pair = [arg, args[0]];
-                    return self.apply_function(func, &pair, caller_env);
+                    return self.call_function_fast(func, &pair);
                 }
                 if args.len() <= 15 {
-                    let mut buf = [Value::NIL; 16];
-                    buf[0] = arg;
-                    buf[1..=args.len()].copy_from_slice(args);
-                    return self.apply_function(func, &buf[..=args.len()], caller_env);
+                    combined_buf[0] = arg;
+                    combined_buf[1..=args.len()].copy_from_slice(args);
+                    return self.call_function_fast(func, &combined_buf[..=args.len()]);
                 }
                 let mut combined = Vec::with_capacity(1 + args.len());
                 combined.push(arg);
                 combined.extend_from_slice(args);
-                self.apply_function(func, &combined, caller_env)
+                self.call_function_fast(func, &combined)
             }
-            NativeClosure::RCurry1 { func, arg } => {
+            &NativeClosure::RCurry1 { func, arg } => {
                 if args.len() == 1 {
                     let pair = [args[0], arg];
-                    return self.apply_function(func, &pair, caller_env);
+                    return self.call_function_fast(func, &pair);
                 }
                 if args.len() <= 15 {
-                    let mut buf = [Value::NIL; 16];
-                    buf[..args.len()].copy_from_slice(args);
-                    buf[args.len()] = arg;
-                    return self.apply_function(func, &buf[..=args.len()], caller_env);
+                    combined_buf[..args.len()].copy_from_slice(args);
+                    combined_buf[args.len()] = arg;
+                    return self.call_function_fast(func, &combined_buf[..=args.len()]);
                 }
                 let mut combined = Vec::with_capacity(args.len() + 1);
                 combined.extend_from_slice(args);
                 combined.push(arg);
-                self.apply_function(func, &combined, caller_env)
+                self.call_function_fast(func, &combined)
             }
-            NativeClosure::Compose2 { outer, inner } => {
-                let first = self.apply_function(inner, args, caller_env)?;
-                self.apply_function(outer, &[first], caller_env)
+            &NativeClosure::Compose2 { outer, inner } => {
+                let first = self.call_function_fast(inner, args)?;
+                self.call_function_fast(outer, &[first])
             }
-            NativeClosure::Curry { func, fixed } => {
-                let total = fixed.len() + args.len();
-                if total <= 16 {
-                    let mut buf = [Value::NIL; 16];
-                    buf[..fixed.len()].copy_from_slice(&fixed);
-                    buf[fixed.len()..total].copy_from_slice(args);
-                    self.apply_function(func, &buf[..total], caller_env)
-                } else {
-                    let mut combined = Vec::with_capacity(total);
-                    combined.extend_from_slice(&fixed);
-                    combined.extend_from_slice(args);
-                    self.apply_function(func, &combined, caller_env)
-                }
-            }
-            NativeClosure::RCurry { func, fixed } => {
-                let total = args.len() + fixed.len();
-                if total <= 16 {
-                    let mut buf = [Value::NIL; 16];
-                    buf[..args.len()].copy_from_slice(args);
-                    buf[args.len()..total].copy_from_slice(&fixed);
-                    self.apply_function(func, &buf[..total], caller_env)
-                } else {
-                    let mut combined = Vec::with_capacity(total);
-                    combined.extend_from_slice(args);
-                    combined.extend_from_slice(&fixed);
-                    self.apply_function(func, &combined, caller_env)
-                }
-            }
-            NativeClosure::Compose { funcs } => {
-                let Some((&last_fn, init_fns)) = funcs.split_last() else {
-                    return Ok(args.first().copied().unwrap_or(Value::NIL));
-                };
-                let mut acc = self.apply_function(last_fn, args, caller_env)?;
-                for &f in init_fns.iter().rev() {
-                    acc = self.apply_function(f, &[acc], caller_env)?;
-                }
-                Ok(acc)
-            }
-            NativeClosure::Conjoin2 { p1, p2 } => {
-                let v = self.apply_function(p1, args, caller_env)?;
+            &NativeClosure::Conjoin2 { p1, p2 } => {
+                let v = self.call_function_fast(p1, args)?;
                 if v.is_nil() {
                     Ok(Value::NIL)
                 } else {
-                    self.apply_function(p2, args, caller_env)
+                    self.call_function_fast(p2, args)
                 }
             }
-            NativeClosure::Disjoin2 { p1, p2 } => {
-                let v = self.apply_function(p1, args, caller_env)?;
+            &NativeClosure::Disjoin2 { p1, p2 } => {
+                let v = self.call_function_fast(p1, args)?;
                 if v.is_truthy() {
                     Ok(v)
                 } else {
-                    self.apply_function(p2, args, caller_env)
+                    self.call_function_fast(p2, args)
                 }
             }
+            &NativeClosure::Constantly { val } => Ok(val),
+            NativeClosure::Curry { func, fixed } => {
+                let func = *func;
+                let fixed = Rc::clone(fixed);
+                let total = fixed.len() + args.len();
+                if total <= 16 {
+                    combined_buf[..fixed.len()].copy_from_slice(&fixed);
+                    combined_buf[fixed.len()..total].copy_from_slice(args);
+                    self.call_function_fast(func, &combined_buf[..total])
+                } else {
+                    let mut combined = Vec::with_capacity(total);
+                    combined.extend_from_slice(&fixed);
+                    combined.extend_from_slice(args);
+                    self.call_function_fast(func, &combined)
+                }
+            }
+            NativeClosure::RCurry { func, fixed } => {
+                let func = *func;
+                let fixed = Rc::clone(fixed);
+                let total = args.len() + fixed.len();
+                if total <= 16 {
+                    combined_buf[..args.len()].copy_from_slice(args);
+                    combined_buf[args.len()..total].copy_from_slice(&fixed);
+                    self.call_function_fast(func, &combined_buf[..total])
+                } else {
+                    let mut combined = Vec::with_capacity(total);
+                    combined.extend_from_slice(args);
+                    combined.extend_from_slice(&fixed);
+                    self.call_function_fast(func, &combined)
+                }
+            }
+            NativeClosure::Compose { funcs } => {
+                let funcs = Rc::clone(funcs);
+                let Some((&last_fn, init_fns)) = funcs.split_last() else {
+                    return Ok(args.first().copied().unwrap_or(Value::NIL));
+                };
+                let mut acc = self.call_function_fast(last_fn, args)?;
+                for &f in init_fns.iter().rev() {
+                    acc = self.call_function_fast(f, &[acc])?;
+                }
+                Ok(acc)
+            }
             NativeClosure::Conjoin { preds } => {
+                let preds = Rc::clone(preds);
                 let mut last = Value::T;
                 for &p in preds.iter() {
-                    last = self.apply_function(p, args, caller_env)?;
+                    last = self.call_function_fast(p, args)?;
                     if last.is_nil() {
                         return Ok(Value::NIL);
                     }
@@ -8423,20 +8426,52 @@ impl Vm {
                 Ok(last)
             }
             NativeClosure::Disjoin { preds } => {
+                let preds = Rc::clone(preds);
                 for &p in preds.iter() {
-                    let v = self.apply_function(p, args, caller_env)?;
+                    let v = self.call_function_fast(p, args)?;
                     if v.is_truthy() {
                         return Ok(v);
                     }
                 }
                 Ok(Value::NIL)
             }
+            NativeClosure::ShortDefsetf { .. } | NativeClosure::LongDefsetf { .. } => Err(self
+                .make_error(
+                    "PROGRAM-ERROR",
+                    "SETF expander is not directly callable as a function",
+                    Value::NIL,
+                )),
+            &NativeClosure::UnimplementedAnsi(sym) => {
+                let name = self.heap.symbols.name(sym).to_string();
+                Err(self.make_error(
+                    "UNDEFINED-FUNCTION",
+                    &format!("Unimplemented ANSI Common Lisp operator: {name}"),
+                    Value::from_symbol_raw(sym.0),
+                ))
+            }
+            NativeClosure::ModifyMacro { .. } | NativeClosure::CompilerMacro { .. } => {
+                let mut env = LexicalEnv::new();
+                self.apply_native_closure(idx, args, &mut env)
+            }
+        }
+    }
+
+    fn apply_native_closure(
+        &mut self,
+        idx: u32,
+        args: &[Value],
+        caller_env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        match &self.native_closures[idx as usize] {
             NativeClosure::ModifyMacro { fn_sym, params } => {
+                let fn_sym = *fn_sym;
+                let params = Rc::clone(params);
                 let form = args.first().copied().unwrap_or(Value::NIL);
                 let arg_datum = self.heap.cdr(form).unwrap_or(Value::NIL);
                 self.expand_modify_macro(fn_sym, &params, arg_datum, form, caller_env)
             }
             NativeClosure::CompilerMacro { inner } => {
+                let inner = *inner;
                 let cm_form = args.first().copied().unwrap_or(Value::NIL);
                 let Some(cid) = cm_form.as_cons() else {
                     return Ok(cm_form);
@@ -8451,21 +8486,7 @@ impl Vm {
                 }
                 self.invoke_macro_expander(inner, cm_form, arg_datum, caller_env)
             }
-            NativeClosure::ShortDefsetf { .. } | NativeClosure::LongDefsetf { .. } => Err(self
-                .make_error(
-                    "PROGRAM-ERROR",
-                    "SETF expander is not directly callable as a function",
-                    Value::NIL,
-                )),
-            NativeClosure::Constantly { val } => Ok(val),
-            NativeClosure::UnimplementedAnsi(sym) => {
-                let name = self.heap.symbols.name(sym).to_string();
-                Err(self.make_error(
-                    "UNDEFINED-FUNCTION",
-                    &format!("Unimplemented ANSI Common Lisp operator: {name}"),
-                    Value::from_symbol_raw(sym.0),
-                ))
-            }
+            _ => self.apply_native_closure_fast(idx, args),
         }
     }
 
