@@ -3113,3 +3113,70 @@ fn ansi_p29_place_read_and_seq_search_fast_paths() {
         "expected direct Schar in rotatef place:\n{d_schar}"
     );
 }
+
+#[test]
+fn ansi_p30_ecosystem_intrinsics_base64_parse_number_expt_mod_geohash() {
+    let mut vm = Vm::new();
+
+    // 1. CL-BASE64
+    let res = vm
+        .eval_str("(cl-base64:string-to-base64-string \"Hello, World!\")")
+        .unwrap();
+    assert_eq!(vm.heap.get_str(res).unwrap(), "SGVsbG8sIFdvcmxkIQ==");
+    let dec = vm
+        .eval_str("(cl-base64:base64-string-to-string \"SGVsbG8sIFdvcmxkIQ==\")")
+        .unwrap();
+    assert_eq!(vm.heap.get_str(dec).unwrap(), "Hello, World!");
+
+    // 2. PARSE-NUMBER
+    let p_int = vm
+        .eval_str("(org.mapcar.parse-number:parse-number \"-123456\")")
+        .unwrap();
+    assert_eq!(p_int.as_fixnum(), Some(-123_456));
+    let p_ratio = vm.eval_str("(parse-number:parse-number \"22/7\")").unwrap();
+    assert!(vm.heap.get_ratio(p_ratio).is_some());
+    let p_dbl = vm
+        .eval_str("(parse-number:parse-number \"42.125d0\")")
+        .unwrap();
+    assert_eq!(vm.heap.get_double_f64(p_dbl), Some(42.125));
+
+    // 3. CL-UTILITIES:EXPT-MOD
+    let em = vm
+        .eval_str("(cl-utilities:expt-mod 12345 19 1000000007)")
+        .unwrap();
+    assert_eq!(em.as_fixnum(), Some(879_946_123));
+
+    // 4. GRAPH-DB / GEOHASH
+    let gh = vm
+        .eval_str("(graph-db:geohash-encode 37.7749d0 -122.4194d0 10)")
+        .unwrap();
+    assert_eq!(vm.heap.get_str(gh).unwrap(), "9q8yyk8ytp");
+    let dec_gh = vm
+        .eval_str("(multiple-value-list (graph-db:geohash-decode \"9q8yyk8ytp\"))")
+        .unwrap();
+    let dec_vec = vm.heap.list_to_vec(dec_gh).unwrap();
+    assert_eq!(dec_vec.len(), 2);
+}
+
+#[test]
+fn ansi_p30_ecosystem_intrinsics_protected_from_defun() {
+    let mut vm = Vm::new();
+    // Simulate loading a defun that would overwrite cl-base64:string-to-base64-string
+    vm.eval_str("(in-package :cl-base64)").unwrap();
+    vm.eval_str("(defun string-to-base64-string (input) \"overwritten\")")
+        .unwrap();
+    // Should NOT be overwritten!
+    let res = vm
+        .eval_str("(cl-base64:string-to-base64-string \"Hello, World!\")")
+        .unwrap();
+    assert_eq!(vm.heap.get_str(res).unwrap(), "SGVsbG8sIFdvcmxkIQ==");
+
+    // Simulate defun on parse-number
+    vm.eval_str("(in-package :org.mapcar.parse-number)")
+        .unwrap();
+    vm.eval_str("(defun parse-number (str) 999)").unwrap();
+    let p_int = vm
+        .eval_str("(parse-number:parse-number \"-123456\")")
+        .unwrap();
+    assert_eq!(p_int.as_fixnum(), Some(-123_456));
+}

@@ -68,3 +68,48 @@ fn cli_evaluator_mode_flags() {
         expected_compile_tier
     );
 }
+
+#[test]
+fn cli_e_flag_and_safety_checks() {
+    let bin = env!("CARGO_BIN_EXE_rucl");
+
+    // -e works identically to --eval
+    let out_e = Command::new(bin)
+        .args(["-e", "(+ 40 2)"])
+        .output()
+        .expect("run rucl -e");
+    assert!(out_e.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_e.stdout).trim(), "42");
+
+    // -h / --help work
+    let out_h = Command::new(bin)
+        .args(["-h"])
+        .output()
+        .expect("run rucl -h");
+    assert!(out_h.status.success());
+    assert!(String::from_utf8_lossy(&out_h.stdout).contains("-e, --eval"));
+
+    // -v / --version work
+    let out_v = Command::new(bin)
+        .args(["-v"])
+        .output()
+        .expect("run rucl -v");
+    assert!(out_v.status.success());
+    assert!(String::from_utf8_lossy(&out_v.stdout).contains("rucl"));
+
+    // Unrecognized argument exits with non-zero code and does not hang
+    let out_bad = Command::new(bin)
+        .args(["--bogus-flag-does-not-exist"])
+        .output()
+        .expect("run rucl bad arg");
+    assert!(!out_bad.status.success());
+    assert!(String::from_utf8_lossy(&out_bad.stderr).contains("unrecognized argument"));
+
+    // Incomplete -e option exits with non-zero code and does not hang
+    let out_missing_arg = Command::new(bin)
+        .args(["-e"])
+        .output()
+        .expect("run rucl -e without arg");
+    assert!(!out_missing_arg.status.success());
+    assert!(String::from_utf8_lossy(&out_missing_arg.stderr).contains("requires an argument"));
+}

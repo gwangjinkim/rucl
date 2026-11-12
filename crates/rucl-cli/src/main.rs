@@ -24,13 +24,38 @@ fn main() {
     }
     let rest = &args[arg_idx..];
 
+    if !rest.is_empty() && (rest[0] == "--help" || rest[0] == "-h") {
+        println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / ruclo / rucll)");
+        println!("Usage: rucl [OPTIONS] [FILE.lisp]");
+        println!("Options:");
+        println!("  -e, --eval <expr>     Evaluate Lisp expression and print result");
+        println!("  --script <file>       Run script and exit");
+        println!("  --load <file>         Load file and exit");
+        println!("  --agent-eval <expr>   Evaluate in JSON sandbox mode");
+        println!("  mcp                   Start Model Context Protocol server");
+        println!("  ruclo <file.asd>      Parse ASDF system to ruclo.toml");
+        println!("  rucll [--fix] <code>  Lint or auto-fix Common Lisp code");
+        println!("  --help, -h            Show this help message");
+        println!("  --version, -v         Show version");
+        return;
+    }
+
+    if !rest.is_empty() && (rest[0] == "--version" || rest[0] == "-v") {
+        println!("rucl 0.1.0");
+        return;
+    }
+
     if !rest.is_empty() && rest[0] == "mcp" {
         let mut mcp = McpServer { vm };
         mcp.run_stdio_loop();
         return;
     }
 
-    if rest.len() >= 2 && rest[0] == "--eval" {
+    if !rest.is_empty() && (rest[0] == "--eval" || rest[0] == "-e") {
+        if rest.len() < 2 {
+            eprintln!("error: option '{}' requires an argument", rest[0]);
+            std::process::exit(1);
+        }
         match vm.eval_str(&rest[1]) {
             Ok(val) => {
                 if !vm.stdout_capture.is_empty() {
@@ -57,7 +82,11 @@ fn main() {
         let path = if is_lisp_file {
             rest[0].as_str()
         } else {
-            rest.get(1).map_or("", String::as_str)
+            if rest.len() < 2 {
+                eprintln!("error: option '{}' requires a file path", rest[0]);
+                std::process::exit(1);
+            }
+            rest[1].as_str()
         };
         let src = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -80,10 +109,21 @@ fn main() {
         return;
     }
 
-    if rest.len() >= 2 && (rest[0] == "rucll" || rest[0] == "lint") {
+    if !rest.is_empty() && (rest[0] == "rucll" || rest[0] == "lint") {
+        if rest.len() < 2 {
+            eprintln!("error: command '{}' requires code to analyze", rest[0]);
+            std::process::exit(1);
+        }
         let fix_mode = rest.get(1).is_some_and(|a| a == "--fix");
         let code = if fix_mode {
-            rest.get(2).map_or("", String::as_str)
+            if rest.len() < 3 {
+                eprintln!(
+                    "error: command '{} --fix' requires code to analyze",
+                    rest[0]
+                );
+                std::process::exit(1);
+            }
+            rest[2].as_str()
         } else {
             rest[1].as_str()
         };
@@ -116,7 +156,11 @@ fn main() {
         return;
     }
 
-    if rest.len() >= 2 && rest[0] == "ruclo" {
+    if !rest.is_empty() && rest[0] == "ruclo" {
+        if rest.len() < 2 {
+            eprintln!("error: 'ruclo' requires an .asd file path");
+            std::process::exit(1);
+        }
         match RucloManifest::from_asd_str(&rest[1]) {
             Ok(manifest) => {
                 print!("{}", manifest.to_ruclo_toml());
@@ -129,7 +173,11 @@ fn main() {
         return;
     }
 
-    if rest.len() >= 2 && rest[0] == "--agent-eval" {
+    if !rest.is_empty() && rest[0] == "--agent-eval" {
+        if rest.len() < 2 {
+            eprintln!("error: option '--agent-eval' requires an expression");
+            std::process::exit(1);
+        }
         // AI-Agent JSON mode: evaluates with fuel bound and outputs structured JSON!
         match vm.eval_sandboxed(&rest[1], 1_000_000, true) {
             Ok(val) => {
@@ -141,6 +189,12 @@ fn main() {
             }
         }
         return;
+    }
+
+    if let Some(arg) = rest.first() {
+        eprintln!("error: unrecognized argument '{arg}'");
+        eprintln!("Try 'rucl --help' for more information.");
+        std::process::exit(1);
     }
 
     println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / ruclo / rucll)");
