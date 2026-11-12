@@ -81,6 +81,7 @@ pub enum Op {
     CharCode,
     CodeChar,
     CharEq2,
+    StrEq2,
     Ash,
     Logand2,
     Logior2,
@@ -266,6 +267,8 @@ pub enum Op {
     Gethash(bool),
     /// Fast `(values v0 .. v{n-1})`: pops `n` values, populates MV and pushes `v0`.
     Values(u8),
+    /// Fast `(concatenate 'string s0 .. s{n-1})`: pops `n` sequence args, pushes concatenated string.
+    ConcatStr(u8),
     /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
     CharCase {
         up: bool,
@@ -703,6 +706,7 @@ enum CompileOp {
     CharCode,
     CodeChar,
     CharEq,
+    StrEq,
     CharCase { up: bool },
     Position,
     FillPointer,
@@ -710,6 +714,7 @@ enum CompileOp {
     VectorPushExtend,
     Gethash,
     Values,
+    ConcatStr,
     Ash,
     Logand,
     Logior,
@@ -810,6 +815,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CHAR-CODE" => CompileOp::CharCode,
         "CODE-CHAR" => CompileOp::CodeChar,
         "CHAR=" => CompileOp::CharEq,
+        "STRING=" => CompileOp::StrEq,
         "CHAR-DOWNCASE" => CompileOp::CharCase { up: false },
         "CHAR-UPCASE" => CompileOp::CharCase { up: true },
         "POSITION" => CompileOp::Position,
@@ -818,6 +824,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "VECTOR-PUSH-EXTEND" => CompileOp::VectorPushExtend,
         "GETHASH" => CompileOp::Gethash,
         "VALUES" => CompileOp::Values,
+        "CONCATENATE" => CompileOp::ConcatStr,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -2313,6 +2320,16 @@ impl Vm {
             .then_some(self.heap.conses.car(arg_cid))
     }
 
+    fn is_string_type_spec(&self, val: Value) -> bool {
+        let Some(sid) = val.as_symbol_raw() else {
+            return false;
+        };
+        let sym = SymbolId(sid);
+        let name = self.heap.symbols.name(sym);
+        matches!(name, "STRING" | "SIMPLE-STRING" | "BASE-STRING")
+            && self.heap.symbols.find_in(self.heap.symbols.cl_pkg, name) == Some(sym)
+    }
+
     fn quoted_member_tails(&self, list_expr: Value) -> Option<Vec<(Value, Value)>> {
         let list_val = self.quoted_const_arg(list_expr)?;
         if list_val.is_nil() {
@@ -3367,6 +3384,7 @@ impl Vm {
                             | CompileOp::CharCode
                             | CompileOp::CodeChar
                             | CompileOp::CharEq
+                            | CompileOp::StrEq
                             | CompileOp::CharCase { .. }
                             | CompileOp::Position
                             | CompileOp::FillPointer
@@ -3374,6 +3392,7 @@ impl Vm {
                             | CompileOp::VectorPushExtend
                             | CompileOp::Gethash
                             | CompileOp::Values
+                            | CompileOp::ConcatStr
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -5027,6 +5046,12 @@ impl Vm {
                         chunk.emit(Op::CharEq2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::StrEq if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::StrEq2);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::CharCase { up } if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::CharCase { up });
@@ -5070,6 +5095,27 @@ impl Vm {
                         }
                         chunk.emit(Op::Values(argc));
                         scope.stack_depth -= u16::from(argc) - 1;
+                    }
+                    CompileOp::ConcatStr
+                        if items.len() >= 2
+                            && items.len() <= 18
+                            && self
+                                .quoted_const_arg(items[1])
+                                .is_some_and(|spec| self.is_string_type_spec(spec)) =>
+                    {
+                        let n = items.len() - 2;
+                        if n == 0 {
+                            let empty = self.heap.alloc_str("");
+                            let c = chunk.add_const(empty);
+                            chunk.emit(Op::Const(c));
+                            scope.stack_depth += 1;
+                        } else {
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                            }
+                            chunk.emit(Op::ConcatStr(n as u8));
+                            scope.stack_depth -= n as u16 - 1;
+                        }
                     }
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -5566,6 +5612,7 @@ impl Vm {
                 | CompileOp::CharCode
                 | CompileOp::CodeChar
                 | CompileOp::CharEq
+                | CompileOp::StrEq
                 | CompileOp::CharCase { .. }
                 | CompileOp::Position
                 | CompileOp::FillPointer
@@ -5573,6 +5620,7 @@ impl Vm {
                 | CompileOp::VectorPushExtend
                 | CompileOp::Gethash
                 | CompileOp::Values
+                | CompileOp::ConcatStr
                 | CompileOp::Ash
                 | CompileOp::Logand
                 | CompileOp::Logior
@@ -6409,6 +6457,52 @@ impl Vm {
     }
 
     #[inline(always)]
+    fn prepare_jit_ctx(
+        &mut self,
+        closure_idx: Option<u32>,
+        min_spare: usize,
+        min_float_spare: usize,
+    ) -> (JitRuntimeCtx, usize) {
+        if min_float_spare > 0
+            && self
+                .heap
+                .floats
+                .capacity()
+                .saturating_sub(self.heap.floats.len())
+                < min_float_spare
+        {
+            self.heap.floats.reserve(min_float_spare);
+        }
+        let mut ctx = JitRuntimeCtx::new_empty(closure_idx);
+        self.refresh_jit_ctx(&mut ctx, min_spare);
+        (ctx, self.jit_dyn_saves.len())
+    }
+
+    #[inline(always)]
+    fn finish_jit_ctx(&mut self, ctx: &mut JitRuntimeCtx, dyn_mark: usize) {
+        {
+            let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
+            ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
+        }
+        while self.jit_dyn_saves.len() > dyn_mark {
+            let (sym, old_val) = self.jit_dyn_saves.pop().unwrap();
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+    }
+
+    #[inline(always)]
+    fn jit_host_error_signal(&mut self) -> ControlSignal {
+        let sig = self
+            .jit_last_signal
+            .take()
+            .unwrap_or_else(|| self.make_error("SIMPLE-ERROR", "JIT host error", Value::NIL));
+        if !matches!(sig, ControlSignal::ReturnFrom { .. }) {
+            self.multiple_values.clear();
+        }
+        sig
+    }
+
+    #[inline(always)]
     fn call_jit_with_vm(
         &mut self,
         jit: &JitCode,
@@ -6428,28 +6522,9 @@ impl Vm {
         } else {
             0
         };
-        if min_float_spare > 0
-            && self
-                .heap
-                .floats
-                .capacity()
-                .saturating_sub(self.heap.floats.len())
-                < min_float_spare
-        {
-            self.heap.floats.reserve(min_float_spare);
-        }
-        let mut ctx = JitRuntimeCtx::new_empty(closure_idx);
-        self.refresh_jit_ctx(&mut ctx, min_spare);
-        let dyn_mark = self.jit_dyn_saves.len();
+        let (mut ctx, dyn_mark) = self.prepare_jit_ctx(closure_idx, min_spare, min_float_spare);
         let outcome = jit.call_with_ctx(args, &mut ctx, self);
-        {
-            let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
-            ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
-        }
-        while self.jit_dyn_saves.len() > dyn_mark {
-            let (sym, old_val) = self.jit_dyn_saves.pop().unwrap();
-            self.heap.symbols.get_mut(sym).value = old_val;
-        }
+        self.finish_jit_ctx(&mut ctx, dyn_mark);
         match outcome {
             JitHostCallResult::Value(val) => {
                 if ctx.mv_active == 0 {
@@ -6461,16 +6536,103 @@ impl Vm {
                 self.multiple_values.clear();
                 None
             }
-            JitHostCallResult::HostError => {
-                let sig = self.jit_last_signal.take().unwrap_or_else(|| {
-                    self.make_error("SIMPLE-ERROR", "JIT host error", Value::NIL)
-                });
-                if !matches!(sig, ControlSignal::ReturnFrom { .. }) {
-                    self.multiple_values.clear();
+            JitHostCallResult::HostError => Some(Err(self.jit_host_error_signal())),
+        }
+    }
+
+    /// Invoke a 2-arg callable across `(k, v)` pairs, hoisting JIT context and pre-compiling hot targets once per batch.
+    pub(crate) fn map_2arg_pairs(
+        &mut self,
+        fn_val: Value,
+        pairs: &[(Value, Value)],
+    ) -> Result<(), ControlSignal> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let target_bc_closure = match fn_val.as_function() {
+            Some((2, idx)) => Some((idx, None)),
+            Some((0, c_idx)) => {
+                let ci = c_idx as usize;
+                let bc_opt = if let Some(bc) = self.closures[ci].compiled_bc {
+                    Some(bc)
+                } else if self.evaluator_mode() != crate::EvaluatorMode::Interpret {
+                    self.closures[ci].call_count = self.closures[ci]
+                        .call_count
+                        .saturating_add(u32::try_from(pairs.len()).unwrap_or(u32::MAX));
+                    self.compile_closure_idx(ci)?
+                } else {
+                    None
+                };
+                bc_opt.map(|bc| (bc, Some(c_idx)))
+            }
+            _ => None,
+        };
+        if let Some((bc_idx, closure_idx)) = target_bc_closure
+            && self.fuel_remaining.is_none()
+            && let Some(abi) = jit_chunk_abi(&self.bytecode_chunks[bc_idx as usize])
+            && !abi.needs_prep
+            && abi.min_arity <= 2
+            && abi.max_call_arity >= 2
+        {
+            if self.jit_entries.len() < self.bytecode_chunks.len() {
+                self.jit_entries.resize(self.bytecode_chunks.len(), 0);
+            }
+            if self.bytecode_chunks[bc_idx as usize].jit_code.is_some()
+                && !self.is_jit_valid(bc_idx)
+            {
+                self.invalidate_jit_idx(bc_idx);
+            }
+            let is_compile_mode = matches!(self.evaluator_mode(), crate::EvaluatorMode::Compile);
+            let chunk = &mut self.bytecode_chunks[bc_idx as usize];
+            chunk.exec_count = chunk.exec_count.saturating_add(pairs.len() as u64);
+            if chunk.jit_code.is_none() && !chunk.jit_attempted {
+                let threshold = if is_compile_mode { 2 } else { 128 };
+                if chunk.has_loop || chunk.exec_count >= threshold || pairs.len() >= 8 {
+                    let mut visiting = Vec::with_capacity(8);
+                    self.try_compile_chunk_jit_idx(bc_idx, &mut visiting);
                 }
-                Some(Err(sig))
+            }
+            let chunk = &self.bytecode_chunks[bc_idx as usize];
+            if let Some(jit) = chunk.jit_code.clone() {
+                let uses_cons = chunk.jit_uses_cons;
+                let uses_floats = chunk.jit_uses_floats;
+                let has_loop = chunk.has_loop;
+                let min_spare = if uses_cons {
+                    (pairs.len() * if has_loop { 16 } else { 4 }).clamp(64, 65_536)
+                } else {
+                    0
+                };
+                let min_float_spare = if uses_floats {
+                    (pairs.len() * 4).clamp(64, 16_384)
+                } else {
+                    0
+                };
+                let (mut ctx, dyn_mark) =
+                    self.prepare_jit_ctx(closure_idx, min_spare, min_float_spare);
+                let batch_res = jit.call_2arg_batch(pairs, &mut ctx, self);
+                self.finish_jit_ctx(&mut ctx, dyn_mark);
+                return match batch_res {
+                    Ok(()) => {
+                        self.multiple_values.clear();
+                        Ok(())
+                    }
+                    Err((_, JitHostCallResult::HostError)) => Err(self.jit_host_error_signal()),
+                    Err((idx, JitHostCallResult::Deopt | JitHostCallResult::Value(_))) => {
+                        self.multiple_values.clear();
+                        let (k, v) = pairs[idx];
+                        self.exec_bytecode_inner(None, Some(bc_idx), closure_idx, &[k, v])?;
+                        for &(rk, rv) in &pairs[(idx + 1)..] {
+                            self.call_function_fast(fn_val, &[rk, rv])?;
+                        }
+                        Ok(())
+                    }
+                };
             }
         }
+        for &(k, v) in pairs {
+            self.call_function_fast(fn_val, &[k, v])?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -7087,6 +7249,9 @@ impl Vm {
                     Err(self.make_error("TYPE-ERROR", "Expected CHARACTER", bad))
                 }
             },
+            host_op::FALLBACK_STR_EQ2 => {
+                crate::ansi_symbols::string_eq_values(self, args[0], args[1])
+            }
             host_op::FALLBACK_ZEROP => {
                 let is_z = if let Some(n) = args[0].as_fixnum() {
                     n == 0
@@ -7173,6 +7338,31 @@ impl Vm {
                 self.multiple_values.clear();
                 self.multiple_values.extend_from_slice(args);
                 Ok(args.first().copied().unwrap_or(Value::NIL))
+            }
+            host_op::CONCAT_STR => {
+                let val = crate::concat_str_values(self, args)?;
+                if let Some((1, idx)) = val.as_vector() {
+                    if self.jit_vec_descs.len() == idx as usize
+                        && self.jit_vec_fps.len() == idx as usize
+                    {
+                        let (items, _) = self.heap.vectors.items_and_dirty_mut();
+                        self.jit_vec_descs
+                            .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
+                        self.jit_vec_fps.push(-1);
+                    } else {
+                        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                        sync_jit_vec_descs(
+                            &mut self.jit_vec_descs,
+                            &mut self.jit_vec_fps,
+                            items,
+                            dirty,
+                            &self.heap.vector_meta,
+                        );
+                    }
+                    ctx.set_vec_descs(&self.jit_vec_descs);
+                    ctx.set_vec_fps(&self.jit_vec_fps);
+                }
+                Ok(val)
             }
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
@@ -7265,6 +7455,22 @@ impl Vm {
             );
         }
         ctx.set_closure_bcs(&self.jit_closure_bcs);
+        if self.jit_closure_upval_meta.len() < self.closures.len() {
+            let start = self.jit_closure_upval_meta.len();
+            for c in &self.closures[start..] {
+                let off = self.jit_closure_upval_data.len() as u64;
+                let len = c.upval_cells.len() as u64;
+                self.jit_closure_upval_data
+                    .extend_from_slice(&c.upval_cells);
+                self.jit_closure_upval_meta.push((off << 32) | len);
+            }
+        }
+        ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
+        if self.env_cell_bridges.is_empty() {
+            ctx.set_lexical_cells(&mut self.lexical_cells);
+        } else {
+            ctx.set_lexical_cells(&mut []);
+        }
     }
 
     fn call_closure_fast(&mut self, c_idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
@@ -8637,6 +8843,19 @@ impl Vm {
                         }
                     });
                 }
+                Op::StrEq2 => {
+                    self.clear_stale_mv();
+                    let b = stack.pop().unwrap_or(Value::NIL);
+                    let a = stack.pop().unwrap_or(Value::NIL);
+                    let out = if let (Some(_), Some(_)) =
+                        (a.as_short_str_bytes(), b.as_short_str_bytes())
+                    {
+                        if a == b { Value::T } else { Value::NIL }
+                    } else {
+                        crate::ansi_symbols::string_eq_values(self, a, b)?
+                    };
+                    stack.push(out);
+                }
                 Op::CharCase { up } => {
                     self.clear_stale_mv();
                     let v = stack.pop().unwrap_or(Value::NIL);
@@ -8702,6 +8921,13 @@ impl Vm {
                     self.multiple_values.clear();
                     self.multiple_values.extend_from_slice(&stack[start..]);
                     let res = stack.get(start).copied().unwrap_or(Value::NIL);
+                    stack.truncate(start);
+                    stack.push(res);
+                }
+                Op::ConcatStr(argc) => {
+                    self.clear_stale_mv();
+                    let start = stack.len().saturating_sub(argc as usize);
+                    let res = bc_try_call!(crate::concat_str_values(self, &stack[start..]));
                     stack.truncate(start);
                     stack.push(res);
                 }
@@ -9198,6 +9424,13 @@ impl Vm {
                 if c_idx < self.jit_closure_bcs.len() {
                     self.jit_closure_bcs[c_idx] = bc_idx;
                 }
+                if c_idx < self.jit_closure_upval_meta.len() {
+                    let off = self.jit_closure_upval_data.len() as u64;
+                    let len = self.closures[c_idx].upval_cells.len() as u64;
+                    self.jit_closure_upval_data
+                        .extend_from_slice(&self.closures[c_idx].upval_cells);
+                    self.jit_closure_upval_meta[c_idx] = (off << 32) | len;
+                }
                 if let Some(fn_sym) = closure.name
                     && closure.upval_cells.is_empty()
                     && closure.env.is_empty()
@@ -9426,6 +9659,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
         Op::CharEq2 => JitOp::CharEq2,
+        Op::StrEq2 => JitOp::StrEq2,
         Op::CharCase { up } => JitOp::CharCase { up },
         Op::Position2 => JitOp::Position2,
         Op::Ash => JitOp::Ash,
@@ -9629,6 +9863,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logxor2
             | Op::Mod2
             | Op::CharEq2
+            | Op::StrEq2
             | Op::Position2
             | Op::VectorPush2
             | Op::VectorPushExtend(false)
@@ -9673,7 +9908,10 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, d, &mut depths, &mut work)?;
                 visit(target as usize, d, &mut depths, &mut work)?;
             }
-            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) | Op::Values(argc) => {
+            Op::CallGlobal { argc, .. }
+            | Op::CallSelf(argc)
+            | Op::Values(argc)
+            | Op::ConcatStr(argc) => {
                 let nd = d.checked_sub(u16::from(argc))? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
@@ -10588,36 +10826,10 @@ impl crate::Vm {
                     });
                     out_ops.push(JitOp::PopSetLocal(slot));
                 }
-                Op::GetCellLocal(slot) => {
-                    out_ops.push(JitOp::GetLocal(slot));
-                    out_ops.push(JitOp::HostCall {
-                        kind: host_op::GET_CELL as u16,
-                        argc: 1,
-                        pushes: 1,
-                        arg: 0,
-                    });
-                }
-                Op::SetCellLocal(slot) => {
-                    out_ops.push(JitOp::GetLocal(slot));
-                    out_ops.push(JitOp::HostCall {
-                        kind: host_op::SET_CELL as u16,
-                        argc: 2,
-                        pushes: 1,
-                        arg: 0,
-                    });
-                }
-                Op::GetUpval(u) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::GET_UPVAL as u16,
-                    argc: 0,
-                    pushes: 1,
-                    arg: u64::from(u),
-                }),
-                Op::SetUpval(u) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_UPVAL as u16,
-                    argc: 1,
-                    pushes: 1,
-                    arg: u64::from(u),
-                }),
+                Op::GetCellLocal(slot) => out_ops.push(JitOp::GetCellLocal(slot)),
+                Op::SetCellLocal(slot) => out_ops.push(JitOp::SetCellLocal(slot)),
+                Op::GetUpval(u) => out_ops.push(JitOp::GetUpval(u)),
+                Op::SetUpval(u) => out_ops.push(JitOp::SetUpval(u)),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
                     let p_bc = proto.bc_idx;
@@ -10860,6 +11072,17 @@ impl crate::Vm {
                     }
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::VALUES as u16,
+                        argc,
+                        pushes: 1,
+                        arg: 0,
+                    });
+                }
+                Op::ConcatStr(argc) => {
+                    if argc > 16 {
+                        return None;
+                    }
+                    out_ops.push(JitOp::HostCall {
+                        kind: host_op::CONCAT_STR as u16,
                         argc,
                         pushes: 1,
                         arg: 0,

@@ -585,6 +585,16 @@ impl Heap {
         Value::from_vector(1, idx)
     }
 
+    /// Allocate a Lisp string from an already-owned `String` without copying into a second `String`.
+    pub fn alloc_owned_str(&mut self, s: String) -> Value {
+        if let Some(short) = Value::from_short_str(&s) {
+            return short;
+        }
+        let idx = self.vectors.len() as u32;
+        self.vectors.push(SpecializedVector::String(s));
+        Value::from_vector(1, idx)
+    }
+
     /// Read a string `Value` (either inline `ShortStr` or heap `SpecializedVector::String`).
     pub fn get_str(&self, val: Value) -> Option<String> {
         match val.tag() {
@@ -652,7 +662,47 @@ impl Heap {
             return self.with_str(val, |s| Value::from_short_str(&s[byte_start..byte_end]))?;
         }
         let owned = self.with_str(val, |s| s[byte_start..byte_end].to_string())?;
-        Some(self.alloc_str(&owned))
+        Some(self.alloc_owned_str(owned))
+    }
+
+    /// Slice a string `Value` by character indices `[char_start..char_end]` in a single lookup,
+    /// avoiding heap allocation for `<= 6` byte slices and avoiding double-copy for longer slices.
+    pub fn alloc_subseq_str(
+        &mut self,
+        val: Value,
+        char_start: usize,
+        char_end: Option<usize>,
+    ) -> Option<Value> {
+        let extracted = self.with_str(val, |s| {
+            let (b_start, b_end) = if s.is_ascii() {
+                let st = char_start.min(s.len());
+                let en = char_end.unwrap_or(s.len()).min(s.len()).max(st);
+                (st, en)
+            } else {
+                let mut st = s.len();
+                let mut en = s.len();
+                for (count, (idx, _)) in s.char_indices().enumerate() {
+                    if count == char_start {
+                        st = idx;
+                    }
+                    if Some(count) == char_end {
+                        en = idx;
+                        break;
+                    }
+                }
+                (st, en.max(st))
+            };
+            let slice = &s[b_start..b_end];
+            if let Some(short) = Value::from_short_str(slice) {
+                Ok(short)
+            } else {
+                Err(slice.to_string())
+            }
+        })?;
+        Some(match extracted {
+            Ok(short) => short,
+            Err(owned) => self.alloc_owned_str(owned),
+        })
     }
 
     /// Allocate a Lisp list of slices `(byte_start, byte_end)` from a string `Value` in reverse

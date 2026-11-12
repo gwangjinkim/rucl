@@ -57,6 +57,7 @@ pub mod host_op {
     pub const GETHASH: u32 = 47;
     pub const VECTOR_PUSH_EXTEND: u32 = 48;
     pub const VALUES: u32 = 49;
+    pub const CONCAT_STR: u32 = 50;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -87,6 +88,7 @@ pub mod host_op {
     pub const FALLBACK_CHAR_DOWNCASE: u32 = 0x801B;
     pub const FALLBACK_CHAR_UPCASE: u32 = 0x801C;
     pub const FALLBACK_POSITION2: u32 = 0x801D;
+    pub const FALLBACK_STR_EQ2: u32 = 0x801E;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -124,6 +126,7 @@ pub mod host_op {
                 | CALL_BC
                 | CALL_INDIRECT
                 | CALL_SETF_FN
+                | BOX_LOCAL
                 | MAKE_CLOSURE
                 | COLLECT_MV
                 | PUSH_MV
@@ -211,6 +214,7 @@ pub enum JitOp {
     CharCode,
     CodeChar,
     CharEq2,
+    StrEq2,
     CharCase {
         up: bool,
     },
@@ -302,6 +306,10 @@ pub enum JitOp {
     BindMV1,
     SetCar,
     SetCdr,
+    GetCellLocal(u16),
+    SetCellLocal(u16),
+    GetUpval(u16),
+    SetUpval(u16),
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -421,6 +429,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::True
         | JitOp::Dup
         | JitOp::GetLocal(_)
+        | JitOp::GetCellLocal(_)
+        | JitOp::GetUpval(_)
         | JitOp::AddLocalLocal { .. }
         | JitOp::SubLocalLocal { .. }
         | JitOp::AddLocalConst { .. }
@@ -455,6 +465,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_)
         | JitOp::BindMV1
+        | JitOp::SetCellLocal(_)
+        | JitOp::SetUpval(_)
         | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
@@ -466,6 +478,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::CharEq2
+        | JitOp::StrEq2
         | JitOp::Position2
         | JitOp::Schar
         | JitOp::Aref
@@ -581,7 +594,7 @@ fn run_forward_masks(
                 }
                 push_edge(pc + 1, st);
             }
-            JitOp::Nil => {
+            JitOp::Nil | JitOp::GetCellLocal(_) | JitOp::GetUpval(_) => {
                 st.clear_slot(d);
                 push_edge(pc + 1, st);
             }
@@ -642,6 +655,7 @@ fn run_forward_masks(
             | JitOp::Eq2
             | JitOp::Eql2
             | JitOp::CharEq2
+            | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
@@ -664,7 +678,7 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::ClearMV => {
+            JitOp::ClearMV | JitOp::SetCellLocal(_) | JitOp::SetUpval(_) => {
                 push_edge(pc + 1, st);
             }
             JitOp::Length | JitOp::FillPointer => {
@@ -1053,11 +1067,17 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
         max_slots = max_slots.max(d);
         let op = program.ops[pc];
         match op {
-            JitOp::Const(_) | JitOp::Nil | JitOp::True | JitOp::Dup | JitOp::GetLocal(_) => {
+            JitOp::Const(_)
+            | JitOp::Nil
+            | JitOp::True
+            | JitOp::Dup
+            | JitOp::GetLocal(_)
+            | JitOp::GetCellLocal(_)
+            | JitOp::GetUpval(_) => {
                 if matches!(op, JitOp::Dup) && d == 0 {
                     return None;
                 }
-                if let JitOp::GetLocal(s) = op
+                if let JitOp::GetLocal(s) | JitOp::GetCellLocal(s) = op
                     && s >= d
                 {
                     return None;
@@ -1072,7 +1092,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::SetLocal(s) => {
+            JitOp::SetLocal(s) | JitOp::SetCellLocal(s) => {
                 if d == 0 || s >= d {
                     return None;
                 }
@@ -1094,6 +1114,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::CharEq2
+            | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Schar
             | JitOp::Aref
@@ -1131,6 +1152,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Minusp
             | JitOp::Plusp
             | JitOp::BindMV1
+            | JitOp::SetUpval(_)
             | JitOp::CallGeneric1 { .. } => {
                 if d == 0 {
                     return None;
@@ -1300,7 +1322,7 @@ impl JitVecDesc {
     pub const KIND_I32: u32 = 4;
 
     #[inline]
-    fn from_sv(sv: &mut SpecializedVector) -> Self {
+    pub fn from_sv(sv: &mut SpecializedVector) -> Self {
         match sv {
             SpecializedVector::General(vec) => Self {
                 ptr: vec.as_mut_ptr().cast::<u8>(),
@@ -1448,6 +1470,12 @@ pub struct JitRuntimeCtx {
     pub jit_arities_len: u32,
     pub closure_bcs_len: u32,
     pub closure_bcs_ptr: *const u32,
+    pub lexical_cells_ptr: *mut Value,
+    pub lexical_cells_len: u32,
+    pub closure_upvals_meta_len: u32,
+    pub closure_upvals_meta_ptr: *const u64,
+    pub closure_upvals_data_ptr: *const u32,
+    pub closure_upvals_data_len: u32,
 }
 
 impl JitRuntimeCtx {
@@ -1481,7 +1509,30 @@ impl JitRuntimeCtx {
             jit_arities_len: 0,
             closure_bcs_len: 0,
             closure_bcs_ptr: std::ptr::null(),
+            lexical_cells_ptr: std::ptr::null_mut(),
+            lexical_cells_len: 0,
+            closure_upvals_meta_len: 0,
+            closure_upvals_meta_ptr: std::ptr::null(),
+            closure_upvals_data_ptr: std::ptr::null(),
+            closure_upvals_data_len: 0,
         }
+    }
+
+    /// Expose `Vm::lexical_cells` for inline `GetCellLocal`/`SetCellLocal`/`GetUpval`/`SetUpval`.
+    /// Passing an empty slice disables inline access cleanly (forcing bridged AST host fallback).
+    #[inline]
+    pub fn set_lexical_cells(&mut self, cells: &mut [Value]) {
+        self.lexical_cells_len = cells.len().min(u32::MAX as usize) as u32;
+        self.lexical_cells_ptr = cells.as_mut_ptr();
+    }
+
+    /// Expose per-closure upvalue cell spans `(offset << 32) | len` and packed cell indices.
+    #[inline]
+    pub fn set_closure_upvals(&mut self, meta: &[u64], data: &[u32]) {
+        self.closure_upvals_meta_len = meta.len().min(u32::MAX as usize) as u32;
+        self.closure_upvals_meta_ptr = meta.as_ptr();
+        self.closure_upvals_data_len = data.len().min(u32::MAX as usize) as u32;
+        self.closure_upvals_data_ptr = data.as_ptr();
     }
 
     /// Expose packed `(min_arity | (max_arity << 16))` array for direct native `CallIndirect`.
@@ -1738,6 +1789,50 @@ impl JitCode {
         }
     }
 
+    /// Execute a compiled 2-argument function across `(k, v)` pairs while hoisting
+    /// `host_ptr`/`host_fn` setup across the entire batch.
+    #[inline]
+    pub fn call_2arg_batch(
+        &self,
+        pairs: &[(Value, Value)],
+        ctx: &mut JitRuntimeCtx,
+        mut host: &mut dyn JitHost,
+    ) -> Result<(), (usize, JitHostCallResult)> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if self.min_arity > 2 || self.max_arity < 2 {
+            return Err((0, JitHostCallResult::Deopt));
+        }
+        let host_fat_ptr: *mut &mut dyn JitHost = &raw mut host;
+        ctx.host_ptr = host_fat_ptr.cast::<c_void>();
+        ctx.host_fn = jit_host_trampoline as *const () as usize;
+        let mut padded = [Value::UNBOUND; 8];
+        let mut idx = 0usize;
+        while idx < pairs.len() {
+            let (k, v) = pairs[idx];
+            padded[0] = k;
+            padded[1] = v;
+            ctx.host_status = 0;
+            ctx.mv_active = 0;
+            // SAFETY: `padded` has length 8 (`>= max_arity`) with `k, v` in slots 0..2 and
+            // `Value::UNBOUND` for any omitted `&optional` slots; `ctx` points to valid runtime buffers.
+            let raw = unsafe { (self.entry)(padded.as_ptr().cast::<u64>(), ctx) };
+            let val = Value(raw);
+            if ctx.host_status != 0 {
+                ctx.host_ptr = std::ptr::null_mut();
+                return Err((idx, JitHostCallResult::HostError));
+            }
+            if val == Value::UNBOUND {
+                ctx.host_ptr = std::ptr::null_mut();
+                return Err((idx, JitHostCallResult::Deopt));
+            }
+            idx += 1;
+        }
+        ctx.host_ptr = std::ptr::null_mut();
+        Ok(())
+    }
+
     /// Execute native code with host bridge, active closure index, and multiple-value flag tracking.
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -1845,6 +1940,24 @@ mod tests {
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, jit_arities_len), 128);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_len), 132);
         assert_eq!(std::mem::offset_of!(JitRuntimeCtx, closure_bcs_ptr), 136);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, lexical_cells_ptr), 144);
+        assert_eq!(std::mem::offset_of!(JitRuntimeCtx, lexical_cells_len), 152);
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_meta_len),
+            156
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_meta_ptr),
+            160
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_data_ptr),
+            168
+        );
+        assert_eq!(
+            std::mem::offset_of!(JitRuntimeCtx, closure_upvals_data_len),
+            176
+        );
     }
 
     #[test]
@@ -1856,6 +1969,7 @@ mod tests {
         assert!(!host_op::may_reallocate_jit_ctx(host_op::SET_GETHASH));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_CELL));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::AREF));
+        assert!(!host_op::may_reallocate_jit_ctx(host_op::CONCAT_STR));
         assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_GLOBAL));
         assert!(host_op::may_reallocate_jit_ctx(host_op::CALL_INDIRECT));
         assert!(host_op::may_reallocate_jit_ctx(host_op::FALLBACK_CONS));

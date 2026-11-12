@@ -1619,19 +1619,12 @@ impl Vm {
             let mut entries = std::mem::take(&mut vm.maphash_scratch);
             entries.clear();
             entries.extend(vm.heap.hash_tables[ht_id].iter());
-            for &(k, v) in &entries {
-                if let Err(err) = vm.call_function_fast(fn_val, &[k, v]) {
-                    entries.clear();
-                    if entries.capacity() >= vm.maphash_scratch.capacity() {
-                        vm.maphash_scratch = entries;
-                    }
-                    return Err(err);
-                }
-            }
+            let res = vm.map_2arg_pairs(fn_val, &entries);
             entries.clear();
             if entries.capacity() >= vm.maphash_scratch.capacity() {
                 vm.maphash_scratch = entries;
             }
+            res?;
             Ok(Value::NIL)
         });
         self.def_builtin("CLRHASH", |vm, args| {
@@ -2587,7 +2580,7 @@ impl Vm {
                     .heap
                     .with_str(seq, |s| s.chars().rev().collect::<String>())
             {
-                return Ok(vm.heap.alloc_str(&rev));
+                return Ok(vm.heap.alloc_owned_str(rev));
             }
             if let Some(v) = vm.heap.reverse_vector_in_place(seq) {
                 return Ok(v);
@@ -2962,23 +2955,8 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, crate::ControlSignal> {
-            if !CI
-                && OP == CMP_EQ
-                && args.len() == 2
-                && args[0] == args[1]
-                && vm.heap.is_str(args[0])
-            {
-                return Ok(Value::T);
-            }
-            if args.len() == 2
-                && !CI
-                && OP == CMP_EQ
-                && let Some(eq) = vm
-                    .heap
-                    .with_str(args[0], |a| vm.heap.with_str(args[1], |b| a == b))
-                    .flatten()
-            {
-                return Ok(if eq { Value::T } else { Value::NIL });
+            if !CI && OP == CMP_EQ && args.len() == 2 {
+                return string_eq_values(vm, args[0], args[1]);
             }
             if let Some(ascii_lens) = vm
                 .heap
@@ -3065,4 +3043,26 @@ impl Vm {
             self.def_builtin(name, func);
         }
     }
+}
+
+/// Compare two 2-arg Common Lisp string designators with `STRING=` semantics.
+#[inline]
+pub(crate) fn string_eq_values(
+    vm: &mut Vm,
+    a: Value,
+    b: Value,
+) -> Result<Value, crate::ControlSignal> {
+    if a == b && vm.heap.is_str(a) {
+        return Ok(Value::T);
+    }
+    if let Some(eq) = vm
+        .heap
+        .with_str(a, |sa| vm.heap.with_str(b, |sb| sa == sb))
+        .flatten()
+    {
+        return Ok(if eq { Value::T } else { Value::NIL });
+    }
+    let s1 = vm.string_designator_exact(a)?;
+    let s2 = vm.string_designator_exact(b)?;
+    Ok(if s1 == s2 { Value::T } else { Value::NIL })
 }

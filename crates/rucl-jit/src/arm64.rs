@@ -63,6 +63,53 @@ fn peek_fused_bool_branch(
     }
 }
 
+/// Shared fast-path / fused-branch / host-fallback tail for binary equality predicates (`Cond::Eq`).
+#[allow(clippy::too_many_arguments)]
+fn emit_bin_eq_with_fallback(
+    asm: &mut Arm64Assembler,
+    program: &JitProgram,
+    branch_targets: &[bool],
+    pc: usize,
+    d: u16,
+    fallback_kind: u32,
+    emit_eq_flags: impl FnOnce(&mut Arm64Assembler, BranchTarget),
+) -> bool {
+    if let Some((is_truthy, br_cond, br_target)) =
+        peek_fused_bool_branch(program, branch_targets, pc, Cond::Eq)
+    {
+        let fb_id = asm.push_cold(ColdStub::HostFallback {
+            kind: fallback_kind,
+            op_arg: 0,
+            arg0: Some(FallbackArg::Slot(d - 2)),
+            arg1: Some(FallbackArg::Slot(d - 1)),
+            arg_base_range: None,
+            dst_slot: None,
+            branch_after: Some(if is_truthy {
+                FallbackBranch::JumpIfTrue(br_target)
+            } else {
+                FallbackBranch::JumpIfFalse(br_target)
+            }),
+            return_pc: (pc + 2) as u32,
+        });
+        emit_eq_flags(asm, BranchTarget::Cold(fb_id));
+        asm.clear_mv_if_needed();
+        asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+        true
+    } else {
+        let fallback_target = asm.push_fallback(
+            fallback_kind,
+            FallbackArg::Slot(d - 2),
+            Some(FallbackArg::Slot(d - 1)),
+            d - 2,
+            (pc + 1) as u32,
+        );
+        emit_eq_flags(asm, fallback_target);
+        asm.emit_select_bool(d - 2, Cond::Eq);
+        asm.clear_mv_if_needed();
+        false
+    }
+}
+
 impl JitCmp {
     const fn to_cond(self) -> Cond {
         match self {
@@ -431,6 +478,11 @@ mod enc {
     #[inline]
     pub fn and_imm_0xff(rd: u8, rn: u8) -> u32 {
         0x9240_1c00 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn and_imm_0xfff(rd: u8, rn: u8) -> u32 {
+        0x9240_2c00 | (u32::from(rn) << 5) | u32::from(rd)
     }
 
     #[inline]
@@ -1320,6 +1372,48 @@ impl Arm64Assembler {
         }
         self.clear_mv_if_needed();
         self.emit(enc::blr_reg(15));
+    }
+
+    fn emit_lexical_cell_ptr_from_x10(&mut self, fallback_target: BranchTarget) {
+        self.emit(enc::ldr_w_uimm(11, 28, 152)); // lexical_cells_len
+        self.emit(enc::cmp_reg(10, 11));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        self.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+        self.emit(enc::add_lsl(12, 12, 10, 3)); // &lexical_cells[x10]
+    }
+
+    fn emit_lexical_cell_addr(&mut self, cell_slot: u16, fallback_target: BranchTarget) {
+        let r_cell = self.load_slot(cell_slot, 9);
+        self.emit(enc::tst_imm7(r_cell));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::asr_imm(10, r_cell, 3));
+        self.emit_lexical_cell_ptr_from_x10(fallback_target);
+    }
+
+    fn emit_upval_cell_addr(&mut self, up_idx: u16, fallback_target: BranchTarget) {
+        self.emit(enc::ldr_w_uimm(9, 28, 80)); // cur_closure_idx
+        self.emit(enc::ldr_w_uimm(10, 28, 156)); // closure_upvals_meta_len
+        self.emit(enc::cmp_w_reg(9, 10));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+
+        self.emit(enc::ldr_uimm(11, 28, 160)); // closure_upvals_meta_ptr
+        self.emit(enc::add_lsl(11, 11, 9, 3));
+        self.emit(enc::ldr_uimm(11, 11, 0)); // (offset << 32) | len
+        self.emit(enc::mov_w_reg(12, 11)); // w12 = len
+        self.emit(enc::movz(10, up_idx, 0));
+        self.emit(enc::cmp_w_reg(10, 12));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+
+        self.emit(enc::lsr_32(11, 11)); // x11 = offset
+        self.emit(enc::add_lsl(10, 11, 10, 0)); // data_idx = offset + up_idx
+        self.emit(enc::ldr_w_uimm(12, 28, 176)); // closure_upvals_data_len
+        self.emit(enc::cmp_reg(10, 12));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+
+        self.emit(enc::ldr_uimm(13, 28, 168)); // closure_upvals_data_ptr
+        self.emit(enc::add_lsl(13, 13, 10, 2));
+        self.emit(enc::ldr_w_uimm(10, 13, 0)); // x10 = cell_id
+        self.emit_lexical_cell_ptr_from_x10(fallback_target);
     }
 
     fn emit_call_return_check(&mut self, dst_slot: u16, fallback_target: Option<BranchTarget>) {
@@ -2731,52 +2825,59 @@ pub(crate) fn compile_arm64(
             JitOp::CharEq2 => {
                 let ra = asm.load_slot(d - 2, 9);
                 let rb = asm.load_slot(d - 1, 10);
-                if let Some((is_truthy, br_cond, br_target)) =
-                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
-                {
-                    let fb_id = asm.push_cold(ColdStub::HostFallback {
-                        kind: host_op::FALLBACK_CHAR_EQ2,
-                        op_arg: 0,
-                        arg0: Some(FallbackArg::Slot(d - 2)),
-                        arg1: Some(FallbackArg::Slot(d - 1)),
-                        arg_base_range: None,
-                        dst_slot: None,
-                        branch_after: Some(if is_truthy {
-                            FallbackBranch::JumpIfTrue(br_target)
-                        } else {
-                            FallbackBranch::JumpIfFalse(br_target)
-                        }),
-                        return_pc: (pc + 2) as u32,
-                    });
-                    let fallback_target = BranchTarget::Cold(fb_id);
-                    asm.emit(enc::and_imm_0xff(15, ra));
-                    asm.emit(enc::cmp_imm12(15, 0x03));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::and_imm_0xff(15, rb));
-                    asm.emit(enc::cmp_imm12(15, 0x03));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::cmp_reg(ra, rb));
-                    asm.clear_mv_if_needed();
-                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
-                    skip_next = true;
-                } else {
-                    let fallback_target = asm.push_fallback(
-                        host_op::FALLBACK_CHAR_EQ2,
-                        FallbackArg::Slot(d - 2),
-                        Some(FallbackArg::Slot(d - 1)),
-                        d - 2,
-                        next_pc,
-                    );
-                    asm.emit(enc::and_imm_0xff(15, ra));
-                    asm.emit(enc::cmp_imm12(15, 0x03));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::and_imm_0xff(15, rb));
-                    asm.emit(enc::cmp_imm12(15, 0x03));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::cmp_reg(ra, rb));
-                    asm.emit_select_bool(d - 2, Cond::Eq);
-                    asm.clear_mv_if_needed();
-                }
+                skip_next = emit_bin_eq_with_fallback(
+                    &mut asm,
+                    program,
+                    &branch_targets,
+                    pc,
+                    d,
+                    host_op::FALLBACK_CHAR_EQ2,
+                    |asm, fallback_target| {
+                        asm.emit(enc::and_imm_0xff(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 0x03));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::and_imm_0xff(15, rb));
+                        asm.emit(enc::cmp_imm12(15, 0x03));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::cmp_reg(ra, rb));
+                    },
+                );
+            }
+            JitOp::StrEq2 => {
+                let ra = asm.load_slot(d - 2, 9);
+                let rb = asm.load_slot(d - 1, 10);
+                skip_next = emit_bin_eq_with_fallback(
+                    &mut asm,
+                    program,
+                    &branch_targets,
+                    pc,
+                    d,
+                    host_op::FALLBACK_STR_EQ2,
+                    |asm, fallback_target| {
+                        asm.emit(enc::and_imm_0xff(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 0x23));
+                        let br_chk_heap = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::and_imm_0xff(15, rb));
+                        asm.emit(enc::cmp_imm12(15, 0x23));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::cmp_reg(ra, rb));
+                        let br_done_short = asm.here();
+                        asm.emit(0);
+
+                        let chk_heap = asm.here();
+                        asm.code[br_chk_heap] =
+                            enc::b_cond_off(Cond::Ne, (chk_heap - br_chk_heap) as i32);
+                        asm.emit(enc::cmp_reg(ra, rb));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::and_imm_0xfff(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 0x104));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+
+                        let done = asm.here();
+                        asm.code[br_done_short] = enc::b_off((done - br_done_short) as i32);
+                    },
+                );
             }
             JitOp::Zerop | JitOp::Minusp | JitOp::Plusp => {
                 let (cmp, cond, fb_kind) = match op {
@@ -3317,6 +3418,74 @@ pub(crate) fn compile_arm64(
                     Arm64Assembler::is_known(cons_mask, d - 2),
                     next_pc,
                 );
+                asm.clear_mv_if_needed();
+            }
+            JitOp::GetCellLocal(slot) => {
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::GET_CELL,
+                    op_arg: 0,
+                    arg0: Some(FallbackArg::Slot(slot)),
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: Some(d),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit_lexical_cell_addr(slot, BranchTarget::Cold(fb_id));
+                let rd = Arm64Assembler::dst_reg(d, 14);
+                asm.emit(enc::ldr_uimm(rd, 12, 0));
+                asm.finish_slot_write(d, rd);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::SetCellLocal(slot) => {
+                let val_slot = d - 1;
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::SET_CELL,
+                    op_arg: 0,
+                    arg0: Some(FallbackArg::Slot(val_slot)),
+                    arg1: Some(FallbackArg::Slot(slot)),
+                    arg_base_range: None,
+                    dst_slot: Some(val_slot),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit_lexical_cell_addr(slot, BranchTarget::Cold(fb_id));
+                let r_val = asm.load_slot(val_slot, 14);
+                asm.emit(enc::str_uimm(r_val, 12, 0));
+                asm.clear_mv_if_needed();
+            }
+            JitOp::GetUpval(up_idx) => {
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::GET_UPVAL,
+                    op_arg: u64::from(up_idx),
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: Some(d),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit_upval_cell_addr(up_idx, BranchTarget::Cold(fb_id));
+                let rd = Arm64Assembler::dst_reg(d, 14);
+                asm.emit(enc::ldr_uimm(rd, 12, 0));
+                asm.finish_slot_write(d, rd);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::SetUpval(up_idx) => {
+                let val_slot = d - 1;
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::SET_UPVAL,
+                    op_arg: u64::from(up_idx),
+                    arg0: Some(FallbackArg::Slot(val_slot)),
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: Some(val_slot),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit_upval_cell_addr(up_idx, BranchTarget::Cold(fb_id));
+                let r_val = asm.load_slot(val_slot, 14);
+                asm.emit(enc::str_uimm(r_val, 12, 0));
                 asm.clear_mv_if_needed();
             }
             JitOp::Cons => {
