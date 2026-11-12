@@ -237,11 +237,28 @@ pub enum NextMethodStep {
     },
 }
 
-/// CLOS Generic Function with fast inline `ClassId` method table!
+/// Cached effective dispatch plan for a CLOS Generic Function.
+#[derive(Clone, Debug)]
+pub enum CachedDispatch {
+    SinglePrimary(Value),
+    Steps(Rc<[NextMethodStep]>),
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectiveMethodCacheEntry {
+    pub key: [u32; 4],
+    pub key_len: u8,
+    pub plan: CachedDispatch,
+}
+
+/// CLOS Generic Function with fast inline `ClassId` method cache!
 #[derive(Clone, Debug)]
 pub struct GenericFunction {
     pub name: SymbolId,
     pub methods: Vec<MethodEntry>,
+    pub max_spec_len: u8,
+    pub has_eql_specializers: bool,
+    pub dispatch_cache: Vec<EffectiveMethodCacheEntry>,
 }
 
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
@@ -4695,6 +4712,9 @@ impl Vm {
             default_initargs,
         });
         self.class_by_name.insert(class_sym, class_id);
+        for gf in &mut self.generics {
+            gf.dispatch_cache.clear();
+        }
         Ok(parts[0])
     }
 
@@ -4706,6 +4726,9 @@ impl Vm {
         self.generics.push(GenericFunction {
             name: gf_sym,
             methods: Vec::new(),
+            max_spec_len: 0,
+            has_eql_specializers: false,
+            dispatch_cache: Vec::new(),
         });
         self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
         gf_idx
@@ -4728,11 +4751,24 @@ impl Vm {
                     _ => false,
                 })
         });
+        let gf = &mut self.generics[gf_idx as usize];
         if let Some(ei) = existing_idx {
-            self.generics[gf_idx as usize].methods[ei].closure = entry.closure;
+            gf.methods[ei].closure = entry.closure;
         } else {
-            self.generics[gf_idx as usize].methods.push(entry);
+            gf.methods.push(entry);
         }
+        gf.max_spec_len = gf
+            .methods
+            .iter()
+            .map(|m| m.specializers.len())
+            .max()
+            .unwrap_or(0)
+            .min(255) as u8;
+        gf.has_eql_specializers = gf
+            .methods
+            .iter()
+            .any(|m| m.eql_specializers.iter().any(Option::is_some));
+        gf.dispatch_cache.clear();
     }
 
     fn eval_defgeneric(
@@ -5418,6 +5454,85 @@ impl Vm {
         }
     }
 
+    pub(crate) fn write_subseq_place(
+        &mut self,
+        seq: Value,
+        start_val: Value,
+        end_val: Value,
+        new_val: Value,
+        anchor: Value,
+    ) -> Result<Option<Value>, ControlSignal> {
+        let start =
+            start_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                self.make_error("TYPE-ERROR", "SUBSEQ start must be >= 0", start_val)
+            })? as usize;
+        let end_opt = if end_val.is_nil() {
+            None
+        } else {
+            Some(end_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                self.make_error(
+                    "TYPE-ERROR",
+                    "SUBSEQ end must be non-negative integer or NIL",
+                    end_val,
+                )
+            })? as usize)
+        };
+        let rep_vals = self.sequence_elements(new_val)?;
+
+        if seq.is_cons() {
+            let mut cur = seq;
+            for _ in 0..start {
+                let Some(cid) = cur.as_cons() else {
+                    return Err(self.make_error(
+                        "INDEX-ERROR",
+                        "SUBSEQ start out of bounds",
+                        anchor,
+                    ));
+                };
+                cur = self.heap.conses.cdr(cid);
+            }
+            let max_n = end_opt.map_or(rep_vals.len(), |e| {
+                e.saturating_sub(start).min(rep_vals.len())
+            });
+            for &item in rep_vals.iter().take(max_n) {
+                let Some(cid) = cur.as_cons() else {
+                    break;
+                };
+                self.heap.conses.set_car(cid, item);
+                cur = self.heap.conses.cdr(cid);
+            }
+            return Ok(None);
+        }
+
+        if seq.tag() == Tag::ShortStr {
+            let mut chars: Vec<char> = self.heap.get_str(seq).unwrap_or_default().chars().collect();
+            let stop = end_opt.unwrap_or(chars.len()).min(chars.len());
+            let count = stop.saturating_sub(start).min(rep_vals.len());
+            for (i, &rep) in rep_vals.iter().take(count).enumerate() {
+                let Some(ch) = rep.as_char() else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "String SUBSEQ expects CHARACTER elements",
+                        rep,
+                    ));
+                };
+                chars[start + i] = ch;
+            }
+            let updated: String = chars.into_iter().collect();
+            return Ok(Some(self.heap.alloc_mutable_string(updated)));
+        }
+
+        let target_len = self.heap.vector_active_len(seq).ok_or_else(|| {
+            self.make_error("TYPE-ERROR", "Expected SEQUENCE for SETF SUBSEQ", seq)
+        })?;
+        let stop = end_opt.unwrap_or(target_len).min(target_len);
+        let count = stop.saturating_sub(start).min(rep_vals.len());
+        for (i, &val) in rep_vals.iter().take(count).enumerate() {
+            self.write_array_elem(seq, start + i, val, anchor)?;
+        }
+        Ok(None)
+    }
+
     fn eval_setf_pair(
         &mut self,
         place: Value,
@@ -5679,90 +5794,21 @@ impl Vm {
             "THE" if p_items.len() == 3 => self.eval_setf_pair(p_items[2], val_expr, env),
             "SUBSEQ" if p_items.len() >= 3 => {
                 let seq = self.eval(p_items[1], env)?;
-                let start = self
-                    .eval(p_items[2], env)?
-                    .as_fixnum()
-                    .filter(|&n| n >= 0)
-                    .ok_or_else(|| {
-                        self.make_error("TYPE-ERROR", "SUBSEQ start must be >= 0", p_items[2])
-                    })? as usize;
-                let end_opt = if let Some(&end_expr) = p_items.get(3) {
-                    let ev = self.eval(end_expr, env)?;
-                    if ev.is_nil() {
-                        None
-                    } else {
-                        Some(ev.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
-                            self.make_error(
-                                "TYPE-ERROR",
-                                "SUBSEQ end must be non-negative integer or NIL",
-                                end_expr,
-                            )
-                        })? as usize)
-                    }
+                let start_val = self.eval(p_items[2], env)?;
+                let end_val = if let Some(&end_expr) = p_items.get(3) {
+                    self.eval(end_expr, env)?
                 } else {
-                    None
+                    Value::NIL
                 };
                 let new_val = self.eval(val_expr, env)?;
-                let rep_vals = self.sequence_elements(new_val)?;
-
-                if seq.is_cons() {
-                    let mut cur = seq;
-                    for _ in 0..start {
-                        let Some(cid) = cur.as_cons() else {
-                            return Err(self.make_error(
-                                "INDEX-ERROR",
-                                "SUBSEQ start out of bounds",
-                                p_items[2],
-                            ));
-                        };
-                        cur = self.heap.conses.cdr(cid);
+                if let Some(updated_seq) =
+                    self.write_subseq_place(seq, start_val, end_val, new_val, place)?
+                    && let Some(sym_raw) = p_items[1].as_symbol_raw()
+                {
+                    let sym = SymbolId(sym_raw);
+                    if !env.set_var(sym, updated_seq) {
+                        self.heap.symbols.get_mut(sym).value = updated_seq;
                     }
-                    let max_n = end_opt.map_or(rep_vals.len(), |e| {
-                        e.saturating_sub(start).min(rep_vals.len())
-                    });
-                    for &item in rep_vals.iter().take(max_n) {
-                        let Some(cid) = cur.as_cons() else {
-                            break;
-                        };
-                        self.heap.conses.set_car(cid, item);
-                        cur = self.heap.conses.cdr(cid);
-                    }
-                    return Ok(new_val);
-                }
-
-                if seq.tag() == Tag::ShortStr {
-                    let mut chars: Vec<char> =
-                        self.heap.get_str(seq).unwrap_or_default().chars().collect();
-                    let stop = end_opt.unwrap_or(chars.len()).min(chars.len());
-                    let count = stop.saturating_sub(start).min(rep_vals.len());
-                    for i in 0..count {
-                        let Some(ch) = rep_vals[i].as_char() else {
-                            return Err(self.make_error(
-                                "TYPE-ERROR",
-                                "String SUBSEQ expects CHARACTER elements",
-                                rep_vals[i],
-                            ));
-                        };
-                        chars[start + i] = ch;
-                    }
-                    let updated: String = chars.into_iter().collect();
-                    let new_str = self.heap.alloc_mutable_string(updated);
-                    if let Some(sym_raw) = p_items[1].as_symbol_raw() {
-                        let sym = SymbolId(sym_raw);
-                        if !env.set_var(sym, new_str) {
-                            self.heap.symbols.get_mut(sym).value = new_str;
-                        }
-                    }
-                    return Ok(new_val);
-                }
-
-                let target_len = self.heap.vector_active_len(seq).ok_or_else(|| {
-                    self.make_error("TYPE-ERROR", "Expected SEQUENCE for SETF SUBSEQ", seq)
-                })?;
-                let stop = end_opt.unwrap_or(target_len).min(target_len);
-                let count = stop.saturating_sub(start).min(rep_vals.len());
-                for (i, &val) in rep_vals.iter().take(count).enumerate() {
-                    self.write_array_elem(seq, start + i, val, place)?;
                 }
                 Ok(new_val)
             }
@@ -8377,96 +8423,194 @@ impl Vm {
                 self.exec_bytecode_idx(idx, args)
             }
             3 => {
-                // Full CLOS Generic Function Dispatch with multi-parameter CPL,
-                // :around/:before/:after, and call-next-method.
-                let arg_cids: Vec<Option<rucl_core::ClassId>> = args
-                    .iter()
-                    .map(|&v| {
-                        v.as_instance()
-                            .map(|(cid, _)| cid)
-                            .or_else(|| self.builtin_class_id(v))
-                    })
-                    .collect();
-
-                let gf = self.generics[idx as usize].clone();
-                let mut applicable: Vec<(Vec<usize>, &MethodEntry)> = Vec::new();
-                for m in &gf.methods {
-                    let req_len = m.specializers.len();
-                    if args.len() < req_len {
-                        continue;
-                    }
-                    let mut ranks = Vec::with_capacity(req_len);
-                    let mut matches_all = true;
-                    for i in 0..req_len {
-                        if let Some(eql_val) = m.eql_specializers[i] {
-                            if self.values_eql(args[i], eql_val) {
-                                ranks.push(0);
-                            } else {
-                                matches_all = false;
-                                break;
-                            }
-                        } else if let Some(req_cid) = m.specializers[i] {
-                            let Some(arg_cid) = arg_cids[i] else {
-                                matches_all = false;
-                                break;
-                            };
-                            if let Some(pos) = self.classes[arg_cid.0 as usize]
-                                .cpl
-                                .iter()
-                                .position(|&c| c == req_cid)
-                            {
-                                ranks.push(pos + 1);
-                            } else {
-                                matches_all = false;
-                                break;
-                            }
-                        } else {
-                            ranks.push(usize::MAX);
-                        }
-                    }
-                    if matches_all {
-                        applicable.push((ranks, m));
-                    }
-                }
-                applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-                let mut around = Vec::new();
-                let mut before = Vec::new();
-                let mut primary = Vec::new();
-                let mut after = Vec::new();
-                for (_, m) in applicable {
-                    match m.qualifier {
-                        MethodQualifier::Around => around.push(m.closure),
-                        MethodQualifier::Before => before.push(m.closure),
-                        MethodQualifier::Primary => primary.push(m.closure),
-                        MethodQualifier::After => after.push(m.closure),
-                    }
-                }
-                // ANSI CL: `:after` methods run least-specific first!
-                after.reverse();
-
-                if primary.is_empty() && around.is_empty() {
-                    return Err(self.make_error(
-                        "NO-APPLICABLE-METHOD",
-                        &format!(
-                            "No applicable method for generic function {}",
-                            self.heap.symbols.name(gf.name)
-                        ),
-                        func,
-                    ));
-                }
-
-                let mut steps: Vec<NextMethodStep> =
-                    around.into_iter().map(NextMethodStep::Closure).collect();
-                steps.push(NextMethodStep::CoreCombination {
-                    before,
-                    primary,
-                    after,
-                });
-                self.exec_next_method_chain(args, &steps, caller_env, func)
+                // Full CLOS Generic Function Dispatch with inline ClassId cache!
+                let plan = self.resolve_gf_dispatch(idx, args, func)?;
+                self.exec_gf_dispatch(plan, args, caller_env, func)
             }
             4 => self.apply_native_closure(idx, args, caller_env),
             _ => Err(self.make_error("PROGRAM-ERROR", "Unknown function kind", func)),
+        }
+    }
+
+    pub(crate) fn closure_uses_cnm(&mut self, fn_val: Value) -> bool {
+        match fn_val.as_function() {
+            Some((2, bc_idx)) => self.bytecode_chunks[bc_idx as usize].uses_cnm,
+            Some((0, c_idx)) => {
+                let bc = if let Some(bc_idx) = self.closures[c_idx as usize].compiled_bc {
+                    Some(bc_idx)
+                } else if self.evaluator_mode() != EvaluatorMode::Interpret {
+                    self.compile_closure_idx(c_idx as usize).ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(bc_idx) = bc {
+                    self.bytecode_chunks[bc_idx as usize].uses_cnm
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    }
+
+    #[inline]
+    fn arg_cid_code(&self, v: Value) -> u32 {
+        v.as_instance()
+            .map(|(cid, _)| cid)
+            .or_else(|| self.builtin_class_id(v))
+            .map_or(u32::MAX, |c| c.0)
+    }
+
+    pub(crate) fn resolve_gf_dispatch(
+        &mut self,
+        gf_idx: u32,
+        args: &[Value],
+        func: Value,
+    ) -> Result<CachedDispatch, ControlSignal> {
+        let (max_spec, has_eql) = {
+            let gf = &self.generics[gf_idx as usize];
+            (gf.max_spec_len, gf.has_eql_specializers)
+        };
+        let cacheable = !has_eql && max_spec <= 4;
+        let mut cache_key = [u32::MAX; 4];
+        let mut key_len = 0u8;
+        if cacheable {
+            let k = args.len().min(max_spec as usize);
+            key_len = k as u8;
+            for (slot, &arg) in cache_key[..k].iter_mut().zip(args[..k].iter()) {
+                *slot = self.arg_cid_code(arg);
+            }
+            let cache = &self.generics[gf_idx as usize].dispatch_cache;
+            for entry in cache {
+                if entry.key_len == key_len && entry.key[..k] == cache_key[..k] {
+                    return Ok(entry.plan.clone());
+                }
+            }
+        }
+
+        let gf_name = self.generics[gf_idx as usize].name;
+        let methods = self.generics[gf_idx as usize].methods.clone();
+        let arg_cids: Vec<Option<rucl_core::ClassId>> = args
+            .iter()
+            .map(|&v| {
+                v.as_instance()
+                    .map(|(cid, _)| cid)
+                    .or_else(|| self.builtin_class_id(v))
+            })
+            .collect();
+
+        let mut applicable: Vec<(Vec<usize>, &MethodEntry)> = Vec::new();
+        for m in &methods {
+            let req_len = m.specializers.len();
+            if args.len() < req_len {
+                continue;
+            }
+            let mut ranks = Vec::with_capacity(req_len);
+            let mut matches_all = true;
+            for i in 0..req_len {
+                if let Some(eql_val) = m.eql_specializers[i] {
+                    if self.values_eql(args[i], eql_val) {
+                        ranks.push(0);
+                    } else {
+                        matches_all = false;
+                        break;
+                    }
+                } else if let Some(req_cid) = m.specializers[i] {
+                    let Some(arg_cid) = arg_cids[i] else {
+                        matches_all = false;
+                        break;
+                    };
+                    if let Some(pos) = self.classes[arg_cid.0 as usize]
+                        .cpl
+                        .iter()
+                        .position(|&c| c == req_cid)
+                    {
+                        ranks.push(pos + 1);
+                    } else {
+                        matches_all = false;
+                        break;
+                    }
+                } else {
+                    ranks.push(usize::MAX);
+                }
+            }
+            if matches_all {
+                applicable.push((ranks, m));
+            }
+        }
+        applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut around = Vec::new();
+        let mut before = Vec::new();
+        let mut primary = Vec::new();
+        let mut after = Vec::new();
+        for (_, m) in applicable {
+            match m.qualifier {
+                MethodQualifier::Around => around.push(m.closure),
+                MethodQualifier::Before => before.push(m.closure),
+                MethodQualifier::Primary => primary.push(m.closure),
+                MethodQualifier::After => after.push(m.closure),
+            }
+        }
+        after.reverse();
+
+        if primary.is_empty() && around.is_empty() {
+            return Err(self.make_error(
+                "NO-APPLICABLE-METHOD",
+                &format!(
+                    "No applicable method for generic function {}",
+                    self.heap.symbols.name(gf_name)
+                ),
+                func,
+            ));
+        }
+
+        let plan = if around.is_empty()
+            && before.is_empty()
+            && after.is_empty()
+            && primary.len() == 1
+            && !self.closure_uses_cnm(primary[0])
+        {
+            CachedDispatch::SinglePrimary(primary[0])
+        } else {
+            let mut steps: Vec<NextMethodStep> =
+                around.into_iter().map(NextMethodStep::Closure).collect();
+            steps.push(NextMethodStep::CoreCombination {
+                before,
+                primary,
+                after,
+            });
+            CachedDispatch::Steps(Rc::from(steps))
+        };
+
+        if cacheable {
+            let cache = &mut self.generics[gf_idx as usize].dispatch_cache;
+            if cache.len() >= 16 {
+                cache.remove(0);
+            }
+            cache.push(EffectiveMethodCacheEntry {
+                key: cache_key,
+                key_len,
+                plan: plan.clone(),
+            });
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn exec_gf_dispatch(
+        &mut self,
+        plan: CachedDispatch,
+        args: &[Value],
+        caller_env: &mut LexicalEnv,
+        func: Value,
+    ) -> Result<Value, ControlSignal> {
+        match plan {
+            CachedDispatch::SinglePrimary(closure_val) => {
+                self.apply_function(closure_val, args, caller_env)
+            }
+            CachedDispatch::Steps(steps) => {
+                self.exec_next_method_chain(args, &steps, caller_env, func)
+            }
         }
     }
 
@@ -10295,77 +10439,6 @@ impl Vm {
             Ok(vm.heap.alloc_bigint(acc))
         });
 
-        fn real_div_rem<const MODE: u8>(
-            vm: &mut Vm,
-            a_val: Value,
-            b_val: Value,
-        ) -> Result<(Value, Value), ControlSignal> {
-            // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING
-            if let (Some(a), Some(b)) = (vm.heap.get_bigint(a_val), vm.heap.get_bigint(b_val)) {
-                let Some((mut q, _)) = a.div_rem(&b) else {
-                    return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-                };
-                let r_trunc = a.sub(&q.mul(&b));
-                match MODE {
-                    0 if !r_trunc.is_zero() && (a.is_negative() != b.is_negative()) => {
-                        q = q.sub(&BigInt::one());
-                    }
-                    2 if !r_trunc.is_zero() && (a.is_negative() == b.is_negative()) => {
-                        q = q.add(&BigInt::one());
-                    }
-                    _ => {}
-                }
-                let r = a.sub(&q.mul(&b));
-                return Ok((vm.heap.alloc_bigint(q), vm.heap.alloc_bigint(r)));
-            }
-            if let (Some((n1, d1)), Some((n2, d2))) = (
-                vm.heap.get_rational_big(a_val),
-                vm.heap.get_rational_big(b_val),
-            ) {
-                let num = n1.mul(&d2);
-                let den = d1.mul(&n2);
-                let Some((mut q, rem)) = num.div_rem(&den) else {
-                    return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-                };
-                match MODE {
-                    0 if !rem.is_zero() && (num.is_negative() != den.is_negative()) => {
-                        q = q.sub(&BigInt::one());
-                    }
-                    2 if !rem.is_zero() && (num.is_negative() == den.is_negative()) => {
-                        q = q.add(&BigInt::one());
-                    }
-                    _ => {}
-                }
-                let r_num = num.sub(&q.mul(&den));
-                let r_den = d1.mul(&d2);
-                let rem_val = vm
-                    .heap
-                    .alloc_ratio_big(r_num, r_den)
-                    .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, b_val))?;
-                return Ok((vm.heap.alloc_bigint(q), rem_val));
-            }
-            let fa = vm.num_to_f64(a_val)?;
-            let fb = vm.num_to_f64(b_val)?;
-            if fb == 0.0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-            }
-            let ratio = fa / fb;
-            let qf = match MODE {
-                0 => ratio.floor(),
-                1 => ratio.trunc(),
-                _ => ratio.ceil(),
-            };
-            let rf = fa - qf * fb;
-            let is_double =
-                vm.heap.get_double_f64(a_val).is_some() || vm.heap.get_double_f64(b_val).is_some();
-            let rv = if is_double {
-                vm.heap.alloc_f64(rf)
-            } else {
-                Value::from_f32(rf as f32)
-            };
-            Ok((vm.heap.alloc_int(qf as i128), rv))
-        }
-
         fn eval_div_builtin<const MODE: u8>(
             vm: &mut Vm,
             args: &[Value],
@@ -11061,6 +11134,33 @@ impl Vm {
             let idx = vm.heap.vectors.len() as u32;
             vm.heap.vectors.push(SpecializedVector::String(slice));
             Ok(Value::from_vector(1, idx))
+        });
+        self.def_builtin("MAKE-STRING-OUTPUT-STREAM", |vm, _args| {
+            let idx = vm.heap.vectors.len() as u32;
+            vm.heap
+                .vectors
+                .push(SpecializedVector::String(String::new()));
+            Ok(Value::from_vector(1, idx))
+        });
+        self.def_builtin("GET-OUTPUT-STREAM-STRING", |vm, args| {
+            let Some((_, idx)) = args.first().and_then(|v| v.as_vector()) else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected string output stream",
+                    args.first().copied().unwrap_or(Value::NIL),
+                ));
+            };
+            let content = match vm.heap.vectors.get_mut(idx as usize) {
+                Some(SpecializedVector::String(s)) => std::mem::take(s),
+                _ => {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected string output stream",
+                        args[0],
+                    ));
+                }
+            };
+            Ok(vm.heap.alloc_str(&content))
         });
         self.def_builtin("SET-MACRO-CHARACTER", |vm, args| {
             let ch = args[0]
@@ -13220,4 +13320,75 @@ impl Vm {
         self.eval_str(boot_src)
             .expect("Bootstrap stdlib must compile and load cleanly");
     }
+}
+
+pub(crate) fn real_div_rem<const MODE: u8>(
+    vm: &mut Vm,
+    a_val: Value,
+    b_val: Value,
+) -> Result<(Value, Value), ControlSignal> {
+    // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING
+    if let (Some(a), Some(b)) = (vm.heap.get_bigint(a_val), vm.heap.get_bigint(b_val)) {
+        let Some((mut q, _)) = a.div_rem(&b) else {
+            return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+        };
+        let r_trunc = a.sub(&q.mul(&b));
+        match MODE {
+            0 if !r_trunc.is_zero() && (a.is_negative() != b.is_negative()) => {
+                q = q.sub(&BigInt::one());
+            }
+            2 if !r_trunc.is_zero() && (a.is_negative() == b.is_negative()) => {
+                q = q.add(&BigInt::one());
+            }
+            _ => {}
+        }
+        let r = a.sub(&q.mul(&b));
+        return Ok((vm.heap.alloc_bigint(q), vm.heap.alloc_bigint(r)));
+    }
+    if let (Some((n1, d1)), Some((n2, d2))) = (
+        vm.heap.get_rational_big(a_val),
+        vm.heap.get_rational_big(b_val),
+    ) {
+        let num = n1.mul(&d2);
+        let den = d1.mul(&n2);
+        let Some((mut q, rem)) = num.div_rem(&den) else {
+            return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+        };
+        match MODE {
+            0 if !rem.is_zero() && (num.is_negative() != den.is_negative()) => {
+                q = q.sub(&BigInt::one());
+            }
+            2 if !rem.is_zero() && (num.is_negative() == den.is_negative()) => {
+                q = q.add(&BigInt::one());
+            }
+            _ => {}
+        }
+        let r_num = num.sub(&q.mul(&den));
+        let r_den = d1.mul(&d2);
+        let rem_val = vm
+            .heap
+            .alloc_ratio_big(r_num, r_den)
+            .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, b_val))?;
+        return Ok((vm.heap.alloc_bigint(q), rem_val));
+    }
+    let fa = vm.num_to_f64(a_val)?;
+    let fb = vm.num_to_f64(b_val)?;
+    if fb == 0.0 {
+        return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+    }
+    let ratio = fa / fb;
+    let qf = match MODE {
+        0 => ratio.floor(),
+        1 => ratio.trunc(),
+        _ => ratio.ceil(),
+    };
+    let rf = fa - qf * fb;
+    let is_double =
+        vm.heap.get_double_f64(a_val).is_some() || vm.heap.get_double_f64(b_val).is_some();
+    let rv = if is_double {
+        vm.heap.alloc_f64(rf)
+    } else {
+        Value::from_f32(rf as f32)
+    };
+    Ok((vm.heap.alloc_int(qf as i128), rv))
 }
