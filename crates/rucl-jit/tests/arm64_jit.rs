@@ -2187,3 +2187,138 @@ fn jit_fused_boolean_predicate_branches() {
     assert_eq!(host.calls.len(), 1);
     assert_eq!(host.calls[0].0, host_op::FALLBACK_CMP_LT);
 }
+
+#[test]
+fn inline_clear_mv_bind_mv_1_and_nursery_set_car_cdr() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct MvSetHost {
+        calls: Vec<u32>,
+        mv_override: Option<Value>,
+    }
+
+    impl JitHost for MvSetHost {
+        fn host_call(
+            &mut self,
+            ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            self.calls.push(op_kind);
+            match op_kind {
+                host_op::BIND_MV_1 => {
+                    ctx.mv_active = 0;
+                    Some(self.mv_override.take().unwrap_or(args[0]))
+                }
+                host_op::SET_CAR | host_op::SET_CDR => {
+                    if args[0].as_cons().is_none() {
+                        None
+                    } else {
+                        Some(args[1])
+                    }
+                }
+                _ => Some(Value::NIL),
+            }
+        }
+    }
+
+    // 1. ClearMV zeroes ctx.mv_active directly with zero host calls.
+    let clear_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::ClearMV, JitOp::GetLocal(0), JitOp::Return],
+    })
+    .expect("compile ClearMV");
+
+    // 2. BindMV1 skips BIND_MV_1 when mv_active == 0 and takes host fallback when mv_active != 0.
+    let bind1_prog = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::BindMV1, JitOp::Return],
+    })
+    .expect("compile BindMV1");
+
+    // 3. SetCar / SetCdr mutate nursery conses inline and fall back on non-cons/old-gen.
+    let set_car_cdr_prog = compile_jit(&JitProgram {
+        arity: 3,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::SetCar,
+            JitOp::Pop,
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(2),
+            JitOp::SetCdr,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile SetCar/SetCdr");
+
+    let mut arena = ConsArena::with_nursery_capacity(64);
+    let cell = arena.cons(Value::from_fixnum(1), Value::from_fixnum(2));
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = MvSetHost {
+        calls: Vec::new(),
+        mv_override: None,
+    };
+
+    ctx.mv_active = 1;
+    assert_eq!(
+        clear_prog.call_with_ctx(&[Value::from_fixnum(42)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(42))
+    );
+    assert_eq!(ctx.mv_active, 0);
+    assert_eq!(host.calls, Vec::new());
+
+    // BindMV1 fast path (mv_active == 0): zero host calls.
+    assert_eq!(
+        bind1_prog.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(7))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    // BindMV1 slow path (mv_active != 0): invokes BIND_MV_1 and clears mv_active.
+    ctx.mv_active = 1;
+    host.mv_override = Some(Value::from_fixnum(99));
+    assert_eq!(
+        bind1_prog.call_with_ctx(&[Value::from_fixnum(7)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(99))
+    );
+    assert_eq!(ctx.mv_active, 0);
+    assert_eq!(host.calls, vec![host_op::BIND_MV_1]);
+    host.calls.clear();
+
+    // SetCar + SetCdr inline nursery mutation: zero host calls.
+    assert_eq!(
+        set_car_cdr_prog.call_with_ctx(
+            &[cell, Value::from_fixnum(10), Value::from_fixnum(20)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(20))
+    );
+    assert_eq!(host.calls, Vec::new());
+    let mut total = 0;
+    let (nursery_mut, _, _) = arena.jit_buffers_mut(0);
+    ctx.sync_to_vecs(nursery_mut, &mut total, &mut floats);
+    let cid = cell.as_cons().expect("cell is cons");
+    assert_eq!(arena.car(cid), Value::from_fixnum(10));
+    assert_eq!(arena.cdr(cid), Value::from_fixnum(20));
+
+    // SetCar fallback on non-cons triggers host error via SET_CAR.
+    let (nursery_ref, old_ref, _) = arena.jit_buffers_mut(0);
+    ctx.refresh_from_vecs(nursery_ref, old_ref, &mut floats, &entries);
+    assert_eq!(
+        set_car_cdr_prog.call_with_ctx(
+            &[Value::NIL, Value::from_fixnum(10), Value::from_fixnum(20)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::HostError
+    );
+    assert_eq!(host.calls, vec![host_op::SET_CAR]);
+}

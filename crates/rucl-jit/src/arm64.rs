@@ -1389,6 +1389,54 @@ impl Arm64Assembler {
         self.finish_slot_write(val_slot, rd);
     }
 
+    fn emit_set_cons_field(
+        &mut self,
+        cons_slot: u16,
+        new_val_slot: u16,
+        field_byte_off: u16,
+        known_cons: bool,
+        return_pc: u32,
+    ) {
+        let fallback_kind = if field_byte_off == 0 {
+            host_op::SET_CAR
+        } else {
+            host_op::SET_CDR
+        };
+        let fallback_target = self.push_fallback(
+            fallback_kind,
+            FallbackArg::Slot(cons_slot),
+            Some(FallbackArg::Slot(new_val_slot)),
+            cons_slot,
+            return_pc,
+        );
+        let r_cons = self.load_slot(cons_slot, 9);
+        let r_new = self.load_slot(new_val_slot, 14);
+
+        if known_cons {
+            self.emit(enc::tst_imm16(r_cons));
+            self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        } else {
+            self.emit(enc::and_imm_0x1f(15, r_cons));
+            self.emit(enc::cmp_imm12(15, 0x11));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        }
+
+        // Nursery hot path: bounds-checked direct store, no write barrier required.
+        self.emit(enc::lsr_32(10, r_cons));
+        self.emit(enc::ldr_w_uimm(11, 28, 8)); // nursery_len
+        self.emit(enc::cmp_w_reg(10, 11));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        self.emit(enc::ldr_uimm(12, 28, 0)); // nursery_ptr
+        self.emit(enc::add_lsl(12, 12, 10, 4));
+        self.emit(enc::str_uimm(r_new, 12, field_byte_off));
+
+        let rd = Self::dst_reg(cons_slot, 14);
+        if rd != r_new {
+            self.emit(enc::mov_reg(rd, r_new));
+        }
+        self.finish_slot_write(cons_slot, rd);
+    }
+
     fn emit_eql2(&mut self, slot_a: u16, slot_b: u16, dst_slot: u16, return_pc: u32) {
         let ra = self.load_slot(slot_a, 9);
         let rb = self.load_slot(slot_b, 10);
@@ -3186,6 +3234,42 @@ pub(crate) fn compile_arm64(
                 if pushes == 1 {
                     asm.store_slot(arg_base, 0);
                 }
+            }
+            JitOp::ClearMV => {
+                asm.emit(enc::str_w_uimm(31, 28, 76));
+            }
+            JitOp::BindMV1 => {
+                let slot = d - 1;
+                let fallback_target = asm.push_fallback(
+                    host_op::BIND_MV_1,
+                    FallbackArg::Slot(slot),
+                    None,
+                    slot,
+                    next_pc,
+                );
+                asm.emit(enc::ldr_w_uimm(9, 28, 76));
+                asm.emit(enc::cmp_w_imm12(9, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            }
+            JitOp::SetCar => {
+                asm.emit_set_cons_field(
+                    d - 2,
+                    d - 1,
+                    0,
+                    Arm64Assembler::is_known(cons_mask, d - 2),
+                    next_pc,
+                );
+                asm.clear_mv_if_needed();
+            }
+            JitOp::SetCdr => {
+                asm.emit_set_cons_field(
+                    d - 2,
+                    d - 1,
+                    8,
+                    Arm64Assembler::is_known(cons_mask, d - 2),
+                    next_pc,
+                );
+                asm.clear_mv_if_needed();
             }
             JitOp::Cons => {
                 asm.emit_cons(d - 2, d - 1, d - 2, next_pc);

@@ -10545,19 +10545,10 @@ impl crate::Vm {
                 }),
                 Op::BindMultipleValues(n_vars) => {
                     if n_vars == 0 {
-                        out_ops.push(JitOp::HostCall {
-                            kind: host_op::CLEAR_MV as u16,
-                            argc: 1,
-                            pushes: 0,
-                            arg: 0,
-                        });
+                        out_ops.push(JitOp::ClearMV);
+                        out_ops.push(JitOp::Pop);
                     } else if n_vars == 1 {
-                        out_ops.push(JitOp::HostCall {
-                            kind: host_op::BIND_MV_1 as u16,
-                            argc: 1,
-                            pushes: 1,
-                            arg: 0,
-                        });
+                        out_ops.push(JitOp::BindMV1);
                     } else {
                         out_ops.push(JitOp::HostCall {
                             kind: host_op::BIND_MV_STASH as u16,
@@ -10642,12 +10633,7 @@ impl crate::Vm {
                         arg: (u64::from(bc_idx) << 32) | u64::from(p_idx),
                     });
                 }
-                Op::ClearMV => out_ops.push(JitOp::HostCall {
-                    kind: host_op::CLEAR_MV as u16,
-                    argc: 0,
-                    pushes: 0,
-                    arg: 0,
-                }),
+                Op::ClearMV => out_ops.push(JitOp::ClearMV),
                 Op::CallIndirect(argc) => {
                     if argc <= 8 {
                         uses_cons = true;
@@ -10674,18 +10660,14 @@ impl crate::Vm {
                     out_ops.push(JitOp::Nil);
                     out_ops.push(JitOp::Return);
                 }
-                Op::SetCar => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_CAR as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
-                Op::SetCdr => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_CDR as u16,
-                    argc: 2,
-                    pushes: 1,
-                    arg: 0,
-                }),
+                Op::SetCar => {
+                    uses_cons = true;
+                    out_ops.push(JitOp::SetCar);
+                }
+                Op::SetCdr => {
+                    uses_cons = true;
+                    out_ops.push(JitOp::SetCdr);
+                }
                 Op::SetGethash => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_GETHASH as u16,
                     argc: 3,
