@@ -760,76 +760,6 @@ deftest_ansi!(
     "(\"HELLO\" T T :BLUE 20 (1 2 3) 50 80 \"line1\" 42 4 T 20 ((:K . 99) (:A . 1)) ((A . 1) (B . 2)) (+ 10 20) (:OK :OK :OK) T T (3 2))"
 );
 
-#[test]
-#[ignore = "benchmark"]
-fn bench_gabriel_vm_bytecode_clos_and_snapshots() {
-    use std::time::Instant;
-
-    let mut vm = Vm::new();
-
-    // 1. Gabriel TAK(18, 12, 6) — 63,609 recursive function calls
-    vm.eval_str(
-        "(defun tak (x y z)
-           (if (<= x y)
-               z
-               (tak (tak (- x 1) y z)
-                    (tak (- y 1) z x)
-                    (tak (- z 1) x y))))
-         (compile 'tak)",
-    )
-    .unwrap();
-    let t0 = Instant::now();
-    let tak_res = vm.eval_str("(tak 18 12 6)").unwrap();
-    let tak_elapsed = t0.elapsed();
-    assert_eq!(tak_res.as_fixnum(), Some(7));
-    println!(
-        "[BENCH] Gabriel TAK(18,12,6) [63,609 recursive calls, Tier-1 Bytecode]: {:?} ({:.1} ns/call)",
-        tak_elapsed,
-        tak_elapsed.as_nanos() as f64 / 63_609.0
-    );
-
-    // 2. Tight Loop Summation (1,000,000 iterations in Tier-1 Bytecode)
-    vm.eval_str(
-        "(defun sum-loop (n)
-           (let ((i 0) (acc 0))
-             (tagbody
-               top
-               (if (<= i n)
-                   (progn
-                     (setq acc (+ acc i))
-                     (setq i (+ i 1))
-                     (go top))))
-             acc))
-         (compile 'sum-loop)",
-    )
-    .unwrap();
-    let t1 = Instant::now();
-    let sum_res = vm.eval_str("(sum-loop 1000000)").unwrap();
-    let sum_elapsed = t1.elapsed();
-    assert_eq!(sum_res.as_fixnum(), Some(500_000_500_000));
-    println!(
-        "[BENCH] 1,000,000 Loop Iterations (Tier-1 Bytecode): {:?} ({:.2} ns/iter)",
-        sum_elapsed,
-        sum_elapsed.as_nanos() as f64 / 1_000_000.0
-    );
-
-    // 3. AI-Agent Heap Snapshot & Rollback (10,000 CoW world branches)
-    let t2 = Instant::now();
-    for _ in 0..10_000 {
-        let snap = vm.heap.snapshot();
-        let _ = vm
-            .heap
-            .cons(rucl_core::Value::from_fixnum(1), rucl_core::Value::NIL);
-        vm.heap.rollback(snap);
-    }
-    let snap_elapsed = t2.elapsed();
-    println!(
-        "[BENCH] 10,000 Heap Snapshot + Rollback cycles: {:?} ({:.1} ns/cycle)",
-        snap_elapsed,
-        snap_elapsed.as_nanos() as f64 / 10_000.0
-    );
-}
-
 deftest_ansi!(
     ansi_cxr_sets_trees_byte_specifiers_and_boole,
     "(list
@@ -988,4 +918,763 @@ deftest_ansi!(
                    (opt-fallback 5) (opt-fallback 5 6)
                    (funcall cap-fn 23))))))",
     "(0 17 1 6 11 123)"
+);
+
+deftest_ansi!(
+    ansi_lambda_list_key_renaming_supplied_p_and_allow_other_keys,
+    "(progn
+       (defvar *kw-dyn-fmt* 'single-float)
+       (defun kw-full (a &key ((:ext-x x) 10 x-p)
+                            (y (+ x 1) y-p)
+                            ((:format *kw-dyn-fmt*) *kw-dyn-fmt*)
+                            ((non-kw-sym z) 99 z-p))
+         (list a x x-p y y-p *kw-dyn-fmt* z z-p))
+       (defun kw-allow (&key (a 1) &allow-other-keys) a)
+       (defun kw-strict (&key (a 1)) a)
+       (let ((res-default (kw-full 1))
+             (res-explicit (kw-full 2 :ext-x 5 :format 'double-float 'non-kw-sym 7))
+             (res-after-dyn *kw-dyn-fmt*)
+             (res-dup (kw-full 3 :ext-x 20 :ext-x 999))
+             (res-allow (kw-allow :a 42 :extra 100))
+             (res-allow-arg (kw-strict :a 43 :allow-other-keys t :extra 100))
+             (res-err (handler-case (progn (kw-strict :bogus 1) :no-error)
+                        (error () :caught))))
+         (list res-default res-explicit res-after-dyn res-dup res-allow res-allow-arg res-err)))",
+    "((1 10 NIL 11 NIL SINGLE-FLOAT 99 NIL) (2 5 T 6 NIL DOUBLE-FLOAT 7 T) SINGLE-FLOAT (3 20 T 21 NIL SINGLE-FLOAT 99 NIL) 42 43 :CAUGHT)"
+);
+
+deftest_ansi!(
+    ansi_lambda_list_optional_and_aux_compile_and_interpret,
+    "(progn
+       (defvar *aux-dyn* 100)
+       (labels ((run-suite (mode)
+                  (setf sb-ext:*evaluator-mode* mode)
+                  (defun opt-aux-fn (a &optional (b (* a 2) b-p)
+                                       &key (k 5 k-p)
+                                       &aux (s (+ a b k)) (d (* s 2)) empty (*aux-dyn* (1+ d)))
+                    (list a b b-p k k-p s d empty *aux-dyn*))
+                  (let* ((dyn-before *aux-dyn*)
+                         (r1 (opt-aux-fn 3))
+                         (r2 (opt-aux-fn 3 10))
+                         (r3 (opt-aux-fn 3 10 :k 7))
+                         (dyn-after *aux-dyn*))
+                    (list r1 r2 r3 dyn-before dyn-after))))
+         (prog1 (list (run-suite :interpret) (run-suite :compile))
+           (setf sb-ext:*evaluator-mode* :auto))))",
+    "(((3 6 NIL 5 NIL 14 28 NIL 29) (3 10 T 5 NIL 18 36 NIL 37) (3 10 T 7 T 20 40 NIL 41) 100 100) ((3 6 NIL 5 NIL 14 28 NIL 29) (3 10 T 5 NIL 18 36 NIL 37) (3 10 T 7 T 20 40 NIL 41) 100 100))"
+);
+
+deftest_ansi!(
+    ansi_macro_and_destructuring_lambda_lists_full,
+    "(progn
+       (defmacro my-if-let (bindings &body (then-form &optional else-form))
+         (let ((b (car bindings)))
+           `(let (,b)
+              (if ,(car b) ,then-form ,else-form))))
+       (defmacro dotted-pair-mac (a . rest)
+         `(list ,a ',rest))
+       (defmacro whole-and-env-mac (&whole w a &optional (b 2) &environment env)
+         (declare (ignore env))
+         `(list ',(car w) ,a ,b))
+       (let ((m1 (my-if-let ((x 10)) (+ x 5) :nope))
+             (m2 (my-if-let ((x nil)) (+ x 5) :nope))
+             (m3 (my-if-let ((x nil)) (+ x 5)))
+             (m4 (dotted-pair-mac (+ 1 2) foo bar))
+             (m5 (whole-and-env-mac 7))
+             (d1 (destructuring-bind (a b . rest) '(1 2 3 4) (list a b rest)))
+             (d2 (destructuring-bind ((a . b) &optional (c 9)) '((1 . 2)) (list a b c)))
+             (d3 (destructuring-bind (a &optional ((b c) '(2 3) bc-p)) '(1) (list a b c bc-p)))
+             (d4 (destructuring-bind (a &optional ((b c) '(2 3) bc-p)) '(1 (20 30)) (list a b c bc-p)))
+             (d5 (destructuring-bind (&key ((:pair (x y)) '(10 20) pair-p)) '(:pair (3 4)) (list x y pair-p)))
+             (d6 (destructuring-bind (&whole w a (&whole sub b . r)) '(1 (2 3 4)) (list (length w) a sub b r)))
+             (d7 (destructuring-bind (a &rest ((k v) . more)) '(head (k1 1) (k2 2)) (list a k v more)))
+             (l1 (macrolet ((ml (a &body (f1 &optional (f2 ''missing)))
+                              `(list ,a ,f1 ,f2)))
+                   (list (ml 1 :only) (ml 2 :first :second)))))
+         (list m1 m2 m3 m4 m5 d1 d2 d3 d4 d5 d6 d7 l1)))",
+    "(15 :NOPE NIL (3 (FOO BAR)) (WHOLE-AND-ENV-MAC 7 2) (1 2 (3 4)) (1 2 9) (1 2 3 NIL) (1 20 30 T) (3 4 T) (2 1 (2 3 4) 2 (3 4)) (HEAD K1 1 ((K2 2))) ((1 :ONLY MISSING) (2 :FIRST :SECOND)))"
+);
+
+deftest_ansi!(
+    ansi_reader_sharpsign_dot_eval,
+    "(defun rd-helper (x) (* x 10))
+     (list
+       '#. (+ 1 2)
+       '#.(rd-helper 4)
+       '(#+rucl #.(+ 20 22) #-rucl #.(error \"must-not-run\"))
+       (eval (read-from-string \"(list #.(+ 10 5) 'ok)\"))
+       (handler-case (let ((*read-eval* nil)) (read-from-string \"#.(+ 1 2)\"))
+         (reader-error () :read-eval-disabled)
+         (error () :read-eval-err)))",
+    "(3 40 (42) (15 OK) :READ-EVAL-DISABLED)"
+);
+
+deftest_ansi!(
+    ansi_deftype_and_compound_typep,
+    "(progn
+       (deftype small-index () '(integer 0 #.(+ 5 5)))
+       (deftype ranged-int (lo hi) `(integer ,lo ,hi))
+       (deftype octets () '(unsigned-byte 8))
+       (defun check-tc (x)
+         (typecase x
+           (small-index :small)
+           ((and integer (satisfies evenp)) :even-int)
+           ((or null cons) :list-like)
+           (otherwise :other)))
+       (let ((ep-err (handler-case (etypecase :nope (integer 1) (string 2))
+                       (type-error () :caught-type-err)
+                       (error () :caught-err))))
+         (list
+           (typep 10 'small-index)
+           (typep 11 'small-index)
+           (typep 7 '(ranged-int 5 10))
+           (typep 4 '(ranged-int (4) 10))
+           (typep 255 'octets)
+           (typep 256 'octets)
+           (typep 5 '(mod 6))
+           (typep 6 '(mod 6))
+           (typep :b '(member :a :b))
+           (typep 42 '(not string))
+           (typep 42 '(eql 42))
+           (check-tc 8)
+           (check-tc 14)
+           (check-tc '(1 2))
+           (check-tc nil)
+           (check-tc \"hi\")
+           (nth-value 0 (subtypep 'fixnum 'integer))
+           (nth-value 0 (subtypep 'octets 'integer))
+           ep-err)))",
+    "(T NIL T NIL T NIL T NIL T T T :SMALL :EVEN-INT :LIST-LIKE :LIST-LIKE :OTHER T T :CAUGHT-TYPE-ERR)"
+);
+
+deftest_ansi!(
+    ansi_defstruct_options_boa_include_copier,
+    "(progn
+       (defstruct (point
+                   (:conc-name pt-)
+                   (:constructor make-pt (x &optional (y 0)))
+                   (:predicate point?)
+                   (:copier dup-pt))
+         (x 0 :type real)
+         (y 0 :type real)
+         (tag (list 'fresh) :read-only t))
+       (defstruct (point3d (:include point (z 0)))
+         z)
+       (defstruct (no-copy-box (:constructor make-no-copy-box ())
+                               (:copier nil)
+                               (:predicate nil))
+         (items (list 1 2)))
+       (let* ((p1 (make-pt 3 4))
+              (p2 (dup-pt p1))
+              (p3 (make-point3d :x 1 :y 2 :z 3))
+              (b1 (make-no-copy-box))
+              (b2 (make-no-copy-box))
+              (ro-err (handler-case (setf (pt-tag p1) 'bad)
+                        (error () :read-only-err))))
+         (setf (pt-x p2) 99)
+         (list
+           (point? p1)
+           (point? p3)
+           (point3d-p p3)
+           (point? 42)
+           (pt-x p1)
+           (pt-y p1)
+           (pt-x p2)
+           (pt-x p3)
+           (point3d-z p3)
+           (eq (pt-tag p1) (pt-tag (make-pt 1)))
+           (eq (no-copy-box-items b1) (no-copy-box-items b2))
+           (fboundp 'copy-no-copy-box)
+           (fboundp 'no-copy-box-p)
+           ro-err)))",
+    "(T T T NIL 3 4 99 1 3 NIL NIL NIL NIL :READ-ONLY-ERR)"
+);
+
+deftest_ansi!(
+    ansi_array_fill_pointer_and_character_vectors,
+    "(let ((s (make-array 4 :element-type 'character :fill-pointer 0 :adjustable t))
+           (v (make-array 3 :fill-pointer 0 :initial-element :init :adjustable t)))
+       (let ((p1 (vector-push #\\r s))
+             (p2 (vector-push #\\u s))
+             (p3 (vector-push #\\c s))
+             (p4 (vector-push #\\l s))
+             (p5 (vector-push #\\! s))
+             (pe (vector-push-extend #\\x s)))
+         (setf (char s 0) #\\R)
+         (let ((popped-s (vector-pop s)))
+           (vector-push 10 v)
+           (vector-push 20 v)
+           (vector-push 30 v)
+           (vector-push-extend 40 v)
+           (let ((popped-v (vector-pop v)))
+             (list
+               (stringp s)
+               (arrayp s)
+               (vectorp s)
+               (array-has-fill-pointer-p s)
+               (adjustable-array-p s)
+               (list p1 p2 p3 p4 p5 pe)
+               (string= s \"Rucl\")
+               (length s)
+               (fill-pointer s)
+               popped-s
+               (char s 1)
+               (array-has-fill-pointer-p v)
+               (length v)
+               (fill-pointer v)
+               (>= (array-total-size v) 4)
+               popped-v
+               (aref v 1)
+               (progn (setf (fill-pointer v) 1) (length v)))))))",
+    "(T T T T T (0 1 2 3 NIL 4) T 4 4 #\\x #\\u T 3 3 T 40 20 1)"
+);
+
+deftest_ansi!(
+    ansi_define_modify_setf_compiler_macro_and_define_constant,
+    "(progn
+       (defstruct my-cell val)
+       (defun (setf cell-scaled) (new-val cell &optional (scale 1))
+         (setf (my-cell-val cell) (* new-val scale))
+         new-val)
+       (defun cell-scaled (cell &optional (scale 1))
+         (declare (ignore scale))
+         (my-cell-val cell))
+       (define-compiler-macro fast-sq (x) `(* ,x ,x))
+       (define-modify-macro mulf (factor) *)
+       (define-modify-macro appendf (&rest lists) append)
+       (define-setf-expander custom-first (pair-expr)
+         (let ((g-pair (gensym))
+               (g-new (gensym)))
+           (values (list g-pair)
+                   (list pair-expr)
+                   (list g-new)
+                   `(progn (rplaca ,g-pair ,g-new) ,g-new)
+                   `(car ,g-pair))))
+       (alexandria:define-constant +greet+ \"hello\" :test #'string=)
+       (alexandria:define-constant +greet+ \"hello\" :test #'string=)
+       (let ((c (make-my-cell :val 0))
+             (vec (vector 2 5 7))
+             (idx 0)
+             (p (cons 10 20))
+             (lst '(1 2)))
+         (let ((ret (setf (cell-scaled c 10) 6)))
+           (mulf (aref vec (progn (incf idx) idx)) 10)
+           (appendf lst '(3 4))
+           (setf (custom-first p) 99)
+           (incf (custom-first p) 1)
+           (list
+             ret
+             (my-cell-val c)
+             (fboundp '(setf cell-scaled))
+             (functionp #'(setf cell-scaled))
+             (not (null (compiler-macro-function 'fast-sq)))
+             idx
+             (aref vec 1)
+             lst
+             (car p)
+             +greet+))))",
+    "(6 60 T T T 1 50 (1 2 3 4) 100 \"hello\")"
+);
+
+// =========================================================================
+// ANSI: ASSERT, DOCUMENTATION + (SETF DOCUMENTATION), LAMBDA-LIST-KEYWORDS,
+// CONSTANTLY, PACKAGE operations, and DEFPACKAGE :SHADOW / :IMPORT-FROM
+// =========================================================================
+deftest_ansi!(
+    ansi_assert_documentation_constantly_and_packages,
+    "(progn
+       (let ((x 1))
+         (assert (= x 1) (x) \"bad ~a\" x))
+       (let ((err-caught
+               (handler-case
+                   (progn (assert nil () \"boom ~d\" 7) :nope)
+                 (error (e)
+                   (not (null (search \"boom 7\" (princ-to-string e))))))))
+         (defun doc-test-fn (n) (+ n 1))
+         (setf (documentation 'doc-test-fn 'function) \"Adds one\")
+         (let* ((fn-doc (documentation 'doc-test-fn 'function))
+                (llk-ok (and (boundp 'lambda-list-keywords)
+                             (member '&optional lambda-list-keywords)
+                             (member '&key lambda-list-keywords)
+                             (member '&rest lambda-list-keywords)
+                             t))
+                (cval (funcall (constantly 42) 1 2 3))
+                (cl-pkg (symbol-package 'car))
+                (cl-pkg-ok (and (packagep cl-pkg)
+                                (string= (package-name cl-pkg) \"COMMON-LISP\")
+                                (eq cl-pkg (find-package :common-lisp))))
+                (sym-pkg-nil (null (symbol-package (gensym))))
+                (unint-nil (null (symbol-package '#:ephemeral)))
+                (pkg-a (or (find-package :pkg-test-a) (make-package :pkg-test-a)))
+                (pkg-b (or (find-package :pkg-test-b) (make-package :pkg-test-b))))
+           (multiple-value-bind (exp-sym st1) (intern \"SHARED-SYM\" pkg-a)
+             (export exp-sym pkg-a)
+             (multiple-value-bind (f1 st2) (find-symbol \"SHARED-SYM\" pkg-a)
+               (import f1 pkg-b)
+               (multiple-value-bind (f2 st3) (find-symbol \"SHARED-SYM\" pkg-b)
+                 (shadow \"HIDDEN-SYM\" pkg-b)
+                 (multiple-value-bind (f3 st4) (find-symbol \"HIDDEN-SYM\" pkg-b)
+                   (eval '(defpackage :pkg-test-def
+                            (:use :cl)
+                            (:shadow #:car)
+                            (:import-from :pkg-test-a #:shared-sym)))
+                   (let* ((defp (find-package :pkg-test-def))
+                          (shadowed-car (find-symbol \"CAR\" defp))
+                          (imported-s (find-symbol \"SHARED-SYM\" defp)))
+                     (list err-caught
+                           fn-doc
+                           llk-ok
+                           cval
+                           cl-pkg-ok
+                           sym-pkg-nil
+                           unint-nil
+                           (eq exp-sym f1)
+                           (eq f1 f2)
+                           (symbolp f3)
+                           st2 st3 st4
+                           (eq (symbol-package shadowed-car) defp)
+                           (eq imported-s exp-sym)
+                           (null st1))))))))))",
+    "(T \"Adds one\" T 42 T T T T T T :EXTERNAL :INTERNAL :INTERNAL T T T)"
+);
+
+deftest_ansi!(
+    ansi_string_coercion_io_syntax_dosymbols_and_bit_vectors,
+    "(progn
+       (defpackage :dosym-test
+         (:use)
+         (:intern #:priv-sym)
+         (:export #:pub-a #:pub-b))
+       (let* ((*print-base* 16)
+              (*read-base* 16)
+              (io-res (with-standard-io-syntax (list *print-base* *read-base* *print-escape*)))
+              (exts nil)
+              (alls nil)
+              (bv #*1010)
+              (bv2 (make-array 3 :element-type 'bit :initial-element 0)))
+         (do-external-symbols (s :dosym-test)
+           (push (symbol-name s) exts))
+         (do-symbols (s :dosym-test)
+           (push (symbol-name s) alls))
+         (setf (sbit bv2 1) 1)
+         (list
+           (string \"Ab\")
+           (string 'abc)
+           (string '#:~a-p)
+           (string #\\z)
+           io-res
+           *print-base*
+           (sort exts #'string<)
+           (sort alls #'string<)
+           (bit-vector-p bv)
+           (simple-bit-vector-p bv)
+           (typep bv 'simple-bit-vector)
+           (typep bv 'bit-vector)
+           (length bv)
+           (sbit bv 0)
+           (aref bv 2)
+           (bit bv 3)
+           (length bv2)
+           (sbit bv2 1)
+           (equal bv2 #*010)
+           (equal bv2 #*011)
+           #4*10)))",
+    "(\"Ab\" \"ABC\" \"~A-P\" \"z\" (10 10 T) 16 (\"PUB-A\" \"PUB-B\") (\"PRIV-SYM\" \"PUB-A\" \"PUB-B\") T T T T 4 1 1 0 3 1 T NIL #*1000)"
+);
+
+deftest_ansi!(
+    ansi_setf_values_and_clos_deferred_initforms,
+    "(progn
+       ;; Forward reference: fwd-outer mentions fwd-inner in :initform before fwd-inner exists
+       (defclass fwd-outer ()
+         ((x :initarg :x :initform (make-instance 'fwd-inner))
+          (buf :initarg :buf :initform (list 1))))
+       (defclass fwd-inner ()
+         ((v :initarg :v :initform 42)))
+       (defclass fwd-sub (fwd-outer)
+         ((y :initarg :y :initform 9)))
+       (define-condition fwd-cond (error)
+         ((payload :initarg :payload :initform (list 'fresh))))
+       (let ((a 0) (b 0) (c 0)
+             (xs (list 10 20 30))
+             (o1 (make-instance 'fwd-outer))
+             (o2 (make-instance 'fwd-outer))
+             (o3 (make-instance 'fwd-outer :x 7))
+             (s1 (make-instance 'fwd-sub)))
+         (let* ((mv1 (multiple-value-list (setf (values a b c) (values 1 2))))
+                (snap1 (list a b c))
+                (swap-mv (progn (setf (values a b) (values b a)) (list a b)))
+                (mv2 (multiple-value-list (setf (values a b) 99)))
+                (snap2 (list a b))
+                (list-mv (multiple-value-list (setf (values (first xs) (second xs) (caddr xs)) (values 11 22 33))))
+                (exp-len (length (multiple-value-list (get-setf-expansion '(values a (cadr xs))))))
+                (c1 (handler-case (error 'fwd-cond) (fwd-cond (e) (slot-value e 'payload))))
+                (c2 (handler-case (error 'fwd-cond) (fwd-cond (e) (slot-value e 'payload)))))
+           (list
+             mv1 snap1
+             swap-mv
+             mv2 snap2
+             list-mv xs
+             (= exp-len 5)
+             (not (eq (slot-value o1 'buf) (slot-value o2 'buf)))
+             (slot-value (slot-value o1 'x) 'v)
+             (slot-value o3 'x)
+             (slot-value (slot-value s1 'x) 'v)
+             (slot-value s1 'y)
+             (not (eq (slot-value s1 'buf) (slot-value o1 'buf)))
+             c1
+             (not (eq c1 c2))))))",
+    "((1 2 NIL) (1 2 NIL) (2 1) (99 NIL) (99 NIL) (11 22 33) (11 22 33) T T 42 7 42 9 T (FRESH) T)"
+);
+
+deftest_ansi!(
+    ansi_stream_read_char_read_from_string_and_check_type,
+    "(progn
+       (let ((s1-forms nil)
+             (iters 0))
+         (with-input-from-string (s \"  10 (+ 1 2) a b\")
+           (tagbody
+             loop
+             (when (> iters 20)
+               (push :infinite-loop s1-forms)
+               (go done))
+             (incf iters)
+             (let ((form (read s nil :eof)))
+               (when (eq form :eof) (go done))
+               (push form s1-forms))
+             (go loop)
+             done))
+         (let ((ch-seq (with-input-from-string (s \"a b\")
+                         (list (read s nil :eof)
+                               (peek-char nil s nil :eof)
+                               (read-char s)
+                               (unread-char #\\b s)
+                               (read-char s)
+                               (read-char s nil :eof))))
+               (pres-seq (with-input-from-string (s \"x y\")
+                           (list (read-preserving-whitespace s)
+                                 (read-char s)
+                                 (read-preserving-whitespace s))))
+               (eof-err (with-input-from-string (s \"\")
+                          (handler-case (read s)
+                            (end-of-file () :eof-ok))))
+               (line-seq (with-input-from-string (s \"line1
+line2\")
+                           (list (read-line s nil :eof)
+                                 (read-line s nil :eof)
+                                 (read-line s nil :eof))))
+               (rfs1 (multiple-value-list (read-from-string \" 123 456\")))
+               (rfs2 (multiple-value-list (read-from-string \" 123 456\" t nil :preserve-whitespace t)))
+               (rfs3 (multiple-value-list (read-from-string \"abc 999 def\" t nil :start 4 :end 7)))
+               (rfs4 (read-from-string \"\" nil :empty))
+               (ct-ok (let ((x (list 1))) (check-type x cons)))
+               (ct-err (let ((n 42))
+                         (handler-case (progn (check-type n cons) :bad)
+                           (type-error () :caught))))
+               (unimpl-err (handler-case (broadcast-stream-streams 123)
+                             (undefined-function () :signaled))))
+           (list (nreverse s1-forms)
+                 ch-seq
+                 pres-seq
+                 eof-err
+                 line-seq
+                 rfs1 rfs2 rfs3 rfs4
+                 ct-ok ct-err unimpl-err))))",
+    "((10 (+ 1 2) A B) (A #\\b #\\b NIL #\\b :EOF) (X #\\Space Y) :EOF-OK (\"line1\" \"line2\" :EOF) (123 5) (123 4) (999 7) :EMPTY NIL :CAUGHT :SIGNALED)"
+);
+
+deftest_ansi!(
+    ansi_make_sequence,
+    "(list
+       (make-sequence 'list 3 :initial-element :x)
+       (make-sequence 'string 3 :initial-element #\\a)
+       (make-sequence 'simple-vector 2 :initial-element 9)
+       (make-sequence 'bit-vector 4 :initial-element 1)
+       (make-sequence '(vector character) 2 :initial-element #\\z))",
+    "((:X :X :X) \"aaa\" #(9 9) #*1111 \"zz\")"
+);
+
+deftest_ansi!(
+    ansi_simple_string_and_simple_vector_p,
+    "(list
+       (simple-string-p \"abc\")
+       (simple-string-p (make-array 3 :element-type 'character :fill-pointer 2))
+       (simple-string-p '(a b))
+       (simple-vector-p #(1 2 3))
+       (simple-vector-p \"abc\")
+       (simple-vector-p (make-array 3 :fill-pointer 2)))",
+    "(T NIL NIL T NIL NIL)"
+);
+
+deftest_ansi!(
+    ansi_extended_loop_macro,
+    "(list
+       ;; Sequential `with` + `for = ... then ...` + `while` + `finally (return ...)`
+       (let ((xs '(#\\a #\\b #\\c)))
+         (loop with started = nil
+               for ch = (pop xs)
+               for is-ch = (characterp ch)
+               for acc = (list ch) then (append acc (list ch))
+               while xs
+               finally (return (list started is-ch acc))))
+       ;; `for below`, parallel `and`, `for on`, `into` + `if/else`
+       (loop for i below 5
+             for tail on '(10 20 30 40 50)
+             and sum-prev = 0 then (+ sum-prev i)
+             if (evenp i) collect (car tail) into evens
+             else sum (car tail) into odd-sum
+             finally (return (list evens odd-sum sum-prev)))
+       ;; `repeat`, `initially`, `downfrom`/`downto`/`by`, `never`, `always`, `thereis`
+       (let ((log nil))
+         (list
+           (loop initially (push :init log)
+                 repeat 3
+                 for k downfrom 6 to 2 by 2
+                 collect k into ks
+                 finally (return (list (nreverse log) ks)))
+           (loop for n in '(2 4 6) always (evenp n))
+           (loop for n in '(2 3 6) never (minusp n))
+           (loop for n in '(1 4 7) thereis (when (evenp n) (* n 10)))))
+       ;; `named` block + destructuring `for (k . v)` + multiple `do` forms
+       (let ((seen 0))
+         (loop named outer
+               for (k . v) in '((a . 1) (b . 2) (c . 3))
+               do (incf seen)
+                  (when (eq k 'b)
+                    (return-from outer (list seen v)))))
+       ;; `being the hash-keys of ht using (hash-value v)`
+       (let ((ht (make-hash-table)))
+         (setf (gethash :a ht) 10
+               (gethash :b ht) 25)
+         (loop for k being the hash-keys of ht using (hash-value v)
+               when (symbolp k) sum v)))",
+    "((NIL T (#\\a #\\b #\\c)) ((10 30 50) 60 10) (((:INIT) (6 4 2)) T T 40) (2 2) 35)"
+);
+
+deftest_ansi!(
+    ansi_string_designators_princ_keywords_and_seq_if_not,
+    "(list
+       (string-downcase 'FOO-BAR)
+       (string-upcase #\\a)
+       (string-capitalize 'hello-world :start 6)
+       (format nil \"~A|~S\" :foo :foo)
+       (position-if-not #'digit-char-p \"123ab4\" :start 1)
+       (find-if-not #'evenp #(2 4 7 8))
+       (count-if-not #'zerop '(0 1 0 2 3) :from-end t :start 1 :end 4))",
+    "(\"foo-bar\" \"A\" \"HELLO-World\" \"FOO|:FOO\" 3 7 2)"
+);
+
+deftest_ansi!(
+    ansi_clos_builtin_class_specializers_and_seq_search_keywords,
+    "(progn
+       (defgeneric bv-dispatch (x))
+       (defmethod bv-dispatch ((x string)) :str)
+       (defmethod bv-dispatch ((x integer)) :int)
+       (defmethod bv-dispatch ((x cons)) :cons)
+       (defmethod bv-dispatch ((x symbol)) :sym)
+       (defmethod bv-dispatch ((x hash-table)) :ht)
+       (defmethod bv-dispatch ((x t)) :other)
+       (list
+         (bv-dispatch \"hi\")
+         (bv-dispatch 42)
+         (bv-dispatch '(1 2))
+         (bv-dispatch 'foo)
+         (bv-dispatch (make-hash-table))
+         (bv-dispatch #(1 2))
+         (find #\\c \"abcdef\")
+         (position #\\( \"a(b)c\" :start 1 :end 4)
+         (position #\\b \"abcb\" :from-end t)
+         (count #\\a \"banana\" :start 1)
+         (find 3 #(1 2 3 4))
+         (position \"B\" '(\"a\" \"b\" \"c\") :test #'string-equal)))",
+    "(:STR :INT :CONS :SYM :HT :OTHER #\\c 1 3 3 3 1)"
+);
+
+deftest_ansi!(
+    ansi_num_not_equal_and_copy_seq,
+    "(let ((v (make-array 5 :fill-pointer 3 :initial-contents '(10 20 30 40 50)))
+           (l (list 1 2 3)))
+       (list
+         (/= 1 2 3)
+         (/= 1 2 1)
+         (/= 5 5.0)
+         (equal (copy-seq \"hello\") \"hello\")
+         (equal (copy-seq l) '(1 2 3))
+         (length (copy-seq v))
+         (eq (copy-seq l) l)))",
+    "(T NIL NIL T T 3 NIL)"
+);
+
+deftest_ansi!(
+    ansi_list_star_float_eql_complex_ratio_and_sort_key,
+    "(list
+       (list* 'a)
+       (list* 1 2 '(3 4))
+       (= (float 3) 3.0)
+       (float 5 1.0d0)
+       (eql (/ 2 4) (/ 3 6))
+       (eql #C(1 2) #C(1 2))
+       (sort (list (cons 3 :c) (cons 1 :a) (cons 2 :b)) #'< :key #'car))",
+    "(A (1 2 3 4) T 5.0 T T ((1 . :A) (2 . :B) (3 . :C)))"
+);
+
+deftest_ansi!(
+    ansi_real_div_mod_and_mapc,
+    "(let ((seen nil))
+       (list
+         (multiple-value-list (floor 7.5 2.0))
+         (multiple-value-list (ceiling 1.25d0 0.5d0))
+         (multiple-value-list (truncate -7.5 2.0))
+         (mod 370.5d0 360.0d0)
+         (mod -10.0d0 360.0d0)
+         (mapc (lambda (x) (push x seen)) '(1 2 3))
+         (nreverse seen)))",
+    "((3 1.5) (3 -0.25) (-3 -1.5) 10.5 350.0 (1 2 3) (1 2 3))"
+);
+
+deftest_ansi!(
+    ansi_clos_eql_specializers_and_pushnew_set_diff_keys,
+    "(progn
+       (defgeneric eql-disp (k))
+       (defmethod eql-disp ((k (eql :alpha))) 100)
+       (defmethod eql-disp ((k (eql :beta))) 200)
+       (defmethod eql-disp ((k symbol)) 300)
+       (defmethod eql-disp ((k t)) 400)
+       (let ((xs (list \"a\" \"b\")))
+         (pushnew \"a\" xs :test #'string=)
+         (pushnew \"c\" xs :test #'string=)
+         (list
+           (eql-disp :alpha)
+           (eql-disp :beta)
+           (eql-disp 'gamma)
+           (eql-disp 99)
+           xs
+           (set-difference '(\"a\" \"b\" \"c\") '(\"B\") :test #'string-equal))))",
+    "(100 200 300 400 (\"c\" \"a\" \"b\") (\"a\" \"c\"))"
+);
+
+deftest_ansi!(
+    ansi_local_special_declarations_and_radix_ratios,
+    "(progn
+       (defun add-dyn-x (delta)
+         (declare (special dyn-x))
+         (incf dyn-x delta))
+       (defun read-dyn-y (y)
+         (declare (special y))
+         (read-dyn-y-inner))
+       (defun read-dyn-y-inner ()
+         (declare (special y))
+         y)
+       (list
+         (let ((dyn-x 10))
+           (declare (special dyn-x))
+           (add-dyn-x 5)
+           dyn-x)
+         (boundp 'dyn-x)
+         (read-dyn-y 42)
+         (boundp 'y)
+         '(#o-101/75 #16rA/F #b101/10)))",
+    "(15 NIL 42 NIL (-65/61 2/3 5/2))"
+);
+
+deftest_ansi!(
+    ansi_clos_accessor_gf_inline_methods_and_float_defaults,
+    "(progn
+       (defclass acc-box () ((val :initarg :val :accessor acc-val)))
+       (defclass empty-acc () ())
+       (defmethod acc-val ((b empty-acc)) :empty)
+       (defgeneric inline-gf (x)
+         (:documentation \"doc\")
+         (:method ((x (eql :a))) :got-a)
+         (:method (x) (list :other x)))
+       (defgeneric csp-e2e (x))
+       (defmethod csp-e2e ((x string)) (list :str x))
+       (defmethod csp-e2e ((x character)) (csp-e2e (string x)))
+       (defmethod csp-e2e (x) (list :t x))
+       (list
+         (acc-val (make-instance 'acc-box :val 7))
+         (acc-val (make-instance 'empty-acc))
+         (inline-gf :a)
+         (inline-gf 9)
+         (csp-e2e \"a\")
+         (csp-e2e #\\a)
+         (csp-e2e 5)
+         (subst 'x '(a b) '(1 (a b) 2) :test #'equalp)
+         *read-default-float-format*
+         '3.
+         '-3.
+         '+1.
+         (numberp most-positive-single-float)
+         (numberp least-positive-single-float)
+         (> most-positive-double-float most-positive-single-float)
+         (coerce 3/2 *read-default-float-format*)))",
+    "(7 :EMPTY :GOT-A (:OTHER 9) (:STR \"a\") (:STR \"a\") (:T 5) (1 X 2) SINGLE-FLOAT 3 -3 1 T T T 1.5)"
+);
+
+deftest_ansi!(
+    ansi_setf_and_incf_the_place,
+    "(let ((x 10)
+           (v (vector 1 2 3)))
+       (setf (the fixnum x) 20)
+       (setf (the fixnum (svref v 1)) 99)
+       (incf (the fixnum x) 5)
+       (list x (svref v 1)))",
+    "(25 99)"
+);
+
+deftest_ansi!(
+    ansi_loop_of_type_and_initialize_instance_after,
+    "(progn
+       (defclass measured-str ()
+         ((text :initarg :text :accessor ms-text)
+          (len :initform 0 :accessor ms-len)))
+       (defmethod initialize-instance :after ((obj measured-str) &rest init-args)
+         (declare (ignore init-args))
+         (setf (ms-len obj) (length (ms-text obj))))
+       (let ((m (make-instance 'measured-str :text \"hello\")))
+         (list
+           (ms-len m)
+           (loop for i of-type fixnum from 1 to 4 sum i)
+           (loop for k of-type (integer 0 10) downfrom 3 to 1 collect k))))",
+    "(5 10 (3 2 1))"
+);
+
+deftest_ansi!(
+    ansi_defmethod_keyword_defaults_preserved,
+    "(progn
+       (defvar *rsp* :unset)
+       (defgeneric slice-bounds (pat target &key start end real-start-pos))
+       (defmethod slice-bounds ((pat string) target
+                                &key (start 0)
+                                     (end (length target))
+                                     ((:real-start-pos *rsp*) 77))
+         (list pat start end *rsp*))
+       (list
+         (slice-bounds \"a\" \"hello\")
+         (slice-bounds \"b\" \"hello\" :start 1 :end 4 :real-start-pos 99)
+         *rsp*))",
+    "((\"a\" 0 5 77) (\"b\" 1 4 99) :UNSET)"
+);
+
+deftest_ansi!(
+    ansi_named_character_literals,
+    "(mapcar #'char-code
+       (list #\\Space #\\Newline #\\Linefeed #\\Tab #\\Return #\\Backspace #\\Page #\\Rubout #\\Nul))",
+    "(32 10 10 9 13 8 12 127 0)"
+);
+
+deftest_ansi!(
+    ansi_check_type_pass_and_error,
+    "(let ((x 42)
+           (y \"oops\")
+           (spec (list 'in #(1 2 3)))
+           (calls 0))
+       (list
+         (check-type x integer)
+         (check-type spec (cons symbol (cons vector null)) \"a split spec\")
+         (check-type (progn (incf calls) x) integer)
+         calls
+         (handler-case (check-type y integer)
+           (type-error () :caught))))",
+    "(NIL NIL NIL 1 :CAUGHT)"
 );

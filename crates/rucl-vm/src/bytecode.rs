@@ -7,7 +7,6 @@
 use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{Heap, SymbolId, Tag, Value};
 use rucl_jit::{JitCmp, JitCode, JitOp, JitProgram, compile_jit};
-use rucl_reader::Reader;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -256,7 +255,10 @@ pub struct BytecodeParamSpec {
     pub max_arity: Option<u16>,
     pub opt_supplied_p: Vec<bool>,
     pub has_rest: bool,
+    pub has_keys: bool,
+    pub allow_other_keys: bool,
     pub keys: Vec<SymbolId>,
+    pub key_supplied_p: Vec<bool>,
     pub total_param_slots: u16,
 }
 
@@ -266,6 +268,8 @@ pub struct BytecodeParamSpec {
 pub struct BytecodeChunk {
     pub name: Option<SymbolId>,
     pub arity: u16,
+    /// True if direct self-recursion via symbol name is permitted (`false` for closures/CLOS methods).
+    pub allow_self_call: bool,
     /// Optional lambda-list entry specification (`None` for fast fixed-arity functions).
     pub param_spec: Option<Box<BytecodeParamSpec>>,
     /// True if prologue emits `Op::BoxLocal` (cannot use raw stack overwrite `TailCallSelf`).
@@ -542,6 +546,13 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "DEFINE-CONDITION"
         | "DEFGENERIC"
         | "DEFMETHOD"
+        | "DEFTYPE"
+        | "DEFINE-COMPILER-MACRO"
+        | "DEFINE-SETF-EXPANDER"
+        | "DEFSETF"
+        | "DEFINE-MODIFY-MACRO"
+        | "DEFINE-CONSTANT"
+        | "ASSERT"
         | "TYPECASE"
         | "ETYPECASE"
         | "DESTRUCTURING-BIND"
@@ -566,7 +577,10 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "PSETQ"
         | "PSETF"
         | "ROTATEF"
-        | "SHIFTF" => CompileOp::Bailout,
+        | "SHIFTF"
+        | "DO-SYMBOLS"
+        | "DO-EXTERNAL-SYMBOLS"
+        | "DO-ALL-SYMBOLS" => CompileOp::Bailout,
         _ => CompileOp::Call,
     }
 }
@@ -1016,10 +1030,9 @@ impl Vm {
 
     /// Compile and execute a Common Lisp source string using the Tier-1 Bytecode Compiler & VM!
     pub fn compile_and_run_bytecode(&mut self, src: &str) -> Result<Value, ControlSignal> {
-        let forms = Reader::read_all(src, &mut self.heap)
-            .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?;
+        let mut reader = self.make_reader(src);
         let mut last = Value::NIL;
-        for form in forms {
+        while let Some(form) = self.read_next_with_vm(&mut reader)? {
             let chunk = self.compile_toplevel_form(form)?;
             last = self.exec_bytecode(&chunk, &[])?;
         }
@@ -1147,10 +1160,24 @@ impl Vm {
         captured_env_vars: &[SymbolId],
         allow_self_call: bool,
     ) -> Result<CompiledLambda, ControlSignal> {
-        if !params
-            .required
-            .iter()
-            .all(|p| matches!(p, ParamPattern::Symbol(_)))
+        if params.whole.is_some()
+            || params.environment.is_some()
+            || !params
+                .required
+                .iter()
+                .all(|p| matches!(p, ParamPattern::Symbol(_)))
+            || !params
+                .optional
+                .iter()
+                .all(|o| matches!(o.pattern, ParamPattern::Symbol(_)))
+            || params
+                .rest
+                .as_ref()
+                .is_some_and(|r| !matches!(r, ParamPattern::Symbol(_)))
+            || !params
+                .keys
+                .iter()
+                .all(|k| matches!(k.pattern, ParamPattern::Symbol(_)))
         {
             return Err(self.make_error(
                 "COMPILE-BAILOUT",
@@ -1169,9 +1196,12 @@ impl Vm {
                 ));
             }
         }
-        for &(opt_sym, _, sp_opt) in &params.optional {
-            if self.heap.symbols.get(opt_sym).is_special
-                || sp_opt.is_some_and(|sp| self.heap.symbols.get(sp).is_special)
+        for opt in &params.optional {
+            if let ParamPattern::Symbol(opt_sym) = opt.pattern
+                && (self.heap.symbols.get(opt_sym).is_special
+                    || opt
+                        .supplied_p
+                        .is_some_and(|sp| self.heap.symbols.get(sp).is_special))
             {
                 return Err(self.make_error(
                     "COMPILE-BAILOUT",
@@ -1180,7 +1210,7 @@ impl Vm {
                 ));
             }
         }
-        if let Some(rest_sym) = params.rest
+        if let Some(ParamPattern::Symbol(rest_sym)) = params.rest
             && self.heap.symbols.get(rest_sym).is_special
         {
             return Err(self.make_error(
@@ -1189,12 +1219,26 @@ impl Vm {
                 Value::from_symbol_raw(rest_sym.0),
             ));
         }
-        for &(_, var_sym, _) in &params.keys {
-            if self.heap.symbols.get(var_sym).is_special {
+        for kp in &params.keys {
+            if let ParamPattern::Symbol(var_sym) = kp.pattern
+                && (self.heap.symbols.get(var_sym).is_special
+                    || kp
+                        .supplied_p
+                        .is_some_and(|sp| self.heap.symbols.get(sp).is_special))
+            {
                 return Err(self.make_error(
                     "COMPILE-BAILOUT",
                     "Special key parameter stays in Tier-0 AST",
                     Value::from_symbol_raw(var_sym.0),
+                ));
+            }
+        }
+        for &(aux_sym, _) in &params.aux {
+            if self.heap.symbols.get(aux_sym).is_special {
+                return Err(self.make_error(
+                    "COMPILE-BAILOUT",
+                    "Special &aux parameter stays in Tier-0 AST",
+                    Value::from_symbol_raw(aux_sym.0),
                 ));
             }
         }
@@ -1203,33 +1247,47 @@ impl Vm {
         }
 
         let mut scan = CaptureScan::new(&self.heap);
-        for &(_, default_expr, _) in &params.optional {
-            scan.scan(default_expr, false);
+        for opt in &params.optional {
+            scan.scan(opt.default, false);
         }
-        for &(_, _, default_expr) in &params.keys {
-            scan.scan(default_expr, false);
+        for kp in &params.keys {
+            scan.scan(kp.default, false);
+        }
+        for &(_, init_expr) in &params.aux {
+            scan.scan(init_expr, false);
         }
         for &f in body {
             scan.scan(f, false);
         }
         let cap_vars = scan.vars;
 
-        let is_simple =
-            params.optional.is_empty() && params.rest.is_none() && params.keys.is_empty();
+        let is_simple = params.optional.is_empty()
+            && params.rest.is_none()
+            && !params.has_keys
+            && params.keys.is_empty()
+            && !params.allow_other_keys;
         let req_count = params.required.len() as u16;
         let opt_slots: u16 = params
             .optional
             .iter()
-            .map(|(_, _, sp)| if sp.is_some() { 2 } else { 1 })
+            .map(|opt| if opt.supplied_p.is_some() { 2 } else { 1 })
             .sum();
         let rest_slots = u16::from(params.rest.is_some());
-        let key_slots = params.keys.len() as u16;
+        let key_slots: u16 = params
+            .keys
+            .iter()
+            .map(|kp| if kp.supplied_p.is_some() { 2 } else { 1 })
+            .sum();
         let total_param_slots = req_count + opt_slots + rest_slots + key_slots;
 
         let param_spec = if is_simple {
             None
         } else {
-            let max_arity = if params.rest.is_none() && params.keys.is_empty() {
+            let max_arity = if params.rest.is_none()
+                && !params.has_keys
+                && params.keys.is_empty()
+                && !params.allow_other_keys
+            {
                 Some(req_count + params.optional.len() as u16)
             } else {
                 None
@@ -1240,10 +1298,17 @@ impl Vm {
                 opt_supplied_p: params
                     .optional
                     .iter()
-                    .map(|(_, _, sp)| sp.is_some())
+                    .map(|opt| opt.supplied_p.is_some())
                     .collect(),
                 has_rest: params.rest.is_some(),
-                keys: params.keys.iter().map(|&(kw, _, _)| kw).collect(),
+                has_keys: params.has_keys || !params.keys.is_empty() || params.allow_other_keys,
+                allow_other_keys: params.allow_other_keys,
+                keys: params.keys.iter().map(|kp| kp.keyword).collect(),
+                key_supplied_p: params
+                    .keys
+                    .iter()
+                    .map(|kp| kp.supplied_p.is_some())
+                    .collect(),
                 total_param_slots,
             }))
         };
@@ -1319,6 +1384,7 @@ impl Vm {
         fn_scope.stack_depth = total_param_slots;
         fn_scope.is_fixed_arity = fn_chunk.param_spec.is_none();
         fn_scope.self_fn_sym = if allow_self_call { name } else { None };
+        fn_chunk.allow_self_call = allow_self_call;
 
         let mut slot_cursor: u16 = 0;
         for pat in &params.required {
@@ -1332,10 +1398,13 @@ impl Vm {
                 slot_cursor += 1;
             }
         }
-        for &(opt_sym, default_expr, sp_opt) in &params.optional {
+        for opt in &params.optional {
+            let ParamPattern::Symbol(opt_sym) = opt.pattern else {
+                unreachable!()
+            };
             let val_slot = slot_cursor;
             slot_cursor += 1;
-            let sp_slot = sp_opt.map(|_| {
+            let sp_slot = opt.supplied_p.map(|_| {
                 let s = slot_cursor;
                 slot_cursor += 1;
                 s
@@ -1344,7 +1413,7 @@ impl Vm {
                 slot: val_slot,
                 target: 0,
             });
-            self.compile_expr(default_expr, fn_chunk, fn_scope, macro_env)?;
+            self.compile_expr(opt.default, fn_chunk, fn_scope, macro_env)?;
             fn_chunk.emit(Op::PopSetLocal(val_slot));
             fn_scope.stack_depth -= 1;
             let bound_pc = fn_chunk.code.len() as u32;
@@ -1358,7 +1427,7 @@ impl Vm {
                 fn_chunk.has_prologue_box = true;
             }
             fn_scope.locals.push((opt_sym, val_slot, boxed));
-            if let (Some(sp_sym), Some(ss)) = (sp_opt, sp_slot) {
+            if let (Some(sp_sym), Some(ss)) = (opt.supplied_p, sp_slot) {
                 let sp_boxed = cap_vars.contains(&sp_sym);
                 if sp_boxed {
                     fn_chunk.emit(Op::BoxLocal(ss));
@@ -1367,7 +1436,7 @@ impl Vm {
                 fn_scope.locals.push((sp_sym, ss, sp_boxed));
             }
         }
-        if let Some(rest_sym) = params.rest {
+        if let Some(ParamPattern::Symbol(rest_sym)) = params.rest {
             let boxed = cap_vars.contains(&rest_sym);
             if boxed {
                 fn_chunk.emit(Op::BoxLocal(slot_cursor));
@@ -1376,14 +1445,22 @@ impl Vm {
             fn_scope.locals.push((rest_sym, slot_cursor, boxed));
             slot_cursor += 1;
         }
-        for &(_, var_sym, default_expr) in &params.keys {
+        for kp in &params.keys {
+            let ParamPattern::Symbol(var_sym) = kp.pattern else {
+                unreachable!()
+            };
             let key_slot = slot_cursor;
             slot_cursor += 1;
+            let sp_slot = kp.supplied_p.map(|_| {
+                let s = slot_cursor;
+                slot_cursor += 1;
+                s
+            });
             let j_bound = fn_chunk.emit(Op::JumpIfBound {
                 slot: key_slot,
                 target: 0,
             });
-            self.compile_expr(default_expr, fn_chunk, fn_scope, macro_env)?;
+            self.compile_expr(kp.default, fn_chunk, fn_scope, macro_env)?;
             fn_chunk.emit(Op::PopSetLocal(key_slot));
             fn_scope.stack_depth -= 1;
             let bound_pc = fn_chunk.code.len() as u32;
@@ -1397,6 +1474,24 @@ impl Vm {
                 fn_chunk.has_prologue_box = true;
             }
             fn_scope.locals.push((var_sym, key_slot, boxed));
+            if let (Some(sp_sym), Some(ss)) = (kp.supplied_p, sp_slot) {
+                let sp_boxed = cap_vars.contains(&sp_sym);
+                if sp_boxed {
+                    fn_chunk.emit(Op::BoxLocal(ss));
+                    fn_chunk.has_prologue_box = true;
+                }
+                fn_scope.locals.push((sp_sym, ss, sp_boxed));
+            }
+        }
+        for &(aux_sym, aux_init) in &params.aux {
+            self.compile_expr(aux_init, fn_chunk, fn_scope, macro_env)?;
+            let slot = fn_scope.stack_depth - 1;
+            let boxed = cap_vars.contains(&aux_sym);
+            if boxed {
+                fn_chunk.emit(Op::BoxLocal(slot));
+                fn_chunk.has_prologue_box = true;
+            }
+            fn_scope.locals.push((aux_sym, slot, boxed));
         }
 
         if let Some(fn_sym) = name {
@@ -1412,8 +1507,11 @@ impl Vm {
                 fn_chunk.code[j] = Op::Jump(end_pc);
             }
         }
+        if !params.aux.is_empty() {
+            fn_chunk.emit(Op::TrimLocals(total_param_slots));
+        }
         fn_chunk.emit(Op::Return);
-        optimize_chunk(fn_chunk);
+        optimize_chunk_with(fn_chunk, allow_self_call);
         Ok(())
     }
 
@@ -1454,7 +1552,7 @@ impl Vm {
         if items.is_empty() {
             return Err(self.make_error("COMPILE-BAILOUT", "Malformed lambda", lambda_form));
         }
-        let params = self.parse_lambda_list(items[0])?;
+        let params = self.parse_lambda_list(items[0], false)?;
         let cap_env = scope.captured_env_vars.clone();
         let compiled = self.compile_lambda_chunk(
             None,
@@ -1476,8 +1574,29 @@ impl Vm {
         scope: &mut CompilerScope,
         macro_env: &mut LexicalEnv,
     ) -> Result<(), ControlSignal> {
-        // Expand macros first!
-        let form = self.macroexpand(raw_form, macro_env)?;
+        // Expand macros and compiler macros first!
+        let mut form = self.macroexpand(raw_form, macro_env)?;
+        for _ in 0..64 {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let head = self.heap.conses.car(cid);
+            let Some(h_raw) = head.as_symbol_raw() else {
+                break;
+            };
+            let h_sym = SymbolId(h_raw);
+            if scope.resolve_local_fn(h_sym).is_some() {
+                break;
+            }
+            let Some(&cm_fn) = self.compiler_macros.get(&(false, h_sym)) else {
+                break;
+            };
+            let next = self.apply_function(cm_fn, &[form, Value::NIL], macro_env)?;
+            if next == form {
+                break;
+            }
+            form = self.macroexpand(next, macro_env)?;
+        }
 
         match form.tag() {
             Tag::Fixnum
@@ -2308,7 +2427,7 @@ impl Vm {
                                 ));
                             };
                             let fn_sym = SymbolId(sr);
-                            let params = self.parse_lambda_list(dparts[1])?;
+                            let params = self.parse_lambda_list(dparts[1], false)?;
                             let fn_body = dparts[2..].to_vec();
                             defs.push((fn_sym, params, fn_body));
                         }
@@ -2383,9 +2502,15 @@ impl Vm {
                         // Also register the function in the VM and compile its body to bytecode if simple!
                         let tail = self.heap.cdr(form).unwrap_or(Value::NIL);
                         let res = self.eval_defun(tail, macro_env, form)?;
-                        let fn_sym = SymbolId(res.as_symbol_raw().unwrap());
-                        let fn_val = self.heap.symbols.get(fn_sym).function;
-                        if let Some((0, c_idx)) = fn_val.as_function() {
+                        if let Some(fn_raw) = res.as_symbol_raw() {
+                            let fn_val = self.heap.symbols.get(SymbolId(fn_raw)).function;
+                            if let Some((0, c_idx)) = fn_val.as_function() {
+                                let _ = self.compile_closure_idx(c_idx as usize);
+                            }
+                        } else if let Some(base_sym) = self.parse_setf_fn_name(res)
+                            && let Some(&fn_val) = self.setf_functions.get(&base_sym)
+                            && let Some((0, c_idx)) = fn_val.as_function()
+                        {
                             let _ = self.compile_closure_idx(c_idx as usize);
                         }
                         let c = chunk.add_const(res);
@@ -2425,6 +2550,12 @@ impl Vm {
                                 }
                             }
                             scope.stack_depth += 1;
+                        } else if self.parse_setf_fn_name(items[1]).is_some() {
+                            return Err(self.make_error(
+                                "COMPILE-BAILOUT",
+                                "#'(SETF name) stays in Tier-0 AST",
+                                form,
+                            ));
                         } else {
                             self.compile_lambda_form(items[1], chunk, scope, macro_env)?;
                         }
@@ -2869,10 +3000,12 @@ impl Vm {
             ));
         }
         let has_rest = spec.has_rest;
+        let has_keys = spec.has_keys;
+        let allow_other_keys = spec.allow_other_keys;
         let opt_len = spec.opt_supplied_p.len();
         let key_len = spec.keys.len();
         if !has_rest
-            && key_len == 0
+            && !has_keys
             && let Some(max_a) = spec.max_arity
             && argc > max_a as usize
         {
@@ -2882,7 +3015,7 @@ impl Vm {
                 callee_sym_val,
             ));
         }
-        if !has_rest && key_len == 0 && spec.opt_supplied_p.iter().all(|&b| !b) {
+        if !has_rest && !has_keys && spec.opt_supplied_p.iter().all(|&b| !b) {
             stack.resize(frame_base + spec.total_param_slots as usize, Value::UNBOUND);
             return Ok(());
         }
@@ -2928,23 +3061,41 @@ impl Vm {
             };
             stack.push(rest_list);
         }
-        if key_len > 0 {
+        if has_keys {
             let key_slice = &args[arg_idx..];
+            let spec_keys = &self.bytecode_chunks[bc_idx as usize]
+                .param_spec
+                .as_ref()
+                .unwrap()
+                .keys;
+            Self::check_keyword_pairs(
+                &self.heap,
+                self.kw_allow_other_keys,
+                key_slice,
+                spec_keys,
+                allow_other_keys,
+                callee_sym_val,
+            )?;
             for i in 0..key_len {
-                let kw_sym = self.bytecode_chunks[bc_idx as usize]
+                let spec_ref = self.bytecode_chunks[bc_idx as usize]
                     .param_spec
                     .as_ref()
-                    .unwrap()
-                    .keys[i];
+                    .unwrap();
+                let kw_sym = spec_ref.keys[i];
+                let has_sp = spec_ref.key_supplied_p[i];
                 let kw_val = Value::from_symbol_raw(kw_sym.0);
-                let mut found = None;
-                for pair in key_slice.chunks(2) {
-                    if pair.len() == 2 && pair[0] == kw_val {
-                        found = Some(pair[1]);
-                        break;
+                let found = Self::lookup_keyword_pair(key_slice, kw_val);
+                if let Some(v) = found {
+                    stack.push(v);
+                    if has_sp {
+                        stack.push(Value::T);
+                    }
+                } else {
+                    stack.push(Value::UNBOUND);
+                    if has_sp {
+                        stack.push(Value::NIL);
                     }
                 }
-                stack.push(found.unwrap_or(Value::UNBOUND));
             }
         }
         Ok(())
@@ -3545,11 +3696,23 @@ impl Vm {
                     if self.fuel_remaining.is_some() {
                         self.tick_fuel(Value::NIL)?;
                     }
-                    let self_sym = match cur_slot {
-                        None => root_chunk.expect("root chunk").name,
-                        Some(idx) => self.bytecode_chunks[idx as usize].name,
+                    let (self_sym, allow_self_shortcut) = match cur_slot {
+                        None => {
+                            let rc = root_chunk.expect("root chunk");
+                            (rc.name, rc.allow_self_call)
+                        }
+                        Some(idx) => {
+                            let chunk = &self.bytecode_chunks[idx as usize];
+                            (chunk.name, chunk.allow_self_call)
+                        }
                     };
-                    if self_sym == Some(sym) {
+                    if allow_self_shortcut
+                        && self_sym == Some(sym)
+                        && !matches!(
+                            self.heap.symbols.get(sym).function.as_function(),
+                            Some((3, _))
+                        )
+                    {
                         let start = stack.len() - argc as usize;
                         if let Some(bi) = cur_slot {
                             if cur_closure.is_none()
@@ -3726,6 +3889,14 @@ impl Vm {
         }
         let env_vars = closure.env.var_syms();
         let mut macro_env = closure.env.clone();
+        let allow_self = closure.name.is_some_and(|fn_sym| {
+            closure.upval_cells.is_empty()
+                && closure.env.is_empty()
+                && !matches!(
+                    self.heap.symbols.get(fn_sym).function.as_function(),
+                    Some((3, _))
+                )
+        });
         match self.compile_lambda_chunk(
             closure.name,
             &closure.params,
@@ -3733,7 +3904,7 @@ impl Vm {
             &mut macro_env,
             None,
             &env_vars,
-            false,
+            allow_self,
         ) {
             Ok(compiled) => {
                 let bc_idx = compiled.bc_idx;
@@ -3959,10 +4130,13 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
             target,
         },
         Op::CallGlobal { sym, argc }
-            if chunk.name == Some(sym) && u16::from(argc) == chunk.arity =>
+            if chunk.allow_self_call
+                && chunk.name == Some(sym)
+                && u16::from(argc) == chunk.arity =>
         {
             JitOp::CallSelf(argc)
         }
+        Op::CallSelf(argc) if u16::from(argc) == chunk.arity => JitOp::CallSelf(argc),
         Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
         Op::TrimLocals(k) => JitOp::TrimLocals(k),
         Op::Truncate(k) => JitOp::Truncate(k),
@@ -4058,7 +4232,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, d, &mut depths, &mut work)?;
                 visit(target as usize, d, &mut depths, &mut work)?;
             }
-            Op::CallGlobal { argc, .. } => {
+            Op::CallGlobal { argc, .. } | Op::CallSelf(argc) => {
                 let nd = d.checked_sub(u16::from(argc))? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
@@ -4098,7 +4272,6 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Eql2
             | Op::ClearMV
             | Op::CallIndirect(_)
-            | Op::CallSelf(_)
             | Op::RaiseTypeError => return None,
         }
     }
@@ -4292,7 +4465,9 @@ impl crate::Vm {
                 continue;
             };
             if let Op::CallGlobal { sym, argc } = op
-                && !(chunk.name == Some(sym) && u16::from(argc) == chunk.arity)
+                && !(chunk.allow_self_call
+                    && chunk.name == Some(sym)
+                    && u16::from(argc) == chunk.arity)
             {
                 let mut fn_val = self.heap.symbols.get(sym).function;
                 if let Some((0, c_idx)) = fn_val.as_function()
@@ -4475,6 +4650,10 @@ fn strip_unreachable(code: &mut Vec<Op>) -> bool {
 
 /// Peephole optimizer pass preserving jump targets while stripping dead blocks and fusing hot paths.
 pub fn optimize_chunk(chunk: &mut BytecodeChunk) {
+    optimize_chunk_with(chunk, true);
+}
+
+pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
     enum PeepholeAction {
         Emit(Op, usize),
         Delete(usize),
@@ -4488,7 +4667,8 @@ pub fn optimize_chunk(chunk: &mut BytecodeChunk) {
         for i in 0..len {
             match chunk.code[i] {
                 Op::CallGlobal { sym, argc }
-                    if chunk.name == Some(sym)
+                    if allow_self_call
+                        && chunk.name == Some(sym)
                         && chunk.param_spec.is_none()
                         && !chunk.has_prologue_box
                         && u16::from(argc) == chunk.arity
@@ -4792,3 +4972,35 @@ pub fn optimize_chunk(chunk: &mut BytecodeChunk) {
 
 #[allow(dead_code)]
 fn _unused_hashmap_check(_: HashMap<u32, u32>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_self_dispatch_not_rewritten_to_tail_call_self() {
+        let mut vm = Vm::new();
+        vm.eval_str(
+            "(defgeneric csp-test (x))
+             (defmethod csp-test ((x string)) (list :str x))
+             (defmethod csp-test ((x character)) (csp-test (string x)))",
+        )
+        .unwrap();
+        let gf_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "CSP-TEST")
+            .unwrap();
+        let (_, gf_idx) = vm.heap.symbols.get(gf_sym).function.as_function().unwrap();
+        let method_closure = vm.generics[gf_idx as usize].methods[1].closure;
+        let (_, c_idx) = method_closure.as_function().unwrap();
+        let bc_idx = vm.compile_closure_idx(c_idx as usize).unwrap().unwrap();
+        assert!(
+            !vm.bytecode_chunks[bc_idx as usize]
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::TailCallSelf(_))),
+            "Method self-call must dynamically dispatch generic function, not jump to self"
+        );
+    }
+}

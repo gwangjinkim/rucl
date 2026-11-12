@@ -27,6 +27,13 @@ pub struct SymbolEntry {
     pub plist: Value,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SymbolStatus {
+    Internal,
+    External,
+    Inherited,
+}
+
 #[derive(Clone, Debug)]
 pub struct Package {
     pub id: PackageId,
@@ -35,6 +42,7 @@ pub struct Package {
     pub symbols: HashMap<String, SymbolId>,
     pub exported: HashMap<String, SymbolId>,
     pub use_list: Vec<PackageId>,
+    pub shadowing_symbols: Vec<SymbolId>,
 }
 
 /// Global (or per-world-snapshot) Symbol and Package table.
@@ -116,6 +124,7 @@ impl SymbolTable {
             symbols: HashMap::new(),
             exported: HashMap::new(),
             use_list: use_list.to_vec(),
+            shadowing_symbols: Vec::new(),
         });
         id
     }
@@ -140,12 +149,67 @@ impl SymbolTable {
         }
     }
 
+    pub fn set_use_list(&mut self, pkg_id: PackageId, uses: Vec<PackageId>) {
+        self.packages[pkg_id.0 as usize].use_list = uses;
+    }
+
+    #[inline]
+    pub fn package_name(&self, pkg_id: PackageId) -> &str {
+        &self.packages[pkg_id.0 as usize].name
+    }
+
     /// Create a fresh uninterned symbol (`#:SYM`) without adding it to any package's symbol map.
     pub fn make_uninterned(&mut self, raw_name: &str) -> Value {
+        Value::from_symbol_raw(self.make_symbol(raw_name).0)
+    }
+
+    pub fn export(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
+        let name = self.symbols[sym_id.0 as usize].name.clone();
+        let pkg = &mut self.packages[pkg_id.0 as usize];
+        pkg.symbols.entry(name.clone()).or_insert(sym_id);
+        pkg.exported.insert(name, sym_id);
+    }
+
+    /// Look up a symbol directly present in `pkg_id` without interning it.
+    pub fn find_in(&self, pkg_id: PackageId, name: &str) -> Option<SymbolId> {
+        self.packages[pkg_id.0 as usize].symbols.get(name).copied()
+    }
+
+    /// Look up a symbol accessible in `pkg_id` (exported, internal, or inherited), returning its status.
+    pub fn find_symbol_with_status(
+        &self,
+        pkg_id: PackageId,
+        name: &str,
+    ) -> Option<(SymbolId, SymbolStatus)> {
+        let pkg = &self.packages[pkg_id.0 as usize];
+        if let Some(&id) = pkg.exported.get(name) {
+            return Some((id, SymbolStatus::External));
+        }
+        if let Some(&id) = pkg.symbols.get(name) {
+            return Some((id, SymbolStatus::Internal));
+        }
+        for &used in &pkg.use_list {
+            if let Some(&id) = self.packages[used.0 as usize].exported.get(name) {
+                return Some((id, SymbolStatus::Inherited));
+            }
+        }
+        None
+    }
+
+    /// Shadow `name` in `pkg_id`, ensuring a direct symbol is present in `pkg_id`.
+    pub fn shadow_in(&mut self, pkg_id: PackageId, name: &str) -> SymbolId {
+        if let Some(&existing) = self.packages[pkg_id.0 as usize].symbols.get(name) {
+            let shadows = &mut self.packages[pkg_id.0 as usize].shadowing_symbols;
+            if !shadows.contains(&existing) {
+                shadows.push(existing);
+            }
+            return existing;
+        }
         let id = SymbolId(self.symbols.len() as u32);
+        let name_str = name.to_string();
         self.symbols.push(SymbolEntry {
-            name: raw_name.to_ascii_uppercase(),
-            package: self.current_pkg,
+            name: name_str.clone(),
+            package: pkg_id,
             value: Value::UNBOUND,
             function: Value::UNBOUND,
             is_macro: false,
@@ -153,30 +217,42 @@ impl SymbolTable {
             is_constant: false,
             plist: Value::NIL,
         });
-        Value::from_symbol_raw(id.0)
+        let pkg = &mut self.packages[pkg_id.0 as usize];
+        pkg.symbols.insert(name_str, id);
+        pkg.shadowing_symbols.push(id);
+        id
     }
 
-    pub fn export(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
+    /// Import `sym_id` directly into `pkg_id` (`IMPORT`).
+    pub fn import_in(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
+        if self.symbols[sym_id.0 as usize].package.0 == u32::MAX {
+            self.symbols[sym_id.0 as usize].package = pkg_id;
+        }
         let name = self.symbols[sym_id.0 as usize].name.clone();
         self.packages[pkg_id.0 as usize]
-            .exported
+            .symbols
             .insert(name, sym_id);
     }
 
-    /// Intern a symbol in the specified package (auto-exporting if `COMMON-LISP` or `KEYWORD`).
-    pub fn intern_in(&mut self, pkg_id: PackageId, raw_name: &str) -> SymbolId {
-        let name = raw_name.to_string();
-        if let Some(&id) = self.packages[pkg_id.0 as usize].symbols.get(&name) {
-            return id;
+    /// Shadowing-import `sym_id` into `pkg_id` (`SHADOWING-IMPORT`).
+    pub fn shadowing_import_in(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
+        self.import_in(pkg_id, sym_id);
+        let shadows = &mut self.packages[pkg_id.0 as usize].shadowing_symbols;
+        if !shadows.contains(&sym_id) {
+            shadows.push(sym_id);
         }
-        // Check inherited packages
-        let use_list = self.packages[pkg_id.0 as usize].use_list.clone();
-        for used_pkg in use_list {
-            if let Some(&id) = self.packages[used_pkg.0 as usize].exported.get(&name) {
-                return id;
-            }
-        }
+    }
 
+    /// Intern `raw_name` in `pkg_id`, returning both its `SymbolId` and prior status (if already present).
+    pub fn intern_in_with_status(
+        &mut self,
+        pkg_id: PackageId,
+        raw_name: &str,
+    ) -> (SymbolId, Option<SymbolStatus>) {
+        if let Some((id, st)) = self.find_symbol_with_status(pkg_id, raw_name) {
+            return (id, Some(st));
+        }
+        let name = raw_name.to_string();
         let id = SymbolId(self.symbols.len() as u32);
         let is_keyword = pkg_id == self.keyword_pkg;
         let val = if is_keyword {
@@ -202,7 +278,12 @@ impl SymbolTable {
         if pkg_id == self.cl_pkg || is_keyword {
             self.packages[pkg_id.0 as usize].exported.insert(name, id);
         }
-        id
+        (id, None)
+    }
+
+    /// Intern a symbol in the specified package (auto-exporting if `COMMON-LISP` or `KEYWORD`).
+    pub fn intern_in(&mut self, pkg_id: PackageId, raw_name: &str) -> SymbolId {
+        self.intern_in_with_status(pkg_id, raw_name).0
     }
 
     /// Intern in the current package (or `KEYWORD` if prefixed with `:`).
@@ -230,6 +311,22 @@ impl SymbolTable {
         Value::from_symbol_raw(id.0)
     }
 
+    /// Allocate a fresh uninterned symbol (for `MAKE-SYMBOL` and `GENSYM`).
+    pub fn make_symbol(&mut self, name: &str) -> SymbolId {
+        let id = SymbolId(self.symbols.len() as u32);
+        self.symbols.push(SymbolEntry {
+            name: name.to_string(),
+            package: PackageId(u32::MAX),
+            value: Value::UNBOUND,
+            function: Value::UNBOUND,
+            is_macro: false,
+            is_special: false,
+            is_constant: false,
+            plist: Value::NIL,
+        });
+        id
+    }
+
     #[inline]
     pub fn get(&self, id: SymbolId) -> &SymbolEntry {
         &self.symbols[id.0 as usize]
@@ -250,7 +347,50 @@ impl SymbolTable {
         self.symbols[id.0 as usize].package == self.keyword_pkg
     }
 
+    #[inline]
+    pub fn is_uninterned(&self, id: SymbolId) -> bool {
+        self.symbols[id.0 as usize].package.0 == u32::MAX
+    }
+
+    #[inline]
     pub fn symbol_count(&self) -> usize {
         self.symbols.len()
+    }
+
+    pub fn package_external_symbols(&self, pkg_id: PackageId) -> Vec<SymbolId> {
+        self.packages[pkg_id.0 as usize]
+            .exported
+            .values()
+            .copied()
+            .collect()
+    }
+
+    pub fn package_present_symbols(&self, pkg_id: PackageId) -> Vec<SymbolId> {
+        self.packages[pkg_id.0 as usize]
+            .symbols
+            .values()
+            .copied()
+            .collect()
+    }
+
+    pub fn package_symbols(&self, pkg_id: PackageId) -> Vec<SymbolId> {
+        let pkg = &self.packages[pkg_id.0 as usize];
+        let mut out: Vec<SymbolId> = pkg.symbols.values().copied().collect();
+        for &used in &pkg.use_list {
+            for (name, &sym_id) in &self.packages[used.0 as usize].exported {
+                if !pkg.symbols.contains_key(name) {
+                    out.push(sym_id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn all_interned_symbols(&self) -> Vec<SymbolId> {
+        self.symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.package.0 != u32::MAX).then_some(SymbolId(i as u32)))
+            .collect()
     }
 }

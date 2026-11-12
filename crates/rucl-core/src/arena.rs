@@ -3,7 +3,19 @@
 
 use crate::symbol::{SymbolId, SymbolTable};
 use crate::value::{ConsId, Tag, Value};
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+
+/// Optional metadata for arrays/strings created with fill-pointers or `:adjustable t`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VectorMeta {
+    pub fill_pointer: Option<usize>,
+    pub total_size: usize,
+    pub adjustable: bool,
+    /// Backing character storage for strings with `:fill-pointer` (`total_size` chars),
+    /// while `SpecializedVector::String` always stores the active prefix `[..fill_pointer]`.
+    pub string_chars: Option<Vec<char>>,
+}
 
 /// A 16-byte Common Lisp Cons cell stored contiguously inside `Vec<Cons>`.
 #[repr(C)]
@@ -311,6 +323,7 @@ pub struct Heap {
     pub conses: ConsArena,
     pub symbols: SymbolTable,
     pub vectors: Vec<SpecializedVector>,
+    pub vector_meta: HashMap<u32, VectorMeta>,
     pub floats: Vec<f64>,
     pub bignums: Vec<i128>,
     pub ratios: Vec<(i128, i128)>,
@@ -489,6 +502,368 @@ impl Heap {
         Value::from_vector(0, idx)
     }
 
+    /// Allocate a bit-vector (`#*1010` or `(make-array ... :element-type 'bit)`).
+    pub fn alloc_bit_vector(
+        &mut self,
+        bits: Vec<u8>,
+        fill_pointer: Option<usize>,
+        adjustable: bool,
+    ) -> Value {
+        let idx = self.vectors.len() as u32;
+        let total_size = bits.len();
+        self.vectors.push(SpecializedVector::U8(bits));
+        if fill_pointer.is_some() || adjustable {
+            self.vector_meta.insert(
+                idx,
+                VectorMeta {
+                    fill_pointer: fill_pointer.map(|n| n.min(total_size)),
+                    total_size,
+                    adjustable,
+                    string_chars: None,
+                },
+            );
+        }
+        Value::from_vector(5, idx)
+    }
+
+    /// Allocate a mutable heap-backed string (even for length <= 6), bypassing immutable `ShortStr`.
+    pub fn alloc_mutable_string(&mut self, s: String) -> Value {
+        let idx = self.vectors.len() as u32;
+        let len = s.chars().count();
+        self.vectors.push(SpecializedVector::String(s));
+        self.vector_meta.insert(
+            idx,
+            VectorMeta {
+                fill_pointer: None,
+                total_size: len,
+                adjustable: false,
+                string_chars: None,
+            },
+        );
+        Value::from_vector(1, idx)
+    }
+
+    /// Allocate a character vector (`(make-array n :element-type 'character ...)`).
+    pub fn alloc_managed_char_array(
+        &mut self,
+        chars: Vec<char>,
+        fill_pointer: Option<usize>,
+        adjustable: bool,
+    ) -> Value {
+        let idx = self.vectors.len() as u32;
+        let total_size = chars.len();
+        let fp = fill_pointer.map(|n| n.min(total_size));
+        let active: String = match fp {
+            Some(n) => chars[..n].iter().collect(),
+            None => chars.iter().collect(),
+        };
+        let string_chars = fp.map(|_| chars);
+        self.vectors.push(SpecializedVector::String(active));
+        self.vector_meta.insert(
+            idx,
+            VectorMeta {
+                fill_pointer: fp,
+                total_size,
+                adjustable,
+                string_chars,
+            },
+        );
+        Value::from_vector(1, idx)
+    }
+
+    /// Allocate a general array with optional fill-pointer and `:adjustable`.
+    pub fn alloc_managed_general_array(
+        &mut self,
+        elems: Vec<Value>,
+        fill_pointer: Option<usize>,
+        adjustable: bool,
+    ) -> Value {
+        let idx = self.vectors.len() as u32;
+        let total_size = elems.len();
+        let fp = fill_pointer.map(|n| n.min(total_size));
+        self.vectors.push(SpecializedVector::General(elems));
+        self.vector_meta.insert(
+            idx,
+            VectorMeta {
+                fill_pointer: fp,
+                total_size,
+                adjustable,
+                string_chars: None,
+            },
+        );
+        Value::from_vector(0, idx)
+    }
+
+    #[inline]
+    pub fn vector_active_len(&self, val: Value) -> Option<usize> {
+        if val.tag() == Tag::ShortStr {
+            return self.with_str(val, |s| s.chars().count());
+        }
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 {
+            return None;
+        }
+        if let Some(fp) = self.vector_meta.get(&idx).and_then(|m| m.fill_pointer) {
+            return Some(fp);
+        }
+        match self.vectors.get(idx as usize)? {
+            SpecializedVector::General(v) => Some(v.len()),
+            SpecializedVector::String(s) => Some(s.chars().count()),
+            SpecializedVector::F64(v) => Some(v.len()),
+            SpecializedVector::I32(v) => Some(v.len()),
+            SpecializedVector::U8(v) => Some(v.len()),
+        }
+    }
+
+    #[inline]
+    pub fn vector_total_size(&self, val: Value) -> Option<usize> {
+        if val.tag() == Tag::ShortStr {
+            return self.with_str(val, |s| s.chars().count());
+        }
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 {
+            return None;
+        }
+        if let Some(meta) = self.vector_meta.get(&idx) {
+            return Some(meta.total_size);
+        }
+        match self.vectors.get(idx as usize)? {
+            SpecializedVector::General(v) => Some(v.len()),
+            SpecializedVector::String(s) => Some(s.chars().count()),
+            SpecializedVector::F64(v) => Some(v.len()),
+            SpecializedVector::I32(v) => Some(v.len()),
+            SpecializedVector::U8(v) => Some(v.len()),
+        }
+    }
+
+    #[inline]
+    pub fn vector_fill_pointer(&self, val: Value) -> Option<usize> {
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 {
+            return None;
+        }
+        self.vector_meta.get(&idx).and_then(|m| m.fill_pointer)
+    }
+
+    #[inline]
+    pub fn vector_adjustable(&self, val: Value) -> bool {
+        val.as_vector()
+            .filter(|&(sub, _)| sub != 9)
+            .is_some_and(|(_, idx)| self.vector_meta.get(&idx).is_some_and(|m| m.adjustable))
+    }
+
+    fn sync_char_prefix(&mut self, idx: u32) {
+        if let Some(meta) = self.vector_meta.get(&idx)
+            && let Some(chars) = &meta.string_chars
+        {
+            let active = meta
+                .fill_pointer
+                .unwrap_or(meta.total_size)
+                .min(chars.len());
+            let prefix: String = chars[..active].iter().collect();
+            if let Some(SpecializedVector::String(s)) = self.vectors.get_mut(idx as usize) {
+                *s = prefix;
+            }
+        }
+    }
+
+    pub fn set_vector_fill_pointer(&mut self, val: Value, new_fp: usize) -> Result<usize, String> {
+        let Some((sub, idx)) = val.as_vector() else {
+            return Err("Expected a vector with fill-pointer".to_string());
+        };
+        if sub == 9 {
+            return Err("Hash table is not a vector".to_string());
+        }
+        let Some(meta) = self.vector_meta.get_mut(&idx) else {
+            return Err("Vector does not have a fill pointer".to_string());
+        };
+        if meta.fill_pointer.is_none() {
+            return Err("Vector does not have a fill pointer".to_string());
+        }
+        if new_fp > meta.total_size {
+            return Err(format!(
+                "Fill pointer {new_fp} exceeds array total size {}",
+                meta.total_size
+            ));
+        }
+        meta.fill_pointer = Some(new_fp);
+        self.sync_char_prefix(idx);
+        Ok(new_fp)
+    }
+
+    pub fn vector_push(
+        &mut self,
+        item: Value,
+        arr: Value,
+        extend_by: Option<usize>,
+    ) -> Result<Option<usize>, String> {
+        let Some((sub, idx)) = arr.as_vector() else {
+            return Err("VECTOR-PUSH requires a vector with fill-pointer".to_string());
+        };
+        if sub == 9 {
+            return Err("Hash table is not a vector".to_string());
+        }
+        let (fp, cap, has_fp) = match self.vector_meta.get(&idx) {
+            Some(m) => (
+                m.fill_pointer.unwrap_or(0),
+                m.total_size,
+                m.fill_pointer.is_some(),
+            ),
+            None => (0, 0, false),
+        };
+        if !has_fp {
+            return Err("Vector does not have a fill pointer".to_string());
+        }
+        if fp >= cap {
+            let Some(ext) = extend_by else {
+                return Ok(None);
+            };
+            let grow = ext.max(cap.max(4));
+            let new_cap = (cap + grow).max(fp + 1);
+            if let Some(meta) = self.vector_meta.get_mut(&idx) {
+                meta.total_size = new_cap;
+                if let Some(chars) = &mut meta.string_chars {
+                    chars.resize(new_cap, '\0');
+                }
+            }
+            match &mut self.vectors[idx as usize] {
+                SpecializedVector::General(vec) => vec.resize(new_cap, Value::NIL),
+                SpecializedVector::F64(vec) => vec.resize(new_cap, 0.0),
+                SpecializedVector::I32(vec) => vec.resize(new_cap, 0),
+                SpecializedVector::U8(vec) => vec.resize(new_cap, 0),
+                SpecializedVector::String(_) => {}
+            }
+        }
+        enum PushVal {
+            General,
+            Char(char),
+            F64(f64),
+            I32(i32),
+            U8(u8),
+        }
+        let val = match &self.vectors[idx as usize] {
+            SpecializedVector::General(_) => PushVal::General,
+            SpecializedVector::String(_) => PushVal::Char(
+                item.as_char()
+                    .ok_or_else(|| "Character vector requires CHARACTER element".to_string())?,
+            ),
+            SpecializedVector::F64(_) => PushVal::F64(
+                self.get_f64(item)
+                    .ok_or_else(|| "F64 vector requires REAL element".to_string())?,
+            ),
+            SpecializedVector::I32(_) => PushVal::I32(
+                self.get_int(item)
+                    .ok_or_else(|| "I32 vector requires INTEGER element".to_string())?
+                    as i32,
+            ),
+            SpecializedVector::U8(_) => PushVal::U8(
+                self.get_int(item)
+                    .ok_or_else(|| "U8 vector requires byte element".to_string())?
+                    as u8,
+            ),
+        };
+        match (&mut self.vectors[idx as usize], val) {
+            (SpecializedVector::General(vec), PushVal::General) => vec[fp] = item,
+            (SpecializedVector::String(_), PushVal::Char(ch)) => {
+                if let Some(meta) = self.vector_meta.get_mut(&idx)
+                    && let Some(chars) = &mut meta.string_chars
+                {
+                    chars[fp] = ch;
+                }
+            }
+            (SpecializedVector::F64(vec), PushVal::F64(f)) => vec[fp] = f,
+            (SpecializedVector::I32(vec), PushVal::I32(n)) => vec[fp] = n,
+            (SpecializedVector::U8(vec), PushVal::U8(n)) => vec[fp] = n,
+            _ => unreachable!(),
+        }
+        if let Some(meta) = self.vector_meta.get_mut(&idx) {
+            meta.fill_pointer = Some(fp + 1);
+        }
+        self.sync_char_prefix(idx);
+        Ok(Some(fp))
+    }
+
+    pub fn vector_pop(&mut self, arr: Value) -> Result<Value, String> {
+        let Some((sub, idx)) = arr.as_vector() else {
+            return Err("VECTOR-POP requires a vector with fill-pointer".to_string());
+        };
+        if sub == 9 {
+            return Err("Hash table is not a vector".to_string());
+        }
+        let fp = self
+            .vector_meta
+            .get(&idx)
+            .and_then(|m| m.fill_pointer)
+            .ok_or_else(|| "Vector does not have a fill pointer".to_string())?;
+        if fp == 0 {
+            return Err("Fill pointer is zero; cannot VECTOR-POP".to_string());
+        }
+        let new_fp = fp - 1;
+        let popped = match &self.vectors[idx as usize] {
+            SpecializedVector::General(vec) => vec[new_fp],
+            SpecializedVector::String(_) => {
+                let ch = self
+                    .vector_meta
+                    .get(&idx)
+                    .and_then(|m| m.string_chars.as_ref())
+                    .and_then(|c| c.get(new_fp).copied())
+                    .ok_or_else(|| "Missing backing characters for string".to_string())?;
+                Value::from_char(ch)
+            }
+            SpecializedVector::F64(vec) => self.alloc_f64(vec[new_fp]),
+            SpecializedVector::I32(vec) => Value::from_fixnum(i64::from(vec[new_fp])),
+            SpecializedVector::U8(vec) => Value::from_fixnum(i64::from(vec[new_fp])),
+        };
+        if let Some(meta) = self.vector_meta.get_mut(&idx) {
+            meta.fill_pointer = Some(new_fp);
+        }
+        self.sync_char_prefix(idx);
+        Ok(popped)
+    }
+
+    pub fn get_char_at(&self, str_val: Value, idx: usize) -> Result<char, String> {
+        if let Some((_, v_idx)) = str_val.as_vector()
+            && let Some(chars) = self
+                .vector_meta
+                .get(&v_idx)
+                .and_then(|m| m.string_chars.as_ref())
+        {
+            return chars
+                .get(idx)
+                .copied()
+                .ok_or_else(|| "String index out of bounds".to_string());
+        }
+        self.with_str(str_val, |s| s.chars().nth(idx))
+            .flatten()
+            .ok_or_else(|| "String index out of bounds".to_string())
+    }
+
+    pub fn set_char_at(&mut self, str_val: Value, idx: usize, ch: char) -> Result<(), String> {
+        let Some((1, v_idx)) = str_val.as_vector() else {
+            return Err("Cannot mutate non-heap string".to_string());
+        };
+        if let Some(meta) = self.vector_meta.get_mut(&v_idx)
+            && let Some(chars) = &mut meta.string_chars
+        {
+            if idx >= chars.len() {
+                return Err("String index out of bounds".to_string());
+            }
+            chars[idx] = ch;
+            self.sync_char_prefix(v_idx);
+            return Ok(());
+        }
+        if let Some(SpecializedVector::String(s)) = self.vectors.get_mut(v_idx as usize) {
+            let mut chars: Vec<char> = s.chars().collect();
+            if idx >= chars.len() {
+                return Err("String index out of bounds".to_string());
+            }
+            chars[idx] = ch;
+            *s = chars.into_iter().collect();
+            return Ok(());
+        }
+        Err("Expected mutable string".to_string())
+    }
+
     /// Allocate a Common Lisp Hash Table (`(make-hash-table)`), encoded with `Tag::Vector` subtype `9`.
     pub fn alloc_hash_table(&mut self) -> Value {
         let idx = self.hash_tables.len() as u32;
@@ -620,6 +995,12 @@ impl Heap {
             return true;
         }
         false
+    }
+
+    pub fn copy_instance(&mut self, val: Value) -> Option<Value> {
+        let (class_id, idx) = val.as_instance()?;
+        let cloned = self.instances.get(idx as usize)?.clone();
+        Some(self.alloc_instance(class_id, cloned))
     }
 
     /// Allocate an `f64` (`double-float`) on the number arena.
@@ -772,8 +1153,10 @@ impl Heap {
             Tag::Symbol => {
                 let raw = val.as_symbol_raw().unwrap_or(0);
                 let sym = SymbolId(raw);
-                if self.symbols.is_keyword(sym) {
+                if readably && self.symbols.is_keyword(sym) {
                     out.push(':');
+                } else if readably && self.symbols.is_uninterned(sym) {
+                    out.push_str("#:");
                 }
                 out.push_str(self.symbols.name(sym));
             }
@@ -852,8 +1235,13 @@ impl Heap {
                     }
                     match &self.vectors[idx as usize] {
                         SpecializedVector::General(items) => {
+                            let limit = self
+                                .vector_meta
+                                .get(&idx)
+                                .and_then(|m| m.fill_pointer)
+                                .map_or(items.len(), |fp| fp.min(items.len()));
                             out.push_str("#(");
-                            for (i, &item) in items.iter().enumerate() {
+                            for (i, &item) in items[..limit].iter().enumerate() {
                                 if i > 0 {
                                     out.push(' ');
                                 }
@@ -870,8 +1258,20 @@ impl Heap {
                             let _ = write!(out, "#I32({items:?})");
                         }
                         SpecializedVector::U8(items) => {
-                            use fmt::Write;
-                            let _ = write!(out, "#U8({items:?})");
+                            if sub == 5 {
+                                let limit = self
+                                    .vector_meta
+                                    .get(&idx)
+                                    .and_then(|m| m.fill_pointer)
+                                    .map_or(items.len(), |fp| fp.min(items.len()));
+                                out.push_str("#*");
+                                for &b in &items[..limit] {
+                                    out.push(if b == 0 { '0' } else { '1' });
+                                }
+                            } else {
+                                use fmt::Write;
+                                let _ = write!(out, "#U8({items:?})");
+                            }
                         }
                         SpecializedVector::String(_) => unreachable!("Handled by get_str({sub})"),
                     }
@@ -915,7 +1315,6 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn test_nursery_cons_and_minor_gc_with_cycles() {
@@ -983,36 +1382,5 @@ mod tests {
         let slice = heap.as_f64_slice(arr).expect("contiguous f64 slice");
         let dot: f64 = slice.iter().map(|x| x * x).sum();
         assert!((dot - 30.0).abs() < 1e-12);
-    }
-
-    #[test]
-    #[ignore = "microbenchmark: run via `make bench`"]
-    fn bench_cons_nursery_and_gc_throughput() {
-        let mut arena = ConsArena::with_nursery_capacity(131_072);
-        let iterations = 10_000_000_u64;
-        let start = Instant::now();
-        let mut acc = Value::NIL;
-        for i in 0..iterations {
-            if arena.nursery_is_full() {
-                // Keep only a tiny 4-element list alive across each 2MB nursery cycle!
-                let mut keep = Value::NIL;
-                for k in 0..4 {
-                    keep = arena.cons(Value::from_fixnum(k), keep);
-                }
-                let mut roots = [keep];
-                arena.collect_nursery(&mut roots);
-                acc = roots[0];
-            }
-            acc = arena.cons(Value::from_fixnum(i as i64), acc);
-        }
-        let elapsed = start.elapsed();
-        let ns_per_cons = elapsed.as_nanos() as f64 / iterations as f64;
-        println!(
-            "[BENCH] 10,000,000 cons + 76 minor GCs: {:?} ({:.2} ns/cons, old_len: {})",
-            elapsed,
-            ns_per_cons,
-            arena.old_len()
-        );
-        assert!(ns_per_cons < 10.0);
     }
 }

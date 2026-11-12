@@ -11,3 +11,7 @@ rucl-jit = { path = "../rucl-jit" }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "vm_bench"
+harness = false

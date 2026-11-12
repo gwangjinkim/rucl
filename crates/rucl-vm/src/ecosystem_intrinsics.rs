@@ -40,6 +40,10 @@ impl Vm {
     }
 
     fn register_alexandria_intrinsics(&mut self) {
+        if let Some(alex_pkg) = self.heap.symbols.find_package("ALEXANDRIA") {
+            let dc = self.heap.symbols.intern_in(alex_pkg, "DEFINE-CONSTANT");
+            self.heap.symbols.export(alex_pkg, dc);
+        }
         self.def_builtin_in_pkg("ALEXANDRIA", "CURRY", |vm, args| {
             if args.is_empty() {
                 return Err(vm.make_error(
