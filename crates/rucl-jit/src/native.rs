@@ -1,5 +1,119 @@
 use rucl_core::{Cons, Value};
+use std::ffi::c_void;
 use std::sync::Arc;
+
+/// Host operation kinds invoked from Tier-2 ARM64 JIT.
+/// `0..=0x7FFF`: Explicit VM operations (`JitOp::HostCall`).
+/// `0x8000..`: Cold fallback handlers for inline ARM64 operations when `host_fn != 0`
+/// (prevents whole-function deopt replay after side effects).
+pub mod host_op {
+    pub const GET_GLOBAL: u32 = 1;
+    pub const SET_GLOBAL: u32 = 2;
+    pub const GET_GLOBAL_FN: u32 = 3;
+    pub const GET_SETF_FN: u32 = 4;
+    pub const CALL_GLOBAL: u32 = 5;
+    pub const CALL_BUILTIN: u32 = 6;
+    pub const CALL_BC: u32 = 7;
+    pub const CALL_INDIRECT: u32 = 8;
+    pub const CALL_SETF_FN: u32 = 9;
+    pub const MAKE_CLOSURE: u32 = 10;
+    pub const BOX_LOCAL: u32 = 11;
+    pub const GET_CELL: u32 = 12;
+    pub const SET_CELL: u32 = 13;
+    pub const GET_UPVAL: u32 = 14;
+    pub const SET_UPVAL: u32 = 15;
+    pub const CLEAR_MV: u32 = 16;
+    pub const COLLECT_MV: u32 = 17;
+    pub const BIND_MV_1: u32 = 18;
+    pub const BIND_MV_STASH: u32 = 19;
+    pub const BIND_MV_SLOT: u32 = 20;
+    pub const PUSH_MV: u32 = 21;
+    pub const POP_MV: u32 = 22;
+    pub const APPLY_COLLECTED_MV: u32 = 23;
+    pub const AREF: u32 = 24;
+    pub const SET_CAR: u32 = 25;
+    pub const SET_CDR: u32 = 26;
+    pub const SET_ELEM: u32 = 27;
+    pub const SET_GETHASH: u32 = 28;
+    pub const SLOT_SET: u32 = 29;
+    pub const SET_SLOT_DYN: u32 = 30;
+    pub const SET_FILL_POINTER: u32 = 31;
+    pub const SET_SYMBOL_VALUE: u32 = 32;
+    pub const TYPEP_CONST: u32 = 33;
+    pub const ASSERT_FAIL: u32 = 34;
+    pub const SIGNAL_CONDITION: u32 = 35;
+    pub const BIND_DYNAMIC: u32 = 36;
+    pub const UNBIND_DYNAMIC: u32 = 37;
+    pub const RETURN_FROM_NON_LOCAL: u32 = 38;
+    pub const RAISE_TYPE_ERROR: u32 = 39;
+    pub const GET_CONST: u32 = 40;
+    pub const SET_SUBSEQ: u32 = 41;
+    pub const TAKE_MV_PAIR: u32 = 42;
+
+    pub const FALLBACK_ADD2: u32 = 0x8001;
+    pub const FALLBACK_SUB2: u32 = 0x8002;
+    pub const FALLBACK_MUL2: u32 = 0x8003;
+    pub const FALLBACK_DIV2: u32 = 0x8004;
+    pub const FALLBACK_CMP_LE: u32 = 0x8005;
+    pub const FALLBACK_CMP_LT: u32 = 0x8006;
+    pub const FALLBACK_CMP_GE: u32 = 0x8007;
+    pub const FALLBACK_CMP_GT: u32 = 0x8008;
+    pub const FALLBACK_CMP_EQ: u32 = 0x8009;
+    pub const FALLBACK_EQL2: u32 = 0x800A;
+    pub const FALLBACK_ASH: u32 = 0x800B;
+    pub const FALLBACK_LOGAND2: u32 = 0x800C;
+    pub const FALLBACK_LOGIOR2: u32 = 0x800D;
+    pub const FALLBACK_LOGXOR2: u32 = 0x800E;
+    pub const FALLBACK_MOD2: u32 = 0x800F;
+    pub const FALLBACK_CHAR_CODE: u32 = 0x8010;
+    pub const FALLBACK_CODE_CHAR: u32 = 0x8011;
+    pub const FALLBACK_CHAR_EQ2: u32 = 0x8012;
+    pub const FALLBACK_ZEROP: u32 = 0x8013;
+    pub const FALLBACK_MINUSP: u32 = 0x8014;
+    pub const FALLBACK_PLUSP: u32 = 0x8015;
+    pub const FALLBACK_CAR: u32 = 0x8016;
+    pub const FALLBACK_CDR: u32 = 0x8017;
+    pub const FALLBACK_CONS: u32 = 0x8018;
+    pub const FALLBACK_SCHAR: u32 = 0x8019;
+    pub const FALLBACK_LENGTH: u32 = 0x801A;
+
+    /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
+    #[must_use]
+    pub const fn may_produce_mv(kind: u32) -> bool {
+        matches!(
+            kind,
+            CALL_GLOBAL
+                | CALL_BUILTIN
+                | CALL_BC
+                | CALL_INDIRECT
+                | CALL_SETF_FN
+                | APPLY_COLLECTED_MV
+                | POP_MV
+                | SIGNAL_CONDITION
+        )
+    }
+}
+
+/// Safe callback trait implemented by `Vm` for host-assisted Tier-2 JIT operations.
+pub trait JitHost {
+    /// Execute a host operation or fallback instruction.
+    /// Returning `None` indicates an active Lisp `ControlSignal` / error unwind recorded on `self`.
+    fn host_call(
+        &mut self,
+        ctx: &mut JitRuntimeCtx,
+        op_kind: u32,
+        op_arg: u64,
+        args: &[Value],
+    ) -> Option<Value>;
+}
+
+/// Result of executing a `JitCode` frame via [`JitCode::call_with_host`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JitHostCallResult {
+    Value(Value),
+    Deopt,
+    HostError,
+}
 
 /// Integer / numeric comparison kind supported by the Tier-2 JIT.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -35,6 +149,7 @@ pub enum JitOp {
     Div2,
     Cmp2(JitCmp),
     Eq2,
+    Eql2,
     Not,
     Ash,
     Logand2,
@@ -44,6 +159,8 @@ pub enum JitOp {
     CharCode,
     CodeChar,
     CharEq2,
+    Schar,
+    Length,
     Zerop,
     Minusp,
     Plusp,
@@ -103,6 +220,12 @@ pub enum JitOp {
     Cdr,
     Consp,
     Listp,
+    HostCall {
+        kind: u16,
+        argc: u8,
+        pushes: u8,
+        arg: u64,
+    },
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -240,6 +363,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Not
         | JitOp::CharCode
         | JitOp::CodeChar
+        | JitOp::Length
         | JitOp::Zerop
         | JitOp::Minusp
         | JitOp::Plusp
@@ -259,13 +383,16 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::CharEq2
+        | JitOp::Schar
         | JitOp::Cmp2(_)
         | JitOp::Eq2
+        | JitOp::Eql2
         | JitOp::Cons => d.saturating_sub(2),
         JitOp::CallSelf(argc)
         | JitOp::TailCallSelf(argc)
         | JitOp::CallExtern { argc, .. }
-        | JitOp::CallExternPadded { argc, .. } => d.saturating_sub(argc as u16),
+        | JitOp::CallExternPadded { argc, .. }
+        | JitOp::HostCall { argc, .. } => d.saturating_sub(argc as u16),
         JitOp::TrimLocals(keep) | JitOp::Truncate(keep) => keep,
     };
     if slot >= unaffected_limit {
@@ -421,9 +548,22 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::CharEq2 => {
+            JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Eql2 | JitOp::CharEq2 => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Schar => {
+                st.clear_slot(d - 2);
+                st.non_nil |= TypeMasks::bit(d - 2);
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Length => {
+                st.clear_slot(d - 1);
+                st.fixnum |= TypeMasks::bit(d - 1);
+                st.non_nil |= TypeMasks::bit(d - 1);
+                st.truncate(d);
                 push_edge(pc + 1, st);
             }
             JitOp::Not
@@ -571,6 +711,14 @@ fn run_forward_masks(
                 st.truncate(base + 1);
                 push_edge(pc + 1, st);
             }
+            JitOp::HostCall { argc, pushes, .. } => {
+                let base = d - u16::from(argc);
+                if pushes > 0 {
+                    st.clear_slot(base);
+                }
+                st.truncate(base + u16::from(pushes));
+                push_edge(pc + 1, st);
+            }
             JitOp::TailCallSelf(_) | JitOp::Return => {}
             JitOp::TrimLocals(keep) => {
                 st.copy_slot(d - 1, keep);
@@ -607,7 +755,7 @@ fn compute_preheader_guards(
                 | JitOp::SubConstAssignLocal { imm: v, .. }
                 | JitOp::JumpIfNotCmpLocalConst { imm: v, .. }
                 if is_float_value(v)
-        ) || matches!(*op, JitOp::Div2)
+        ) || matches!(*op, JitOp::Div2 | JitOp::HostCall { .. })
     }) {
         return vec![0_u64; len];
     }
@@ -746,7 +894,10 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
 #[must_use]
 pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<VerifiedLayout> {
     let len = program.ops.len();
-    if len == 0 || min_arity > program.arity || program.arity > 8 {
+    if len == 0
+        || min_arity > program.arity
+        || (program.arity > 8 && (min_arity != program.arity || program.arity > 64))
+    {
         return None;
     }
     let mut depths = vec![None; len];
@@ -819,8 +970,10 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::CharEq2
+            | JitOp::Schar
             | JitOp::Cmp2(_)
             | JitOp::Eq2
+            | JitOp::Eql2
             | JitOp::Cons => {
                 if d < 2 {
                     return None;
@@ -834,6 +987,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Listp
             | JitOp::CharCode
             | JitOp::CodeChar
+            | JitOp::Length
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp => {
@@ -841,6 +995,14 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                     return None;
                 }
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
+            }
+            JitOp::HostCall { argc, pushes, .. } => {
+                if argc > 16 || pushes > 1 || d < u16::from(argc) {
+                    return None;
+                }
+                let nd = d - u16::from(argc) + u16::from(pushes);
+                max_slots = max_slots.max(nd);
+                visit_edge(pc + 1, nd, &mut depths, &mut work)?;
             }
             JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
                 if lhs >= d || rhs >= d {
@@ -904,7 +1066,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 visit_edge(target as usize, d, &mut depths, &mut work)?;
             }
             JitOp::CallSelf(argc) => {
-                if u16::from(argc) < min_arity
+                if program.arity > 8
+                    || u16::from(argc) < min_arity
                     || u16::from(argc) > program.arity
                     || d < u16::from(argc)
                 {
@@ -913,7 +1076,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
             }
             JitOp::TailCallSelf(argc) => {
-                if u16::from(argc) < min_arity
+                if program.arity > 8
+                    || u16::from(argc) < min_arity
                     || u16::from(argc) > program.arity
                     || d < u16::from(argc)
                 {
@@ -952,7 +1116,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
         }
     }
 
-    if max_slots > 57 {
+    if max_slots > 450 {
         return None;
     }
     let (fixnum_masks, non_nil_masks, cons_masks, preheader_fixnum_guards) =
@@ -968,7 +1132,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
 }
 
 /// Shared execution context passed in `x28` across native JIT frames for L2 nursery
-/// allocation, cons inspection, and direct cross-chunk calls.
+/// allocation, cons inspection, direct cross-chunk calls, and host callbacks.
 #[repr(C)]
 pub struct JitRuntimeCtx {
     pub nursery_ptr: *mut Cons,
@@ -981,6 +1145,122 @@ pub struct JitRuntimeCtx {
     pub floats_ptr: *mut f64,
     pub floats_len: u32,
     pub floats_cap: u32,
+    pub host_ptr: *mut c_void,
+    pub host_fn: usize,
+    pub host_status: u32,
+    pub mv_active: u32,
+    pub cur_closure_idx: u32,
+    pub pad: u32,
+}
+
+impl JitRuntimeCtx {
+    /// Create a zeroed `JitRuntimeCtx` ready for `refresh_from_vecs` + `JitCode::call_with_ctx`.
+    #[inline]
+    #[must_use]
+    pub fn new_empty(closure_idx: Option<u32>) -> Self {
+        Self {
+            nursery_ptr: std::ptr::null_mut(),
+            nursery_len: 0,
+            nursery_cap: 0,
+            old_ptr: std::ptr::null(),
+            old_len: 0,
+            jit_entries_len: 0,
+            jit_entries_ptr: std::ptr::null(),
+            floats_ptr: std::ptr::null_mut(),
+            floats_len: 0,
+            floats_cap: 0,
+            host_ptr: std::ptr::null_mut(),
+            host_fn: 0,
+            host_status: 0,
+            mv_active: 0,
+            cur_closure_idx: closure_idx.unwrap_or(u32::MAX),
+            pad: 0,
+        }
+    }
+
+    /// Flush any native JIT bump-allocated conses and floats back into VM heap vectors.
+    #[inline]
+    pub fn sync_to_vecs(
+        &self,
+        nursery: &mut Vec<Cons>,
+        total_cons_allocated: &mut u64,
+        floats: &mut Vec<f64>,
+    ) {
+        let orig_n = nursery.len();
+        let final_n = self.nursery_len as usize;
+        debug_assert!(final_n >= orig_n && final_n <= nursery.capacity());
+        if final_n > orig_n && final_n <= nursery.capacity() {
+            // SAFETY: Native `Cons` path initialized every cell in `orig_n..final_n`.
+            unsafe {
+                nursery.set_len(final_n);
+            }
+            *total_cons_allocated += (final_n - orig_n) as u64;
+        }
+        let orig_f = floats.len();
+        let final_f = self.floats_len as usize;
+        debug_assert!(final_f >= orig_f && final_f <= floats.capacity());
+        if final_f > orig_f && final_f <= floats.capacity() {
+            // SAFETY: Native `DoubleFloat` boxing initialized every f64 in `orig_f..final_f`.
+            unsafe {
+                floats.set_len(final_f);
+            }
+        }
+    }
+
+    /// Refresh buffer pointers and lengths after a host callback may have mutated/reallocated heaps.
+    #[inline]
+    pub fn refresh_from_vecs(
+        &mut self,
+        nursery: &mut Vec<Cons>,
+        old: &[Cons],
+        floats: &mut Vec<f64>,
+        jit_entries: &[usize],
+    ) {
+        self.nursery_ptr = nursery.as_mut_ptr();
+        self.nursery_len = nursery.len().min(u32::MAX as usize) as u32;
+        self.nursery_cap = nursery.capacity().min(u32::MAX as usize) as u32;
+        self.old_ptr = old.as_ptr();
+        self.old_len = old.len().min(u32::MAX as usize) as u32;
+        self.jit_entries_len = jit_entries.len().min(u32::MAX as usize) as u32;
+        self.jit_entries_ptr = jit_entries.as_ptr();
+        self.floats_ptr = floats.as_mut_ptr();
+        self.floats_len = floats.len().min(u32::MAX as usize) as u32;
+        self.floats_cap = floats.capacity().min(u32::MAX as usize) as u32;
+    }
+}
+
+unsafe extern "C" fn jit_host_trampoline(
+    ctx: *mut JitRuntimeCtx,
+    op_kind: u32,
+    op_arg: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    out_val: *mut u64,
+) -> u32 {
+    // SAFETY: `ctx` is a valid `&mut JitRuntimeCtx` from `call_with_host_full`, `host_ptr` points to
+    // `&mut dyn JitHost` alive on the caller frame, and `args_ptr` holds `argc` initialized `u64` Values.
+    unsafe {
+        let ctx_ref = &mut *ctx;
+        if ctx_ref.host_ptr.is_null() {
+            ctx_ref.host_status = 1;
+            return 1;
+        }
+        let host: &mut dyn JitHost = &mut **ctx_ref.host_ptr.cast::<&mut dyn JitHost>();
+        let args_slice = if argc == 0 || args_ptr.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(args_ptr.cast::<Value>(), argc as usize)
+        };
+        if let Some(v) = host.host_call(ctx_ref, op_kind, op_arg, args_slice) {
+            if !out_val.is_null() {
+                *out_val = v.0;
+            }
+            0
+        } else {
+            ctx_ref.host_status = 1;
+            1
+        }
+    }
 }
 
 /// Native compiled code handle backed by executable memory.
@@ -1026,6 +1306,12 @@ impl JitCode {
             floats_ptr: std::ptr::null_mut(),
             floats_len: 0,
             floats_cap: 0,
+            host_ptr: std::ptr::null_mut(),
+            host_fn: 0,
+            host_status: 0,
+            mv_active: 0,
+            cur_closure_idx: u32::MAX,
+            pad: 0,
         };
         self.call_raw(args, &mut ctx)
     }
@@ -1067,44 +1353,105 @@ impl JitCode {
         if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
-        let orig_len = nursery.len().min(u32::MAX as usize) as u32;
-        let cap = nursery.capacity().min(u32::MAX as usize) as u32;
-        let old_len = old.len().min(u32::MAX as usize) as u32;
-        let entries_len = jit_entries.len().min(u32::MAX as usize) as u32;
-        let orig_floats = floats.len().min(u32::MAX as usize) as u32;
-        let floats_cap = floats.capacity().min(u32::MAX as usize) as u32;
         let mut ctx = JitRuntimeCtx {
-            nursery_ptr: nursery.as_mut_ptr(),
-            nursery_len: orig_len,
-            nursery_cap: cap,
-            old_ptr: old.as_ptr(),
-            old_len,
-            jit_entries_len: entries_len,
-            jit_entries_ptr: jit_entries.as_ptr(),
-            floats_ptr: floats.as_mut_ptr(),
-            floats_len: orig_floats,
-            floats_cap,
+            nursery_ptr: std::ptr::null_mut(),
+            nursery_len: 0,
+            nursery_cap: 0,
+            old_ptr: std::ptr::null(),
+            old_len: 0,
+            jit_entries_len: 0,
+            jit_entries_ptr: std::ptr::null(),
+            floats_ptr: std::ptr::null_mut(),
+            floats_len: 0,
+            floats_cap: 0,
+            host_ptr: std::ptr::null_mut(),
+            host_fn: 0,
+            host_status: 0,
+            mv_active: 0,
+            cur_closure_idx: u32::MAX,
+            pad: 0,
         };
+        ctx.refresh_from_vecs(nursery, old, floats, jit_entries);
         let val = self.call_raw(args, &mut ctx)?;
-        let final_len = ctx.nursery_len;
-        debug_assert!(final_len >= orig_len && final_len <= cap);
-        if final_len > orig_len && final_len <= cap {
-            let added = u64::from(final_len - orig_len);
-            // SAFETY: Native `Cons` path initialized every cell in `orig_len..final_len`.
-            unsafe {
-                nursery.set_len(final_len as usize);
-            }
-            *total_cons_allocated += added;
-        }
-        let final_floats = ctx.floats_len;
-        debug_assert!(final_floats >= orig_floats && final_floats <= floats_cap);
-        if final_floats > orig_floats && final_floats <= floats_cap {
-            // SAFETY: Native `DoubleFloat` boxing initialized every f64 in `orig_floats..final_floats`.
-            unsafe {
-                floats.set_len(final_floats as usize);
-            }
-        }
+        ctx.sync_to_vecs(nursery, total_cons_allocated, floats);
         Some(val)
+    }
+
+    /// Execute native code with full host callback bridge (`JitHost`), L2 nursery, and float heap.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_with_host(
+        &self,
+        args: &[Value],
+        nursery: &mut Vec<Cons>,
+        old: &[Cons],
+        total_cons_allocated: &mut u64,
+        floats: &mut Vec<f64>,
+        jit_entries: &[usize],
+        host: &mut dyn JitHost,
+    ) -> JitHostCallResult {
+        let mut mv_active = false;
+        self.call_with_host_full(
+            args,
+            nursery,
+            old,
+            total_cons_allocated,
+            floats,
+            jit_entries,
+            None,
+            &mut mv_active,
+            host,
+        )
+    }
+
+    /// Execute native code using a caller-prepared `JitRuntimeCtx` (caller calls `refresh_from_vecs`
+    /// before and `sync_to_vecs` after, avoiding disjoint borrow conflicts on host structs).
+    #[inline]
+    pub fn call_with_ctx(
+        &self,
+        args: &[Value],
+        ctx: &mut JitRuntimeCtx,
+        mut host: &mut dyn JitHost,
+    ) -> JitHostCallResult {
+        if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
+            return JitHostCallResult::Deopt;
+        }
+        let host_fat_ptr: *mut &mut dyn JitHost = &raw mut host;
+        ctx.host_ptr = host_fat_ptr.cast::<c_void>();
+        ctx.host_fn = jit_host_trampoline as *const () as usize;
+        ctx.host_status = 0;
+        let res = self.call_raw(args, ctx);
+        ctx.host_ptr = std::ptr::null_mut();
+        if ctx.host_status != 0 {
+            JitHostCallResult::HostError
+        } else if let Some(val) = res {
+            JitHostCallResult::Value(val)
+        } else {
+            JitHostCallResult::Deopt
+        }
+    }
+
+    /// Execute native code with host bridge, active closure index, and multiple-value flag tracking.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_with_host_full(
+        &self,
+        args: &[Value],
+        nursery: &mut Vec<Cons>,
+        old: &[Cons],
+        total_cons_allocated: &mut u64,
+        floats: &mut Vec<f64>,
+        jit_entries: &[usize],
+        closure_idx: Option<u32>,
+        mv_active: &mut bool,
+        host: &mut dyn JitHost,
+    ) -> JitHostCallResult {
+        let mut ctx = JitRuntimeCtx::new_empty(closure_idx);
+        ctx.refresh_from_vecs(nursery, old, floats, jit_entries);
+        let outcome = self.call_with_ctx(args, &mut ctx, host);
+        ctx.sync_to_vecs(nursery, total_cons_allocated, floats);
+        *mv_active = ctx.mv_active != 0;
+        outcome
     }
 
     #[inline(always)]
