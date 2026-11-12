@@ -2570,3 +2570,22 @@ deftest_ansi!(
            (p28-user-gf \"ok\"))))",
     "(2 2 (2 8 #(2 5) #(5 8)) (2 5 #() #()) (:USER-STR \"ok\"))"
 );
+
+deftest_ansi!(
+    ansi_p28_ppcre_scan_prefilter_backtrack_and_captures,
+    "(list
+       (multiple-value-list (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"prefix-foo123bar-suffix\"))
+       (multiple-value-list (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"abc-def12-g3\"))
+       (multiple-value-list (cl-ppcre:scan \"([a-z]+)([a-z])\" \"abcdef\"))
+       (multiple-value-list (cl-ppcre:scan \"^([a-z]+)([0-9]+)\" \"prefix-foo123\"))
+       (multiple-value-list (cl-ppcre:scan \"^([a-z]+)([0-9]+)\" \"foo123\"))
+       (multiple-value-list (cl-ppcre:scan \"(foo|foobar)!\" \"foobar!\"))
+       (multiple-value-list (cl-ppcre:scan \"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\" \"xxabcdefghijyy\"))
+       (multiple-value-list (cl-ppcre:scan \"(?i)([a-z]+)([0-9]+)\" \"--Foo123\"))
+       (multiple-value-list (cl-ppcre:scan \"([^,]+),\" \"a,b,\"))
+       (multiple-value-list (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"αβ-foo42\"))
+       (multiple-value-list (cl-ppcre:scan \"a*\" \"bbb\"))
+       (multiple-value-list (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"foo12bar34\" :start 4 :end 10))
+       (cl-ppcre:scan \"([a-z]+)([0-9]+)\" \"no-digits-here\"))",
+    "((7 13 #(7 10) #(10 13)) (4 9 #(4 7) #(7 9)) (0 6 #(0 5) #(5 6)) (NIL) (0 6 #(0 3) #(3 6)) (0 7 #(0) #(6)) (2 12 #(2 3 4 5 6 7 8 9 10 11) #(3 4 5 6 7 8 9 10 11 12)) (2 8 #(2 5) #(5 8)) (0 2 #(0) #(1)) (3 8 #(3 6) #(6 8)) (0 0 #() #()) (5 10 #(5 8) #(8 10)) NIL)"
+);
