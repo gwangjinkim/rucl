@@ -1733,3 +1733,115 @@ deftest_ansi!(
        (multiple-value-list (split-sequence:split-sequence nil '(nil nil 1 nil 2 3) :count 0 :remove-empty-subseqs t)))",
     "(((\"c\") 4) ((\"b\" \"c\") 1) ((\"\" \"br\" \"c\" \"d\" \"br\" \"\") 11) ((#(5)) 3) ((\"a\" \"b\" \"c\") 5) (NIL 2))"
 );
+
+deftest_ansi!(
+    ansi_p23_stdlib_builtins_and_conditions,
+    "(progn
+       (define-condition my-syntax-err (simple-error)
+         ((pos :initarg :pos :reader my-err-pos)))
+       (let ((v (make-array 2 :adjustable t :initial-contents '(10 20)))
+             (s (make-array 3 :element-type 'character :adjustable t :initial-contents \"abc\")))
+         (adjust-array v 4 :initial-element 99)
+         (adjust-array s 5 :initial-element #\\z)
+         (list
+           (constantp 42)
+           (constantp :kw)
+           (constantp 'x)
+           (constantp '(quote x))
+           (constantp '(+ 1 2))
+           v
+           s
+           (array-element-type \"abc\")
+           (array-element-type #*101)
+           (array-element-type #(1 2))
+           (encode-universal-time 0 0 0 21 12 1940 0)
+           (with-output-to-string (out)
+             (write-string \"hello world\" out :start 1 :end 5)
+             (write-char #\\! out))
+           (with-standard-io-syntax
+             (handler-case
+                 (error 'my-syntax-err :pos 4 :format-control \"bad ~A at ~D\" :format-arguments '(tok 4))
+               (simple-error (c)
+                 (format nil \"~D: ~?\"
+                         (my-err-pos c)
+                         (simple-condition-format-control c)
+                         (simple-condition-format-arguments c))))))))",
+    "(T T NIL T NIL #(10 20 99 99) \"abczz\" CHARACTER BIT T 1292889600 \"ello!\" \"4: bad TOK at 4\")"
+);
+
+deftest_ansi!(
+    ansi_p23_cl_ppcre_captures_split_and_replace,
+    "(flet ((how-many (target-string start end match-start match-end reg-starts reg-ends)
+             (declare (ignore target-string start end match-start match-end))
+             (format nil \"~A\" (- (svref reg-ends 0) (svref reg-starts 0))))
+           (how-many-simple (match first-reg)
+             (declare (ignore match))
+             (format nil \"~A\" (length first-reg))))
+       (list
+         (multiple-value-list (cl-ppcre:scan-to-strings \"([^b])*b\" \"aaabd\"))
+         (multiple-value-list (cl-ppcre:scan-to-strings \"(([^b])*)b\" \"aaabd\"))
+         (cl-ppcre:split \"\\\\s*\" \"foo bar   baz\")
+         (cl-ppcre:split \"(\\\\s+)\" \"foo bar   baz\" :with-registers-p t)
+         (cl-ppcre:split \"(,)|(;)\" \"foo,bar;baz\" :with-registers-p t)
+         (cl-ppcre:split \"(,)|(;)\" \"foo,bar;baz\" :with-registers-p t :omit-unmatched-p t)
+         (cl-ppcre:split \":\" \"a:b:c::\" :limit -1)
+         (cl-ppcre:regex-replace-all \"(?i)fo+\" \"foo Fooo FOOOO bar\" \"frob\" :preserve-case t)
+         (cl-ppcre:regex-replace-all \"(?i)f(o+)\" \"foo Fooo FOOOO bar\" \"fr\\\\1b\" :preserve-case t)
+         (cl-ppcre:regex-replace-all \"{(\\\\S+?)}\" \"a{..}b{...}\" (list \"[\" #'how-many \"]\"))
+         (cl-ppcre:regex-replace-all \"{(\\\\S+?)}\" \"a{..}b{...}\" (list \"[\" #'how-many-simple \"]\") :simple-calls t)))",
+    "((\"aaab\" #(\"a\")) (\"aaab\" #(\"aaa\" \"a\")) (\"f\" \"o\" \"o\" \"b\" \"a\" \"r\" \"b\" \"a\" \"z\") (\"foo\" \" \" \"bar\" \"   \" \"baz\") (\"foo\" \",\" NIL \"bar\" NIL \";\" \"baz\") (\"foo\" \",\" \"bar\" \";\" \"baz\") (\"a\" \"b\" \"c\" \"\" \"\") \"frob Frob FROB bar\" \"froob Frooob FROOOOB bar\" \"a[2]b[3]\" \"a[2]b[3]\")"
+);
+
+deftest_ansi!(
+    ansi_p23_cl_ppcre_edge_fixes,
+    "(progn
+       (defvar *p23-default-str* \"initial\")
+       (define-condition custom-parse-err (simple-error)
+         ((source :initarg :source :reader custom-parse-err-source)
+          (pos :initarg :pos :reader custom-parse-err-pos))
+         (:default-initargs :pos nil :source *p23-default-str*))
+       (let* ((pair (list 1 2 3))
+              (one (list 42))
+              (s (copy-seq \"abcdef\"))
+              (lst (list 1 2 3 4))
+              (disp-str (make-array 3 :element-type 'character :displaced-to \"abcdef\" :displaced-index-offset 2))
+              (backing (make-array 4 :initial-contents '(10 20 30 40)))
+              (disp-vec (make-array 2 :displaced-to backing :displaced-index-offset 1)))
+         (setf (subseq s 1 4) \"XYZ\")
+         (setf (subseq lst 1 3) '(9 8))
+         (setf (aref disp-vec 0) 99)
+         (list
+           (eq (cddr pair) (last pair))
+           (eq one (last one))
+           (null (last pair 0))
+           (loop for x in '(1 2 3) nconc (list x))
+           s
+           lst
+           disp-str
+           (string= disp-str \"cde\")
+           (aref backing 1)
+           (cl-ppcre:regex-replace-all \"[^a-z]\" \"xx:a+b:yy\" \"!\" :start 3 :end 6)
+           (let ((*p23-default-str* \"fallback\"))
+             (handler-case
+                 (error 'custom-parse-err :pos 4 :format-control \"bad ~A\" :format-arguments '(tok))
+               (custom-parse-err (c)
+                 (list (custom-parse-err-source c) (custom-parse-err-pos c)
+                       (simple-condition-format-control c) (simple-condition-format-arguments c))))))))",
+    "(T T T (1 2 3) \"aXYZef\" (1 9 8 4) \"cde\" T 99 \"a!b\" (\"fallback\" 4 \"bad ~A\" (TOK)))"
+);
+
+deftest_ansi!(
+    ansi_p23_both_case_and_map,
+    "(let ((acc 0))
+       (list
+         (both-case-p #\\a)
+         (both-case-p #\\Z)
+         (both-case-p #\\5)
+         (both-case-p #\\Space)
+         (map 'list #'+ '(1 2 3) '(10 20 30))
+         (map 'string #'char-upcase \"abC\")
+         (map 'vector #'list '(1 2) '(3 4 5))
+         (map nil (lambda (x) (incf acc x)) #(1 2 3 4))
+         acc))",
+    "(T T NIL NIL (11 22 33) \"ABC\" #((1 3) (2 4)) NIL 10)"
+);
