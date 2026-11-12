@@ -2,9 +2,11 @@
 //! L2-Cache Nursery GC, 1ms World Snapshots, Interned Symbols, and Zero-Copy Typed Arrays.
 
 pub mod arena;
+pub mod bigint;
 pub mod symbol;
 pub mod value;
 
 pub use arena::{Cons, ConsArena, Heap, HeapSnapshot, SpecializedVector};
+pub use bigint::{BigInt, ratio_to_f64};
 pub use symbol::{PackageId, SymbolId, SymbolStatus, SymbolTable};
 pub use value::{ClassId, ConsId, Tag, Value};

@@ -3,13 +3,14 @@
 //! Public-Domain/BSD Bootstrap Stdlib, Structured Agent Condition/Restart Protocol,
 //! and Speculative `fork-world` Sandboxing.
 
-use rucl_core::{Heap, HeapSnapshot, SpecializedVector, SymbolId, Tag, Value};
+use rucl_core::{BigInt, Heap, HeapSnapshot, SpecializedVector, SymbolId, Tag, Value};
 use rucl_reader::{ReadEvalContext, Reader};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 pub mod ansi_symbols;
+pub mod asdf;
 pub mod bytecode;
 pub mod ecosystem_intrinsics;
 pub mod loop_expander;
@@ -319,8 +320,26 @@ pub enum ControlSignal {
     Go { tag: Value },
     /// `(throw tag val)` inside `catch`
     Throw { tag: Value, value: Value },
+    /// `(invoke-restart restart &rest args)` unwinding to `restart-case` / `with-simple-restart`
+    InvokeRestart { restart_id: u64, args: Vec<Value> },
     /// Structured ANSI Condition with machine-readable Restarts for AI agents!
     Condition(ConditionReport),
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveHandler {
+    pub type_spec: Value,
+    pub func: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveRestart {
+    pub id: u64,
+    pub name: Option<SymbolId>,
+    pub report: String,
+    pub unwinds: bool,
+    pub func: Value,
+    pub test_fn: Option<Value>,
 }
 
 /// Machine-readable ANSI Common Lisp Condition & Restart payload.
@@ -332,6 +351,7 @@ pub struct ConditionReport {
     pub form: String,
     pub restarts: Vec<RestartOption>,
     pub instance: Option<Value>,
+    pub handlers_invoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,6 +389,9 @@ impl std::fmt::Display for ControlSignal {
             Self::ReturnFrom { .. } => write!(f, "Unhandled RETURN-FROM"),
             Self::Go { .. } => write!(f, "Unhandled GO"),
             Self::Throw { .. } => write!(f, "Unhandled THROW"),
+            Self::InvokeRestart { restart_id, .. } => {
+                write!(f, "Unhandled INVOKE-RESTART ({restart_id})")
+            }
             Self::Condition(c) => write!(f, "{}: {}", c.condition_type, c.message),
         }
     }
@@ -430,8 +453,11 @@ pub(crate) enum SpecialOp {
     WithOpenFile,
     Progv,
     HandlerCase,
+    HandlerBind,
     IgnoreErrors,
     RestartCase,
+    RestartBind,
+    WithSimpleRestart,
     Loop,
     Do,
     DoStar,
@@ -515,8 +541,11 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "WITH-OPEN-FILE" => SpecialOp::WithOpenFile,
         "PROGV" => SpecialOp::Progv,
         "HANDLER-CASE" => SpecialOp::HandlerCase,
+        "HANDLER-BIND" => SpecialOp::HandlerBind,
         "IGNORE-ERRORS" => SpecialOp::IgnoreErrors,
         "RESTART-CASE" => SpecialOp::RestartCase,
+        "RESTART-BIND" => SpecialOp::RestartBind,
+        "WITH-SIMPLE-RESTART" => SpecialOp::WithSimpleRestart,
         "LOOP" => SpecialOp::Loop,
         "DO" => SpecialOp::Do,
         "DO*" => SpecialOp::DoStar,
@@ -607,6 +636,18 @@ pub struct Vm {
     pub multiple_values: Vec<Value>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
     pub active_restarts: Vec<RestartOption>,
+    /// Active dynamic restart stack with invocation targets (`restart-case`, `restart-bind`, `with-simple-restart`).
+    pub restart_stack: Vec<ActiveRestart>,
+    /// Active dynamic condition handlers (`handler-bind`).
+    pub handler_stack: Vec<ActiveHandler>,
+    next_restart_id: u64,
+    eval_depth: usize,
+    pub restart_class_id: rucl_core::ClassId,
+    pub(crate) asdf_systems: HashMap<String, asdf::AsdfSystemDef>,
+    pub(crate) asdf_loaded: std::collections::HashSet<String>,
+    pub(crate) asdf_loading: std::collections::HashSet<String>,
+    pub(crate) asdf_current_dir: Option<std::path::PathBuf>,
+    pub(crate) asdf_central_registry_sym: Option<SymbolId>,
     /// Deterministic instruction fuel limit (`None` = unlimited, `Some(n)` = agent sandbox!).
     pub fuel_remaining: Option<u64>,
     /// Standard output capture buffer (useful for `(format nil ...)` and agent eval).
@@ -679,6 +720,16 @@ impl Vm {
                     description: "Supply a replacement value and resume execution".to_string(),
                 },
             ],
+            restart_stack: Vec::new(),
+            handler_stack: Vec::new(),
+            next_restart_id: 1,
+            eval_depth: 0,
+            restart_class_id: rucl_core::ClassId(0),
+            asdf_systems: HashMap::new(),
+            asdf_loaded: std::collections::HashSet::new(),
+            asdf_loading: std::collections::HashSet::new(),
+            asdf_current_dir: None,
+            asdf_central_registry_sym: None,
             fuel_remaining: None,
             stdout_capture: String::new(),
             snapshots: HashMap::new(),
@@ -704,6 +755,7 @@ impl Vm {
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
+        vm.register_asdf_and_uiop();
         vm.init_package_var();
         let _ = vm.eval_str(
             "(defgeneric initialize-instance (instance &rest initargs) \
@@ -1145,6 +1197,7 @@ impl Vm {
                         form: src.to_string(),
                         restarts: self.active_restarts.clone(),
                         instance: None,
+                        handlers_invoked: true,
                     }),
                 }
             }
@@ -1158,6 +1211,7 @@ impl Vm {
             form: self.heap.prin1(form),
             restarts: self.active_restarts.clone(),
             instance: None,
+            handlers_invoked: false,
         })
     }
 
@@ -1340,6 +1394,24 @@ impl Vm {
 
     /// Core evaluator supporting all 25 ANSI Common Lisp Special Operators + Macros + Function Calls.
     pub fn eval(&mut self, form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
+        #[cfg(debug_assertions)]
+        const MAX_EVAL_DEPTH: usize = 120;
+        #[cfg(not(debug_assertions))]
+        const MAX_EVAL_DEPTH: usize = 1000;
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(self.make_error(
+                "STORAGE-CONDITION",
+                "Evaluation stack depth exceeded",
+                form,
+            ));
+        }
+        self.eval_depth += 1;
+        let res = self.eval_inner(form, env);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_inner(&mut self, form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
         self.tick_fuel(form)?;
         // Default single-value return clears previous `multiple_values` unless a form sets them
         self.multiple_values.clear();
@@ -1416,675 +1488,649 @@ impl Vm {
                 let op_kind = classify_special_op(self.heap.symbols.name(sym));
 
                 // 1. Check 25 ANSI Special Operators (+ essential core macros) without heap String alloc
-                match op_kind {
-                    Some(SpecialOp::Quote) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() != 1 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "QUOTE requires exactly 1 argument",
-                                form,
-                            ));
-                        }
-                        Ok(args[0])
-                    }
-                    Some(SpecialOp::If) => {
-                        let Some(c0) = tail.as_cons() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "IF requires 2 or 3 arguments",
-                                form,
-                            ));
-                        };
-                        let test_expr = self.heap.conses.car(c0);
-                        let r0 = self.heap.conses.cdr(c0);
-                        let Some(c1) = r0.as_cons() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "IF requires 2 or 3 arguments",
-                                form,
-                            ));
-                        };
-                        let then_expr = self.heap.conses.car(c1);
-                        let r1 = self.heap.conses.cdr(c1);
-                        let else_expr = if let Some(c2) = r1.as_cons() {
-                            if !self.heap.conses.cdr(c2).is_nil() {
-                                return Err(self.make_error(
-                                    "PROGRAM-ERROR",
-                                    "IF requires 2 or 3 arguments",
-                                    form,
-                                ));
-                            }
-                            Some(self.heap.conses.car(c2))
-                        } else if r1.is_nil() {
-                            None
-                        } else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "Expected proper list",
-                                form,
-                            ));
-                        };
-                        if self.eval(test_expr, env)?.is_truthy() {
-                            self.eval(then_expr, env)
-                        } else if let Some(el) = else_expr {
-                            self.eval(el, env)
-                        } else {
-                            Ok(Value::NIL)
-                        }
-                    }
-                    Some(SpecialOp::When) => {
-                        if tail.is_nil() {
-                            return Ok(Value::NIL);
-                        }
-                        let Some(c0) = tail.as_cons() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "Expected proper list",
-                                form,
-                            ));
-                        };
-                        let test_expr = self.heap.conses.car(c0);
-                        let body = self.heap.conses.cdr(c0);
-                        if self.eval(test_expr, env)?.is_truthy() {
-                            self.eval_progn(body, env)
-                        } else {
-                            Ok(Value::NIL)
-                        }
-                    }
-                    Some(SpecialOp::Unless) => {
-                        if tail.is_nil() {
-                            return Ok(Value::NIL);
-                        }
-                        let Some(c0) = tail.as_cons() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "Expected proper list",
-                                form,
-                            ));
-                        };
-                        let test_expr = self.heap.conses.car(c0);
-                        let body = self.heap.conses.cdr(c0);
-                        if self.eval(test_expr, env)?.is_nil() {
-                            self.eval_progn(body, env)
-                        } else {
-                            Ok(Value::NIL)
-                        }
-                    }
-                    Some(SpecialOp::Cond) => {
-                        let clauses = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        for clause in clauses {
-                            let parts = self
-                                .heap
-                                .list_to_vec(clause)
-                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
-                            if parts.is_empty() {
-                                continue;
-                            }
-                            let test_val = self.eval(parts[0], env)?;
-                            if test_val.is_truthy() {
-                                return if parts.len() == 1 {
-                                    Ok(test_val)
-                                } else {
-                                    self.eval_body(&parts[1..], env)
-                                };
-                            }
-                        }
-                        Ok(Value::NIL)
-                    }
-                    Some(SpecialOp::And) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let mut last = Value::T;
-                        for a in args {
-                            last = self.eval(a, env)?;
-                            if last.is_nil() {
-                                return Ok(Value::NIL);
-                            }
-                        }
-                        Ok(last)
-                    }
-                    Some(SpecialOp::Or) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        for a in args {
-                            let v = self.eval(a, env)?;
-                            if v.is_truthy() {
-                                return Ok(v);
-                            }
-                        }
-                        Ok(Value::NIL)
-                    }
-                    Some(SpecialOp::Prog1) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.is_empty() {
-                            return Ok(Value::NIL);
-                        }
-                        let first = self.eval(args[0], env)?;
-                        let _ = self.eval_body(&args[1..], env)?;
-                        Ok(first)
-                    }
-                    Some(SpecialOp::Return) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let val = if let Some(&expr) = args.first() {
-                            self.eval(expr, env)?
-                        } else {
-                            Value::NIL
-                        };
-                        Err(ControlSignal::ReturnFrom {
-                            name: SymbolId(0),
-                            value: val,
-                        })
-                    }
-                    Some(SpecialOp::Dolist) => {
-                        let (var_sym, list_expr, result_form, body) =
-                            self.unpack_loop_header(tail, form)?;
-                        let list_val = self.eval(list_expr, env)?;
-                        let saved_vars_len = env.vars.len();
-                        let cell = Rc::new(RefCell::new(Value::NIL));
-                        env.vars.push((var_sym, Rc::clone(&cell)));
-                        let mut cur = list_val;
-                        while let Some(cid) = cur.as_cons() {
-                            let item = self.heap.conses.car(cid);
-                            let next = self.heap.conses.cdr(cid);
-                            *cell.borrow_mut() = item;
-                            match self.eval_progn(body, env) {
-                                Ok(_) => {}
-                                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                                    env.vars.truncate(saved_vars_len);
-                                    return Ok(value);
-                                }
-                                Err(other) => {
-                                    env.vars.truncate(saved_vars_len);
-                                    return Err(other);
-                                }
-                            }
-                            cur = next;
-                        }
-                        if !cur.is_nil() {
-                            env.vars.truncate(saved_vars_len);
-                            return Err(self.make_error(
-                                "TYPE-ERROR",
-                                "Expected proper list",
-                                list_val,
-                            ));
-                        }
-                        *cell.borrow_mut() = Value::NIL;
-                        let res = if let Some(rf) = result_form {
-                            self.eval(rf, env)
-                        } else {
-                            Ok(Value::NIL)
-                        };
-                        env.vars.truncate(saved_vars_len);
-                        res
-                    }
-                    Some(SpecialOp::Dotimes) => {
-                        let (var_sym, count_expr, result_form, body) =
-                            self.unpack_loop_header(tail, form)?;
-                        let count = self.eval(count_expr, env)?.as_fixnum().unwrap_or(0).max(0);
-                        let saved_vars_len = env.vars.len();
-                        let cell = Rc::new(RefCell::new(Value::from_fixnum(0)));
-                        env.vars.push((var_sym, Rc::clone(&cell)));
-                        for i in 0..count {
-                            *cell.borrow_mut() = Value::from_fixnum(i);
-                            match self.eval_progn(body, env) {
-                                Ok(_) => {}
-                                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                                    env.vars.truncate(saved_vars_len);
-                                    return Ok(value);
-                                }
-                                Err(other) => {
-                                    env.vars.truncate(saved_vars_len);
-                                    return Err(other);
-                                }
-                            }
-                        }
-                        *cell.borrow_mut() = Value::from_fixnum(count);
-                        let res = if let Some(rf) = result_form {
-                            self.eval(rf, env)
-                        } else {
-                            Ok(Value::NIL)
-                        };
-                        env.vars.truncate(saved_vars_len);
-                        res
-                    }
-                    Some(SpecialOp::Progn) => self.eval_progn(tail, env),
-                    Some(SpecialOp::EvalWhen) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.is_empty() {
-                            return Ok(Value::NIL);
-                        }
-                        self.eval_body(&args[1..], env)
-                    }
-                    Some(SpecialOp::The) => {
-                        // `(the type-spec expr)`
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() != 2 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "THE requires 2 arguments",
-                                form,
-                            ));
-                        }
-                        self.eval(args[1], env)
-                    }
-                    Some(SpecialOp::LoadTimeValue) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.is_empty() {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "LOAD-TIME-VALUE requires at least 1 argument",
-                                form,
-                            ));
-                        }
-                        self.eval(args[0], env)
-                    }
-                    Some(SpecialOp::Setq) => self.eval_setq(tail, env, form),
-                    Some(SpecialOp::Let) => self.eval_let(tail, env, false, form),
-                    Some(SpecialOp::LetStar) => self.eval_let(tail, env, true, form),
-                    Some(SpecialOp::Lambda) => {
-                        let closure_val = self.make_closure(None, tail, env)?;
-                        self.maybe_compile_closure_eager(closure_val);
-                        Ok(closure_val)
-                    }
-                    Some(SpecialOp::Function) => self.eval_function_special(tail, env, form),
-                    Some(SpecialOp::Defun) => self.eval_defun(tail, env, form),
-                    Some(SpecialOp::Defmacro) => self.eval_defmacro(tail, env, form),
-                    Some(SpecialOp::Defvar | SpecialOp::Defparameter) => {
-                        let is_defparameter = op_kind == Some(SpecialOp::Defparameter);
-                        self.eval_defvar(tail, env, is_defparameter, form)
-                    }
-                    Some(SpecialOp::Defconstant) => {
-                        let parts = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
-                        let val = self.eval(parts[1], env)?;
-                        let entry = self.heap.symbols.get_mut(sym);
-                        entry.value = val;
-                        entry.is_constant = true;
-                        entry.is_special = true;
-                        Ok(parts[0])
-                    }
-                    Some(SpecialOp::Flet) => self.eval_flet_or_labels(tail, env, false, form),
-                    Some(SpecialOp::Labels) => self.eval_flet_or_labels(tail, env, true, form),
-                    Some(SpecialOp::Macrolet) => self.eval_macrolet(tail, env, form),
-                    Some(SpecialOp::SymbolMacrolet) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.is_empty() {
-                            return Ok(Value::NIL);
-                        }
-                        let mut sub_env = env.clone();
-                        let specs = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        for spec in specs {
-                            let pair = self
-                                .heap
-                                .list_to_vec(spec)
-                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec))?;
-                            if pair.len() == 2
-                                && let Some(s) = pair[0].as_symbol_raw()
-                            {
-                                sub_env.bind_symbol_macro(SymbolId(s), pair[1]);
-                            }
-                        }
-                        self.eval_body(&args[1..], &mut sub_env)
-                    }
-                    Some(SpecialOp::Block) => self.eval_block(tail, env, form),
-                    Some(SpecialOp::ReturnFrom) => self.eval_return_from(tail, env, form),
-                    Some(SpecialOp::Tagbody) => self.eval_tagbody(tail, env, form),
-                    Some(SpecialOp::Go) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() != 1 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "GO requires 1 tag",
-                                form,
-                            ));
-                        }
-                        Err(ControlSignal::Go { tag: args[0] })
-                    }
-                    Some(SpecialOp::Catch) => self.eval_catch(tail, env, form),
-                    Some(SpecialOp::Throw) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() != 2 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "THROW requires 2 arguments (tag value)",
-                                form,
-                            ));
-                        }
-                        let tag = self.eval(args[0], env)?;
-                        let value = self.eval(args[1], env)?;
-                        Err(ControlSignal::Throw { tag, value })
-                    }
-                    Some(SpecialOp::UnwindProtect) => self.eval_unwind_protect(tail, env, form),
-                    Some(SpecialOp::MultipleValueCall) => {
-                        self.eval_multiple_value_call(tail, env, form)
-                    }
-                    Some(SpecialOp::MultipleValueProg1) => {
-                        self.eval_multiple_value_prog1(tail, env, form)
-                    }
-                    Some(SpecialOp::MultipleValueBind) => {
-                        self.eval_multiple_value_bind(tail, env, form)
-                    }
-                    Some(SpecialOp::MultipleValueSetq) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let vars = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        let primary = self.eval(args[1], env)?;
-                        let vals = if self.multiple_values.is_empty() {
-                            vec![primary]
-                        } else {
-                            std::mem::take(&mut self.multiple_values)
-                        };
-                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-                        for (i, &v_place) in vars.iter().enumerate() {
-                            let val = vals.get(i).copied().unwrap_or(Value::NIL);
-                            let quoted = self.heap.list(&[quote_sym, val]);
-                            let setf_tail = self.heap.list(&[v_place, quoted]);
-                            let _ = self.eval_setf(setf_tail, env, form)?;
-                        }
-                        Ok(primary)
-                    }
-                    Some(SpecialOp::MultipleValueList) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let primary = self.eval(args[0], env)?;
-                        if self.multiple_values.is_empty() {
-                            Ok(self.heap.list(&[primary]))
-                        } else {
-                            let vals = std::mem::take(&mut self.multiple_values);
-                            Ok(self.heap.list(&vals))
-                        }
-                    }
-                    Some(SpecialOp::WithSlots) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let slot_syms = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        let inst = self.eval(args[1], env)?;
-                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-                        let sv_sym = self.heap.symbols.intern_cl("SLOT-VALUE");
-                        let quoted_inst = self.heap.list(&[quote_sym, inst]);
-                        let mut sub_env = env.clone();
-                        for s_val in slot_syms {
-                            if let Some(s_raw) = s_val.as_symbol_raw() {
-                                let quoted_slot = self.heap.list(&[quote_sym, s_val]);
-                                let expansion = self.heap.list(&[sv_sym, quoted_inst, quoted_slot]);
-                                sub_env.bind_symbol_macro(SymbolId(s_raw), expansion);
-                            }
-                        }
-                        self.eval_body(&args[2..], &mut sub_env)
-                    }
-                    Some(SpecialOp::WithInputFromString) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let spec = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
-                        let str_val = self.eval(spec[1], env)?;
-                        let init_s = self.heap.get_str(str_val).unwrap_or_default();
-                        let stream_idx = self.heap.vectors.len() as u32;
-                        self.heap.vectors.push(SpecializedVector::String(init_s));
-                        let stream_val = Value::from_vector(1, stream_idx);
-                        let mut sub_env = env.clone();
-                        sub_env.bind_var(stream_sym, stream_val);
-                        self.eval_body(&args[1..], &mut sub_env)
-                    }
-                    Some(SpecialOp::WithOutputToString) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let spec = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
-                        let stream_idx = self.heap.vectors.len() as u32;
-                        self.heap
-                            .vectors
-                            .push(SpecializedVector::String(String::new()));
-                        let stream_val = Value::from_vector(1, stream_idx);
-                        let mut sub_env = env.clone();
-                        sub_env.bind_var(stream_sym, stream_val);
-                        let _ = self.eval_body(&args[1..], &mut sub_env)?;
-                        let content = match &self.heap.vectors[stream_idx as usize] {
-                            SpecializedVector::String(s) => s.clone(),
-                            _ => String::new(),
-                        };
-                        Ok(self.heap.alloc_str(&content))
-                    }
-                    Some(SpecialOp::WithOpenFile) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let spec = self
-                            .heap
-                            .list_to_vec(args[0])
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-                        let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
-                        let path_val = self.eval(spec[1], env)?;
-                        let path_str = self.heap.get_str(path_val).ok_or_else(|| {
-                            self.make_error("TYPE-ERROR", "Expected path string", path_val)
-                        })?;
-                        let mut is_output = false;
-                        for pair in spec[2..].chunks(2) {
-                            if pair.len() == 2 && self.designator_str(pair[0]) == "DIRECTION" {
-                                is_output = self.designator_str(pair[1]) == "OUTPUT";
-                            }
-                        }
-                        let initial_buf = if is_output {
-                            String::new()
-                        } else {
-                            std::fs::read_to_string(&path_str)
-                                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), form))?
-                        };
-                        let stream_idx = self.heap.vectors.len() as u32;
-                        self.heap
-                            .vectors
-                            .push(SpecializedVector::String(initial_buf));
-                        let stream_val = Value::from_vector(1, stream_idx);
-                        let mut sub_env = env.clone();
-                        sub_env.bind_var(stream_sym, stream_val);
-                        let res = self.eval_body(&args[1..], &mut sub_env)?;
-                        if is_output
-                            && let SpecializedVector::String(s) =
-                                &self.heap.vectors[stream_idx as usize]
-                        {
-                            std::fs::write(&path_str, s)
-                                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), form))?;
-                        }
-                        Ok(res)
-                    }
-                    Some(SpecialOp::Progv) => self.eval_progv(tail, env, form),
-                    Some(SpecialOp::HandlerCase) => self.eval_handler_case(tail, env, form),
-                    Some(SpecialOp::IgnoreErrors) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        match self.eval_body(&args, env) {
-                            Ok(v) => Ok(v),
-                            Err(ControlSignal::Condition(_)) => Ok(Value::NIL),
-                            Err(other) => Err(other),
-                        }
-                    }
-                    Some(SpecialOp::RestartCase) => self.eval_restart_case(tail, env, form),
-                    Some(SpecialOp::Loop) => self.eval_loop(tail, env, form),
-                    Some(SpecialOp::Do | SpecialOp::DoStar) => {
-                        let is_star = op_kind == Some(SpecialOp::DoStar);
-                        self.eval_do(tail, env, is_star, form)
-                    }
-                    Some(SpecialOp::Prog2) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() < 2 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "PROG2 requires at least 2 forms",
-                                form,
-                            ));
-                        }
-                        let _ = self.eval(args[0], env)?;
-                        let second = self.eval(args[1], env)?;
-                        let _ = self.eval_body(&args[2..], env)?;
-                        Ok(second)
-                    }
-                    Some(SpecialOp::Psetq) => self.eval_psetf(tail, env, form),
-                    Some(SpecialOp::Rotatef) => self.eval_rotatef(tail, env, form),
-                    Some(SpecialOp::Shiftf) => self.eval_shiftf(tail, env, form),
-                    Some(SpecialOp::Defstruct) => self.eval_defstruct(tail, env, form),
-                    Some(SpecialOp::Defclass) => self.eval_defclass(tail, env, form),
-                    Some(SpecialOp::Defgeneric) => self.eval_defgeneric(tail, env, form),
-                    Some(SpecialOp::Defmethod) => self.eval_defmethod(tail, env, form),
-                    Some(SpecialOp::Setf) => self.eval_setf(tail, env, form),
-                    Some(SpecialOp::Incf) => self.eval_incf_decf(tail, env, 1, form),
-                    Some(SpecialOp::Decf) => self.eval_incf_decf(tail, env, -1, form),
-                    Some(SpecialOp::Push) => self.eval_push(tail, env, form),
-                    Some(SpecialOp::Pop) => self.eval_pop(tail, env, form),
-                    Some(SpecialOp::Case { exhaustive }) => {
-                        self.eval_case(tail, env, exhaustive, form)
-                    }
-                    Some(SpecialOp::Declaim) => Ok(Value::NIL),
-                    Some(SpecialOp::Typecase { exhaustive }) => {
-                        self.eval_typecase(tail, env, exhaustive, form)
-                    }
-                    Some(SpecialOp::Deftype) => self.eval_deftype(tail, env, form),
-                    Some(SpecialOp::DefineSetfExpander) => {
-                        self.eval_define_setf_expander(tail, env, form)
-                    }
-                    Some(SpecialOp::Defsetf) => self.eval_defsetf(tail, env, form),
-                    Some(SpecialOp::DefineModifyMacro) => self.eval_define_modify_macro(tail, form),
-                    Some(SpecialOp::DefineCompilerMacro) => {
-                        self.eval_define_compiler_macro(tail, env, form)
-                    }
-                    Some(SpecialOp::DefineConstant) => {
-                        if self.heap.symbols.get(sym).is_macro {
-                            let expanded = self.macroexpand(form, env)?;
-                            self.eval(expanded, env)
-                        } else {
-                            self.eval_define_constant(tail, env, form)
-                        }
-                    }
-                    Some(SpecialOp::DestructuringBind) => {
-                        self.eval_destructuring_bind(tail, env, form)
-                    }
-                    Some(SpecialOp::Defpackage) => self.eval_defpackage(tail, form),
-                    Some(SpecialOp::InPackage) => self.eval_in_package(tail, form),
-                    Some(SpecialOp::Assert) => self.eval_assert(tail, env, form),
-                    Some(SpecialOp::DoSymbols { mode }) => {
-                        self.eval_do_symbols(tail, env, mode, form)
-                    }
-                    Some(SpecialOp::WithMutex) => {
-                        if tail.is_nil() {
-                            return Ok(Value::NIL);
-                        }
-                        let Some(c0) = tail.as_cons() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "Expected proper list",
-                                form,
-                            ));
-                        };
-                        let spec = self.heap.conses.car(c0);
-                        let body = self.heap.conses.cdr(c0);
-                        if let Some(scid) = spec.as_cons() {
-                            let mutex_expr = self.heap.conses.car(scid);
-                            let _ = self.eval(mutex_expr, env)?;
-                        } else if !spec.is_nil() {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "Expected lock spec list",
-                                spec,
-                            ));
-                        }
-                        self.eval_progn(body, env)
-                    }
-                    None => {
-                        // 2. Check if `sym` is a Macro
-                        if self.heap.symbols.get(sym).is_macro {
-                            let expanded = self.macroexpand(form, env)?;
-                            return self.eval(expanded, env);
-                        }
-
-                        // 3. Normal function call (check lexical `flet`/`labels` first, then global `SymbolEntry::function`)
-                        let func_val = if let Some(local_fn) = env.lookup_func(sym) {
-                            local_fn
-                        } else {
-                            let g_fn = self.heap.symbols.get(sym).function;
-                            if g_fn == Value::UNBOUND {
-                                let missing_name = self.heap.symbols.name(sym).to_string();
-                                return Err(self.make_error(
-                                    "UNDEFINED-FUNCTION",
-                                    &format!("The function {missing_name} is undefined."),
-                                    form,
-                                ));
-                            }
-                            g_fn
-                        };
-
-                        self.apply_call_list(func_val, tail, env, form)
-                    }
+                if op_kind.is_some() {
+                    return self.eval_special_op(op_kind, sym, tail, env, form);
                 }
+
+                // 2. Check if `sym` is a Macro
+                if self.heap.symbols.get(sym).is_macro {
+                    let expanded = self.macroexpand(form, env)?;
+                    return self.eval(expanded, env);
+                }
+
+                // 3. Normal function call (check lexical `flet`/`labels` first, then global `SymbolEntry::function`)
+                let func_val = if let Some(local_fn) = env.lookup_func(sym) {
+                    local_fn
+                } else {
+                    let g_fn = self.heap.symbols.get(sym).function;
+                    if g_fn == Value::UNBOUND {
+                        let missing_name = self.heap.symbols.name(sym).to_string();
+                        return Err(self.make_error(
+                            "UNDEFINED-FUNCTION",
+                            &format!("The function {missing_name} is undefined."),
+                            form,
+                        ));
+                    }
+                    g_fn
+                };
+
+                self.apply_call_list(func_val, tail, env, form)
             }
             Tag::Unbound => Err(self.make_error("UNBOUND-VALUE", "Encountered #<UNBOUND>", form)),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_special_op(
+        &mut self,
+        op_kind: Option<SpecialOp>,
+        sym: SymbolId,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        match op_kind {
+            Some(SpecialOp::Quote) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() != 1 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "QUOTE requires exactly 1 argument",
+                        form,
+                    ));
+                }
+                Ok(args[0])
+            }
+            Some(SpecialOp::If) => {
+                let Some(c0) = tail.as_cons() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "IF requires 2 or 3 arguments",
+                        form,
+                    ));
+                };
+                let test_expr = self.heap.conses.car(c0);
+                let r0 = self.heap.conses.cdr(c0);
+                let Some(c1) = r0.as_cons() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "IF requires 2 or 3 arguments",
+                        form,
+                    ));
+                };
+                let then_expr = self.heap.conses.car(c1);
+                let r1 = self.heap.conses.cdr(c1);
+                let else_expr = if let Some(c2) = r1.as_cons() {
+                    if !self.heap.conses.cdr(c2).is_nil() {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "IF requires 2 or 3 arguments",
+                            form,
+                        ));
+                    }
+                    Some(self.heap.conses.car(c2))
+                } else if r1.is_nil() {
+                    None
+                } else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected proper list", form));
+                };
+                if self.eval(test_expr, env)?.is_truthy() {
+                    self.eval(then_expr, env)
+                } else if let Some(el) = else_expr {
+                    self.eval(el, env)
+                } else {
+                    Ok(Value::NIL)
+                }
+            }
+            Some(SpecialOp::When) => {
+                if tail.is_nil() {
+                    return Ok(Value::NIL);
+                }
+                let Some(c0) = tail.as_cons() else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected proper list", form));
+                };
+                let test_expr = self.heap.conses.car(c0);
+                let body = self.heap.conses.cdr(c0);
+                if self.eval(test_expr, env)?.is_truthy() {
+                    self.eval_progn(body, env)
+                } else {
+                    Ok(Value::NIL)
+                }
+            }
+            Some(SpecialOp::Unless) => {
+                if tail.is_nil() {
+                    return Ok(Value::NIL);
+                }
+                let Some(c0) = tail.as_cons() else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected proper list", form));
+                };
+                let test_expr = self.heap.conses.car(c0);
+                let body = self.heap.conses.cdr(c0);
+                if self.eval(test_expr, env)?.is_nil() {
+                    self.eval_progn(body, env)
+                } else {
+                    Ok(Value::NIL)
+                }
+            }
+            Some(SpecialOp::Cond) => {
+                let clauses = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                for clause in clauses {
+                    let parts = self
+                        .heap
+                        .list_to_vec(clause)
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let test_val = self.eval(parts[0], env)?;
+                    if test_val.is_truthy() {
+                        return if parts.len() == 1 {
+                            Ok(test_val)
+                        } else {
+                            self.eval_body(&parts[1..], env)
+                        };
+                    }
+                }
+                Ok(Value::NIL)
+            }
+            Some(SpecialOp::And) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let mut last = Value::T;
+                for a in args {
+                    last = self.eval(a, env)?;
+                    if last.is_nil() {
+                        return Ok(Value::NIL);
+                    }
+                }
+                Ok(last)
+            }
+            Some(SpecialOp::Or) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                for a in args {
+                    let v = self.eval(a, env)?;
+                    if v.is_truthy() {
+                        return Ok(v);
+                    }
+                }
+                Ok(Value::NIL)
+            }
+            Some(SpecialOp::Prog1) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.is_empty() {
+                    return Ok(Value::NIL);
+                }
+                let first = self.eval(args[0], env)?;
+                let _ = self.eval_body(&args[1..], env)?;
+                Ok(first)
+            }
+            Some(SpecialOp::Return) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let val = if let Some(&expr) = args.first() {
+                    self.eval(expr, env)?
+                } else {
+                    Value::NIL
+                };
+                Err(ControlSignal::ReturnFrom {
+                    name: SymbolId(0),
+                    value: val,
+                })
+            }
+            Some(SpecialOp::Dolist) => {
+                let (var_sym, list_expr, result_form, body) =
+                    self.unpack_loop_header(tail, form)?;
+                let list_val = self.eval(list_expr, env)?;
+                let saved_vars_len = env.vars.len();
+                let cell = Rc::new(RefCell::new(Value::NIL));
+                env.vars.push((var_sym, Rc::clone(&cell)));
+                let mut cur = list_val;
+                while let Some(cid) = cur.as_cons() {
+                    let item = self.heap.conses.car(cid);
+                    let next = self.heap.conses.cdr(cid);
+                    *cell.borrow_mut() = item;
+                    match self.eval_progn(body, env) {
+                        Ok(_) => {}
+                        Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                            env.vars.truncate(saved_vars_len);
+                            return Ok(value);
+                        }
+                        Err(other) => {
+                            env.vars.truncate(saved_vars_len);
+                            return Err(other);
+                        }
+                    }
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    env.vars.truncate(saved_vars_len);
+                    return Err(self.make_error("TYPE-ERROR", "Expected proper list", list_val));
+                }
+                *cell.borrow_mut() = Value::NIL;
+                let res = if let Some(rf) = result_form {
+                    self.eval(rf, env)
+                } else {
+                    Ok(Value::NIL)
+                };
+                env.vars.truncate(saved_vars_len);
+                res
+            }
+            Some(SpecialOp::Dotimes) => {
+                let (var_sym, count_expr, result_form, body) =
+                    self.unpack_loop_header(tail, form)?;
+                let count = self.eval(count_expr, env)?.as_fixnum().unwrap_or(0).max(0);
+                let saved_vars_len = env.vars.len();
+                let cell = Rc::new(RefCell::new(Value::from_fixnum(0)));
+                env.vars.push((var_sym, Rc::clone(&cell)));
+                for i in 0..count {
+                    *cell.borrow_mut() = Value::from_fixnum(i);
+                    match self.eval_progn(body, env) {
+                        Ok(_) => {}
+                        Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                            env.vars.truncate(saved_vars_len);
+                            return Ok(value);
+                        }
+                        Err(other) => {
+                            env.vars.truncate(saved_vars_len);
+                            return Err(other);
+                        }
+                    }
+                }
+                *cell.borrow_mut() = Value::from_fixnum(count);
+                let res = if let Some(rf) = result_form {
+                    self.eval(rf, env)
+                } else {
+                    Ok(Value::NIL)
+                };
+                env.vars.truncate(saved_vars_len);
+                res
+            }
+            Some(SpecialOp::Progn) => self.eval_progn(tail, env),
+            Some(SpecialOp::EvalWhen) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.is_empty() {
+                    return Ok(Value::NIL);
+                }
+                self.eval_body(&args[1..], env)
+            }
+            Some(SpecialOp::The) => {
+                // `(the type-spec expr)`
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() != 2 {
+                    return Err(self.make_error("PROGRAM-ERROR", "THE requires 2 arguments", form));
+                }
+                self.eval(args[1], env)
+            }
+            Some(SpecialOp::LoadTimeValue) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.is_empty() {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "LOAD-TIME-VALUE requires at least 1 argument",
+                        form,
+                    ));
+                }
+                self.eval(args[0], env)
+            }
+            Some(SpecialOp::Setq) => self.eval_setq(tail, env, form),
+            Some(SpecialOp::Let) => self.eval_let(tail, env, false, form),
+            Some(SpecialOp::LetStar) => self.eval_let(tail, env, true, form),
+            Some(SpecialOp::Lambda) => {
+                let closure_val = self.make_closure(None, tail, env)?;
+                self.maybe_compile_closure_eager(closure_val);
+                Ok(closure_val)
+            }
+            Some(SpecialOp::Function) => self.eval_function_special(tail, env, form),
+            Some(SpecialOp::Defun) => self.eval_defun(tail, env, form),
+            Some(SpecialOp::Defmacro) => self.eval_defmacro(tail, env, form),
+            Some(SpecialOp::Defvar | SpecialOp::Defparameter) => {
+                let is_defparameter = op_kind == Some(SpecialOp::Defparameter);
+                self.eval_defvar(tail, env, is_defparameter, form)
+            }
+            Some(SpecialOp::Defconstant) => {
+                let parts = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+                let val = self.eval(parts[1], env)?;
+                let entry = self.heap.symbols.get_mut(sym);
+                entry.value = val;
+                entry.is_constant = true;
+                entry.is_special = true;
+                Ok(parts[0])
+            }
+            Some(SpecialOp::Flet) => self.eval_flet_or_labels(tail, env, false, form),
+            Some(SpecialOp::Labels) => self.eval_flet_or_labels(tail, env, true, form),
+            Some(SpecialOp::Macrolet) => self.eval_macrolet(tail, env, form),
+            Some(SpecialOp::SymbolMacrolet) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.is_empty() {
+                    return Ok(Value::NIL);
+                }
+                let mut sub_env = env.clone();
+                let specs = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                for spec in specs {
+                    let pair = self
+                        .heap
+                        .list_to_vec(spec)
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec))?;
+                    if pair.len() == 2
+                        && let Some(s) = pair[0].as_symbol_raw()
+                    {
+                        sub_env.bind_symbol_macro(SymbolId(s), pair[1]);
+                    }
+                }
+                self.eval_body(&args[1..], &mut sub_env)
+            }
+            Some(SpecialOp::Block) => self.eval_block(tail, env, form),
+            Some(SpecialOp::ReturnFrom) => self.eval_return_from(tail, env, form),
+            Some(SpecialOp::Tagbody) => self.eval_tagbody(tail, env, form),
+            Some(SpecialOp::Go) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() != 1 {
+                    return Err(self.make_error("PROGRAM-ERROR", "GO requires 1 tag", form));
+                }
+                Err(ControlSignal::Go { tag: args[0] })
+            }
+            Some(SpecialOp::Catch) => self.eval_catch(tail, env, form),
+            Some(SpecialOp::Throw) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() != 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "THROW requires 2 arguments (tag value)",
+                        form,
+                    ));
+                }
+                let tag = self.eval(args[0], env)?;
+                let value = self.eval(args[1], env)?;
+                Err(ControlSignal::Throw { tag, value })
+            }
+            Some(SpecialOp::UnwindProtect) => self.eval_unwind_protect(tail, env, form),
+            Some(SpecialOp::MultipleValueCall) => self.eval_multiple_value_call(tail, env, form),
+            Some(SpecialOp::MultipleValueProg1) => self.eval_multiple_value_prog1(tail, env, form),
+            Some(SpecialOp::MultipleValueBind) => self.eval_multiple_value_bind(tail, env, form),
+            Some(SpecialOp::MultipleValueSetq) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let vars = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let primary = self.eval(args[1], env)?;
+                let vals = if self.multiple_values.is_empty() {
+                    vec![primary]
+                } else {
+                    std::mem::take(&mut self.multiple_values)
+                };
+                let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                for (i, &v_place) in vars.iter().enumerate() {
+                    let val = vals.get(i).copied().unwrap_or(Value::NIL);
+                    let quoted = self.heap.list(&[quote_sym, val]);
+                    let setf_tail = self.heap.list(&[v_place, quoted]);
+                    let _ = self.eval_setf(setf_tail, env, form)?;
+                }
+                Ok(primary)
+            }
+            Some(SpecialOp::MultipleValueList) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let primary = self.eval(args[0], env)?;
+                if self.multiple_values.is_empty() {
+                    Ok(self.heap.list(&[primary]))
+                } else {
+                    let vals = std::mem::take(&mut self.multiple_values);
+                    Ok(self.heap.list(&vals))
+                }
+            }
+            Some(SpecialOp::WithSlots) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let slot_syms = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let inst = self.eval(args[1], env)?;
+                let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                let sv_sym = self.heap.symbols.intern_cl("SLOT-VALUE");
+                let quoted_inst = self.heap.list(&[quote_sym, inst]);
+                let mut sub_env = env.clone();
+                for s_val in slot_syms {
+                    if let Some(s_raw) = s_val.as_symbol_raw() {
+                        let quoted_slot = self.heap.list(&[quote_sym, s_val]);
+                        let expansion = self.heap.list(&[sv_sym, quoted_inst, quoted_slot]);
+                        sub_env.bind_symbol_macro(SymbolId(s_raw), expansion);
+                    }
+                }
+                self.eval_body(&args[2..], &mut sub_env)
+            }
+            Some(SpecialOp::WithInputFromString) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let spec = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                let str_val = self.eval(spec[1], env)?;
+                let init_s = self.heap.get_str(str_val).unwrap_or_default();
+                let stream_idx = self.heap.vectors.len() as u32;
+                self.heap.vectors.push(SpecializedVector::String(init_s));
+                let stream_val = Value::from_vector(1, stream_idx);
+                let mut sub_env = env.clone();
+                sub_env.bind_var(stream_sym, stream_val);
+                self.eval_body(&args[1..], &mut sub_env)
+            }
+            Some(SpecialOp::WithOutputToString) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let spec = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                let stream_idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(SpecializedVector::String(String::new()));
+                let stream_val = Value::from_vector(1, stream_idx);
+                let mut sub_env = env.clone();
+                sub_env.bind_var(stream_sym, stream_val);
+                let _ = self.eval_body(&args[1..], &mut sub_env)?;
+                let content = match &self.heap.vectors[stream_idx as usize] {
+                    SpecializedVector::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                Ok(self.heap.alloc_str(&content))
+            }
+            Some(SpecialOp::WithOpenFile) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let spec = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+                let path_val = self.eval(spec[1], env)?;
+                let path_str = self.heap.get_str(path_val).ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Expected path string", path_val)
+                })?;
+                let mut is_output = false;
+                for pair in spec[2..].chunks(2) {
+                    if pair.len() == 2 && self.designator_str(pair[0]) == "DIRECTION" {
+                        is_output = self.designator_str(pair[1]) == "OUTPUT";
+                    }
+                }
+                let initial_buf = if is_output {
+                    String::new()
+                } else {
+                    std::fs::read_to_string(&path_str)
+                        .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), form))?
+                };
+                let stream_idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(SpecializedVector::String(initial_buf));
+                let stream_val = Value::from_vector(1, stream_idx);
+                let mut sub_env = env.clone();
+                sub_env.bind_var(stream_sym, stream_val);
+                let res = self.eval_body(&args[1..], &mut sub_env)?;
+                if is_output
+                    && let SpecializedVector::String(s) = &self.heap.vectors[stream_idx as usize]
+                {
+                    std::fs::write(&path_str, s)
+                        .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), form))?;
+                }
+                Ok(res)
+            }
+            Some(SpecialOp::Progv) => self.eval_progv(tail, env, form),
+            Some(SpecialOp::HandlerCase) => self.eval_handler_case(tail, env, form),
+            Some(SpecialOp::HandlerBind) => self.eval_handler_bind(tail, env, form),
+            Some(SpecialOp::IgnoreErrors) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                match self.eval_body(&args, env) {
+                    Ok(v) => Ok(v),
+                    Err(ControlSignal::Condition(rep)) => {
+                        let cond_val = self.condition_value_for_report(&rep);
+                        self.multiple_values = vec![Value::NIL, cond_val];
+                        Ok(Value::NIL)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Some(SpecialOp::RestartCase) => self.eval_restart_case(tail, env, form),
+            Some(SpecialOp::RestartBind) => self.eval_restart_bind(tail, env, form),
+            Some(SpecialOp::WithSimpleRestart) => self.eval_with_simple_restart(tail, env, form),
+            Some(SpecialOp::Loop) => self.eval_loop(tail, env, form),
+            Some(SpecialOp::Do | SpecialOp::DoStar) => {
+                let is_star = op_kind == Some(SpecialOp::DoStar);
+                self.eval_do(tail, env, is_star, form)
+            }
+            Some(SpecialOp::Prog2) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() < 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "PROG2 requires at least 2 forms",
+                        form,
+                    ));
+                }
+                let _ = self.eval(args[0], env)?;
+                let second = self.eval(args[1], env)?;
+                let _ = self.eval_body(&args[2..], env)?;
+                Ok(second)
+            }
+            Some(SpecialOp::Psetq) => self.eval_psetf(tail, env, form),
+            Some(SpecialOp::Rotatef) => self.eval_rotatef(tail, env, form),
+            Some(SpecialOp::Shiftf) => self.eval_shiftf(tail, env, form),
+            Some(SpecialOp::Defstruct) => self.eval_defstruct(tail, env, form),
+            Some(SpecialOp::Defclass) => self.eval_defclass(tail, env, form),
+            Some(SpecialOp::Defgeneric) => self.eval_defgeneric(tail, env, form),
+            Some(SpecialOp::Defmethod) => self.eval_defmethod(tail, env, form),
+            Some(SpecialOp::Setf) => self.eval_setf(tail, env, form),
+            Some(SpecialOp::Incf) => self.eval_incf_decf(tail, env, 1, form),
+            Some(SpecialOp::Decf) => self.eval_incf_decf(tail, env, -1, form),
+            Some(SpecialOp::Push) => self.eval_push(tail, env, form),
+            Some(SpecialOp::Pop) => self.eval_pop(tail, env, form),
+            Some(SpecialOp::Case { exhaustive }) => self.eval_case(tail, env, exhaustive, form),
+            Some(SpecialOp::Declaim) => Ok(Value::NIL),
+            Some(SpecialOp::Typecase { exhaustive }) => {
+                self.eval_typecase(tail, env, exhaustive, form)
+            }
+            Some(SpecialOp::Deftype) => self.eval_deftype(tail, env, form),
+            Some(SpecialOp::DefineSetfExpander) => self.eval_define_setf_expander(tail, env, form),
+            Some(SpecialOp::Defsetf) => self.eval_defsetf(tail, env, form),
+            Some(SpecialOp::DefineModifyMacro) => self.eval_define_modify_macro(tail, form),
+            Some(SpecialOp::DefineCompilerMacro) => {
+                self.eval_define_compiler_macro(tail, env, form)
+            }
+            Some(SpecialOp::DefineConstant) => {
+                if self.heap.symbols.get(sym).is_macro {
+                    let expanded = self.macroexpand(form, env)?;
+                    self.eval(expanded, env)
+                } else {
+                    self.eval_define_constant(tail, env, form)
+                }
+            }
+            Some(SpecialOp::DestructuringBind) => self.eval_destructuring_bind(tail, env, form),
+            Some(SpecialOp::Defpackage) => self.eval_defpackage(tail, form),
+            Some(SpecialOp::InPackage) => self.eval_in_package(tail, form),
+            Some(SpecialOp::Assert) => self.eval_assert(tail, env, form),
+            Some(SpecialOp::DoSymbols { mode }) => self.eval_do_symbols(tail, env, mode, form),
+            Some(SpecialOp::WithMutex) => {
+                if tail.is_nil() {
+                    return Ok(Value::NIL);
+                }
+                let Some(c0) = tail.as_cons() else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected proper list", form));
+                };
+                let spec = self.heap.conses.car(c0);
+                let body = self.heap.conses.cdr(c0);
+                if let Some(scid) = spec.as_cons() {
+                    let mutex_expr = self.heap.conses.car(scid);
+                    let _ = self.eval(mutex_expr, env)?;
+                } else if !spec.is_nil() {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected lock spec list", spec));
+                }
+                self.eval_progn(body, env)
+            }
+            None => unreachable!(),
         }
     }
 
@@ -3377,6 +3423,214 @@ impl Vm {
         res
     }
 
+    fn condition_value_for_report(&mut self, rep: &ConditionReport) -> Value {
+        if let Some(inst) = rep.instance {
+            return inst;
+        }
+        self.heap.alloc_str(&rep.message)
+    }
+
+    fn condition_matches_type(
+        &mut self,
+        rep: &ConditionReport,
+        type_spec: Value,
+    ) -> Result<bool, ControlSignal> {
+        if let Some(sym_raw) = type_spec.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            let name = self.heap.symbols.name(sym);
+            if name == "T" || name == "CONDITION" {
+                return Ok(true);
+            }
+            if name == rep.condition_type {
+                return Ok(true);
+            }
+            if let Some(inst) = rep.instance
+                && let Some((cid, _)) = inst.as_instance()
+                && let Some(target_cid) = self.class_by_name.get(&sym)
+                && self.classes[cid.0 as usize].cpl.contains(target_cid)
+            {
+                return Ok(true);
+            }
+            let cond_sym = self
+                .heap
+                .symbols
+                .intern_in(self.heap.symbols.cl_pkg, &rep.condition_type);
+            if let Some(&cond_cid) = self.class_by_name.get(&cond_sym)
+                && let Some(target_cid) = self.class_by_name.get(&sym)
+            {
+                return Ok(self.classes[cond_cid.0 as usize].cpl.contains(target_cid));
+            }
+            return Ok(false);
+        }
+        if let Ok(parts) = self.heap.list_to_vec(type_spec)
+            && let Some(head_sym) = parts.first().and_then(|v| v.as_symbol_raw())
+        {
+            match self.heap.symbols.name(SymbolId(head_sym)) {
+                "OR" => {
+                    for &sub in &parts[1..] {
+                        if self.condition_matches_type(rep, sub)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                "AND" => {
+                    for &sub in &parts[1..] {
+                        if !self.condition_matches_type(rep, sub)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                "NOT" if parts.len() == 2 => {
+                    return Ok(!self.condition_matches_type(rep, parts[1])?);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn invoke_dynamic_handlers(
+        &mut self,
+        rep: &mut ConditionReport,
+        start_floor: usize,
+    ) -> Result<(), ControlSignal> {
+        if rep.handlers_invoked || self.handler_stack.len() <= start_floor {
+            return Ok(());
+        }
+        rep.handlers_invoked = true;
+        let cond_val = self.condition_value_for_report(rep);
+        let mut idx = self.handler_stack.len();
+        while idx > start_floor {
+            idx -= 1;
+            let handler = self.handler_stack[idx].clone();
+            if self.condition_matches_type(rep, handler.type_spec)? {
+                let mut tmp_env = LexicalEnv::new();
+                let _ = self.apply_function(handler.func, &[cond_val], &mut tmp_env)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_condition_signal(
+        &mut self,
+        sig: ControlSignal,
+    ) -> Result<ConditionReport, ControlSignal> {
+        match sig {
+            ControlSignal::Condition(mut rep) => {
+                self.invoke_dynamic_handlers(&mut rep, 0)?;
+                Ok(rep)
+            }
+            other => Err(other),
+        }
+    }
+
+    pub(crate) fn dispatch_error_datum(
+        &mut self,
+        args: &[Value],
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        let sig = self.signal_condition_datum(args, form);
+        let rep = self.dispatch_condition_signal(sig)?;
+        Err(ControlSignal::Condition(rep))
+    }
+
+    fn alloc_restart_value(&mut self, restart: &ActiveRestart) -> Value {
+        let id_val = Value::from_fixnum(restart.id as i64);
+        let name_val = restart
+            .name
+            .map_or(Value::NIL, |s| Value::from_symbol_raw(s.0));
+        let report_val = self.heap.alloc_str(&restart.report);
+        self.heap
+            .alloc_instance(self.restart_class_id, vec![id_val, name_val, report_val])
+    }
+
+    fn restart_visible(&mut self, r: &ActiveRestart, cond: Option<Value>) -> bool {
+        let Some(test_fn) = r.test_fn else {
+            return true;
+        };
+        let arg = cond.unwrap_or(Value::NIL);
+        let mut tmp_env = LexicalEnv::new();
+        self.apply_function(test_fn, &[arg], &mut tmp_env)
+            .is_ok_and(|v| !v.is_nil())
+    }
+
+    fn find_active_restart(
+        &mut self,
+        designator: Value,
+        cond: Option<Value>,
+    ) -> Option<ActiveRestart> {
+        if let Some((cid, idx)) = designator.as_instance()
+            && cid == self.restart_class_id
+        {
+            let target_id = self
+                .heap
+                .instances
+                .get(idx as usize)
+                .and_then(|slots| slots.first())
+                .and_then(|v| v.as_fixnum())? as u64;
+            return self
+                .restart_stack
+                .iter()
+                .rev()
+                .find(|r| r.id == target_id)
+                .cloned();
+        }
+        let target_sym = SymbolId(designator.as_symbol_raw()?);
+        let target_name = self.heap.symbols.name(target_sym).to_string();
+        let len = self.restart_stack.len();
+        for i in (0..len).rev() {
+            let cand = self.restart_stack[i].clone();
+            let matches_name = cand
+                .name
+                .is_some_and(|s| self.heap.symbols.name(s) == target_name);
+            if matches_name && self.restart_visible(&cand, cond) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn invoke_found_restart(
+        &mut self,
+        r: &ActiveRestart,
+        args: &[Value],
+    ) -> Result<Value, ControlSignal> {
+        if r.unwinds {
+            Err(ControlSignal::InvokeRestart {
+                restart_id: r.id,
+                args: args.to_vec(),
+            })
+        } else {
+            let mut tmp_env = LexicalEnv::new();
+            self.apply_function(r.func, args, &mut tmp_env)
+        }
+    }
+
+    fn invoke_named_restart(
+        &mut self,
+        name: &str,
+        invoke_args: &[Value],
+        cond: Option<Value>,
+        required: bool,
+    ) -> Result<Value, ControlSignal> {
+        let sym = self.heap.symbols.intern_in(self.heap.symbols.cl_pkg, name);
+        let desig = Value::from_symbol_raw(sym.0);
+        if let Some(r) = self.find_active_restart(desig, cond) {
+            return self.invoke_found_restart(&r, invoke_args);
+        }
+        if required {
+            Err(self.make_error(
+                "CONTROL-ERROR",
+                &format!("No active {name} restart"),
+                Value::NIL,
+            ))
+        } else {
+            Ok(Value::NIL)
+        }
+    }
+
     fn eval_handler_case(
         &mut self,
         tail: Value,
@@ -3401,33 +3655,14 @@ impl Vm {
                     if parts.len() < 2 {
                         continue;
                     }
-                    let Some(type_raw) = parts[0].as_symbol_raw() else {
-                        continue;
-                    };
-                    let type_sym = SymbolId(type_raw);
-                    let type_name = self.heap.symbols.name(type_sym);
-                    let inst_matches = rep.instance.is_some_and(|inst| {
-                        inst.as_instance().is_some_and(|(cid, _)| {
-                            self.class_by_name.get(&type_sym).is_some_and(|target_cid| {
-                                self.classes[cid.0 as usize].cpl.contains(target_cid)
-                            })
-                        })
-                    });
-                    if type_name == "ERROR"
-                        || type_name == "CONDITION"
-                        || type_name == "T"
-                        || type_name == rep.condition_type
-                        || inst_matches
-                    {
+                    if self.condition_matches_type(&rep, parts[0])? {
                         let mut handler_env = env.clone();
                         let var_list = self.heap.list_to_vec(parts[1]).unwrap_or_default();
-                        if let Some(first_var) = var_list.first() {
-                            if let Some(vs) = first_var.as_symbol_raw() {
-                                let bound_val = rep
-                                    .instance
-                                    .unwrap_or_else(|| self.heap.alloc_str(&rep.message));
-                                handler_env.bind_var(SymbolId(vs), bound_val);
-                            }
+                        if let Some(first_var) = var_list.first()
+                            && let Some(vs) = first_var.as_symbol_raw()
+                        {
+                            let bound_val = self.condition_value_for_report(&rep);
+                            handler_env.bind_var(SymbolId(vs), bound_val);
                         }
                         return self.eval_body(&parts[2..], &mut handler_env);
                     }
@@ -3436,6 +3671,67 @@ impl Vm {
             }
             Err(other) => Err(other),
         }
+    }
+
+    fn eval_handler_bind(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "HANDLER-BIND requires binding list",
+                form,
+            ));
+        }
+        let bindings = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+        let saved_len = self.handler_stack.len();
+        for binding in bindings {
+            let parts = self
+                .heap
+                .list_to_vec(binding)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, binding))?;
+            if parts.len() != 2 {
+                self.handler_stack.truncate(saved_len);
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "HANDLER-BIND clause must be (type handler-form)",
+                    binding,
+                ));
+            }
+            let fn_val = match self.eval(parts[1], env) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.handler_stack.truncate(saved_len);
+                    return Err(e);
+                }
+            };
+            self.handler_stack.push(ActiveHandler {
+                type_spec: parts[0],
+                func: fn_val,
+            });
+        }
+        let res = self.eval_body(&args[1..], env);
+        let final_res = match res {
+            Err(ControlSignal::Condition(mut rep)) if !rep.handlers_invoked => {
+                match self.invoke_dynamic_handlers(&mut rep, saved_len) {
+                    Ok(()) => Err(ControlSignal::Condition(rep)),
+                    Err(sig) => Err(sig),
+                }
+            }
+            other => other,
+        };
+        self.handler_stack.truncate(saved_len);
+        final_res
     }
 
     fn eval_restart_case(
@@ -3451,21 +3747,246 @@ impl Vm {
         if args.is_empty() {
             return Ok(Value::NIL);
         }
-        let saved_restarts_len = self.active_restarts.len();
+        let saved_active_len = self.active_restarts.len();
+        let saved_stack_len = self.restart_stack.len();
+        let mut handlers: Vec<(u64, Value)> = Vec::new();
         for &clause in &args[1..] {
-            if let Ok(parts) = self.heap.list_to_vec(clause) {
-                if let Some(s) = parts.first().and_then(|v| v.as_symbol_raw()) {
-                    let rname = self.heap.symbols.name(SymbolId(s)).to_string();
-                    self.active_restarts.push(RestartOption {
-                        name: rname.clone(),
-                        description: format!("Invoke restart {rname}"),
-                    });
+            if let Ok(parts) = self.heap.list_to_vec(clause)
+                && parts.len() >= 2
+            {
+                let sym_opt = parts[0].as_symbol_raw().map(SymbolId).filter(|s| s.0 != 0);
+                let rname = sym_opt.map_or_else(
+                    || "NIL".to_string(),
+                    |s| self.heap.symbols.name(s).to_string(),
+                );
+                let lambda_list = parts[1];
+                let mut body_idx = 2_usize;
+                let mut report_desc = format!("Invoke restart {rname}");
+                let mut test_fn: Option<Value> = None;
+                while body_idx + 1 < parts.len() {
+                    let Some(k_raw) = parts[body_idx].as_symbol_raw() else {
+                        break;
+                    };
+                    if !self.heap.symbols.is_keyword(SymbolId(k_raw)) {
+                        break;
+                    }
+                    let kname = self.heap.symbols.name(SymbolId(k_raw));
+                    let kval = parts[body_idx + 1];
+                    match kname {
+                        "REPORT" => {
+                            if let Some(s) = self.heap.get_str(kval) {
+                                report_desc = s;
+                            }
+                            body_idx += 2;
+                        }
+                        "TEST" => {
+                            if let Ok(fn_v) = self.eval(kval, env) {
+                                test_fn = Some(fn_v);
+                            }
+                            body_idx += 2;
+                        }
+                        "INTERACTIVE" => {
+                            body_idx += 2;
+                        }
+                        _ => break,
+                    }
                 }
+                let body_list = self.heap.list(&parts[body_idx..]);
+                let fn_spec = self.heap.cons(lambda_list, body_list);
+                let closure_val = self.make_closure(None, fn_spec, env)?;
+                let id = self.next_restart_id;
+                self.next_restart_id += 1;
+                handlers.push((id, closure_val));
+                self.active_restarts.push(RestartOption {
+                    name: rname,
+                    description: report_desc.clone(),
+                });
+                self.restart_stack.push(ActiveRestart {
+                    id,
+                    name: sym_opt,
+                    report: report_desc,
+                    unwinds: true,
+                    func: closure_val,
+                    test_fn,
+                });
             }
         }
         let res = self.eval(args[0], env);
-        self.active_restarts.truncate(saved_restarts_len);
+        self.active_restarts.truncate(saved_active_len);
+        self.restart_stack.truncate(saved_stack_len);
+        match res {
+            Err(ControlSignal::InvokeRestart {
+                restart_id,
+                args: rargs,
+            }) => {
+                if let Some(&(_, fn_val)) = handlers.iter().find(|&&(id, _)| id == restart_id) {
+                    let mut tmp_env = LexicalEnv::new();
+                    return self.apply_function(fn_val, &rargs, &mut tmp_env);
+                }
+                Err(ControlSignal::InvokeRestart {
+                    restart_id,
+                    args: rargs,
+                })
+            }
+            other => other,
+        }
+    }
+
+    fn eval_restart_bind(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "RESTART-BIND requires bindings list",
+                form,
+            ));
+        }
+        let bindings = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+        let saved_active_len = self.active_restarts.len();
+        let saved_stack_len = self.restart_stack.len();
+        for binding in bindings {
+            let parts = self
+                .heap
+                .list_to_vec(binding)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, binding))?;
+            if parts.len() < 2 {
+                self.active_restarts.truncate(saved_active_len);
+                self.restart_stack.truncate(saved_stack_len);
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "RESTART-BIND clause requires (name fn)",
+                    binding,
+                ));
+            }
+            let sym_opt = parts[0].as_symbol_raw().map(SymbolId).filter(|s| s.0 != 0);
+            let rname = sym_opt.map_or_else(
+                || "NIL".to_string(),
+                |s| self.heap.symbols.name(s).to_string(),
+            );
+            let func = match self.eval(parts[1], env) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.active_restarts.truncate(saved_active_len);
+                    self.restart_stack.truncate(saved_stack_len);
+                    return Err(e);
+                }
+            };
+            let mut test_fn: Option<Value> = None;
+            let mut idx = 2_usize;
+            while idx + 1 < parts.len() {
+                if let Some(kr) = parts[idx].as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(kr)) == "TEST-FUNCTION"
+                {
+                    test_fn = self.eval(parts[idx + 1], env).ok();
+                }
+                idx += 2;
+            }
+            let id = self.next_restart_id;
+            self.next_restart_id += 1;
+            let desc = format!("Invoke restart {rname}");
+            self.active_restarts.push(RestartOption {
+                name: rname,
+                description: desc.clone(),
+            });
+            self.restart_stack.push(ActiveRestart {
+                id,
+                name: sym_opt,
+                report: desc,
+                unwinds: false,
+                func,
+                test_fn,
+            });
+        }
+        let res = self.eval_body(&args[1..], env);
+        self.active_restarts.truncate(saved_active_len);
+        self.restart_stack.truncate(saved_stack_len);
         res
+    }
+
+    fn eval_with_simple_restart(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-SIMPLE-RESTART requires (name fmt-ctrl &rest args)",
+                form,
+            ));
+        }
+        let spec = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+        if spec.is_empty() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-SIMPLE-RESTART spec cannot be empty",
+                args[0],
+            ));
+        }
+        let sym_opt = spec[0].as_symbol_raw().map(SymbolId).filter(|s| s.0 != 0);
+        let rname = sym_opt.map_or_else(
+            || "NIL".to_string(),
+            |s| self.heap.symbols.name(s).to_string(),
+        );
+        let mut fmt_args = Vec::new();
+        for &a in spec.get(2..).unwrap_or(&[]) {
+            fmt_args.push(self.eval(a, env)?);
+        }
+        let report_desc = if let Some(&ctrl_form) = spec.get(1) {
+            let ctrl_val = self.eval(ctrl_form, env)?;
+            if let Some(ctrl_str) = self.heap.get_str(ctrl_val) {
+                self.format_control(&ctrl_str, &fmt_args).0
+            } else {
+                format!("Simple restart {rname}")
+            }
+        } else {
+            format!("Simple restart {rname}")
+        };
+        let id = self.next_restart_id;
+        self.next_restart_id += 1;
+        let saved_active_len = self.active_restarts.len();
+        let saved_stack_len = self.restart_stack.len();
+        self.active_restarts.push(RestartOption {
+            name: rname,
+            description: report_desc.clone(),
+        });
+        self.restart_stack.push(ActiveRestart {
+            id,
+            name: sym_opt,
+            report: report_desc,
+            unwinds: true,
+            func: Value::NIL,
+            test_fn: None,
+        });
+        let res = self.eval_body(&args[1..], env);
+        self.active_restarts.truncate(saved_active_len);
+        self.restart_stack.truncate(saved_stack_len);
+        match res {
+            Err(ControlSignal::InvokeRestart { restart_id, .. }) if restart_id == id => {
+                self.multiple_values = vec![Value::NIL, Value::T];
+                Ok(Value::NIL)
+            }
+            other => other,
+        }
     }
 
     fn eval_loop(
@@ -4775,6 +5296,7 @@ impl Vm {
                 | "CDR"
                 | "REST"
                 | "AREF"
+                | "ROW-MAJOR-AREF"
                 | "SVREF"
                 | "BIT"
                 | "SBIT"
@@ -4952,7 +5474,7 @@ impl Vm {
                 self.heap.conses.set_cdr(cid, new_val);
                 Ok(new_val)
             }
-            "AREF" | "SVREF" | "BIT" | "SBIT" => {
+            "AREF" | "ROW-MAJOR-AREF" | "SVREF" | "BIT" | "SBIT" => {
                 let arr = self.eval(p_items[1], env)?;
                 let idx_val = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
@@ -5951,10 +6473,10 @@ impl Vm {
                 0 => {
                     return self.heap.get_f64(a) == self.heap.get_f64(b);
                 }
-                1 => return self.heap.get_int(a) == self.heap.get_int(b),
+                1 => return self.heap.get_bigint(a) == self.heap.get_bigint(b),
                 2 => {
                     if let (Some((n1, d1)), Some((n2, d2))) =
-                        (self.heap.get_rational(a), self.heap.get_rational(b))
+                        (self.heap.get_ratio_big(a), self.heap.get_ratio_big(b))
                     {
                         return n1 == n2 && d1 == d2;
                     }
@@ -6052,22 +6574,19 @@ impl Vm {
             .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "*")
     }
 
-    fn parse_int_bound(&self, bound: Value, is_lower: bool) -> Result<Option<i128>, ()> {
+    fn parse_int_bound(&self, bound: Value, is_lower: bool) -> Result<Option<BigInt>, ()> {
         if self.is_wildcard_type(bound) {
             return Ok(None);
         }
-        if let Some(n) = self.heap.get_int(bound) {
+        if let Some(n) = self.heap.get_bigint(bound) {
             return Ok(Some(n));
         }
         if let Some(cid) = bound.as_cons()
             && self.heap.conses.cdr(cid).is_nil()
-            && let Some(n) = self.heap.get_int(self.heap.conses.car(cid))
+            && let Some(n) = self.heap.get_bigint(self.heap.conses.car(cid))
         {
-            return Ok(Some(if is_lower {
-                n.saturating_add(1)
-            } else {
-                n.saturating_sub(1)
-            }));
+            let one = BigInt::one();
+            return Ok(Some(if is_lower { n.add(&one) } else { n.sub(&one) }));
         }
         Err(())
     }
@@ -6076,7 +6595,7 @@ impl Vm {
         &self,
         head_name: &str,
         args: &[Value],
-    ) -> Option<(Option<i128>, Option<i128>)> {
+    ) -> Option<(Option<BigInt>, Option<BigInt>)> {
         match head_name {
             "INTEGER" => {
                 let lo = match args.first() {
@@ -6089,24 +6608,25 @@ impl Vm {
                 };
                 Some((lo, hi))
             }
-            "FIXNUM" => Some((Some(-(1_i128 << 55)), Some((1_i128 << 55) - 1))),
-            "BIT" => Some((Some(0), Some(1))),
+            "FIXNUM" => Some((
+                Some(BigInt::from_i128(-(1_i128 << 55))),
+                Some(BigInt::from_i128((1_i128 << 55) - 1)),
+            )),
+            "BIT" => Some((Some(BigInt::zero()), Some(BigInt::one()))),
             "MOD" => {
-                let n = self.heap.get_int(*args.first()?)?;
-                Some((Some(0), Some(n.saturating_sub(1))))
+                let n = self.heap.get_bigint(*args.first()?)?;
+                Some((Some(BigInt::zero()), Some(n.sub(&BigInt::one()))))
             }
             "UNSIGNED-BYTE" => {
                 let Some(&bits_v) = args.first() else {
-                    return Some((Some(0), None));
+                    return Some((Some(BigInt::zero()), None));
                 };
                 if self.is_wildcard_type(bits_v) {
-                    return Some((Some(0), None));
+                    return Some((Some(BigInt::zero()), None));
                 }
                 let bits = u32::try_from(self.heap.get_int(bits_v)?).ok()?;
-                let hi = 1_u128
-                    .checked_shl(bits)
-                    .and_then(|x| i128::try_from(x.saturating_sub(1)).ok());
-                Some((Some(0), hi))
+                let hi = BigInt::one().shl_bits(bits).sub(&BigInt::one());
+                Some((Some(BigInt::zero()), Some(hi)))
             }
             "SIGNED-BYTE" => {
                 let Some(&bits_v) = args.first() else {
@@ -6119,11 +6639,8 @@ impl Vm {
                 if bits == 0 {
                     return None;
                 }
-                if bits >= 128 {
-                    return Some((None, None));
-                }
-                let half = 1_i128 << (bits - 1);
-                Some((Some(-half), Some(half - 1)))
+                let half = BigInt::one().shl_bits(bits - 1);
+                Some((Some(half.neg()), Some(half.sub(&BigInt::one()))))
             }
             _ => None,
         }
@@ -6173,28 +6690,20 @@ impl Vm {
                 "CONS" => val.is_cons(),
                 "LIST" => val.is_list(),
                 "SEQUENCE" => val.is_list() || self.is_vector_or_str(val),
-                "INTEGER" | "SIGNED-BYTE" => self.heap.get_int(val).is_some(),
+                "INTEGER" | "SIGNED-BYTE" => self.heap.is_integer(val),
                 "FIXNUM" => val.is_fixnum(),
-                "BIGNUM" => self.heap.get_int(val).is_some() && !val.is_fixnum(),
+                "BIGNUM" => self.heap.is_integer(val) && !val.is_fixnum(),
                 "BIT" => val == Value::from_fixnum(0) || val == Value::from_fixnum(1),
-                "UNSIGNED-BYTE" => self.heap.get_int(val).is_some_and(|n| n >= 0),
-                "RATIO" => {
-                    self.heap.get_rational(val).is_some() && self.heap.get_int(val).is_none()
-                }
-                "RATIONAL" => self.heap.get_rational(val).is_some(),
-                "FLOAT" => {
-                    self.heap.get_f64(val).is_some() && self.heap.get_rational(val).is_none()
-                }
+                "UNSIGNED-BYTE" => self.heap.get_bigint(val).is_some_and(|n| !n.is_negative()),
+                "RATIO" => self.heap.is_rational(val) && !self.heap.is_integer(val),
+                "RATIONAL" => self.heap.is_rational(val),
+                "FLOAT" => self.heap.get_f64(val).is_some(),
                 "SINGLE-FLOAT" | "SHORT-FLOAT" => val.as_f32().is_some(),
                 "DOUBLE-FLOAT" | "LONG-FLOAT" => self.heap.get_double_f64(val).is_some(),
-                "REAL" => {
-                    self.heap.get_rational(val).is_some()
-                        || (self.heap.get_f64(val).is_some()
-                            && self.heap.get_complex(val).is_none())
-                }
+                "REAL" => self.heap.is_rational(val) || self.heap.get_f64(val).is_some(),
                 "COMPLEX" => self.heap.get_complex(val).is_some(),
                 "NUMBER" => {
-                    self.heap.get_rational(val).is_some()
+                    self.heap.is_rational(val)
                         || self.heap.get_f64(val).is_some()
                         || self.heap.get_complex(val).is_some()
                 }
@@ -6295,7 +6804,7 @@ impl Vm {
                 Ok(!res.is_nil())
             }
             "INTEGER" | "MOD" | "UNSIGNED-BYTE" | "SIGNED-BYTE" => {
-                let Some(n) = self.heap.get_int(val) else {
+                let Some(n) = self.heap.get_bigint(val) else {
                     return Ok(false);
                 };
                 let Some((lo, hi)) = self.parse_int_interval(&head_name, args) else {
@@ -6303,23 +6812,22 @@ impl Vm {
                 };
                 Ok(lo.is_none_or(|l| n >= l) && hi.is_none_or(|h| n <= h))
             }
-            "RATIONAL" => Ok(self.heap.get_rational(val).is_some()
+            "RATIONAL" => Ok(self.heap.is_rational(val)
                 && self
                     .heap
-                    .get_f64(val)
+                    .get_real_f64(val)
                     .is_some_and(|f| self.check_f64_bounds(f, args))),
-            "REAL" => Ok((self.heap.get_rational(val).is_some()
-                || (self.heap.get_f64(val).is_some() && self.heap.get_complex(val).is_none()))
-                && self
-                    .heap
-                    .get_f64(val)
-                    .is_some_and(|f| self.check_f64_bounds(f, args))),
-            "FLOAT" => Ok(self.heap.get_f64(val).is_some()
-                && self.heap.get_rational(val).is_none()
-                && self
-                    .heap
-                    .get_f64(val)
-                    .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "REAL" => Ok(
+                (self.heap.is_rational(val) || self.heap.get_f64(val).is_some())
+                    && self
+                        .heap
+                        .get_real_f64(val)
+                        .is_some_and(|f| self.check_f64_bounds(f, args)),
+            ),
+            "FLOAT" => Ok(self
+                .heap
+                .get_f64(val)
+                .is_some_and(|f| self.check_f64_bounds(f, args))),
             "SINGLE-FLOAT" | "SHORT-FLOAT" => Ok(val
                 .as_f32()
                 .is_some_and(|f| self.check_f64_bounds(f as f64, args))),
@@ -6405,7 +6913,7 @@ impl Vm {
         }
     }
 
-    fn type_spec_int_interval(&self, spec: Value) -> Option<(Option<i128>, Option<i128>)> {
+    fn type_spec_int_interval(&self, spec: Value) -> Option<(Option<BigInt>, Option<BigInt>)> {
         if let Some(s) = spec.as_symbol_raw() {
             return self.parse_int_interval(self.heap.symbols.name(SymbolId(s)), &[]);
         }
@@ -6813,6 +7321,75 @@ impl Vm {
                 "CONDITION",
             ],
         );
+        self.register_builtin_class_hierarchy(
+            "STORAGE-CONDITION",
+            &["SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "PROGRAM-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "CONTROL-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "CELL-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "UNBOUND-VARIABLE",
+            &["CELL-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "UNDEFINED-FUNCTION",
+            &["CELL-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "ARITHMETIC-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "DIVISION-BY-ZERO",
+            &[
+                "ARITHMETIC-ERROR",
+                "ERROR",
+                "SERIOUS-CONDITION",
+                "CONDITION",
+            ],
+        );
+        self.register_builtin_class_hierarchy(
+            "STREAM-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "END-OF-FILE",
+            &["STREAM-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "PARSE-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "READER-ERROR",
+            &[
+                "PARSE-ERROR",
+                "STREAM-ERROR",
+                "ERROR",
+                "SERIOUS-CONDITION",
+                "CONDITION",
+            ],
+        );
+        self.register_builtin_class_hierarchy(
+            "FILE-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "PACKAGE-ERROR",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy("STYLE-WARNING", &["WARNING", "CONDITION"]);
+        self.restart_class_id = self.register_builtin_class_hierarchy("RESTART", &[]);
     }
 
     fn init_package_var(&mut self) {
@@ -7113,6 +7690,7 @@ impl Vm {
                         form: self.heap.prin1(form),
                         restarts: self.active_restarts.clone(),
                         instance: Some(inst),
+                        handlers_invoked: false,
                     });
                 }
                 return self.make_error(
@@ -7146,13 +7724,16 @@ impl Vm {
         }
         if parts.len() <= 2 {
             let msg = format!("The assertion {} failed.", self.heap.prin1(parts[0]));
-            return Err(self.make_error("SIMPLE-ERROR", &msg, form));
+            let sig = self.make_error("SIMPLE-ERROR", &msg, form);
+            let rep = self.dispatch_condition_signal(sig)?;
+            return Err(ControlSignal::Condition(rep));
         }
         let mut datum_args = Vec::with_capacity(parts.len() - 2);
         for &expr in &parts[2..] {
             datum_args.push(self.eval(expr, env)?);
         }
-        Err(self.signal_condition_datum(&datum_args, form))
+        self.dispatch_error_datum(&datum_args, form)?;
+        Ok(Value::NIL)
     }
 
     fn eval_do_symbols(
@@ -7977,6 +8558,7 @@ impl Vm {
                 form: heap.prin1(site),
                 restarts: Vec::new(),
                 instance: None,
+                handlers_invoked: false,
             })
         };
         if !key_slice.len().is_multiple_of(2) {
@@ -8220,14 +8802,8 @@ impl Vm {
     }
 
     pub fn num_to_f64(&self, val: Value) -> Result<f64, ControlSignal> {
-        if let Some(f) = val.as_f32() {
-            return Ok(f as f64);
-        }
-        if let Some(f) = self.heap.get_f64(val) {
+        if let Some(f) = self.heap.get_real_f64(val) {
             return Ok(f);
-        }
-        if let Some((num, den)) = self.heap.get_rational(val) {
-            return Ok((num as f64) / (den as f64));
         }
         Err(self.make_error("TYPE-ERROR", "Expected a REAL NUMBER", val))
     }
@@ -8281,14 +8857,14 @@ impl Vm {
         }
         // Exact Rational (Fixnum / Bignum / Ratio)
         if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational(a), self.heap.get_rational(b))
+            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
-            if d1 == 1 && d2 == 1 {
-                return Ok(self.heap.alloc_int(n1 + n2));
+            if d1.is_one() && d2.is_one() {
+                return Ok(self.heap.alloc_bigint(n1.add(&n2)));
             }
             return self
                 .heap
-                .alloc_ratio(n1 * d2 + n2 * d1, d1 * d2)
+                .alloc_ratio_big(n1.mul(&d2).add(&n2.mul(&d1)), d1.mul(&d2))
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
         // Float contagion
@@ -8313,14 +8889,14 @@ impl Vm {
             return Ok(self.heap.alloc_complex(r, i));
         }
         if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational(a), self.heap.get_rational(b))
+            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
-            if d1 == 1 && d2 == 1 {
-                return Ok(self.heap.alloc_int(n1 - n2));
+            if d1.is_one() && d2.is_one() {
+                return Ok(self.heap.alloc_bigint(n1.sub(&n2)));
             }
             return self
                 .heap
-                .alloc_ratio(n1 * d2 - n2 * d1, d1 * d2)
+                .alloc_ratio_big(n1.mul(&d2).sub(&n2.mul(&d1)), d1.mul(&d2))
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
         self.float_bin_op(a, b, |x, y| x - y, |x, y| x - y)
@@ -8349,14 +8925,14 @@ impl Vm {
             return Ok(self.heap.alloc_complex(r, i));
         }
         if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational(a), self.heap.get_rational(b))
+            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
-            if d1 == 1 && d2 == 1 {
-                return Ok(self.heap.alloc_int(n1 * n2));
+            if d1.is_one() && d2.is_one() {
+                return Ok(self.heap.alloc_bigint(n1.mul(&n2)));
             }
             return self
                 .heap
-                .alloc_ratio(n1 * n2, d1 * d2)
+                .alloc_ratio_big(n1.mul(&n2), d1.mul(&d2))
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, a));
         }
         self.float_bin_op(a, b, |x, y| x * y, |x, y| x * y)
@@ -8365,9 +8941,9 @@ impl Vm {
     pub fn num_div(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
         // Exact rational division produces exact Ratios (or demotes to Integer when divisible)!
         if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational(a), self.heap.get_rational(b))
+            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
-            if n2 == 0 {
+            if n2.is_zero() {
                 return Err(self.make_error(
                     "DIVISION-BY-ZERO",
                     "Arithmetic error DIVISION-BY-ZERO",
@@ -8376,7 +8952,7 @@ impl Vm {
             }
             return self
                 .heap
-                .alloc_ratio(n1 * d2, d1 * n2)
+                .alloc_ratio_big(n1.mul(&d2), d1.mul(&n2))
                 .map_err(|m| self.make_error("DIVISION-BY-ZERO", &m, b));
         }
         let fa = self.num_to_f64(a)?;
@@ -8404,9 +8980,9 @@ impl Vm {
             return Ok(Some(x.cmp(&y)));
         }
         if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational(a), self.heap.get_rational(b))
+            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
-            return Ok(Some((n1 * d2).cmp(&(n2 * d1))));
+            return Ok(Some(n1.mul(&d2).cmp(&n2.mul(&d1))));
         }
         let fa = self.num_to_f64(a)?;
         let fb = self.num_to_f64(b)?;
@@ -8679,26 +9255,18 @@ impl Vm {
                         arg_idx += 1;
                         let mincol = param_int(0).unwrap_or(0).max(0) as usize;
                         let padchar = param_char(1).unwrap_or(' ');
-                        let rendered = if let Some(n) = self.heap.get_int(v) {
+                        let rendered = if let Some(n) = self.heap.get_bigint(v) {
                             let mut s = String::new();
-                            if at_mod && n >= 0 {
+                            if at_mod && !n.is_negative() {
                                 s.push('+');
                             }
-                            match dir {
-                                'd' | 'D' => {
-                                    let _ = write!(s, "{n}");
-                                }
-                                'x' | 'X' => {
-                                    let _ = write!(s, "{n:X}");
-                                }
-                                'b' | 'B' => {
-                                    let _ = write!(s, "{n:b}");
-                                }
-                                'o' | 'O' => {
-                                    let _ = write!(s, "{n:o}");
-                                }
-                                _ => {}
-                            }
+                            let radix = match dir {
+                                'x' | 'X' => 16,
+                                'b' | 'B' => 2,
+                                'o' | 'O' => 8,
+                                _ => 10,
+                            };
+                            s.push_str(&n.to_radix_string(radix, true));
                             s
                         } else {
                             self.heap.princ(v)
@@ -8713,10 +9281,7 @@ impl Vm {
                         let d = param_int(1).map(|n| n.max(0) as usize);
                         let k = param_int(2).unwrap_or(0);
                         let padchar = param_char(4).unwrap_or(' ');
-                        let val_opt = self
-                            .heap
-                            .get_f64(v)
-                            .or_else(|| self.heap.get_int(v).map(|n| n as f64));
+                        let val_opt = self.heap.get_real_f64(v);
                         let rendered = if let Some(raw) = val_opt {
                             let scaled = raw * 10f64.powi(k as i32);
                             let mut s = String::new();
@@ -9069,6 +9634,119 @@ impl Vm {
         })
     }
 
+    fn eval_seq_remove_common(
+        &mut self,
+        args: &[Value],
+        by_predicate: bool,
+        invert_pred: bool,
+    ) -> Result<Value, ControlSignal> {
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "REMOVE/DELETE expects item/predicate and sequence",
+                Value::NIL,
+            ));
+        }
+        let seq = args[1];
+        let items = self.sequence_elements(seq)?;
+        let mut from_end = false;
+        let mut start_opt: Option<usize> = None;
+        let mut end_opt: Option<usize> = None;
+        let mut count_opt: Option<usize> = None;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args.get(2..).unwrap_or(&[]).chunks(2) {
+            if pair.len() < 2 {
+                break;
+            }
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
+                "END" => {
+                    if !pair[1].is_nil() {
+                        end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
+                    }
+                }
+                "COUNT" => {
+                    if !pair[1].is_nil() {
+                        count_opt = Some(pair[1].as_fixnum().unwrap_or(0).max(0) as usize);
+                    }
+                }
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pred = if by_predicate {
+            Some(self.resolve_callable(args[0])?)
+        } else {
+            None
+        };
+        let start = start_opt.unwrap_or(0).min(items.len());
+        let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+        let mut remove_flags = vec![false; items.len()];
+        let mut env = LexicalEnv::new();
+        let mut removed = 0usize;
+        let max_remove = count_opt.unwrap_or(usize::MAX);
+        let indices: Box<dyn Iterator<Item = usize>> = if from_end {
+            Box::new((start..end).rev())
+        } else {
+            Box::new(start..end)
+        };
+        for idx in indices {
+            if removed >= max_remove {
+                break;
+            }
+            let item = items[idx];
+            let target = if let Some(kf) = key_fn {
+                self.apply_function(kf, &[item], &mut env)?
+            } else {
+                item
+            };
+            let matched = if let Some(p) = pred {
+                let raw = self.apply_function(p, &[target], &mut env)?.is_truthy();
+                if invert_pred { !raw } else { raw }
+            } else if let Some((tf, inv)) = test_fn {
+                let raw = self
+                    .apply_function(tf, &[args[0], target], &mut env)?
+                    .is_truthy();
+                if inv { !raw } else { raw }
+            } else {
+                self.values_eql(args[0], target)
+            };
+            if matched {
+                remove_flags[idx] = true;
+                removed += 1;
+            }
+        }
+        let kept: Vec<Value> = items
+            .into_iter()
+            .zip(remove_flags)
+            .filter_map(|(v, rm)| (!rm).then_some(v))
+            .collect();
+        if seq.is_list() {
+            Ok(self.heap.list(&kept))
+        } else if self.heap.get_str(seq).is_some() {
+            let s: String = kept.into_iter().filter_map(Value::as_char).collect();
+            Ok(self.heap.alloc_str(&s))
+        } else {
+            Ok(self.heap.alloc_vector(kept))
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn register_core_primitives(&mut self) {
         // Cons & List Primitives
@@ -9297,14 +9975,14 @@ impl Vm {
             Ok(if is_num { Value::T } else { Value::NIL })
         });
         self.def_builtin("INTEGERP", |vm, args| {
-            Ok(if vm.heap.get_int(args[0]).is_some() {
+            Ok(if vm.heap.is_integer(args[0]) {
                 Value::T
             } else {
                 Value::NIL
             })
         });
         self.def_builtin("RATIONALP", |vm, args| {
-            Ok(if vm.heap.get_rational(args[0]).is_some() {
+            Ok(if vm.heap.is_rational(args[0]) {
                 Value::T
             } else {
                 Value::NIL
@@ -9321,7 +9999,7 @@ impl Vm {
         });
         self.def_builtin("REALP", |vm, args| {
             let is_real = args[0].as_f32().is_some()
-                || vm.heap.get_rational(args[0]).is_some()
+                || vm.heap.is_rational(args[0])
                 || vm.heap.get_f64(args[0]).is_some();
             Ok(if is_real { Value::T } else { Value::NIL })
         });
@@ -9443,17 +10121,17 @@ impl Vm {
         self.def_builtin("NUMERATOR", |vm, args| {
             let (num, _) = vm
                 .heap
-                .get_rational(args[0])
+                .get_rational_big(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a RATIONAL", args[0]))?;
-            Ok(vm.heap.alloc_int(num))
+            Ok(vm.heap.alloc_bigint(num))
         });
 
         self.def_builtin("DENOMINATOR", |vm, args| {
             let (_, den) = vm
                 .heap
-                .get_rational(args[0])
+                .get_rational_big(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a RATIONAL", args[0]))?;
-            Ok(vm.heap.alloc_int(den))
+            Ok(vm.heap.alloc_bigint(den))
         });
 
         self.def_builtin("COMPLEX", |vm, args| {
@@ -9490,20 +10168,38 @@ impl Vm {
         self.def_builtin("EXPT", |vm, args| {
             let base = args[0];
             let power = args[1];
-            if let (Some(b), Some(p)) = (vm.heap.get_int(base), vm.heap.get_int(power)) {
-                if p >= 0 {
-                    let res = b.pow(p as u32);
-                    return Ok(vm.heap.alloc_int(res));
+            if let (Some((bn, bd)), Some(p)) =
+                (vm.heap.get_rational_big(base), vm.heap.get_bigint(power))
+            {
+                if p.is_zero() {
+                    return Ok(Value::from_fixnum(1));
                 }
-                let den = b.pow((-p) as u32);
-                return vm
-                    .heap
-                    .alloc_ratio(1, den)
-                    .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
+                if !p.is_negative() {
+                    if let Some(exp) = p.to_i64().and_then(|e| u32::try_from(e).ok()) {
+                        if bd.is_one() {
+                            return Ok(vm.heap.alloc_bigint(bn.pow_u32(exp)));
+                        }
+                        return vm
+                            .heap
+                            .alloc_ratio_big(bn.pow_u32(exp), bd.pow_u32(exp))
+                            .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
+                    }
+                } else if let Some(exp) = p.abs().to_i64().and_then(|e| u32::try_from(e).ok()) {
+                    return vm
+                        .heap
+                        .alloc_ratio_big(bd.pow_u32(exp), bn.pow_u32(exp))
+                        .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
+                }
             }
             let bf = vm.num_to_f64(base)?;
             let pf = vm.num_to_f64(power)?;
-            Ok(vm.heap.alloc_f64(bf.powf(pf)))
+            if vm.use_single_float(base, power)
+                || (vm.heap.is_rational(base) && power.as_f32().is_some())
+            {
+                Ok(Value::from_f32((bf as f32).powf(pf as f32)))
+            } else {
+                Ok(vm.heap.alloc_f64(bf.powf(pf)))
+            }
         });
 
         self.def_builtin("SQRT", |vm, args| {
@@ -9533,14 +10229,17 @@ impl Vm {
         });
 
         self.def_builtin("ABS", |vm, args| {
-            if let Some(n) = vm.heap.get_int(args[0]) {
-                return Ok(vm.heap.alloc_int(n.abs()));
+            if let Some(n) = vm.heap.get_bigint(args[0]) {
+                return Ok(vm.heap.alloc_bigint(n.abs()));
             }
-            if let Some((num, den)) = vm.heap.get_ratio(args[0]) {
+            if let Some((num, den)) = vm.heap.get_ratio_big(args[0]) {
                 return vm
                     .heap
-                    .alloc_ratio(num.abs(), den)
+                    .alloc_ratio_big(num.abs(), den)
                     .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, args[0]));
+            }
+            if let Some(f) = args[0].as_f32() {
+                return Ok(Value::from_f32(f.abs()));
             }
             let f = vm.num_to_f64(args[0])?;
             Ok(vm.heap.alloc_f64(f.abs()))
@@ -9567,35 +10266,33 @@ impl Vm {
         });
 
         self.def_builtin("GCD", |vm, args| {
-            let mut acc = 0_u128;
+            let mut acc = BigInt::zero();
             for &a in args {
                 let n = vm
                     .heap
-                    .get_int(a)
+                    .get_bigint(a)
                     .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", a))?;
-                acc = Heap::gcd_u128(acc, n.unsigned_abs());
+                acc = acc.gcd(&n);
             }
-            Ok(vm.heap.alloc_int(acc as i128))
+            Ok(vm.heap.alloc_bigint(acc))
         });
 
         self.def_builtin("LCM", |vm, args| {
             if args.is_empty() {
                 return Ok(Value::from_fixnum(1));
             }
-            let mut acc = 1_u128;
+            let mut acc = BigInt::one();
             for &a in args {
                 let n = vm
                     .heap
-                    .get_int(a)
-                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", a))?
-                    .unsigned_abs();
-                if n == 0 {
+                    .get_bigint(a)
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", a))?;
+                if n.is_zero() {
                     return Ok(Value::from_fixnum(0));
                 }
-                let g = Heap::gcd_u128(acc, n);
-                acc = (acc / g) * n;
+                acc = acc.lcm(&n);
             }
-            Ok(vm.heap.alloc_int(acc as i128))
+            Ok(vm.heap.alloc_bigint(acc))
         });
 
         fn real_div_rem<const MODE: u8>(
@@ -9604,42 +10301,48 @@ impl Vm {
             b_val: Value,
         ) -> Result<(Value, Value), ControlSignal> {
             // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING
-            if let (Some(a), Some(b)) = (vm.heap.get_int(a_val), vm.heap.get_int(b_val)) {
-                if b == 0 {
+            if let (Some(a), Some(b)) = (vm.heap.get_bigint(a_val), vm.heap.get_bigint(b_val)) {
+                let Some((mut q, _)) = a.div_rem(&b) else {
                     return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-                }
-                let mut q = a / b;
-                let r_trunc = a % b;
+                };
+                let r_trunc = a.sub(&q.mul(&b));
                 match MODE {
-                    0 if r_trunc != 0 && ((a < 0) != (b < 0)) => q -= 1,
-                    2 if r_trunc != 0 && ((a < 0) == (b < 0)) => q += 1,
+                    0 if !r_trunc.is_zero() && (a.is_negative() != b.is_negative()) => {
+                        q = q.sub(&BigInt::one());
+                    }
+                    2 if !r_trunc.is_zero() && (a.is_negative() == b.is_negative()) => {
+                        q = q.add(&BigInt::one());
+                    }
                     _ => {}
                 }
-                let r = a - q * b;
-                return Ok((vm.heap.alloc_int(q), vm.heap.alloc_int(r)));
+                let r = a.sub(&q.mul(&b));
+                return Ok((vm.heap.alloc_bigint(q), vm.heap.alloc_bigint(r)));
             }
-            if let (Some((n1, d1)), Some((n2, d2))) =
-                (vm.heap.get_rational(a_val), vm.heap.get_rational(b_val))
-            {
-                let num = n1.saturating_mul(d2);
-                let den = d1.saturating_mul(n2);
-                if den == 0 {
+            if let (Some((n1, d1)), Some((n2, d2))) = (
+                vm.heap.get_rational_big(a_val),
+                vm.heap.get_rational_big(b_val),
+            ) {
+                let num = n1.mul(&d2);
+                let den = d1.mul(&n2);
+                let Some((mut q, rem)) = num.div_rem(&den) else {
                     return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-                }
-                let mut q = num / den;
-                let rem = num % den;
+                };
                 match MODE {
-                    0 if rem != 0 && ((num < 0) != (den < 0)) => q -= 1,
-                    2 if rem != 0 && ((num < 0) == (den < 0)) => q += 1,
+                    0 if !rem.is_zero() && (num.is_negative() != den.is_negative()) => {
+                        q = q.sub(&BigInt::one());
+                    }
+                    2 if !rem.is_zero() && (num.is_negative() == den.is_negative()) => {
+                        q = q.add(&BigInt::one());
+                    }
                     _ => {}
                 }
-                let r_num = num - q * den;
-                let r_den = d1.saturating_mul(d2);
+                let r_num = num.sub(&q.mul(&den));
+                let r_den = d1.mul(&d2);
                 let rem_val = vm
                     .heap
-                    .alloc_ratio(r_num, r_den)
+                    .alloc_ratio_big(r_num, r_den)
                     .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, b_val))?;
-                return Ok((vm.heap.alloc_int(q), rem_val));
+                return Ok((vm.heap.alloc_bigint(q), rem_val));
             }
             let fa = vm.num_to_f64(a_val)?;
             let fb = vm.num_to_f64(b_val)?;
@@ -9653,7 +10356,8 @@ impl Vm {
                 _ => ratio.ceil(),
             };
             let rf = fa - qf * fb;
-            let is_double = vm.heap.get_f64(a_val).is_some() || vm.heap.get_f64(b_val).is_some();
+            let is_double =
+                vm.heap.get_double_f64(a_val).is_some() || vm.heap.get_double_f64(b_val).is_some();
             let rv = if is_double {
                 vm.heap.alloc_f64(rf)
             } else {
@@ -9691,39 +10395,46 @@ impl Vm {
 
         // Bitwise Integer Operations (`LOGAND`, `LOGIOR`, `LOGXOR`, `LOGNOT`, `ASH`)
         self.def_builtin("LOGAND", |vm, args| {
-            let mut acc = -1_i128;
+            let mut acc = BigInt::from_i64(-1);
             for &a in args {
-                acc &= vm.heap.get_int(a).unwrap_or(0);
+                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                acc = acc.bitand(&n);
             }
-            Ok(vm.heap.alloc_int(acc))
+            Ok(vm.heap.alloc_bigint(acc))
         });
         self.def_builtin("LOGIOR", |vm, args| {
-            let mut acc = 0_i128;
+            let mut acc = BigInt::ZERO;
             for &a in args {
-                acc |= vm.heap.get_int(a).unwrap_or(0);
+                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                acc = acc.bitor(&n);
             }
-            Ok(vm.heap.alloc_int(acc))
+            Ok(vm.heap.alloc_bigint(acc))
         });
         self.def_builtin("LOGXOR", |vm, args| {
-            let mut acc = 0_i128;
+            let mut acc = BigInt::ZERO;
             for &a in args {
-                acc ^= vm.heap.get_int(a).unwrap_or(0);
+                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                acc = acc.bitxor(&n);
             }
-            Ok(vm.heap.alloc_int(acc))
+            Ok(vm.heap.alloc_bigint(acc))
         });
         self.def_builtin("LOGNOT", |vm, args| {
-            let n = vm.heap.get_int(args[0]).unwrap_or(0);
-            Ok(vm.heap.alloc_int(!n))
+            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            Ok(vm.heap.alloc_bigint(n.bitnot()))
         });
         self.def_builtin("ASH", |vm, args| {
-            let n = vm.heap.get_int(args[0]).unwrap_or(0);
+            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
             let shift = vm.heap.get_int(args[1]).unwrap_or(0);
             let res = if shift >= 0 {
-                n << (shift as u32)
+                let bits = u32::try_from(shift).map_err(|_| {
+                    vm.make_error("ARITHMETIC-ERROR", "ASH shift count too large", args[1])
+                })?;
+                n.shl_bits(bits)
             } else {
-                n >> ((-shift) as u32)
+                let bits = u32::try_from(-shift).unwrap_or(u32::MAX);
+                n.shr_bits(bits)
             };
-            Ok(vm.heap.alloc_int(res))
+            Ok(vm.heap.alloc_bigint(res))
         });
 
         self.def_builtin("1+", |vm, args| vm.num_add(args[0], Value::from_fixnum(1)));
@@ -9773,12 +10484,12 @@ impl Vm {
             };
             let f = vm.num_to_f64(num)?;
             if let Some(&proto) = args.get(1) {
-                if vm.heap.get_f64(proto).is_some() {
+                if vm.heap.get_double_f64(proto).is_some() {
                     Ok(vm.heap.alloc_f64(f))
                 } else {
                     Ok(Value::from_f32(f as f32))
                 }
-            } else if vm.heap.get_f64(num).is_some() {
+            } else if vm.heap.get_double_f64(num).is_some() {
                 Ok(num)
             } else {
                 Ok(Value::from_f32(f as f32))
@@ -9876,7 +10587,187 @@ impl Vm {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
-            Err(vm.signal_condition_datum(args, Value::NIL))
+            vm.dispatch_error_datum(args, Value::NIL)?;
+            Ok(Value::NIL)
+        });
+        self.def_builtin("SIGNAL", |vm, args| {
+            let sig = vm.signal_condition_datum(args, Value::NIL);
+            let _ = vm.dispatch_condition_signal(sig)?;
+            Ok(Value::NIL)
+        });
+        self.def_builtin("WARN", |vm, args| {
+            let sig = if let Some(&first) = args.first()
+                && let Some(fmt_str) = vm.heap.get_str(first)
+            {
+                let (msg, _, _) = vm.format_control(&fmt_str, &args[1..]);
+                vm.make_error("SIMPLE-WARNING", &msg, Value::NIL)
+            } else {
+                vm.signal_condition_datum(args, Value::NIL)
+            };
+            let msg = match &sig {
+                ControlSignal::Condition(rep) => rep.message.clone(),
+                _ => String::new(),
+            };
+            let muffle_sym = vm
+                .heap
+                .symbols
+                .intern_in(vm.heap.symbols.cl_pkg, "MUFFLE-WARNING");
+            let id = vm.next_restart_id;
+            vm.next_restart_id += 1;
+            let saved_active = vm.active_restarts.len();
+            let saved_stack = vm.restart_stack.len();
+            vm.active_restarts.push(RestartOption {
+                name: "MUFFLE-WARNING".to_string(),
+                description: "Silence warning".to_string(),
+            });
+            vm.restart_stack.push(ActiveRestart {
+                id,
+                name: Some(muffle_sym),
+                report: "Silence warning".to_string(),
+                unwinds: true,
+                func: Value::NIL,
+                test_fn: None,
+            });
+            let res = vm.dispatch_condition_signal(sig);
+            vm.active_restarts.truncate(saved_active);
+            vm.restart_stack.truncate(saved_stack);
+            match res {
+                Err(ControlSignal::InvokeRestart { restart_id, .. }) if restart_id == id => {
+                    return Ok(Value::NIL);
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            {
+                use std::fmt::Write;
+                let _ = writeln!(vm.stdout_capture, "WARNING: {msg}");
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("CERROR", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CERROR requires continue-format-control and datum",
+                    Value::NIL,
+                ));
+            }
+            let desc = if let Some(ctrl) = vm.heap.get_str(args[0]) {
+                vm.format_control(&ctrl, &args[2..]).0
+            } else {
+                "Continue execution".to_string()
+            };
+            let cont_sym = vm
+                .heap
+                .symbols
+                .intern_in(vm.heap.symbols.cl_pkg, "CONTINUE");
+            let id = vm.next_restart_id;
+            vm.next_restart_id += 1;
+            let saved_active = vm.active_restarts.len();
+            let saved_stack = vm.restart_stack.len();
+            vm.active_restarts.push(RestartOption {
+                name: "CONTINUE".to_string(),
+                description: desc.clone(),
+            });
+            vm.restart_stack.push(ActiveRestart {
+                id,
+                name: Some(cont_sym),
+                report: desc,
+                unwinds: true,
+                func: Value::NIL,
+                test_fn: None,
+            });
+            let res = vm.dispatch_error_datum(&args[1..], Value::NIL);
+            vm.active_restarts.truncate(saved_active);
+            vm.restart_stack.truncate(saved_stack);
+            match res {
+                Err(ControlSignal::InvokeRestart { restart_id, .. }) if restart_id == id => {
+                    Ok(Value::NIL)
+                }
+                Err(e) => Err(e),
+                Ok(()) => Ok(Value::NIL),
+            }
+        });
+        self.def_builtin("FIND-RESTART", |vm, args| {
+            let Some(&desig) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FIND-RESTART requires identifier",
+                    Value::NIL,
+                ));
+            };
+            let cond = args.get(1).copied();
+            Ok(match vm.find_active_restart(desig, cond) {
+                Some(r) => vm.alloc_restart_value(&r),
+                None => Value::NIL,
+            })
+        });
+        self.def_builtin("COMPUTE-RESTARTS", |vm, args| {
+            let cond = args.first().copied();
+            let len = vm.restart_stack.len();
+            let mut out = Vec::new();
+            for i in (0..len).rev() {
+                let r = vm.restart_stack[i].clone();
+                if vm.restart_visible(&r, cond) {
+                    out.push(vm.alloc_restart_value(&r));
+                }
+            }
+            Ok(vm.heap.list(&out))
+        });
+        self.def_builtin("RESTART-NAME", |vm, args| {
+            let Some((cid, idx)) = args.first().and_then(|v| v.as_instance()) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a RESTART", Value::NIL));
+            };
+            if cid != vm.restart_class_id {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a RESTART", args[0]));
+            }
+            Ok(vm.heap.instances[idx as usize]
+                .get(1)
+                .copied()
+                .unwrap_or(Value::NIL))
+        });
+        self.def_builtin("INVOKE-RESTART", |vm, args| {
+            let Some(&desig) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "INVOKE-RESTART requires restart",
+                    Value::NIL,
+                ));
+            };
+            let Some(r) = vm.find_active_restart(desig, None) else {
+                return Err(vm.make_error(
+                    "CONTROL-ERROR",
+                    &format!("Restart {} is not active.", vm.heap.prin1(desig)),
+                    desig,
+                ));
+            };
+            vm.invoke_found_restart(&r, &args[1..])
+        });
+        self.def_builtin("INVOKE-RESTART-INTERACTIVELY", |vm, args| {
+            let Some(&desig) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "Expected restart", Value::NIL));
+            };
+            let Some(r) = vm.find_active_restart(desig, None) else {
+                return Err(vm.make_error("CONTROL-ERROR", "Restart not active", desig));
+            };
+            vm.invoke_found_restart(&r, &[])
+        });
+        self.def_builtin("CONTINUE", |vm, args| {
+            vm.invoke_named_restart("CONTINUE", &[], args.first().copied(), false)
+        });
+        self.def_builtin("ABORT", |vm, args| {
+            vm.invoke_named_restart("ABORT", &[], args.first().copied(), true)
+        });
+        self.def_builtin("MUFFLE-WARNING", |vm, args| {
+            vm.invoke_named_restart("MUFFLE-WARNING", &[], args.first().copied(), true)
+        });
+        self.def_builtin("USE-VALUE", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            vm.invoke_named_restart("USE-VALUE", &[val], args.get(1).copied(), false)
+        });
+        self.def_builtin("STORE-VALUE", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            vm.invoke_named_restart("STORE-VALUE", &[val], args.get(1).copied(), false)
         });
 
         // Rich `FORMAT` (supports `nil`, `t`, or string-stream, `~A`, `~S`, `~D`, `~X`, `~B`, `~O`, `~{...~^...~}`, `~[...~]`, `~%`, `~~`)
@@ -10184,6 +11075,73 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
             Ok(vm.reader_macros.get(&ch).copied().unwrap_or(Value::NIL))
         });
+        let rt_tag = self.heap.symbols.intern(":RUCL-READTABLE");
+        let rt_upcase = self.heap.symbols.intern(":UPCASE");
+        let default_rt = self.heap.alloc_vector(vec![rt_tag, rt_upcase, Value::NIL]);
+        let rt_sym_val = self.heap.symbols.intern_cl("*READTABLE*");
+        let rt_sym = SymbolId(rt_sym_val.as_symbol_raw().unwrap());
+        self.heap.symbols.get_mut(rt_sym).is_special = true;
+        self.heap.symbols.get_mut(rt_sym).value = default_rt;
+        self.def_builtin("READTABLEP", |vm, args| {
+            let tag = vm.heap.symbols.intern(":RUCL-READTABLE");
+            let is_rt = args.first().copied().unwrap_or(Value::NIL).as_vector().is_some_and(|(kind, idx)| {
+                kind == 0
+                    && matches!(&vm.heap.vectors[idx as usize], SpecializedVector::General(v) if v.first() == Some(&tag))
+            });
+            Ok(if is_rt { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("READTABLE-CASE", |vm, args| {
+            let rt = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, idx)) = rt.as_vector()
+                && let SpecializedVector::General(v) = &vm.heap.vectors[idx as usize]
+                && v.len() >= 2
+            {
+                return Ok(v[1]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", rt))
+        });
+        self.def_builtin("COPY-READTABLE", |vm, args| {
+            let rt_tag = vm.heap.symbols.intern(":RUCL-READTABLE");
+            let upcase = vm.heap.symbols.intern(":UPCASE");
+            let from_arg = args.first().copied();
+            let to_arg = args.get(1).copied().filter(|v| !v.is_nil());
+            let copied_elems = match from_arg {
+                Some(v) if v.is_nil() => vec![rt_tag, upcase, Value::NIL],
+                Some(v) => {
+                    if let Some((0, idx)) = v.as_vector()
+                        && let SpecializedVector::General(elems) = &vm.heap.vectors[idx as usize]
+                    {
+                        elems.clone()
+                    } else {
+                        vec![rt_tag, upcase, Value::NIL]
+                    }
+                }
+                None => {
+                    let sym_val = vm.heap.symbols.intern_cl("*READTABLE*");
+                    let rt = vm
+                        .heap
+                        .symbols
+                        .get(SymbolId(sym_val.as_symbol_raw().unwrap()))
+                        .value;
+                    if let Some((0, idx)) = rt.as_vector()
+                        && let SpecializedVector::General(elems) = &vm.heap.vectors[idx as usize]
+                    {
+                        elems.clone()
+                    } else {
+                        vec![rt_tag, upcase, Value::NIL]
+                    }
+                }
+            };
+            if let Some(target) = to_arg
+                && let Some((0, idx)) = target.as_vector()
+                && let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize]
+            {
+                *elems = copied_elems;
+                return Ok(target);
+            }
+            Ok(vm.heap.alloc_vector(copied_elems))
+        });
+        self.def_builtin("SET-SYNTAX-FROM-CHAR", |_, _| Ok(Value::T));
         self.def_builtin("COMPILE", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);
             vm.compile_definition(target, args.get(1).copied())
@@ -10697,9 +11655,7 @@ impl Vm {
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
-            let src = std::fs::read_to_string(&p)
-                .map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
-            vm.eval_str(&src)?;
+            vm.load_file_with_context(std::path::Path::new(&p), None)?;
             Ok(Value::T)
         });
         self.def_builtin("COMPILE-FILE", |vm, args| {
@@ -10761,7 +11717,17 @@ impl Vm {
         let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> =
             |vm, args| vm.read_array_elem(args[0], args[1], args[1]);
         self.def_builtin("AREF", read_array_at);
+        self.def_builtin("ROW-MAJOR-AREF", read_array_at);
         self.def_builtin("SVREF", read_array_at);
+        self.def_builtin("ARRAY-DISPLACEMENT", |vm, args| {
+            let _ = vm
+                .heap
+                .vector_total_size(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))?;
+            let offset = Value::from_fixnum(0);
+            vm.multiple_values = vec![Value::NIL, offset];
+            Ok(Value::NIL)
+        });
         self.def_builtin("FILL-POINTER", |vm, args| {
             vm.heap
                 .vector_fill_pointer(args[0])
@@ -11341,8 +12307,8 @@ impl Vm {
             if let Some(n) = v.as_fixnum() {
                 return Ok(if (n & 1) == 0 { Value::T } else { Value::NIL });
             }
-            if let Some(big) = vm.heap.get_int(v) {
-                return Ok(if (big & 1) == 0 { Value::T } else { Value::NIL });
+            if let Some(big) = vm.heap.get_bigint(v) {
+                return Ok(if big.is_even() { Value::T } else { Value::NIL });
             }
             Err(vm.make_error("TYPE-ERROR", "EVENP requires an integer", v))
         });
@@ -11351,8 +12317,8 @@ impl Vm {
             if let Some(n) = v.as_fixnum() {
                 return Ok(if (n & 1) != 0 { Value::T } else { Value::NIL });
             }
-            if let Some(big) = vm.heap.get_int(v) {
-                return Ok(if (big & 1) != 0 { Value::T } else { Value::NIL });
+            if let Some(big) = vm.heap.get_bigint(v) {
+                return Ok(if big.is_odd() { Value::T } else { Value::NIL });
             }
             Err(vm.make_error("TYPE-ERROR", "ODDP requires an integer", v))
         });
@@ -11417,50 +12383,23 @@ impl Vm {
         self.def_builtin("MAPCAR", eval_map_lists::<true>);
         self.def_builtin("MAPC", eval_map_lists::<false>);
 
-        fn filter_if_list(
-            vm: &mut Vm,
-            pred_arg: Value,
-            seq: Value,
-            keep_when_true: bool,
-        ) -> Result<Value, ControlSignal> {
-            let pred = vm.resolve_callable(pred_arg)?;
-            let mut env = LexicalEnv::new();
-            let mut kept = Vec::new();
-            if seq.is_cons() || seq.is_nil() {
-                let mut cur = seq;
-                while let Some(cid) = cur.as_cons() {
-                    let item = vm.heap.conses.car(cid);
-                    let next = vm.heap.conses.cdr(cid);
-                    if vm.apply_function(pred, &[item], &mut env)?.is_truthy() == keep_when_true {
-                        kept.push(item);
-                    }
-                    cur = next;
-                }
-                if !cur.is_nil() {
-                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
-                }
-                return Ok(vm.heap.list(&kept));
-            }
-            if let Some((0, v_idx)) = seq.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-            {
-                let items = vec.clone();
-                for item in items {
-                    if vm.apply_function(pred, &[item], &mut env)?.is_truthy() == keep_when_true {
-                        kept.push(item);
-                    }
-                }
-                return Ok(vm.heap.alloc_vector(kept));
-            }
-            Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
-        }
-
-        self.def_builtin("REMOVE-IF", |vm, args| {
-            filter_if_list(vm, args[0], args[1], false)
+        self.def_builtin("REMOVE", |vm, args| {
+            vm.eval_seq_remove_common(args, false, false)
         });
-
+        self.def_builtin("DELETE", |vm, args| {
+            vm.eval_seq_remove_common(args, false, false)
+        });
+        self.def_builtin("REMOVE-IF", |vm, args| {
+            vm.eval_seq_remove_common(args, true, false)
+        });
+        self.def_builtin("DELETE-IF", |vm, args| {
+            vm.eval_seq_remove_common(args, true, false)
+        });
         self.def_builtin("REMOVE-IF-NOT", |vm, args| {
-            filter_if_list(vm, args[0], args[1], true)
+            vm.eval_seq_remove_common(args, true, true)
+        });
+        self.def_builtin("DELETE-IF-NOT", |vm, args| {
+            vm.eval_seq_remove_common(args, true, true)
         });
 
         self.def_builtin("REDUCE", |vm, args| {
@@ -11781,25 +12720,30 @@ impl Vm {
         self.def_builtin("CHAR", read_char_at);
         self.def_builtin("SCHAR", read_char_at);
         self.def_builtin("SUBSEQ", |vm, args| {
-            let start = args[1].as_fixnum().unwrap_or(0) as usize;
-            if let Some(s) = vm.heap.get_str(args[0]) {
+            let seq = args[0];
+            let start = args[1].as_fixnum().unwrap_or(0).max(0) as usize;
+            let end_opt = args
+                .get(2)
+                .and_then(|v| v.as_fixnum())
+                .map(|n| n.max(0) as usize);
+            if let Some(s) = vm.heap.get_str(seq) {
                 let chars: Vec<char> = s.chars().collect();
-                let end = args
-                    .get(2)
-                    .and_then(|v| v.as_fixnum())
-                    .map_or(chars.len(), |n| n as usize);
-                let sub: String = chars[start..end.min(chars.len())].iter().collect();
+                let end = end_opt.unwrap_or(chars.len()).min(chars.len()).max(start);
+                let sub: String = chars[start.min(chars.len())..end].iter().collect();
                 Ok(vm.heap.alloc_str(&sub))
-            } else {
+            } else if seq.is_list() {
                 let items = vm
                     .heap
-                    .list_to_vec(args[0])
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
-                let end = args
-                    .get(2)
-                    .and_then(|v| v.as_fixnum())
-                    .map_or(items.len(), |n| n as usize);
-                Ok(vm.heap.list(&items[start..end.min(items.len())]))
+                    .list_to_vec(seq)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
+                let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+                Ok(vm.heap.list(&items[start.min(items.len())..end]))
+            } else {
+                let items = vm.sequence_elements(seq)?;
+                let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+                Ok(vm
+                    .heap
+                    .alloc_vector(items[start.min(items.len())..end].to_vec()))
             }
         });
         self.def_builtin("CONCATENATE", |vm, args| {

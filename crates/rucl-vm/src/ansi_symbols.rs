@@ -7,7 +7,42 @@
 //! CLOS helpers, and pathname/environment functions bound and executable.
 
 use crate::{LexicalEnv, SpecializedVector, Vm};
-use rucl_core::{SymbolId, Tag, Value};
+use rucl_core::{BigInt, SymbolId, Tag, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_random_u64() -> u64 {
+    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    loop {
+        let cur = STATE.load(Ordering::Relaxed);
+        let mut x = cur.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        if STATE
+            .compare_exchange_weak(cur, x, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            return x ^ (x >> 31);
+        }
+    }
+}
+
+fn byte_spec_parts(vm: &Vm, spec: Value) -> (u32, u32) {
+    let size = vm
+        .heap
+        .car(spec)
+        .unwrap_or(Value::NIL)
+        .as_fixnum()
+        .unwrap_or(0)
+        .max(0) as u32;
+    let pos = vm
+        .heap
+        .cdr(spec)
+        .unwrap_or(Value::NIL)
+        .as_fixnum()
+        .unwrap_or(0)
+        .max(0) as u32;
+    (size, pos)
+}
 
 /// Canonical 978 exported symbols of the ANSI X3.226-1994 `COMMON-LISP` package.
 pub const ANSI_CL_978_SYMBOLS: [&str; 978] = [
@@ -1235,119 +1270,78 @@ impl Vm {
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("LDB", |vm, args| {
-            let size = vm
-                .heap
-                .car(args[0])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let pos = vm
-                .heap
-                .cdr(args[0])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let n = vm.heap.get_int(args[1]).unwrap_or(0);
-            let mask = if size >= 127 {
-                i128::MAX
-            } else {
-                (1_i128 << size) - 1
-            };
-            Ok(vm.heap.alloc_int((n >> pos) & mask))
+            let (size, pos) = byte_spec_parts(vm, args[0]);
+            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
+            Ok(vm.heap.alloc_bigint(n.shr_bits(pos).bitand(&mask)))
         });
         self.def_builtin("LDB-TEST", |vm, args| {
-            let size = vm
-                .heap
-                .car(args[0])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let pos = vm
-                .heap
-                .cdr(args[0])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let n = vm.heap.get_int(args[1]).unwrap_or(0);
-            let mask = ((1_i128 << size) - 1) << pos;
-            Ok(if (n & mask) != 0 {
+            let (size, pos) = byte_spec_parts(vm, args[0]);
+            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
+            Ok(if !n.shr_bits(pos).bitand(&mask).is_zero() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
         self.def_builtin("DPB", |vm, args| {
-            let newbyte = vm.heap.get_int(args[0]).unwrap_or(0);
-            let size = vm
-                .heap
-                .car(args[1])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let pos = vm
-                .heap
-                .cdr(args[1])
-                .unwrap_or(Value::NIL)
-                .as_fixnum()
-                .unwrap_or(0);
-            let integer = vm.heap.get_int(args[2]).unwrap_or(0);
-            let mask = (1_i128 << size) - 1;
-            let cleared = integer & !(mask << pos);
-            let inserted = cleared | ((newbyte & mask) << pos);
-            Ok(vm.heap.alloc_int(inserted))
+            let newbyte = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            let (size, pos) = byte_spec_parts(vm, args[1]);
+            let integer = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
+            let shifted_mask = mask.shl_bits(pos);
+            let cleared = integer.bitand(&shifted_mask.bitnot());
+            let inserted = cleared.bitor(&newbyte.bitand(&mask).shl_bits(pos));
+            Ok(vm.heap.alloc_bigint(inserted))
         });
         self.def_builtin("BOOLE", |vm, args| {
             let op = args[0].as_fixnum().unwrap_or(0);
-            let a = vm.heap.get_int(args[1]).unwrap_or(0);
-            let b = vm.heap.get_int(args[2]).unwrap_or(0);
+            let a = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let b = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
             let res = match op {
-                1 => -1,
+                1 => BigInt::from_i64(-1),
                 2 => a,
                 3 => b,
-                4 => !a,
-                5 => !b,
-                6 => a & b,
-                7 => a | b,
-                8 => a ^ b,
-                9 => !(a ^ b),
-                10 => !(a & b),
-                11 => !(a | b),
-                12 => !a & b,
-                13 => a & !b,
-                14 => !a | b,
-                15 => a | !b,
-                _ => 0,
+                4 => a.bitnot(),
+                5 => b.bitnot(),
+                6 => a.bitand(&b),
+                7 => a.bitor(&b),
+                8 => a.bitxor(&b),
+                9 => a.bitxor(&b).bitnot(),
+                10 => a.bitand(&b).bitnot(),
+                11 => a.bitor(&b).bitnot(),
+                12 => a.bitnot().bitand(&b),
+                13 => a.bitand(&b.bitnot()),
+                14 => a.bitnot().bitor(&b),
+                15 => a.bitor(&b.bitnot()),
+                _ => BigInt::ZERO,
             };
-            Ok(vm.heap.alloc_int(res))
+            Ok(vm.heap.alloc_bigint(res))
         });
         self.def_builtin("LOGBITP", |vm, args| {
-            let idx = args[0].as_fixnum().unwrap_or(0);
-            let n = vm.heap.get_int(args[1]).unwrap_or(0);
-            Ok(if (n & (1_i128 << idx)) != 0 {
-                Value::T
-            } else {
-                Value::NIL
-            })
+            let idx = vm.heap.get_int(args[0]).unwrap_or(0);
+            if idx < 0 {
+                return Err(vm.make_error("TYPE-ERROR", "LOGBITP index must be >= 0", args[0]));
+            }
+            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let bit = u32::try_from(idx).map_or_else(|_| n.is_negative(), |b| n.test_bit(b));
+            Ok(if bit { Value::T } else { Value::NIL })
         });
         self.def_builtin("LOGCOUNT", |vm, args| {
-            let n = vm.heap.get_int(args[0]).unwrap_or(0);
-            let bits = if n < 0 {
-                (!n).count_ones()
-            } else {
-                n.count_ones()
-            };
-            Ok(Value::from_fixnum(bits as i64))
+            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            Ok(Value::from_fixnum(i64::from(n.logcount())))
         });
         self.def_builtin("INTEGER-LENGTH", |vm, args| {
-            let n = vm.heap.get_int(args[0]).unwrap_or(0);
-            let mag = if n < 0 { -n - 1 } else { n };
-            let len = 128 - mag.leading_zeros();
-            Ok(Value::from_fixnum(len as i64))
+            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            Ok(Value::from_fixnum(i64::from(n.bit_length())))
         });
         self.def_builtin("ISQRT", |vm, args| {
-            let n = vm.heap.get_int(args[0]).unwrap_or(0);
-            let root = (n as f64).sqrt().floor() as i128;
-            Ok(vm.heap.alloc_int(root))
+            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            let root = n.isqrt().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ISQRT requires non-negative integer", args[0])
+            })?;
+            Ok(vm.heap.alloc_bigint(root))
         });
 
         // 3. Character & String Suite (`ALPHA-CHAR-P`, `DIGIT-CHAR-P`, `CHAR-UPCASE`, `CHAR-DOWNCASE`, `CHAR-CODE`, `CODE-CHAR`, `CHAR=`, `CHAR-EQUAL`, `STRING-TRIM`, `STRING-CAPITALIZE`, `MAKE-STRING`)
@@ -1473,7 +1467,7 @@ impl Vm {
                 .collect();
             Ok(vm.heap.list(&mapped))
         });
-        self.def_builtin("REMOVE-DUPLICATES", |vm, args| {
+        let dedup_fn: crate::BuiltinFn = |vm, args| {
             let items = vm
                 .heap
                 .list_to_vec(args[0])
@@ -1485,7 +1479,9 @@ impl Vm {
                 }
             }
             Ok(vm.heap.list(&kept))
-        });
+        };
+        self.def_builtin("REMOVE-DUPLICATES", dedup_fn);
+        self.def_builtin("DELETE-DUPLICATES", dedup_fn);
         self.def_builtin("SEARCH", |vm, args| {
             let mut from_end = false;
             let mut start1: Option<usize> = None;
@@ -2188,16 +2184,8 @@ impl Vm {
                 }
             }
             let digit_start = idx;
-            let mut acc: i128 = 0;
-            while idx < end {
-                if let Some(d) = chars[idx].to_digit(radix) {
-                    acc = acc
-                        .saturating_mul(i128::from(radix))
-                        .saturating_add(i128::from(d));
-                    idx += 1;
-                } else {
-                    break;
-                }
+            while idx < end && chars[idx].is_digit(radix) {
+                idx += 1;
             }
             let had_digits = idx > digit_start;
             let mut after = idx;
@@ -2214,18 +2202,113 @@ impl Vm {
                 vm.multiple_values = vec![Value::NIL, pos_val];
                 return Ok(Value::NIL);
             }
-            let num = if neg { -acc } else { acc };
-            let val = vm.heap.alloc_int(num);
+            let digit_slice: String = chars[digit_start..idx].iter().collect();
+            let parsed = BigInt::from_str_radix(&digit_slice, radix)
+                .ok_or_else(|| vm.make_error("PARSE-ERROR", "Invalid integer syntax", args[0]))?;
+            let num = if neg { parsed.neg() } else { parsed };
+            let val = vm.heap.alloc_bigint(num);
             let pos_val = Value::from_fixnum(if junk_allowed { idx } else { after } as i64);
             vm.multiple_values = vec![val, pos_val];
             Ok(val)
         });
+        self.def_builtin("RANDOM", |vm, args| {
+            let Some(&limit) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "RANDOM requires limit", Value::NIL));
+            };
+            if let Some(lim) = vm.heap.get_bigint(limit) {
+                if !lim.is_positive() {
+                    return Err(vm.make_error("TYPE-ERROR", "RANDOM limit must be > 0", limit));
+                }
+                if let Some(lim64) = lim.to_i64().map(|x| x as u64) {
+                    let r = next_random_u64() % lim64;
+                    return Ok(vm.heap.alloc_int(i128::from(r)));
+                }
+                let bits = lim.bit_length();
+                loop {
+                    let mut cand = BigInt::ZERO;
+                    let words = bits.div_ceil(64);
+                    for w in 0..words {
+                        let mut r = next_random_u64();
+                        if w + 1 == words && bits % 64 != 0 {
+                            r &= (1_u64 << (bits % 64)) - 1;
+                        }
+                        let part = BigInt::from_u64(r).shl_bits(w * 64);
+                        cand = cand.bitor(&part);
+                    }
+                    if cand < lim {
+                        return Ok(vm.heap.alloc_bigint(cand));
+                    }
+                }
+            }
+            let f = vm.num_to_f64(limit)?;
+            if f <= 0.0 || !f.is_finite() {
+                return Err(vm.make_error("TYPE-ERROR", "RANDOM limit must be > 0", limit));
+            }
+            let u = ((next_random_u64() >> 11) as f64) / ((1_u64 << 53) as f64);
+            let res = u * f;
+            if limit.as_f32().is_some() {
+                Ok(Value::from_f32(res as f32))
+            } else {
+                Ok(vm.heap.alloc_f64(res))
+            }
+        });
+        self.def_builtin("MAKE-RANDOM-STATE", |_, _| Ok(Value::T));
+        self.def_builtin("RANDOM-STATE-P", |_, args| {
+            Ok(if args[0] == Value::T {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
         self.def_builtin("ROUND", |vm, args| {
-            let x = vm.num_to_f64(args[0])?;
-            let q = x.round() as i64;
-            let r = x - (q as f64);
-            let qv = Value::from_fixnum(q);
-            let rv = vm.heap.alloc_f64(r);
+            let a_val = args[0];
+            let b_val = args.get(1).copied().unwrap_or(Value::from_fixnum(1));
+            if let (Some((n1, d1)), Some((n2, d2))) = (
+                vm.heap.get_rational_big(a_val),
+                vm.heap.get_rational_big(b_val),
+            ) {
+                let num = n1.mul(&d2);
+                let den = d1.mul(&n2);
+                let Some((mut q, rem)) = num.div_rem(&den) else {
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+                };
+                // Banker's round to nearest even integer: compare 2*|rem| vs |den|.
+                let two_r = rem.abs().shl_bits(1);
+                let d_abs = den.abs();
+                let round_away = match two_r.cmp(&d_abs) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => q.is_odd(),
+                    std::cmp::Ordering::Less => false,
+                };
+                if round_away {
+                    if num.is_negative() == den.is_negative() {
+                        q = q.add(&BigInt::one());
+                    } else {
+                        q = q.sub(&BigInt::one());
+                    }
+                }
+                let r_num = num.sub(&q.mul(&den));
+                let r_den = d1.mul(&d2);
+                let qv = vm.heap.alloc_bigint(q);
+                let rv = vm
+                    .heap
+                    .alloc_ratio_big(r_num, r_den)
+                    .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, b_val))?;
+                vm.multiple_values = vec![qv, rv];
+                return Ok(qv);
+            }
+            let x = vm.num_to_f64(a_val)?;
+            let d = vm.num_to_f64(b_val)?;
+            let q = (x / d).round_ties_even();
+            let r = x - q * d;
+            let qv = vm.heap.alloc_int(q as i128);
+            let rv = if vm.heap.get_double_f64(a_val).is_some()
+                || vm.heap.get_double_f64(b_val).is_some()
+            {
+                vm.heap.alloc_f64(r)
+            } else {
+                Value::from_f32(r as f32)
+            };
             vm.multiple_values = vec![qv, rv];
             Ok(qv)
         });
@@ -2440,11 +2523,15 @@ impl Vm {
                   (cons (copy-tree (car tree)) (copy-tree (cdr tree)))
                   tree))
 
-            (defun tree-equal (a b)
+            (defun tree-equal (a b &key (test #'eql) test-not)
               (if (and (consp a) (consp b))
-                  (and (tree-equal (car a) (car b))
-                       (tree-equal (cdr a) (cdr b)))
-                  (eql a b)))
+                  (and (tree-equal (car a) (car b) :test test :test-not test-not)
+                       (tree-equal (cdr a) (cdr b) :test test :test-not test-not))
+                  (if (or (consp a) (consp b))
+                      nil
+                      (if test-not
+                          (not (funcall test-not a b))
+                          (funcall test a b)))))
 
             (defun subst (new old tree &key (test #'eql) test-not key)
               (labels ((hit-p (node)
@@ -2510,9 +2597,6 @@ impl Vm {
             (defun nstring-upcase (s) (string-upcase s))
             (defun nstring-downcase (s) (string-downcase s))
             (defun nstring-capitalize (s) (string-capitalize s))
-            (defun delete (item seq) (remove item seq))
-            (defun delete-if (pred seq) (remove-if pred seq))
-            (defun delete-duplicates (seq) (remove-duplicates seq))
 
             (defun complement (fn)
               (lambda (&rest args)

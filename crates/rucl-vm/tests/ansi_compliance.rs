@@ -1845,3 +1845,237 @@ deftest_ansi!(
          acc))",
     "(T T NIL NIL (11 22 33) \"ABC\" #((1 3) (2 4)) NIL 10)"
 );
+
+deftest_ansi!(
+    ansi_p25_arbitrary_precision_bignums_ratios_and_floats,
+    "(let* ((e50 (expt 10 50))
+            (b200 (expt 2 200))
+            (lit 12345678901234567890123456789012345678901234567890)
+            (big-ratio 100000000000000000000000000000000000000000000000002/4)
+            (scaled (/ (* 52 e50) 10)))
+       (list
+         (prin1-to-string e50)
+         (typep e50 'bignum)
+         (eql (* (expt 10 25) (expt 10 25)) e50)
+         (= (- b200 (expt 2 199)) (expt 2 199))
+         (> (+ lit 1) lit)
+         (< (- lit) lit)
+         (= (abs (- lit)) lit)
+         (prin1-to-string big-ratio)
+         (= (float scaled 1.0d0) 5.2d50)
+         (multiple-value-bind (q r) (truncate (+ e50 7) 10)
+           (list (= q (expt 10 49)) (= r 7)))
+         (= (gcd (* e50 6) (* e50 15)) (* e50 3))
+         (eql (ash 1 200) b200)
+         (integer-length b200)
+         (logbitp 200 b200)
+         (logbitp 199 b200)
+         (eql (logand (+ b200 5) b200) b200)
+         (let ((r (random e50)))
+           (and (<= 0 r) (< r e50)))))",
+    "(\"100000000000000000000000000000000000000000000000000\" T T T T T T \"50000000000000000000000000000000000000000000000001/2\" T (T T) T T 201 T NIL T T)"
+);
+
+deftest_ansi!(
+    ansi_p25_restarts_and_recursion_safety,
+    "(progn
+       (defun p25-compiled-signaler (x)
+         (if (< x 0)
+             (restart-case (error \"negative ~A\" x)
+               (use-abs () (abs x)))
+             (invoke-restart 'outer-recover (+ x 5))))
+       (let ((w-flag nil))
+         (list
+           (multiple-value-list (with-simple-restart (skip \"Skip step\") 42))
+           (multiple-value-list
+             (with-simple-restart (explain \"Ignore ~A\" 'failure)
+               (invoke-restart 'explain)))
+           (restart-case
+               (progn
+                 (unless (find-restart 'fix-it) (error \"missing restart\"))
+                 (invoke-restart 'fix-it 99))
+             (fix-it (v) (+ v 1)))
+           (handler-bind ((error #'continue))
+             (cerror \"keep going\" \"recoverable boom\")
+             :after-cerror)
+           (handler-bind ((warning (lambda (c) (setq w-flag c) (muffle-warning c))))
+             (warn \"noisy warning\")
+             (not (null w-flag)))
+           (block out
+             (restart-bind ((bounce (lambda (v) (return-from out (* v 3)))))
+               (handler-bind ((error (lambda (c) (declare (ignore c)) (invoke-restart 'bounce 14))))
+                 (error \"boom\"))))
+           (restart-case (p25-compiled-signaler 10)
+             (outer-recover (v) (* v 2)))
+           (let ((sb-ext:*evaluator-mode* :interpret))
+             (labels ((inf (n) (+ 1 (inf (1+ n)))))
+               (multiple-value-bind (v err) (ignore-errors (inf 0))
+                 (and (null v) (not (null err))))))
+           (let ((sb-ext:*evaluator-mode* :compile))
+             (defun p25-compiled-restarts (trigger)
+               (block done
+                 (with-simple-restart (abort-inner \"Abort inner\")
+                   (handler-bind ((error (lambda (c) (declare (ignore c)) (invoke-restart 'bounce-inner 9))))
+                     (restart-bind ((bounce-inner (lambda (n) (return-from done (* n 3)))))
+                       (when trigger (error \"boom\"))
+                       7)))))
+             (compile 'p25-compiled-restarts)
+             (defun p25-compiled-wsr ()
+               (with-simple-restart (p25-bogus-op \"desc\") 42))
+             (compile 'p25-compiled-wsr)
+             (list (p25-compiled-restarts nil)
+                   (p25-compiled-restarts t)
+                   (p25-compiled-wsr))))))",
+    "((42) (NIL T) 100 :AFTER-CERROR T 42 30 T (7 27 42))"
+);
+
+#[test]
+fn ansi_p25_asdf_central_registry_and_oos() {
+    let base = std::env::temp_dir().join(format!("rucl_p25_asdf_{}", std::process::id()));
+    let lib_dir = base.join("p25-lib");
+    let app_dir = base.join("p25-app");
+    let app_src = app_dir.join("src");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&app_src).unwrap();
+
+    std::fs::write(
+        lib_dir.join("p25-lib.asd"),
+        r#"(defsystem :p25-lib
+             :version "1.0.0"
+             :serial t
+             :components ((:file "pkg")
+                          (:file "math")))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        lib_dir.join("pkg.lisp"),
+        "(defpackage :p25-lib (:use :cl) (:export #:square))",
+    )
+    .unwrap();
+    std::fs::write(
+        lib_dir.join("math.lisp"),
+        "(in-package :p25-lib) (defun square (x) (* x x))",
+    )
+    .unwrap();
+
+    std::fs::write(
+        app_dir.join("p25-app.asd"),
+        r#"#.(unless (or #+asdf3.1 (version<= "3.1" (asdf-version)))
+               (error "Need ASDF 3.1+"))
+           (defsystem :p25-app
+             :depends-on (:p25-lib)
+             :pathname "src/"
+             :components ((:file "use" :depends-on ("pkg"))
+                          (:file "pkg"))
+             :in-order-to ((test-op (test-op :p25-app/tests))))
+           (defsystem :p25-app/tests
+             :depends-on (:p25-app)
+             :components ((:file "tests"))
+             :perform (test-op (o c) (symbol-call :p25-app :run-checks)))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_src.join("pkg.lisp"),
+        "(defpackage :p25-app (:use :cl :p25-lib) (:export #:sum-sq #:run-checks))",
+    )
+    .unwrap();
+    std::fs::write(
+        app_src.join("use.lisp"),
+        "(in-package :p25-app) (defun sum-sq (a b) (+ (square a) (square b))) (defun run-checks () (= (sum-sq 3 4) 25))",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("tests.lisp"),
+        "(in-package :p25-app) (defparameter *loaded-test-file* t)",
+    )
+    .unwrap();
+
+    let lib_s = lib_dir.display().to_string().replace('\\', "/");
+    let app_s = app_dir.display().to_string().replace('\\', "/");
+    let lisp = format!(
+        "(push \"{lib_s}/\" asdf:*central-registry*)
+         (push \"{app_s}/\" asdf:*central-registry*)
+         (asdf:oos 'asdf:load-op :p25-app)
+         (let ((ok (asdf:test-system :p25-app)))
+           (list (uiop:version<= \"3.1\" (asdf:asdf-version))
+                 (not (null (asdf:find-system :p25-lib)))
+                 (not (null (asdf:find-system :p25-app/tests)))
+                 (p25-app:sum-sq 3 4)
+                 p25-app::*loaded-test-file*
+                 ok))"
+    );
+
+    let mut vm = rucl_vm::Vm::new();
+    let val = vm
+        .eval_str(&lisp)
+        .expect("ASDF multi-system load/test should succeed");
+    assert_eq!(vm.heap.prin1(val), "(T T T 25 T T)");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ansi_p25_remove_and_delete_sequences() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(list
+               (remove 2 '(1 2 3 2 4 2) :count 2)
+               (remove 2 '(1 2 3 2 4 2) :count 2 :from-end t)
+               (delete :b '(:a :b :c :b) :start 2)
+               (remove #\\a \"banana\")
+               (remove 2 #(1 2 3 2) :test #'=)
+               (remove-if #'evenp '(1 2 3 4 5) :start 1 :end 4)
+               (delete-if-not #'oddp '(1 2 3 4 5))
+               (remove 'x '((x 1) (y 2) (x 3)) :key #'car))",
+        )
+        .expect("REMOVE/DELETE sequence suite should evaluate cleanly");
+    assert_eq!(
+        vm.heap.prin1(val),
+        "((1 3 4 2) (1 2 3 4) (:A :B :C) \"bnn\" #(1 3) (1 3 5) (1 3 5) ((Y 2)))"
+    );
+}
+
+#[test]
+fn ansi_p25_readtable_basics() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(let ((rt (copy-readtable))
+                   (std (copy-readtable nil)))
+               (list (readtablep *readtable*)
+                     (readtablep rt)
+                     (readtablep std)
+                     (eq rt *readtable*)
+                     (readtable-case *readtable*)
+                     (readtable-case rt)))",
+        )
+        .expect("Readtable operations should evaluate cleanly");
+    assert_eq!(vm.heap.prin1(val), "(T T T NIL :UPCASE :UPCASE)");
+}
+
+#[test]
+fn ansi_p25_tree_equal_subseq_arrays_and_rotate_byte() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (require :sb-rotate-byte)
+               (let ((a (make-array '(2 3) :initial-element 5)))
+                 (setf (row-major-aref a 4) 99)
+                 (list (tree-equal '(\"a\" \"b\") '(\"a\" \"b\") :test #'equal)
+                       (tree-equal '((a . 1) b) '((a . 1) b) :test-not (lambda (x y) (not (eql x y))))
+                       (subseq #(10 20 30 40) 1 3)
+                       (subseq #(10 20 30) 1)
+                       (multiple-value-list (array-displacement a))
+                       (row-major-aref a 0)
+                       (row-major-aref a 4)
+                       (sb-rotate-byte:rotate-byte 3 (byte 32 0) 3)
+                       (sb-rotate-byte:rotate-byte 6 (byte 8 0) -3))))",
+        )
+        .expect("TREE-EQUAL/SUBSEQ/ARRAY/ROTATE-BYTE tests should evaluate");
+    assert_eq!(
+        vm.heap.prin1(val),
+        "(T T #(20 30) #(20 30) (NIL 0) 5 99 24 -129)"
+    );
+}

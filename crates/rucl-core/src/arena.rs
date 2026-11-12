@@ -1,6 +1,7 @@
 //! Two-Generation Contiguous Vector Arenas (`ConsArena` + `Heap`),
 //! L2-Cache Nursery GC, 1ms Speculative Snapshots, and Zero-Copy FFI Typed Vectors.
 
+use crate::bigint::{BigInt, ratio_to_f64};
 use crate::symbol::{SymbolId, SymbolTable};
 use crate::value::{ConsId, Tag, Value};
 use std::collections::HashMap;
@@ -327,8 +328,8 @@ pub struct Heap {
     pub vectors: Vec<SpecializedVector>,
     pub vector_meta: HashMap<u32, VectorMeta>,
     pub floats: Vec<f64>,
-    pub bignums: Vec<i128>,
-    pub ratios: Vec<(i128, i128)>,
+    pub bignums: Vec<BigInt>,
+    pub ratios: Vec<(BigInt, BigInt)>,
     pub complexes: Vec<(Value, Value)>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
@@ -1228,23 +1229,63 @@ impl Heap {
         if n >= Value::MOST_NEGATIVE_FIXNUM as i128 && n <= Value::MOST_POSITIVE_FIXNUM as i128 {
             Value::from_fixnum(n as i64)
         } else {
+            self.alloc_bigint(BigInt::from_i128(n))
+        }
+    }
+
+    /// Allocate an arbitrary-precision `BigInt`, unboxing to immediate `Fixnum`
+    /// whenever it fits in 61 signed bits.
+    pub fn alloc_bigint(&mut self, n: BigInt) -> Value {
+        if let Some(small) = n.to_i64()
+            && (Value::MOST_NEGATIVE_FIXNUM..=Value::MOST_POSITIVE_FIXNUM).contains(&small)
+        {
+            Value::from_fixnum(small)
+        } else {
             let idx = self.bignums.len() as u32;
             self.bignums.push(n);
             Value::from_heap_number(1, idx)
         }
     }
 
-    /// Extract an exact integer (`Fixnum` or `Bignum`) as `i128`.
+    /// Extract an exact integer (`Fixnum` or `Bignum`) as `i128` if it fits.
     pub fn get_int(&self, val: Value) -> Option<i128> {
         if let Some(n) = val.as_fixnum() {
             return Some(n as i128);
         }
         let (kind, idx) = val.as_heap_number()?;
         if kind == 1 {
-            self.bignums.get(idx as usize).copied()
+            self.bignums.get(idx as usize).and_then(BigInt::to_i128)
         } else {
             None
         }
+    }
+
+    /// Extract any exact integer (`Fixnum` or `Bignum`) as an arbitrary-precision `BigInt`.
+    pub fn get_bigint(&self, val: Value) -> Option<BigInt> {
+        if let Some(n) = val.as_fixnum() {
+            return Some(BigInt::from_i64(n));
+        }
+        let (kind, idx) = val.as_heap_number()?;
+        if kind == 1 {
+            self.bignums.get(idx as usize).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Return `true` if `val` is any `INTEGER` (`Fixnum` or `Bignum`).
+    #[inline]
+    pub fn is_integer(&self, val: Value) -> bool {
+        val.is_fixnum() || val.as_heap_number().is_some_and(|(kind, _)| kind == 1)
+    }
+
+    /// Return `true` if `val` is any `RATIONAL` (`Fixnum`, `Bignum`, or `Ratio`).
+    #[inline]
+    pub fn is_rational(&self, val: Value) -> bool {
+        val.is_fixnum()
+            || val
+                .as_heap_number()
+                .is_some_and(|(kind, _)| kind == 1 || kind == 2)
     }
 
     /// Greatest common divisor for canonical Ratio reduction.
@@ -1259,22 +1300,32 @@ impl Heap {
 
     /// Allocate an exact `Ratio` (`num/den`), automatically reducing by `gcd` and demoting
     /// to an exact integer when `den == 1`, as required by ANSI Common Lisp!
-    pub fn alloc_ratio(&mut self, mut num: i128, mut den: i128) -> Result<Value, String> {
-        if den == 0 {
+    pub fn alloc_ratio(&mut self, num: i128, den: i128) -> Result<Value, String> {
+        self.alloc_ratio_big(BigInt::from_i128(num), BigInt::from_i128(den))
+    }
+
+    /// Allocate an exact arbitrary-precision `Ratio` (`num/den`), automatically reducing by `gcd`
+    /// and demoting to `Fixnum`/`Bignum` when `den == 1`.
+    pub fn alloc_ratio_big(&mut self, mut num: BigInt, mut den: BigInt) -> Result<Value, String> {
+        if den.is_zero() {
             return Err("DIVISION-BY-ZERO".to_string());
         }
-        if num == 0 {
+        if num.is_zero() {
             return Ok(Value::from_fixnum(0));
         }
-        if den < 0 {
-            num = -num;
-            den = -den;
+        if den.is_negative() {
+            num = num.neg();
+            den = den.neg();
         }
-        let g = Self::gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
-        num /= g;
-        den /= g;
-        if den == 1 {
-            Ok(self.alloc_int(num))
+        let g = num.gcd(&den);
+        if !g.is_one() {
+            let (nq, _) = num.div_rem(&g).expect("gcd > 0");
+            let (dq, _) = den.div_rem(&g).expect("gcd > 0");
+            num = nq;
+            den = dq;
+        }
+        if den.is_one() {
+            Ok(self.alloc_bigint(num))
         } else {
             let idx = self.ratios.len() as u32;
             self.ratios.push((num, den));
@@ -1285,19 +1336,50 @@ impl Heap {
     pub fn get_ratio(&self, val: Value) -> Option<(i128, i128)> {
         let (kind, idx) = val.as_heap_number()?;
         if kind == 2 {
-            self.ratios.get(idx as usize).copied()
+            let (n, d) = self.ratios.get(idx as usize)?;
+            Some((n.to_i128()?, d.to_i128()?))
         } else {
             None
         }
     }
 
-    /// Extract any exact `Rational` (`Fixnum`, `Bignum`, or `Ratio`) as `(num, den)`.
+    pub fn get_ratio_big(&self, val: Value) -> Option<(BigInt, BigInt)> {
+        let (kind, idx) = val.as_heap_number()?;
+        if kind == 2 {
+            self.ratios.get(idx as usize).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Extract any exact `Rational` (`Fixnum`, `Bignum`, or `Ratio`) as `(num, den)` if it fits in `i128`.
     pub fn get_rational(&self, val: Value) -> Option<(i128, i128)> {
         if let Some(n) = self.get_int(val) {
             Some((n, 1))
         } else {
             self.get_ratio(val)
         }
+    }
+
+    /// Extract any exact `Rational` (`Fixnum`, `Bignum`, or `Ratio`) as arbitrary-precision `(num, den)`.
+    pub fn get_rational_big(&self, val: Value) -> Option<(BigInt, BigInt)> {
+        if let Some(n) = self.get_bigint(val) {
+            Some((n, BigInt::one()))
+        } else {
+            self.get_ratio_big(val)
+        }
+    }
+
+    /// Convert any real number (`Float` or exact `Rational`) cleanly to IEEE-754 `f64`
+    /// without `inf/inf = NaN` overflow on huge `BigInt` ratios.
+    pub fn get_real_f64(&self, val: Value) -> Option<f64> {
+        if let Some(f) = self.get_f64(val) {
+            return Some(f);
+        }
+        if let Some((num, den)) = self.get_rational_big(val) {
+            return Some(ratio_to_f64(&num, &den));
+        }
+        None
     }
 
     /// Allocate a `Complex` number (`#C(real imag)`).
@@ -1480,9 +1562,9 @@ impl Heap {
                     } else {
                         let _ = write!(out, "{f}");
                     }
-                } else if let Some(n) = self.get_int(val) {
+                } else if let Some(n) = self.get_bigint(val) {
                     let _ = write!(out, "{n}");
-                } else if let Some((num, den)) = self.get_ratio(val) {
+                } else if let Some((num, den)) = self.get_ratio_big(val) {
                     let _ = write!(out, "{num}/{den}");
                 } else if let Some((r, i)) = self.get_complex(val) {
                     out.push_str("#C(");

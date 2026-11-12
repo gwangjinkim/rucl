@@ -2,7 +2,7 @@
 //! SBCL-compatible backquote expansion (`'`, `` ` ``, `,`, `,@`), `#()` vectors,
 //! `#\Char`, `#x`/`#b`/`#o` radix integers, and Parinfer-style parenthesis diagnostics.
 
-use rucl_core::{Heap, Value};
+use rucl_core::{BigInt, Heap, Value};
 use std::fmt;
 
 /// Source byte span for Rust-compiler-grade diagnostics and AI agent AST patching.
@@ -710,21 +710,21 @@ impl<'a> Reader<'a> {
         let (tok, _) = self.read_symbol_token();
         if let Some((lhs, rhs)) = tok.split_once('/')
             && !rhs.starts_with(['+', '-'])
-            && let (Ok(num), Ok(den)) = (
-                i128::from_str_radix(lhs, radix),
-                i128::from_str_radix(rhs, radix),
+            && let (Some(num), Some(den)) = (
+                BigInt::from_str_radix(lhs, radix),
+                BigInt::from_str_radix(rhs, radix),
             )
-            && den != 0
+            && !den.is_zero()
         {
-            return heap.alloc_ratio(num, den).map_err(|msg| ReadError {
+            return heap.alloc_ratio_big(num, den).map_err(|msg| ReadError {
                 message: msg,
                 span: self.current_span(start, s_line, s_col),
                 agent_hint: None,
             });
         }
-        i128::from_str_radix(&tok, radix)
-            .map(|n| heap.alloc_int(n))
-            .map_err(|_| ReadError {
+        BigInt::from_str_radix(&tok, radix)
+            .map(|n| heap.alloc_bigint(n))
+            .ok_or_else(|| ReadError {
                 message: format!("Invalid base-{radix} integer: {tok}"),
                 span: self.current_span(start, s_line, s_col),
                 agent_hint: None,
@@ -768,22 +768,38 @@ impl<'a> Reader<'a> {
             if let Ok(n) = raw_tok.parse::<i128>() {
                 return Ok(heap.alloc_int(n));
             }
+            if let Some(big) = BigInt::from_str_radix(&raw_tok, 10) {
+                return Ok(heap.alloc_bigint(big));
+            }
             // ANSI CL 2.3.1: Decimal integers may end in a trailing dot (e.g., `3.`, `-3.`, `+1.`)
-            if let Some(int_tok) = raw_tok.strip_suffix('.')
-                && let Ok(n) = int_tok.parse::<i128>()
-            {
-                return Ok(heap.alloc_int(n));
+            if let Some(int_tok) = raw_tok.strip_suffix('.') {
+                if let Ok(n) = int_tok.parse::<i128>() {
+                    return Ok(heap.alloc_int(n));
+                }
+                if let Some(big) = BigInt::from_str_radix(int_tok, 10) {
+                    return Ok(heap.alloc_bigint(big));
+                }
             }
             // Exact Ratio literal (`num/den`, e.g., `1/3`, `-6/3`, `2/4`)
             if let Some((num_s, den_s)) = raw_tok.split_once('/')
                 && !num_s.is_empty()
                 && !den_s.is_empty()
-                && !den_s.contains('/')
-                && let (Ok(num), Ok(den)) = (num_s.parse::<i128>(), den_s.parse::<i128>())
-                && den > 0
-                && let Ok(ratio_val) = heap.alloc_ratio(num, den)
+                && den_s.bytes().all(|b| b.is_ascii_digit())
             {
-                return Ok(ratio_val);
+                if let (Ok(num), Ok(den)) = (num_s.parse::<i128>(), den_s.parse::<i128>())
+                    && den > 0
+                    && let Ok(ratio_val) = heap.alloc_ratio(num, den)
+                {
+                    return Ok(ratio_val);
+                }
+                if let (Some(num), Some(den)) = (
+                    BigInt::from_str_radix(num_s, 10),
+                    BigInt::from_str_radix(den_s, 10),
+                ) && den.is_positive()
+                    && let Ok(ratio_val) = heap.alloc_ratio_big(num, den)
+                {
+                    return Ok(ratio_val);
+                }
             }
             // Check Common Lisp float markers (`1.5`, `1.5d0`, `1.5f0`, `1e-3`)
             let is_double = raw_tok.contains('D') || raw_tok.contains('L');
