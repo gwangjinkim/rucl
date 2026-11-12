@@ -741,3 +741,311 @@ fn jit_supports_single_float_arith_cmp_and_nan_deopt() {
         Some(Value::from_fixnum(22))
     );
 }
+
+#[test]
+fn jit_eql2_schar_length_inline_and_host_fallback() {
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct MockHost {
+        schar_calls: u32,
+        len_calls: u32,
+        eql_calls: u32,
+        fail_on_error: bool,
+    }
+    impl JitHost for MockHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            if self.fail_on_error {
+                return None;
+            }
+            match op_kind {
+                host_op::FALLBACK_SCHAR => {
+                    self.schar_calls += 1;
+                    Some(Value::from_char('Z'))
+                }
+                host_op::FALLBACK_LENGTH => {
+                    self.len_calls += 1;
+                    Some(Value::from_fixnum(99))
+                }
+                host_op::FALLBACK_EQL2 => {
+                    self.eql_calls += 1;
+                    Some(if args[0] != Value::NIL && args[1] != Value::NIL {
+                        Value::T
+                    } else {
+                        Value::NIL
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let schar_fn = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Schar,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Schar");
+
+    let len_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Length, JitOp::Return],
+    })
+    .expect("compile Length");
+
+    let eql_fn = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Eql2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Eql2");
+
+    let mut host = MockHost {
+        schar_calls: 0,
+        len_calls: 0,
+        eql_calls: 0,
+        fail_on_error: false,
+    };
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut total = 0_u64;
+    let short = Value::from_short_str("Abc9").unwrap();
+
+    // ShortStr inline Schar must execute with 0 host calls!
+    assert_eq!(
+        schar_fn.call_with_host(
+            &[short, Value::from_fixnum(2)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_char('c'))
+    );
+    assert_eq!(host.schar_calls, 0);
+
+    // Non-ShortStr falls back to host_op::FALLBACK_SCHAR!
+    let heap_vec_str = Value::from_vector(1, 0);
+    assert_eq!(
+        schar_fn.call_with_host(
+            &[heap_vec_str, Value::from_fixnum(0)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_char('Z'))
+    );
+    assert_eq!(host.schar_calls, 1);
+
+    // Inline NIL / ShortStr ASCII Length vs heap vector fallback
+    assert_eq!(
+        len_fn.call_with_host(
+            &[Value::NIL],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(0))
+    );
+    assert_eq!(
+        len_fn.call_with_host(
+            &[short],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(4))
+    );
+    assert_eq!(host.len_calls, 0);
+    assert_eq!(
+        len_fn.call_with_host(
+            &[heap_vec_str],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(99))
+    );
+    assert_eq!(host.len_calls, 1);
+
+    // Inline Eql2 for immediates vs host fallback for distinct heap-number handles
+    assert_eq!(
+        eql_fn.call_with_host(
+            &[Value::from_fixnum(42), Value::from_fixnum(42)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(
+        eql_fn.call_with_host(
+            &[Value::from_fixnum(42), Value::from_char('a')],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(host.eql_calls, 0);
+    assert_eq!(
+        eql_fn.call_with_host(
+            &[Value::from_heap_number(0, 1), Value::from_heap_number(0, 2)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::T)
+    );
+    assert_eq!(host.eql_calls, 1);
+}
+
+#[test]
+fn jit_host_call_with_side_effects_no_replay_and_error_unwind() {
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct SideEffectHost {
+        side_effects: Vec<i64>,
+        fallback_divs: u32,
+        fail_next: bool,
+    }
+    impl JitHost for SideEffectHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            op_arg: u64,
+            args: &[Value],
+        ) -> Option<Value> {
+            match op_kind {
+                100 => {
+                    if self.fail_next {
+                        return None;
+                    }
+                    self.side_effects.push(args[0].as_fixnum().unwrap());
+                    Some(Value::from_fixnum(op_arg as i64))
+                }
+                host_op::FALLBACK_DIV2 => {
+                    self.fallback_divs += 1;
+                    // Exact 3/2 placeholder value (e.g. encoded ratio/float or fixnum marker)
+                    Some(Value::from_fixnum(777))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    // Program runs side-effect HostCall(kind=100) THEN non-exact Div2 (3 / 2),
+    // which MUST invoke FALLBACK_DIV2 via host without replaying HostCall(100)!
+    let prog = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::HostCall {
+                kind: 100,
+                argc: 1,
+                pushes: 1,
+                arg: 10,
+            },
+            JitOp::Pop,
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Div2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile HostCall + Div2");
+
+    let mut host = SideEffectHost {
+        side_effects: Vec::new(),
+        fallback_divs: 0,
+        fail_next: false,
+    };
+    let mut nursery = Vec::new();
+    let mut floats = Vec::new();
+    let mut total = 0_u64;
+
+    assert_eq!(
+        prog.call_with_host(
+            &[Value::from_fixnum(3), Value::from_fixnum(2)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(777))
+    );
+    assert_eq!(host.side_effects, vec![3]);
+    assert_eq!(host.fallback_divs, 1);
+
+    // Host signal/error unwind must stop immediately and return HostError!
+    host.fail_next = true;
+    assert_eq!(
+        prog.call_with_host(
+            &[Value::from_fixnum(9), Value::from_fixnum(2)],
+            &mut nursery,
+            &[],
+            &mut total,
+            &mut floats,
+            &[],
+            &mut host,
+        ),
+        JitHostCallResult::HostError
+    );
+}
+
+#[test]
+fn jit_large_frame_over_60_slots() {
+    let mut ops = Vec::new();
+    for i in 0..70_i64 {
+        ops.push(JitOp::Const(Value::from_fixnum(i)));
+    }
+    // Slot 0 = arg0 (`5`), slots 1..=70 = `0..=69`.
+    ops.push(JitOp::GetLocal(70));
+    ops.push(JitOp::GetLocal(1));
+    ops.push(JitOp::Add2);
+    ops.push(JitOp::Return);
+    let large = compile_jit(&JitProgram { arity: 1, ops }).expect("compile >60 slots");
+    assert_eq!(
+        large.call(&[Value::from_fixnum(5)]),
+        Some(Value::from_fixnum(69))
+    );
+}

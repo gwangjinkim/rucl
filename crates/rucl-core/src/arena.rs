@@ -440,6 +440,18 @@ impl Heap {
         }
     }
 
+    /// Returns `true` if `val` is a valid Lisp string (`ShortStr` or `SpecializedVector::String`), without allocating.
+    #[inline]
+    pub fn is_str(&self, val: Value) -> bool {
+        match val.tag() {
+            Tag::ShortStr => val.as_short_str_bytes().is_some(),
+            Tag::Vector => {
+                matches!(val.as_vector(), Some((1, idx)) if (idx as usize) < self.vectors.len())
+            }
+            _ => false,
+        }
+    }
+
     /// Borrow a string `Value` (`ShortStr` or `SpecializedVector::String`) as `&str` without allocating.
     #[inline]
     pub fn with_str<R>(&self, val: Value, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -989,7 +1001,11 @@ impl Heap {
     }
 
     /// Resolve `(arr, idx)` through `:displaced-to` chains to `(root_arr, root_idx)`.
+    #[inline]
     pub fn resolve_displaced(&self, mut arr: Value, mut idx: usize) -> (Value, usize) {
+        if self.vector_meta.is_empty() {
+            return (arr, idx);
+        }
         for _ in 0..32 {
             let Some((sub, v_idx)) = arr.as_vector() else {
                 break;
@@ -1007,9 +1023,11 @@ impl Heap {
         (arr, idx)
     }
 
+    #[inline]
     pub fn get_char_at(&self, str_val: Value, idx: usize) -> Result<char, String> {
         let (target_val, target_idx) = self.resolve_displaced(str_val, idx);
         if let Some((_, v_idx)) = target_val.as_vector()
+            && !self.vector_meta.is_empty()
             && let Some(chars) = self
                 .vector_meta
                 .get(&v_idx)
@@ -1020,9 +1038,19 @@ impl Heap {
                 .copied()
                 .ok_or_else(|| "String index out of bounds".to_string());
         }
-        self.with_str(target_val, |s| s.chars().nth(target_idx))
-            .flatten()
-            .ok_or_else(|| "String index out of bounds".to_string())
+        self.with_str(target_val, |s| {
+            let bytes = s.as_bytes();
+            if target_idx < bytes.len()
+                && bytes[target_idx] < 0x80
+                && bytes[..target_idx].iter().all(|&b| b < 0x80)
+            {
+                Some(bytes[target_idx] as char)
+            } else {
+                s.chars().nth(target_idx)
+            }
+        })
+        .flatten()
+        .ok_or_else(|| "String index out of bounds".to_string())
     }
 
     fn set_char_at_direct(&mut self, str_val: Value, idx: usize, ch: char) -> Result<(), String> {
@@ -1040,6 +1068,17 @@ impl Heap {
             return Ok(());
         }
         if let Some(SpecializedVector::String(s)) = self.vectors.get_mut(v_idx as usize) {
+            if ch.is_ascii()
+                && idx < s.len()
+                && s.as_bytes()[idx] < 0x80
+                && s.as_bytes()[..idx].iter().all(|&b| b < 0x80)
+            {
+                let byte = [ch as u8];
+                if let Ok(rep) = std::str::from_utf8(&byte) {
+                    s.replace_range(idx..=idx, rep);
+                }
+                return Ok(());
+            }
             let mut chars: Vec<char> = s.chars().collect();
             if idx >= chars.len() {
                 return Err("String index out of bounds".to_string());
