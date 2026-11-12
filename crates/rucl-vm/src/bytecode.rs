@@ -5,8 +5,8 @@
 //! into a flat `Vec<Op>` instruction stream with constant pool & fast fixnum intrinsics.
 
 use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
-use rucl_core::{Heap, SymbolId, Tag, Value};
-use rucl_jit::{JitCmp, JitCode, JitOp, JitProgram, compile_jit};
+use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
+use rucl_jit::{JitCmp, JitCode, JitOp, JitProgram, compile_jit_with_min_arity};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,6 +60,7 @@ pub enum Op {
     Add2,
     Sub2,
     Mul2,
+    Div2,
     NumEq2,
     Lt2,
     Gt2,
@@ -73,6 +74,18 @@ pub enum Op {
     Cdr,
     Consp,
     Listp,
+    Schar,
+    CharCode,
+    CodeChar,
+    CharEq2,
+    Ash,
+    Logand2,
+    Logior2,
+    Logxor2,
+    Mod2,
+    Zerop,
+    Minusp,
+    Plusp,
     /// Clear stale `vm.multiple_values`.
     ClearMV,
     /// Pop primary return value and push `n_vars` bindings from `vm.multiple_values` onto stack.
@@ -214,6 +227,22 @@ pub enum Op {
     UnbindDynamic(u16),
     /// Non-local `RETURN-FROM`: pops return value and raises `ControlSignal::ReturnFrom`.
     ReturnFromNonLocal(SymbolId),
+    /// Load `(setf sym)` writer closure (`#'(setf sym)`).
+    GetSetfFn(SymbolId),
+    /// Save primary value + `multiple_values` list onto operand stack (`+1` net stack item).
+    PushMV,
+    /// Restore `multiple_values` list + primary value saved by `PushMV` (`-1` net stack item).
+    PopMV,
+    /// Call function pushed below `n` collected-MV list slots (`[fn, mvlist0..mvlist{n-1}]`).
+    ApplyCollectedMV(u8),
+    /// Mutate instance slot dynamically: pops `[inst, slot_sym, new_val]`, pushes `new_val`.
+    SetSlotDynamic,
+    /// Mutate `(subseq seq start [end])`: pops `[seq, start, (end), new_val]`, pushes `[updated_short_str_or_nil, new_val]`.
+    SetSubseq(bool),
+    /// Mutate `(fill-pointer arr)`: pops `[arr, fp]`, pushes `fp`.
+    SetFillPointer,
+    /// Mutate `(symbol-value sym)`: pops `[sym, val]`, pushes `val`.
+    SetSymbolValue,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -337,6 +366,10 @@ pub struct BytecodeChunk {
     pub jit_callees: Vec<(SymbolId, Value)>,
     /// True if `jit_code` (or an inlined/external callee) may allocate `Cons` cells in nursery.
     pub jit_uses_cons: bool,
+    /// True if `jit_code` (or a callee) may allocate `DoubleFloat` values in `heap.floats`.
+    pub jit_uses_floats: bool,
+    /// True if chunk or any child closure directly references `CALL-NEXT-METHOD` / `NEXT-METHOD-P`.
+    pub uses_cnm: bool,
 }
 
 impl BytecodeChunk {
@@ -453,6 +486,17 @@ impl CompilerScope {
             .map(|&(_, slot, boxed)| (slot, boxed))
     }
 
+    fn has_outer_local_fn(&self, sym: SymbolId) -> bool {
+        let mut cur = self.parent.as_deref();
+        while let Some(p) = cur {
+            if p.resolve_local_fn(sym).is_some() || p.self_fn_sym == Some(sym) {
+                return true;
+            }
+            cur = p.parent.as_deref();
+        }
+        false
+    }
+
     fn has_outer_block(&self, sym: SymbolId) -> bool {
         let mut p = self.parent.as_deref();
         while let Some(parent) = p {
@@ -546,7 +590,24 @@ enum CompileOp {
     Assert,
     MultipleValueBind,
     MultipleValueList,
+    MultipleValueSetq,
+    MultipleValueCall,
+    MultipleValueProg1,
+    DestructuringBind,
+    Dolist,
+    Dotimes,
+    EvalWhen,
+    LoadTimeValue,
+    Psetf,
+    Rotatef,
+    Shiftf,
+    SymbolMacrolet,
+    Macrolet,
+    WithSlots,
+    WithOutputToString,
+    WithInputFromString,
     Block,
+    Return,
     ReturnFrom,
     Tagbody,
     Go,
@@ -559,6 +620,7 @@ enum CompileOp {
     Add,
     Sub,
     Mul,
+    Div,
     Inc1,
     Dec1,
     NumEq,
@@ -575,6 +637,18 @@ enum CompileOp {
     Listp,
     Aref,
     Length,
+    Schar,
+    CharCode,
+    CodeChar,
+    CharEq,
+    Ash,
+    Logand,
+    Logior,
+    Logxor,
+    Mod,
+    Zerop,
+    Minusp,
+    Plusp,
     Bailout,
     Call,
 }
@@ -627,6 +701,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "+" => CompileOp::Add,
         "-" => CompileOp::Sub,
         "*" => CompileOp::Mul,
+        "/" => CompileOp::Div,
         "1+" => CompileOp::Inc1,
         "1-" => CompileOp::Dec1,
         "=" => CompileOp::NumEq,
@@ -643,9 +718,36 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "LISTP" => CompileOp::Listp,
         "AREF" | "SVREF" => CompileOp::Aref,
         "LENGTH" => CompileOp::Length,
-        "MACROLET"
-        | "SYMBOL-MACROLET"
-        | "DEFMACRO"
+        "SCHAR" | "CHAR" => CompileOp::Schar,
+        "CHAR-CODE" => CompileOp::CharCode,
+        "CODE-CHAR" => CompileOp::CodeChar,
+        "CHAR=" => CompileOp::CharEq,
+        "ASH" => CompileOp::Ash,
+        "LOGAND" => CompileOp::Logand,
+        "LOGIOR" => CompileOp::Logior,
+        "LOGXOR" => CompileOp::Logxor,
+        "MOD" => CompileOp::Mod,
+        "ZEROP" => CompileOp::Zerop,
+        "MINUSP" => CompileOp::Minusp,
+        "PLUSP" => CompileOp::Plusp,
+        "DESTRUCTURING-BIND" => CompileOp::DestructuringBind,
+        "MULTIPLE-VALUE-SETQ" => CompileOp::MultipleValueSetq,
+        "MULTIPLE-VALUE-CALL" => CompileOp::MultipleValueCall,
+        "MULTIPLE-VALUE-PROG1" => CompileOp::MultipleValueProg1,
+        "EVAL-WHEN" => CompileOp::EvalWhen,
+        "LOAD-TIME-VALUE" => CompileOp::LoadTimeValue,
+        "RETURN" => CompileOp::Return,
+        "DOLIST" => CompileOp::Dolist,
+        "DOTIMES" => CompileOp::Dotimes,
+        "PSETF" => CompileOp::Psetf,
+        "ROTATEF" => CompileOp::Rotatef,
+        "SHIFTF" => CompileOp::Shiftf,
+        "SYMBOL-MACROLET" => CompileOp::SymbolMacrolet,
+        "MACROLET" => CompileOp::Macrolet,
+        "WITH-SLOTS" => CompileOp::WithSlots,
+        "WITH-OUTPUT-TO-STRING" => CompileOp::WithOutputToString,
+        "WITH-INPUT-FROM-STRING" => CompileOp::WithInputFromString,
+        "DEFMACRO"
         | "DEFVAR"
         | "DEFPARAMETER"
         | "DEFCONSTANT"
@@ -660,10 +762,6 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "DEFSETF"
         | "DEFINE-MODIFY-MACRO"
         | "DEFINE-CONSTANT"
-        | "DESTRUCTURING-BIND"
-        | "MULTIPLE-VALUE-SETQ"
-        | "MULTIPLE-VALUE-CALL"
-        | "MULTIPLE-VALUE-PROG1"
         | "CATCH"
         | "THROW"
         | "UNWIND-PROTECT"
@@ -673,21 +771,10 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "RESTART-CASE"
         | "RESTART-BIND"
         | "WITH-SIMPLE-RESTART"
-        | "EVAL-WHEN"
-        | "LOAD-TIME-VALUE"
-        | "RETURN"
-        | "DOLIST"
-        | "DOTIMES"
-        | "WITH-SLOTS"
-        | "WITH-OUTPUT-TO-STRING"
-        | "WITH-INPUT-FROM-STRING"
         | "WITH-OPEN-FILE"
         | "DEFPACKAGE"
         | "IN-PACKAGE"
         | "PROGV"
-        | "PSETF"
-        | "ROTATEF"
-        | "SHIFTF"
         | "DO-SYMBOLS"
         | "DO-EXTERNAL-SYMBOLS"
         | "DO-ALL-SYMBOLS" => CompileOp::Bailout,
@@ -1608,7 +1695,180 @@ impl Vm {
         }
         fn_chunk.emit(Op::Return);
         optimize_chunk_with(fn_chunk, allow_self_call);
+        let cnm_sym = self
+            .heap
+            .symbols
+            .intern_cl("CALL-NEXT-METHOD")
+            .as_symbol_raw()
+            .map(SymbolId);
+        let nmp_sym = self
+            .heap
+            .symbols
+            .intern_cl("NEXT-METHOD-P")
+            .as_symbol_raw()
+            .map(SymbolId);
+        fn_chunk.uses_cnm = fn_chunk.code.iter().any(|op| match *op {
+            Op::CallGlobal { sym, .. } | Op::GetGlobalFn(sym) => {
+                Some(sym) == cnm_sym || Some(sym) == nmp_sym
+            }
+            _ => false,
+        }) || fn_chunk
+            .closure_protos
+            .iter()
+            .any(|p| self.bytecode_chunks[p.bc_idx as usize].uses_cnm);
         Ok(())
+    }
+
+    fn is_pure_const_fold_fn(name: &str) -> bool {
+        matches!(
+            name,
+            "+" | "-"
+                | "*"
+                | "/"
+                | "1+"
+                | "1-"
+                | "EXPT"
+                | "MOD"
+                | "REM"
+                | "ASH"
+                | "LOGAND"
+                | "LOGIOR"
+                | "LOGXOR"
+                | "LOGNOT"
+                | "ABS"
+                | "MIN"
+                | "MAX"
+                | "SQRT"
+                | "ISQRT"
+                | "SIN"
+                | "COS"
+                | "TAN"
+                | "EXP"
+                | "LOG"
+                | "FLOAT"
+                | "CHAR-CODE"
+                | "CODE-CHAR"
+                | "CHAR-UPCASE"
+                | "CHAR-DOWNCASE"
+                | "CHAR="
+                | "CHAR/="
+                | "CHAR<"
+                | "CHAR<="
+                | "CHAR>"
+                | "CHAR>="
+                | "SCHAR"
+                | "CHAR"
+                | "LENGTH"
+                | "="
+                | "/="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "EVENP"
+                | "ODDP"
+                | "ZEROP"
+                | "MINUSP"
+                | "PLUSP"
+                | "NUMBERP"
+                | "INTEGERP"
+                | "STRING="
+        )
+    }
+
+    fn try_eval_pure_const(
+        &mut self,
+        raw_form: Value,
+        scope: &CompilerScope,
+        macro_env: &mut LexicalEnv,
+        depth: u8,
+    ) -> Option<Value> {
+        if depth > 16 {
+            return None;
+        }
+        let mut form = self.macroexpand(raw_form, macro_env).ok()?;
+        for _ in 0..32 {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let head = self.heap.conses.car(cid);
+            let Some(h_raw) = head.as_symbol_raw() else {
+                break;
+            };
+            let h_sym = SymbolId(h_raw);
+            if scope.resolve_local_fn(h_sym).is_some()
+                || scope.self_fn_sym == Some(h_sym)
+                || scope.has_outer_local_fn(h_sym)
+            {
+                break;
+            }
+            let Some(&cm_fn) = self.compiler_macros.get(&(false, h_sym)) else {
+                break;
+            };
+            let next = self
+                .apply_function(cm_fn, &[form, Value::NIL], macro_env)
+                .ok()?;
+            if next == form {
+                break;
+            }
+            form = self.macroexpand(next, macro_env).ok()?;
+        }
+        match form.tag() {
+            Tag::Fixnum | Tag::Char | Tag::SingleFloat | Tag::ShortStr | Tag::HeapNumber => {
+                Some(form)
+            }
+            Tag::Vector => {
+                // Only simple string constants (kind == 1) are safely constant-foldable.
+                form.as_vector().filter(|&(k, _)| k == 1).map(|_| form)
+            }
+            Tag::Symbol => {
+                let sym = SymbolId(form.as_symbol_raw()?);
+                if sym.0 == 0 {
+                    Some(Value::NIL)
+                } else if sym.0 == 1 {
+                    Some(Value::T)
+                } else if self.heap.symbols.get(sym).is_constant {
+                    let v = self.heap.symbols.get(sym).value;
+                    if v != Value::UNBOUND { Some(v) } else { None }
+                } else {
+                    None
+                }
+            }
+            Tag::Cons => {
+                let items = self.heap.list_to_vec(form).ok()?;
+                let h_raw = items.first().and_then(|v| v.as_symbol_raw())?;
+                let sym = SymbolId(h_raw);
+                let name = self.heap.symbols.name(sym).to_string();
+                if name == "QUOTE" && items.len() == 2 {
+                    return Some(items[1]);
+                }
+                if !Self::is_pure_const_fold_fn(&name) {
+                    return None;
+                }
+                if scope.resolve_local_fn(sym).is_some()
+                    || scope.self_fn_sym == Some(sym)
+                    || scope.has_outer_local_fn(sym)
+                {
+                    return None;
+                }
+                let Some((1, b_idx)) = self.heap.symbols.get(sym).function.as_function() else {
+                    return None;
+                };
+                let mut args = Vec::with_capacity(items.len() - 1);
+                for &arg in &items[1..] {
+                    args.push(self.try_eval_pure_const(arg, scope, macro_env, depth + 1)?);
+                }
+                let saved_mv = std::mem::take(&mut self.multiple_values);
+                let res = self.builtins[b_idx as usize].1(self, &args);
+                let mv_dirty = !self.multiple_values.is_empty();
+                self.multiple_values = saved_mv;
+                if mv_dirty {
+                    return None;
+                }
+                res.ok()
+            }
+            _ => None,
+        }
     }
 
     fn emit_compiled_lambda(
@@ -1657,6 +1917,25 @@ enum PlacePlan {
         acc_sym: SymbolId,
         slot_sym: SymbolId,
     },
+    SlotValue {
+        inst_expr: Value,
+        slot_expr: Value,
+        sv_sym: SymbolId,
+    },
+    Subseq {
+        seq_expr: Value,
+        start_expr: Value,
+        end_expr: Option<Value>,
+        reader_sym: SymbolId,
+    },
+    FillPointer {
+        arr_expr: Value,
+        reader_sym: SymbolId,
+    },
+    SymbolValue {
+        sym_expr: Value,
+        reader_sym: SymbolId,
+    },
     ListChain {
         root_expr: Value,
         ops: Vec<bool>,
@@ -1682,6 +1961,7 @@ impl Vm {
     fn plan_place(
         &mut self,
         place: Value,
+        scope: &mut CompilerScope,
         macro_env: &mut LexicalEnv,
         form: Value,
     ) -> Result<PlacePlan, ControlSignal> {
@@ -1689,7 +1969,13 @@ impl Vm {
         for _ in 0..32 {
             if let Some(sr) = cur.as_symbol_raw() {
                 let sym = SymbolId(sr);
-                if let Some(sm) = macro_env.lookup_symbol_macro(sym) {
+                if scope
+                    .resolve_or_capture(sym, false)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                    && let Some(sm) = macro_env.lookup_symbol_macro(sym)
+                {
                     cur = sm;
                     continue;
                 }
@@ -1723,7 +2009,7 @@ impl Vm {
                         is_car: false,
                     });
                 }
-                "AREF" | "SVREF" | "BIT" | "SBIT" if p_items.len() == 3 => {
+                "AREF" | "ROW-MAJOR-AREF" | "SVREF" | "BIT" | "SBIT" if p_items.len() == 3 => {
                     return Ok(PlacePlan::Elem {
                         seq_expr: p_items[1],
                         idx_expr: p_items[2],
@@ -1753,6 +2039,33 @@ impl Vm {
                         ht_expr: p_items[2],
                         def_expr: p_items.get(3).copied(),
                         gethash_sym: op_sym,
+                    });
+                }
+                "SLOT-VALUE" if p_items.len() == 3 => {
+                    return Ok(PlacePlan::SlotValue {
+                        inst_expr: p_items[1],
+                        slot_expr: p_items[2],
+                        sv_sym: op_sym,
+                    });
+                }
+                "SUBSEQ" if p_items.len() == 3 || p_items.len() == 4 => {
+                    return Ok(PlacePlan::Subseq {
+                        seq_expr: p_items[1],
+                        start_expr: p_items[2],
+                        end_expr: p_items.get(3).copied(),
+                        reader_sym: op_sym,
+                    });
+                }
+                "FILL-POINTER" if p_items.len() == 2 => {
+                    return Ok(PlacePlan::FillPointer {
+                        arr_expr: p_items[1],
+                        reader_sym: op_sym,
+                    });
+                }
+                "SYMBOL-VALUE" if p_items.len() == 2 => {
+                    return Ok(PlacePlan::SymbolValue {
+                        sym_expr: p_items[1],
+                        reader_sym: op_sym,
                     });
                 }
                 _ => {}
@@ -1847,7 +2160,26 @@ impl Vm {
                     argc: 1,
                 });
             }
-            PlacePlan::ListChain { reader_sym, .. } => {
+            PlacePlan::SlotValue { sv_sym, .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::GetLocal(sub_slots[1]));
+                chunk.emit(Op::CallGlobal {
+                    sym: *sv_sym,
+                    argc: 2,
+                });
+            }
+            PlacePlan::Subseq { reader_sym, .. } => {
+                for &slot in sub_slots {
+                    chunk.emit(Op::GetLocal(slot));
+                }
+                chunk.emit(Op::CallGlobal {
+                    sym: *reader_sym,
+                    argc: sub_slots.len() as u8,
+                });
+            }
+            PlacePlan::FillPointer { reader_sym, .. }
+            | PlacePlan::SymbolValue { reader_sym, .. }
+            | PlacePlan::ListChain { reader_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::CallGlobal {
                     sym: *reader_sym,
@@ -1868,6 +2200,7 @@ impl Vm {
     }
 
     fn emit_write_planned_place(
+        &self,
         plan: &PlacePlan,
         sub_slots: &[u16],
         val_slot: u16,
@@ -1875,7 +2208,13 @@ impl Vm {
         scope: &mut CompilerScope,
     ) {
         match plan {
-            PlacePlan::Var(_) | PlacePlan::SetfExpander(_) => unreachable!(),
+            PlacePlan::Var(sym) => {
+                chunk.emit(Op::GetLocal(val_slot));
+                scope.stack_depth += 1;
+                let _ = self.emit_store_var(*sym, chunk, scope);
+                return;
+            }
+            PlacePlan::SetfExpander(_) => unreachable!(),
             PlacePlan::Car { is_car, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::GetLocal(val_slot));
@@ -1897,6 +2236,45 @@ impl Vm {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::GetLocal(val_slot));
                 chunk.emit(Op::SlotSet(*slot_sym));
+            }
+            PlacePlan::SlotValue { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::GetLocal(sub_slots[1]));
+                chunk.emit(Op::GetLocal(val_slot));
+                chunk.emit(Op::SetSlotDynamic);
+            }
+            PlacePlan::Subseq {
+                seq_expr, end_expr, ..
+            } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::GetLocal(sub_slots[1]));
+                if end_expr.is_some() {
+                    chunk.emit(Op::GetLocal(sub_slots[2]));
+                }
+                chunk.emit(Op::GetLocal(val_slot));
+                chunk.emit(Op::SetSubseq(end_expr.is_some()));
+                // Stack now has `[new_val, updated_short_str_or_nil]`.
+                chunk.emit(Op::Dup);
+                let j_skip = chunk.emit(Op::JumpIfNil(0));
+                if let Some(sr) = seq_expr.as_symbol_raw() {
+                    let sym = SymbolId(sr);
+                    scope.stack_depth += 2;
+                    let _ = self.emit_store_var(sym, chunk, scope);
+                    scope.stack_depth -= 2;
+                }
+                let skip_pc = chunk.code.len() as u32;
+                chunk.code[j_skip] = Op::JumpIfNil(skip_pc);
+                chunk.emit(Op::Pop);
+            }
+            PlacePlan::FillPointer { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::GetLocal(val_slot));
+                chunk.emit(Op::SetFillPointer);
+            }
+            PlacePlan::SymbolValue { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::GetLocal(val_slot));
+                chunk.emit(Op::SetSymbolValue);
             }
             PlacePlan::ListChain { ops, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -1920,6 +2298,94 @@ impl Vm {
         scope.stack_depth += 1;
     }
 
+    fn eval_place_subforms(
+        &mut self,
+        plan: &PlacePlan,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<Vec<u16>, ControlSignal> {
+        let mut sub_slots = Vec::new();
+        match plan {
+            PlacePlan::Var(_) | PlacePlan::SetfExpander(_) => {}
+            PlacePlan::Car { sub_expr, .. } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*sub_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::Elem {
+                seq_expr, idx_expr, ..
+            } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*seq_expr, chunk, scope, macro_env)?;
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*idx_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::Gethash {
+                key_expr,
+                ht_expr,
+                def_expr,
+                ..
+            } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*key_expr, chunk, scope, macro_env)?;
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*ht_expr, chunk, scope, macro_env)?;
+                if let Some(de) = def_expr {
+                    sub_slots.push(scope.stack_depth);
+                    self.compile_expr(*de, chunk, scope, macro_env)?;
+                }
+            }
+            PlacePlan::SlotAcc { inst_expr, .. } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*inst_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::SlotValue {
+                inst_expr,
+                slot_expr,
+                ..
+            } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*inst_expr, chunk, scope, macro_env)?;
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*slot_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::Subseq {
+                seq_expr,
+                start_expr,
+                end_expr,
+                ..
+            } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*seq_expr, chunk, scope, macro_env)?;
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*start_expr, chunk, scope, macro_env)?;
+                if let Some(ee) = end_expr {
+                    sub_slots.push(scope.stack_depth);
+                    self.compile_expr(*ee, chunk, scope, macro_env)?;
+                }
+            }
+            PlacePlan::FillPointer { arr_expr, .. } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*arr_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::SymbolValue { sym_expr, .. } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*sym_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::ListChain { root_expr, .. } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*root_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::SetfFn { args, .. } => {
+                for &arg in args {
+                    sub_slots.push(scope.stack_depth);
+                    self.compile_expr(arg, chunk, scope, macro_env)?;
+                }
+            }
+        }
+        Ok(sub_slots)
+    }
+
     fn compile_rmw_or_set(
         &mut self,
         place: Value,
@@ -1929,7 +2395,7 @@ impl Vm {
         macro_env: &mut LexicalEnv,
         form: Value,
     ) -> Result<(), ControlSignal> {
-        let plan = self.plan_place(place, macro_env, form)?;
+        let plan = self.plan_place(place, scope, macro_env, form)?;
         if let PlacePlan::Var(target_sym) = plan {
             match op {
                 RmwOp::Set(val_expr) => {
@@ -2022,57 +2488,13 @@ impl Vm {
         }
 
         let base_depth = scope.stack_depth;
-        let mut sub_slots = Vec::new();
-        match &plan {
-            PlacePlan::Car { sub_expr, .. } => {
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*sub_expr, chunk, scope, macro_env)?;
-            }
-            PlacePlan::Elem {
-                seq_expr, idx_expr, ..
-            } => {
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*seq_expr, chunk, scope, macro_env)?;
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*idx_expr, chunk, scope, macro_env)?;
-            }
-            PlacePlan::Gethash {
-                key_expr,
-                ht_expr,
-                def_expr,
-                ..
-            } => {
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*key_expr, chunk, scope, macro_env)?;
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*ht_expr, chunk, scope, macro_env)?;
-                if let Some(de) = def_expr {
-                    sub_slots.push(scope.stack_depth);
-                    self.compile_expr(*de, chunk, scope, macro_env)?;
-                }
-            }
-            PlacePlan::SlotAcc { inst_expr, .. } => {
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*inst_expr, chunk, scope, macro_env)?;
-            }
-            PlacePlan::ListChain { root_expr, .. } => {
-                sub_slots.push(scope.stack_depth);
-                self.compile_expr(*root_expr, chunk, scope, macro_env)?;
-            }
-            PlacePlan::SetfFn { args, .. } => {
-                for &arg in args {
-                    sub_slots.push(scope.stack_depth);
-                    self.compile_expr(arg, chunk, scope, macro_env)?;
-                }
-            }
-            PlacePlan::Var(_) | PlacePlan::SetfExpander(_) => unreachable!(),
-        }
+        let sub_slots = self.eval_place_subforms(&plan, chunk, scope, macro_env)?;
 
         match op {
             RmwOp::Set(val_expr) => {
                 self.compile_expr(val_expr, chunk, scope, macro_env)?;
                 let val_slot = scope.stack_depth - 1;
-                Self::emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+                self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
                 chunk.emit(Op::TrimLocals(base_depth));
                 scope.stack_depth = base_depth + 1;
             }
@@ -2082,7 +2504,7 @@ impl Vm {
                 chunk.emit(Op::Add2);
                 scope.stack_depth -= 1;
                 let val_slot = scope.stack_depth - 1;
-                Self::emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+                self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
                 chunk.emit(Op::TrimLocals(base_depth));
                 scope.stack_depth = base_depth + 1;
             }
@@ -2092,7 +2514,7 @@ impl Vm {
                 chunk.emit(Op::Sub2);
                 scope.stack_depth -= 1;
                 let val_slot = scope.stack_depth - 1;
-                Self::emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+                self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
                 chunk.emit(Op::TrimLocals(base_depth));
                 scope.stack_depth = base_depth + 1;
             }
@@ -2102,7 +2524,7 @@ impl Vm {
                 chunk.emit(Op::Cons);
                 scope.stack_depth -= 1;
                 let val_slot = scope.stack_depth - 1;
-                Self::emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+                self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
                 chunk.emit(Op::TrimLocals(base_depth));
                 scope.stack_depth = base_depth + 1;
             }
@@ -2113,7 +2535,7 @@ impl Vm {
                 chunk.emit(Op::Cdr);
                 scope.stack_depth += 1;
                 let tail_slot = scope.stack_depth - 1;
-                Self::emit_write_planned_place(&plan, &sub_slots, tail_slot, chunk, scope);
+                self.emit_write_planned_place(&plan, &sub_slots, tail_slot, chunk, scope);
                 chunk.emit(Op::Pop);
                 scope.stack_depth -= 1;
                 chunk.emit(Op::GetLocal(old_slot));
@@ -2187,8 +2609,18 @@ impl Vm {
         scope: &mut CompilerScope,
         macro_env: &mut LexicalEnv,
     ) -> Result<(), ControlSignal> {
-        // Expand macros and compiler macros first!
-        let mut form = self.macroexpand(raw_form, macro_env)?;
+        // Respect lexical variable shadowing over outer `symbol-macrolet` bindings.
+        let mut form = if let Some(sr) = raw_form.as_symbol_raw()
+            && scope
+                .resolve_or_capture(SymbolId(sr), false)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            raw_form
+        } else {
+            self.macroexpand(raw_form, macro_env)?
+        };
         for _ in 0..64 {
             let Some(cid) = form.as_cons() else {
                 break;
@@ -2274,7 +2706,58 @@ impl Vm {
                     ));
                 };
                 let sym = SymbolId(head_raw);
-                let compile_op = classify_compile_op(self.heap.symbols.name(sym));
+                let mut compile_op = classify_compile_op(self.heap.symbols.name(sym));
+                let local_fn_shadowed = scope.resolve_local_fn(sym).is_some()
+                    || scope.self_fn_sym == Some(sym)
+                    || scope.has_outer_local_fn(sym);
+                if local_fn_shadowed
+                    && matches!(
+                        compile_op,
+                        CompileOp::Add
+                            | CompileOp::Sub
+                            | CompileOp::Mul
+                            | CompileOp::Div
+                            | CompileOp::Inc1
+                            | CompileOp::Dec1
+                            | CompileOp::NumEq
+                            | CompileOp::Lt
+                            | CompileOp::Gt
+                            | CompileOp::Le
+                            | CompileOp::Ge
+                            | CompileOp::Eq
+                            | CompileOp::Not
+                            | CompileOp::Cons
+                            | CompileOp::Car
+                            | CompileOp::Cdr
+                            | CompileOp::Consp
+                            | CompileOp::Listp
+                            | CompileOp::Aref
+                            | CompileOp::Length
+                            | CompileOp::Schar
+                            | CompileOp::CharCode
+                            | CompileOp::CodeChar
+                            | CompileOp::CharEq
+                            | CompileOp::Ash
+                            | CompileOp::Logand
+                            | CompileOp::Logior
+                            | CompileOp::Logxor
+                            | CompileOp::Mod
+                            | CompileOp::Zerop
+                            | CompileOp::Minusp
+                            | CompileOp::Plusp
+                    )
+                {
+                    compile_op = CompileOp::Call;
+                }
+                if !local_fn_shadowed
+                    && Self::is_pure_const_fold_fn(self.heap.symbols.name(sym))
+                    && let Some(const_val) = self.try_eval_pure_const(form, scope, macro_env, 0)
+                {
+                    let c = chunk.add_const(const_val);
+                    chunk.emit(Op::Const(c));
+                    scope.stack_depth += 1;
+                    return Ok(());
+                }
 
                 match compile_op {
                     CompileOp::Quote => {
@@ -2617,7 +3100,7 @@ impl Vm {
                             chunk.emit(Op::Nil);
                             scope.stack_depth += 1;
                         } else {
-                            if (items.len() - 1) % 2 != 0 {
+                            if !(items.len() - 1).is_multiple_of(2) {
                                 return Err(self.make_error(
                                     "COMPILE-BAILOUT",
                                     "Odd SETQ/SETF pairs stay in Tier-0 AST",
@@ -2645,7 +3128,7 @@ impl Vm {
                             chunk.emit(Op::Nil);
                             scope.stack_depth += 1;
                         } else {
-                            if (items.len() - 1) % 2 != 0 {
+                            if !(items.len() - 1).is_multiple_of(2) {
                                 return Err(self.make_error(
                                     "PROGRAM-ERROR",
                                     "PSETQ requires variable/value pairs",
@@ -3191,6 +3674,193 @@ impl Vm {
                         chunk.emit(Op::CollectMV);
                         scope.stack_depth = base_depth + 1;
                     }
+                    CompileOp::MultipleValueSetq => {
+                        if items.len() != 3 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "MULTIPLE-VALUE-SETQ requires (vars form)",
+                                form,
+                            ));
+                        }
+                        let var_vals = self
+                            .heap
+                            .list_to_vec(items[1])
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+                        let mut var_syms = Vec::with_capacity(var_vals.len());
+                        for &v in &var_vals {
+                            let Some(sr) = v.as_symbol_raw() else {
+                                return Err(self.make_error(
+                                    "COMPILE-BAILOUT",
+                                    "Non-symbol MVS target stays in Tier-0 AST",
+                                    form,
+                                ));
+                            };
+                            var_syms.push(SymbolId(sr));
+                        }
+                        let saved_depth = scope.stack_depth;
+                        let single_val = is_obviously_single_value(items[2], &self.heap);
+                        if !single_val {
+                            chunk.emit(Op::ClearMV);
+                        }
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        if single_val {
+                            chunk.emit(Op::ClearMV);
+                        }
+                        if !var_syms.is_empty() {
+                            chunk.emit(Op::BindMultipleValues(var_syms.len() as u16));
+                            scope.stack_depth = saved_depth + var_syms.len() as u16;
+                            for (i, vs) in var_syms.into_iter().enumerate() {
+                                chunk.emit(Op::GetLocal(saved_depth + i as u16));
+                                scope.stack_depth += 1;
+                                self.emit_store_var(vs, chunk, scope)?;
+                                chunk.emit(Op::Pop);
+                                scope.stack_depth -= 1;
+                            }
+                            chunk.emit(Op::GetLocal(saved_depth));
+                            scope.stack_depth += 1;
+                            chunk.emit(Op::TrimLocals(saved_depth));
+                            scope.stack_depth = saved_depth + 1;
+                        }
+                    }
+                    CompileOp::MultipleValueProg1 => {
+                        if items.len() < 2 {
+                            chunk.emit(Op::Nil);
+                            scope.stack_depth += 1;
+                        } else {
+                            let base_depth = scope.stack_depth;
+                            let single_val = is_obviously_single_value(items[1], &self.heap);
+                            if !single_val {
+                                chunk.emit(Op::ClearMV);
+                            }
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            if single_val {
+                                chunk.emit(Op::ClearMV);
+                            }
+                            chunk.emit(Op::PushMV);
+                            scope.stack_depth = base_depth + 2;
+                            for &rest_form in &items[2..] {
+                                self.compile_expr(rest_form, chunk, scope, macro_env)?;
+                                chunk.emit(Op::Pop);
+                                scope.stack_depth = base_depth + 2;
+                            }
+                            chunk.emit(Op::PopMV);
+                            scope.stack_depth = base_depth + 1;
+                        }
+                    }
+                    CompileOp::MultipleValueCall => {
+                        if items.len() < 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "MULTIPLE-VALUE-CALL requires a function argument",
+                                form,
+                            ));
+                        }
+                        let base_depth = scope.stack_depth;
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        for &arg_form in &items[2..] {
+                            let single_val = is_obviously_single_value(arg_form, &self.heap);
+                            if !single_val {
+                                chunk.emit(Op::ClearMV);
+                            }
+                            self.compile_expr(arg_form, chunk, scope, macro_env)?;
+                            if single_val {
+                                chunk.emit(Op::ClearMV);
+                            }
+                            chunk.emit(Op::CollectMV);
+                        }
+                        chunk.emit(Op::ApplyCollectedMV((items.len() - 2) as u8));
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    CompileOp::DestructuringBind => {
+                        self.compile_destructuring_bind(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::Dolist => {
+                        self.compile_dolist(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::Dotimes => {
+                        self.compile_dotimes(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::EvalWhen => {
+                        let run_body = if let Some(&sit_list) = items.get(1)
+                            && let Ok(sits) = self.heap.list_to_vec(sit_list)
+                        {
+                            sits.iter().any(|s| {
+                                s.as_symbol_raw().is_some_and(|sr| {
+                                    let name = self.heap.symbols.name(SymbolId(sr));
+                                    name == "EXECUTE"
+                                        || name == "EVAL"
+                                        || (scope.allow_defun && name == "LOAD-TOPLEVEL")
+                                })
+                            })
+                        } else {
+                            false
+                        };
+                        if run_body {
+                            self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
+                        } else {
+                            chunk.emit(Op::Nil);
+                            scope.stack_depth += 1;
+                        }
+                    }
+                    CompileOp::LoadTimeValue => {
+                        let val_expr = items.get(1).copied().unwrap_or(Value::NIL);
+                        let mut ltv_env = LexicalEnv::new();
+                        let val = self.eval(val_expr, &mut ltv_env)?;
+                        let c = chunk.add_const(val);
+                        chunk.emit(Op::Const(c));
+                        scope.stack_depth += 1;
+                    }
+                    CompileOp::Psetf => {
+                        self.compile_psetf(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::Rotatef => {
+                        self.compile_rotatef_or_shiftf(
+                            &items, true, chunk, scope, macro_env, form,
+                        )?;
+                    }
+                    CompileOp::Shiftf => {
+                        self.compile_rotatef_or_shiftf(
+                            &items, false, chunk, scope, macro_env, form,
+                        )?;
+                    }
+                    CompileOp::SymbolMacrolet => {
+                        if items.len() < 2 {
+                            chunk.emit(Op::Nil);
+                            scope.stack_depth += 1;
+                        } else {
+                            let specs = self
+                                .heap
+                                .list_to_vec(items[1])
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+                            let saved_sm_len = macro_env.symbol_macros.len();
+                            for spec in specs {
+                                let pair = self
+                                    .heap
+                                    .list_to_vec(spec)
+                                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec))?;
+                                if pair.len() == 2
+                                    && let Some(s) = pair[0].as_symbol_raw()
+                                {
+                                    macro_env.bind_symbol_macro(SymbolId(s), pair[1]);
+                                }
+                            }
+                            let res = self.compile_sequence(&items[2..], chunk, scope, macro_env);
+                            macro_env.symbol_macros.truncate(saved_sm_len);
+                            res?;
+                        }
+                    }
+                    CompileOp::Macrolet => {
+                        self.compile_macrolet(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::WithSlots => {
+                        self.compile_with_slots(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::WithOutputToString => {
+                        self.compile_with_output_to_string(&items, chunk, scope, macro_env, form)?;
+                    }
+                    CompileOp::WithInputFromString => {
+                        self.compile_with_input_from_string(&items, chunk, scope, macro_env, form)?;
+                    }
                     CompileOp::Block => {
                         let block_sym = SymbolId(items[1].as_symbol_raw().unwrap_or(0));
                         let saved_depth = scope.stack_depth;
@@ -3215,36 +3885,23 @@ impl Vm {
                         });
                         scope.stack_depth = saved_depth + 1;
                     }
+                    CompileOp::Return => {
+                        let val_expr = items.get(1).copied();
+                        self.compile_return_from_sym(
+                            SymbolId(0),
+                            val_expr,
+                            chunk,
+                            scope,
+                            macro_env,
+                            form,
+                        )?;
+                    }
                     CompileOp::ReturnFrom => {
-                        let saved_depth = scope.stack_depth;
                         let block_sym = SymbolId(items[1].as_symbol_raw().unwrap_or(0));
-                        if let Some(&val_expr) = items.get(2) {
-                            self.compile_expr(val_expr, chunk, scope, macro_env)?;
-                        } else {
-                            chunk.emit(Op::Nil);
-                            scope.stack_depth += 1;
-                        }
-                        let cur_dyn = scope.dyn_depth;
-                        if let Some((_, jumps, target_depth, target_dyn)) =
-                            scope.blocks.iter_mut().rev().find(|b| b.0 == block_sym)
-                        {
-                            let td = *target_depth;
-                            let tdyn = *target_dyn;
-                            Self::emit_unwind_dynamic(cur_dyn, tdyn, chunk);
-                            chunk.emit(Op::TrimLocals(td));
-                            let jmp = chunk.emit(Op::Jump(0));
-                            jumps.push(jmp);
-                            scope.stack_depth = saved_depth + 1;
-                        } else if scope.has_outer_block(block_sym) {
-                            chunk.emit(Op::ReturnFromNonLocal(block_sym));
-                            scope.stack_depth = saved_depth + 1;
-                        } else {
-                            return Err(self.make_error(
-                                "CONTROL-ERROR",
-                                "Unknown BLOCK in RETURN-FROM",
-                                form,
-                            ));
-                        }
+                        let val_expr = items.get(2).copied();
+                        self.compile_return_from_sym(
+                            block_sym, val_expr, chunk, scope, macro_env, form,
+                        )?;
                     }
                     CompileOp::Tagbody => {
                         let cur_depth = scope.stack_depth;
@@ -3442,12 +4099,9 @@ impl Vm {
                                 }
                             }
                             scope.stack_depth += 1;
-                        } else if self.parse_setf_fn_name(items[1]).is_some() {
-                            return Err(self.make_error(
-                                "COMPILE-BAILOUT",
-                                "#'(SETF name) stays in Tier-0 AST",
-                                form,
-                            ));
+                        } else if let Some(base_sym) = self.parse_setf_fn_name(items[1]) {
+                            chunk.emit(Op::GetSetfFn(base_sym));
+                            scope.stack_depth += 1;
                         } else {
                             self.compile_lambda_form(items[1], chunk, scope, macro_env)?;
                         }
@@ -3504,6 +4158,23 @@ impl Vm {
                             self.compile_expr(arg, chunk, scope, macro_env)?;
                             chunk.emit(Op::Mul2);
                             scope.stack_depth -= 1;
+                        }
+                    }
+                    CompileOp::Div if items.len() >= 2 => {
+                        if items.len() == 2 {
+                            let one = chunk.add_const(Value::from_fixnum(1));
+                            chunk.emit(Op::Const(one));
+                            scope.stack_depth += 1;
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            chunk.emit(Op::Div2);
+                            scope.stack_depth -= 1;
+                        } else {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                                chunk.emit(Op::Div2);
+                                scope.stack_depth -= 1;
+                            }
                         }
                     }
                     CompileOp::Inc1 if items.len() == 2 => {
@@ -3589,6 +4260,104 @@ impl Vm {
                     CompileOp::Length if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Length);
+                    }
+                    CompileOp::Schar if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Schar);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::CharCode if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharCode);
+                    }
+                    CompileOp::CodeChar if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CodeChar);
+                    }
+                    CompileOp::CharEq if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharEq2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::Ash if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Ash);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::Logand => match items.len() {
+                        1 => {
+                            let c = chunk.add_const(Value::from_fixnum(-1));
+                            chunk.emit(Op::Const(c));
+                            scope.stack_depth += 1;
+                        }
+                        2 => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        }
+                        _ => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                                chunk.emit(Op::Logand2);
+                                scope.stack_depth -= 1;
+                            }
+                        }
+                    },
+                    CompileOp::Logior => match items.len() {
+                        1 => {
+                            let c = chunk.add_const(Value::from_fixnum(0));
+                            chunk.emit(Op::Const(c));
+                            scope.stack_depth += 1;
+                        }
+                        2 => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        }
+                        _ => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                                chunk.emit(Op::Logior2);
+                                scope.stack_depth -= 1;
+                            }
+                        }
+                    },
+                    CompileOp::Logxor => match items.len() {
+                        1 => {
+                            let c = chunk.add_const(Value::from_fixnum(0));
+                            chunk.emit(Op::Const(c));
+                            scope.stack_depth += 1;
+                        }
+                        2 => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        }
+                        _ => {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            for &arg in &items[2..] {
+                                self.compile_expr(arg, chunk, scope, macro_env)?;
+                                chunk.emit(Op::Logxor2);
+                                scope.stack_depth -= 1;
+                            }
+                        }
+                    },
+                    CompileOp::Mod if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Mod2);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::Zerop if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Zerop);
+                    }
+                    CompileOp::Minusp if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Minusp);
+                    }
+                    CompileOp::Plusp if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Plusp);
                     }
                     CompileOp::Funcall => {
                         if items.len() < 2 {
@@ -3678,6 +4447,611 @@ impl Vm {
         }
     }
 
+    fn compile_return_from_sym(
+        &mut self,
+        block_sym: SymbolId,
+        val_expr: Option<Value>,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        let saved_depth = scope.stack_depth;
+        if let Some(ve) = val_expr {
+            self.compile_expr(ve, chunk, scope, macro_env)?;
+        } else {
+            chunk.emit(Op::Nil);
+            scope.stack_depth += 1;
+        }
+        let cur_dyn = scope.dyn_depth;
+        if let Some((_, jumps, target_depth, target_dyn)) =
+            scope.blocks.iter_mut().rev().find(|b| b.0 == block_sym)
+        {
+            let td = *target_depth;
+            let tdyn = *target_dyn;
+            Self::emit_unwind_dynamic(cur_dyn, tdyn, chunk);
+            chunk.emit(Op::TrimLocals(td));
+            let jmp = chunk.emit(Op::Jump(0));
+            jumps.push(jmp);
+            scope.stack_depth = saved_depth + 1;
+            Ok(())
+        } else if scope.has_outer_block(block_sym) {
+            chunk.emit(Op::ReturnFromNonLocal(block_sym));
+            scope.stack_depth = saved_depth + 1;
+            Ok(())
+        } else {
+            Err(self.make_error("CONTROL-ERROR", "Unknown BLOCK in RETURN-FROM", form))
+        }
+    }
+
+    fn compile_dolist(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            return Err(self.make_error("PROGRAM-ERROR", "DOLIST requires binding list", form));
+        }
+        let spec = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        if spec.len() < 2 || spec.len() > 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DOLIST binding must be (var list [result])",
+                items[1],
+            ));
+        }
+        let Some(var_raw) = spec[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DOLIST var must be a symbol", spec[0]));
+        };
+        let var_sym = SymbolId(var_raw);
+        let result_expr = spec.get(2).copied().unwrap_or(Value::NIL);
+        let g_cur = self.gensym_val("DOLIST-CUR");
+        let block_sym = self.heap.symbols.intern_cl("BLOCK");
+        let tagbody_sym = self.heap.symbols.intern_cl("TAGBODY");
+        let go_sym = self.heap.symbols.intern_cl("GO");
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let if_sym = self.heap.symbols.intern_cl("IF");
+        let unless_sym = self.heap.symbols.intern_cl("UNLESS");
+        let consp_sym = self.heap.symbols.intern_cl("CONSP");
+        let setq_sym = self.heap.symbols.intern_cl("SETQ");
+        let car_sym = self.heap.symbols.intern_cl("CAR");
+        let cdr_sym = self.heap.symbols.intern_cl("CDR");
+        let start_tag = self.gensym_val("DL-START");
+        let end_tag = self.gensym_val("DL-END");
+
+        let mut decls = Vec::new();
+        let mut stmts = Vec::new();
+        for &b in &items[2..] {
+            if self.check_elidable_declare(b)? && stmts.is_empty() {
+                decls.push(b);
+            } else {
+                stmts.push(b);
+            }
+        }
+        // `(block nil (let ((cur list-form) (var nil)) <decls> (tagbody start (unless (consp cur) (go end)) (setq var (car cur)) ,@stmts (setq cur (cdr cur)) (go start) end (setq var nil)) result))`
+        let test_cond = self.heap.list(&[consp_sym, g_cur]);
+        let go_end = self.heap.list(&[go_sym, end_tag]);
+        let exit_chk = self.heap.list(&[unless_sym, test_cond, go_end]);
+        let car_cur = self.heap.list(&[car_sym, g_cur]);
+        let set_var = self.heap.list(&[setq_sym, spec[0], car_cur]);
+        let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
+        let step_cur = self.heap.list(&[setq_sym, g_cur, cdr_cur]);
+        let go_start = self.heap.list(&[go_sym, start_tag]);
+        let clear_var = self.heap.list(&[setq_sym, spec[0], Value::NIL]);
+        let mut tb = vec![tagbody_sym, start_tag, exit_chk, set_var];
+        tb.extend(stmts);
+        tb.push(step_cur);
+        tb.push(go_start);
+        tb.push(end_tag);
+        tb.push(clear_var);
+        let tb_form = self.heap.list(&tb);
+
+        let b_cur = self.heap.list(&[g_cur, spec[1]]);
+        let b_var = self.heap.list(&[spec[0], Value::NIL]);
+        let bindings = self.heap.list(&[b_cur, b_var]);
+        let mut let_parts = vec![let_sym, bindings];
+        let_parts.extend(decls);
+        let_parts.push(tb_form);
+        let_parts.push(if result_expr.is_nil() {
+            Value::NIL
+        } else {
+            self.heap.list(&[if_sym, Value::T, result_expr, Value::NIL])
+        });
+        let _ = var_sym;
+        let let_form = self.heap.list(&let_parts);
+        let block_form = self.heap.list(&[block_sym, Value::NIL, let_form]);
+        self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    fn compile_dotimes(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            return Err(self.make_error("PROGRAM-ERROR", "DOTIMES requires binding list", form));
+        }
+        let spec = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        if spec.len() < 2 || spec.len() > 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DOTIMES binding must be (var count [result])",
+                items[1],
+            ));
+        }
+        if spec[0].as_symbol_raw().is_none() {
+            return Err(self.make_error("PROGRAM-ERROR", "DOTIMES var must be a symbol", spec[0]));
+        }
+        let result_expr = spec.get(2).copied().unwrap_or(Value::NIL);
+        let g_limit = self.gensym_val("DT-LIMIT");
+        let block_sym = self.heap.symbols.intern_cl("BLOCK");
+        let do_sym = self.heap.symbols.intern_cl("DO");
+        let ge_sym = self.heap.symbols.intern_cl(">=");
+        let one_plus = self.heap.symbols.intern_cl("1+");
+
+        let mut decls = Vec::new();
+        let mut stmts = Vec::new();
+        for &b in &items[2..] {
+            if self.check_elidable_declare(b)? && stmts.is_empty() {
+                decls.push(b);
+            } else {
+                stmts.push(b);
+            }
+        }
+        // `(block nil (let ((limit count)) (do ((var 0 (1+ var))) ((>= var limit) result) <decls> ,@stmts)))`
+        let step_expr = self.heap.list(&[one_plus, spec[0]]);
+        let v_clause = self.heap.list(&[spec[0], Value::from_fixnum(0), step_expr]);
+        let l_clause = self.heap.list(&[g_limit, spec[1]]);
+        let var_clauses = self.heap.list(&[l_clause, v_clause]);
+        let end_test = self.heap.list(&[ge_sym, spec[0], g_limit]);
+        let end_clause = self.heap.list(&[end_test, result_expr]);
+        let mut do_parts = vec![do_sym, var_clauses, end_clause];
+        do_parts.extend(decls);
+        do_parts.extend(stmts);
+        let do_form = self.heap.list(&do_parts);
+        let block_form = self.heap.list(&[block_sym, Value::NIL, do_form]);
+        self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    fn append_destructure_bindings(
+        &mut self,
+        pattern: &LambdaList,
+        src_sym: Value,
+        bindings: &mut Vec<Value>,
+    ) {
+        let car_sym = self.heap.symbols.intern_cl("CAR");
+        let cdr_sym = self.heap.symbols.intern_cl("CDR");
+        let if_sym = self.heap.symbols.intern_cl("IF");
+        let not_sym = self.heap.symbols.intern_cl("NOT");
+        let null_sym = self.heap.symbols.intern_cl("NULL");
+        let eq_sym = self.heap.symbols.intern_cl("EQ");
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let getf_sym = self.heap.symbols.intern_cl("GETF");
+
+        if let Some(whole_sym) = pattern.whole {
+            bindings.push(
+                self.heap
+                    .list(&[Value::from_symbol_raw(whole_sym.0), src_sym]),
+            );
+        }
+        let g_cur = self.gensym_val("DB-CUR");
+        bindings.push(self.heap.list(&[g_cur, src_sym]));
+
+        let bind_pat =
+            |vm: &mut Self, p: &ParamPattern, val_expr: Value, b: &mut Vec<Value>| match p {
+                ParamPattern::Symbol(s) => {
+                    b.push(vm.heap.list(&[Value::from_symbol_raw(s.0), val_expr]));
+                }
+                ParamPattern::Destructure(sub) => {
+                    let g_sub = vm.gensym_val("DB-SUB");
+                    b.push(vm.heap.list(&[g_sub, val_expr]));
+                    vm.append_destructure_bindings(sub, g_sub, b);
+                }
+            };
+
+        for req in &pattern.required {
+            let head_expr = self.heap.list(&[car_sym, g_cur]);
+            bind_pat(self, req, head_expr, bindings);
+            let tail_expr = self.heap.list(&[cdr_sym, g_cur]);
+            let next_cur = self.gensym_val("DB-CUR");
+            bindings.push(self.heap.list(&[next_cur, tail_expr]));
+            // Note: we reuse `g_cur` name vs binding a chain? Wait — update cursor symbol isn't needed if we rebind or use `let*` shadowing `g_cur` itself!
+            // Rebinding the same gensym `g_cur` in `LET*` keeps every subsequent step clean!
+            let _ = next_cur;
+            bindings.pop();
+            bindings.push(self.heap.list(&[g_cur, tail_expr]));
+        }
+
+        for opt in &pattern.optional {
+            let g_sup = self.gensym_val("DB-SUP");
+            let null_cur = self.heap.list(&[null_sym, g_cur]);
+            let sup_expr = self.heap.list(&[not_sym, null_cur]);
+            bindings.push(self.heap.list(&[g_sup, sup_expr]));
+            let car_cur = self.heap.list(&[car_sym, g_cur]);
+            let val_expr = self.heap.list(&[if_sym, g_sup, car_cur, opt.default]);
+            bind_pat(self, &opt.pattern, val_expr, bindings);
+            if let Some(sp_sym) = opt.supplied_p {
+                bindings.push(self.heap.list(&[Value::from_symbol_raw(sp_sym.0), g_sup]));
+            }
+            let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
+            let next_expr = self.heap.list(&[if_sym, g_sup, cdr_cur, Value::NIL]);
+            bindings.push(self.heap.list(&[g_cur, next_expr]));
+        }
+
+        if let Some(rest_pat) = &pattern.rest {
+            bind_pat(self, rest_pat, g_cur, bindings);
+        }
+
+        if !pattern.keys.is_empty() {
+            let sentinel = self.gensym_val("DB-MISS");
+            let q_sentinel = self.heap.list(&[quote_sym, sentinel]);
+            for kp in &pattern.keys {
+                let g_got = self.gensym_val("DB-GOT");
+                let g_sup = self.gensym_val("DB-KSUP");
+                let kw_val = Value::from_symbol_raw(kp.keyword.0);
+                let getf_expr = self.heap.list(&[getf_sym, g_cur, kw_val, q_sentinel]);
+                bindings.push(self.heap.list(&[g_got, getf_expr]));
+                let eq_miss = self.heap.list(&[eq_sym, g_got, q_sentinel]);
+                let sup_expr = self.heap.list(&[not_sym, eq_miss]);
+                bindings.push(self.heap.list(&[g_sup, sup_expr]));
+                let val_expr = self.heap.list(&[if_sym, g_sup, g_got, kp.default]);
+                bind_pat(self, &kp.pattern, val_expr, bindings);
+                if let Some(sp_sym) = kp.supplied_p {
+                    bindings.push(self.heap.list(&[Value::from_symbol_raw(sp_sym.0), g_sup]));
+                }
+            }
+        }
+
+        for &(aux_sym, init_expr) in &pattern.aux {
+            bindings.push(
+                self.heap
+                    .list(&[Value::from_symbol_raw(aux_sym.0), init_expr]),
+            );
+        }
+    }
+
+    fn compile_destructuring_bind(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DESTRUCTURING-BIND requires pattern and expression",
+                form,
+            ));
+        }
+        let pattern = self.parse_lambda_list(items[1], true)?;
+        let g_root = self.gensym_val("DB-ROOT");
+        let let_star_sym = self.heap.symbols.intern_cl("LET*");
+        let mut bindings = vec![self.heap.list(&[g_root, items[2]])];
+        self.append_destructure_bindings(&pattern, g_root, &mut bindings);
+        let bind_list = self.heap.list(&bindings);
+        let mut parts = Vec::with_capacity(items.len());
+        parts.push(let_star_sym);
+        parts.push(bind_list);
+        parts.extend_from_slice(&items[3..]);
+        let expanded = self.heap.list(&parts);
+        self.compile_expr(expanded, chunk, scope, macro_env)
+    }
+
+    fn compile_psetf(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() <= 1 {
+            chunk.emit(Op::Nil);
+            scope.stack_depth += 1;
+            return Ok(());
+        }
+        if !(items.len() - 1).is_multiple_of(2) {
+            return Err(self.make_error("PROGRAM-ERROR", "PSETF requires place/value pairs", form));
+        }
+        let base_depth = scope.stack_depth;
+        let mut planned = Vec::with_capacity((items.len() - 1) / 2);
+        for pair in items[1..].as_chunks::<2>().0 {
+            let plan = self.plan_place(pair[0], scope, macro_env, form)?;
+            if matches!(plan, PlacePlan::SetfExpander(_)) {
+                return Err(self.make_error(
+                    "COMPILE-BAILOUT",
+                    "PSETF SETF expander stays in Tier-0 AST",
+                    form,
+                ));
+            }
+            let sub_slots = self.eval_place_subforms(&plan, chunk, scope, macro_env)?;
+            let val_slot = scope.stack_depth;
+            self.compile_expr(pair[1], chunk, scope, macro_env)?;
+            planned.push((plan, sub_slots, val_slot));
+        }
+        for (plan, sub_slots, val_slot) in planned.into_iter().rev() {
+            self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+            chunk.emit(Op::Pop);
+            scope.stack_depth -= 1;
+        }
+        chunk.emit(Op::Nil);
+        chunk.emit(Op::TrimLocals(base_depth));
+        scope.stack_depth = base_depth + 1;
+        Ok(())
+    }
+
+    fn compile_rotatef_or_shiftf(
+        &mut self,
+        items: &[Value],
+        is_rotatef: bool,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        let place_end = if is_rotatef {
+            items.len()
+        } else {
+            if items.len() < 3 {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "SHIFTF requires at least one place and a value",
+                    form,
+                ));
+            }
+            items.len() - 1
+        };
+        if items.len() <= 2 {
+            if is_rotatef {
+                chunk.emit(Op::Nil);
+                scope.stack_depth += 1;
+                return Ok(());
+            }
+        }
+        let base_depth = scope.stack_depth;
+        let mut places = Vec::with_capacity(place_end - 1);
+        for &p in &items[1..place_end] {
+            let plan = self.plan_place(p, scope, macro_env, form)?;
+            if matches!(plan, PlacePlan::SetfExpander(_)) {
+                return Err(self.make_error(
+                    "COMPILE-BAILOUT",
+                    "ROTATEF/SHIFTF SETF expander stays in Tier-0 AST",
+                    form,
+                ));
+            }
+            let sub_slots = self.eval_place_subforms(&plan, chunk, scope, macro_env)?;
+            places.push((plan, sub_slots));
+        }
+        let mut read_slots = Vec::with_capacity(items.len());
+        for (plan, sub_slots) in &places {
+            let slot = scope.stack_depth;
+            if let PlacePlan::Var(sym) = plan {
+                self.emit_load_var(*sym, chunk, scope)?;
+            } else {
+                Self::emit_read_planned_place(plan, sub_slots, chunk, scope);
+            }
+            read_slots.push(slot);
+        }
+        if !is_rotatef {
+            let new_slot = scope.stack_depth;
+            self.compile_expr(items[items.len() - 1], chunk, scope, macro_env)?;
+            read_slots.push(new_slot);
+        }
+        let n = places.len();
+        for (i, (plan, sub_slots)) in places.into_iter().enumerate() {
+            let src_idx = if is_rotatef { (i + 1) % n } else { i + 1 };
+            self.emit_write_planned_place(&plan, &sub_slots, read_slots[src_idx], chunk, scope);
+            chunk.emit(Op::Pop);
+            scope.stack_depth -= 1;
+        }
+        if is_rotatef {
+            chunk.emit(Op::Nil);
+        } else {
+            chunk.emit(Op::GetLocal(read_slots[0]));
+        }
+        scope.stack_depth += 1;
+        chunk.emit(Op::TrimLocals(base_depth));
+        scope.stack_depth = base_depth + 1;
+        Ok(())
+    }
+
+    fn compile_macrolet(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        _form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            chunk.emit(Op::Nil);
+            scope.stack_depth += 1;
+            return Ok(());
+        }
+        let defs = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        let mut saved = Vec::with_capacity(defs.len());
+        for def in defs {
+            let def_parts = self
+                .heap
+                .list_to_vec(def)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, def))?;
+            if def_parts.is_empty() {
+                continue;
+            }
+            let Some(sym_raw) = def_parts[0].as_symbol_raw() else {
+                continue;
+            };
+            let sym = SymbolId(sym_raw);
+            let prev_fn = self.heap.symbols.get(sym).function;
+            let prev_mac = self.heap.symbols.get(sym).is_macro;
+            saved.push((sym, prev_fn, prev_mac));
+            let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
+            let cval = self.make_macro_closure(Some(sym), lambda_tail, macro_env)?;
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.function = cval;
+            entry.is_macro = true;
+        }
+        let res = self.compile_sequence(&items[2..], chunk, scope, macro_env);
+        for (sym, prev_fn, prev_mac) in saved.into_iter().rev() {
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.function = prev_fn;
+            entry.is_macro = prev_mac;
+        }
+        res
+    }
+
+    fn compile_with_slots(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-SLOTS requires slots and instance",
+                form,
+            ));
+        }
+        let slot_entries = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        let g_inst = self.gensym_val("WS-INST");
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let sm_sym = self.heap.symbols.intern_cl("SYMBOL-MACROLET");
+        let sv_sym = self.heap.symbols.intern_cl("SLOT-VALUE");
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let mut sm_bindings = Vec::with_capacity(slot_entries.len());
+        for entry in slot_entries {
+            if let Ok(pair) = self.heap.list_to_vec(entry)
+                && pair.len() == 2
+            {
+                let q_slot = self.heap.list(&[quote_sym, pair[1]]);
+                let exp = self.heap.list(&[sv_sym, g_inst, q_slot]);
+                sm_bindings.push(self.heap.list(&[pair[0], exp]));
+            } else {
+                let q_slot = self.heap.list(&[quote_sym, entry]);
+                let exp = self.heap.list(&[sv_sym, g_inst, q_slot]);
+                sm_bindings.push(self.heap.list(&[entry, exp]));
+            }
+        }
+        let sm_bind_list = self.heap.list(&sm_bindings);
+        let mut sm_parts = vec![sm_sym, sm_bind_list];
+        sm_parts.extend_from_slice(&items[3..]);
+        let sm_form = self.heap.list(&sm_parts);
+        let inst_bind = self.heap.list(&[g_inst, items[2]]);
+        let let_bindings = self.heap.list(&[inst_bind]);
+        let expanded = self.heap.list(&[let_sym, let_bindings, sm_form]);
+        self.compile_expr(expanded, chunk, scope, macro_env)
+    }
+
+    fn compile_with_output_to_string(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-OUTPUT-TO-STRING requires stream spec",
+                form,
+            ));
+        }
+        let spec = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        if spec.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "Missing stream variable", items[1]));
+        }
+        let stream_var = spec[0];
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let make_sym = self.heap.symbols.intern_cl("MAKE-STRING-OUTPUT-STREAM");
+        let get_sym = self.heap.symbols.intern_cl("GET-OUTPUT-STREAM-STRING");
+        let make_call = self.heap.list(&[make_sym]);
+        let stream_bind = self.heap.list(&[stream_var, make_call]);
+        let bindings = self.heap.list(&[stream_bind]);
+        let mut parts = vec![let_sym, bindings];
+        parts.extend_from_slice(&items[2..]);
+        parts.push(self.heap.list(&[get_sym, stream_var]));
+        let expanded = self.heap.list(&parts);
+        self.compile_expr(expanded, chunk, scope, macro_env)
+    }
+
+    fn compile_with_input_from_string(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-INPUT-FROM-STRING requires stream spec",
+                form,
+            ));
+        }
+        let spec = self
+            .heap
+            .list_to_vec(items[1])
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
+        if spec.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-INPUT-FROM-STRING requires var and string",
+                items[1],
+            ));
+        }
+        let stream_var = spec[0];
+        let str_expr = spec[1];
+        let mut start_expr = Value::from_fixnum(0);
+        let mut end_expr = Value::NIL;
+        for pair in spec[2..].chunks(2) {
+            if pair.len() == 2 {
+                let k = self.designator_str(pair[0]);
+                if k == "START" {
+                    start_expr = pair[1];
+                } else if k == "END" {
+                    end_expr = pair[1];
+                }
+            }
+        }
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let make_sym = self.heap.symbols.intern_cl("MAKE-STRING-INPUT-STREAM");
+        let init_call = self.heap.list(&[make_sym, str_expr, start_expr, end_expr]);
+        let stream_bind = self.heap.list(&[stream_var, init_call]);
+        let bindings = self.heap.list(&[stream_bind]);
+        let mut parts = vec![let_sym, bindings];
+        parts.extend_from_slice(&items[2..]);
+        let expanded = self.heap.list(&parts);
+        self.compile_expr(expanded, chunk, scope, macro_env)
+    }
+
     fn compile_tagbody_stmts(
         &mut self,
         stmts: &[Value],
@@ -3757,14 +5131,14 @@ impl Vm {
     ) -> Result<Value, ControlSignal> {
         if self.fuel_remaining.is_none()
             && chunk.has_loop
-            && chunk.param_spec.is_none()
+            && jit_min_max_arity(chunk).is_some()
             && !chunk.has_prologue_box
             && !chunk.has_dyn_prologue
             && chunk.closure_protos.is_empty()
             && let Some(jit) = compile_chunk_to_jit(chunk)
         {
             let uses_cons = chunk.code.iter().any(|op| matches!(op, Op::Cons));
-            if let Some(val) = self.call_jit_with_vm(&jit, initial_args, uses_cons, true) {
+            if let Some(val) = self.call_jit_with_vm(&jit, initial_args, uses_cons, true, true) {
                 self.clear_stale_mv();
                 return Ok(val);
             }
@@ -3805,6 +5179,7 @@ impl Vm {
         jit: &JitCode,
         args: &[Value],
         uses_cons: bool,
+        uses_floats: bool,
         has_loop: bool,
     ) -> Option<Value> {
         let min_spare = if uses_cons {
@@ -3812,9 +5187,25 @@ impl Vm {
         } else {
             0
         };
+        let min_float_spare = if uses_floats {
+            if has_loop { 16_384 } else { 64 }
+        } else {
+            0
+        };
+        if min_float_spare > 0
+            && self
+                .heap
+                .floats
+                .capacity()
+                .saturating_sub(self.heap.floats.len())
+                < min_float_spare
+        {
+            self.heap.floats.reserve(min_float_spare);
+        }
         let jit_entries = &self.jit_entries;
+        let floats = &mut self.heap.floats;
         let (nursery, old, total) = self.heap.conses.jit_buffers_mut(min_spare);
-        jit.call_with_arena(args, nursery, old, total, jit_entries)
+        jit.call_with_heaps(args, nursery, old, total, floats, jit_entries)
     }
 
     #[inline]
@@ -3831,6 +5222,7 @@ impl Vm {
         chunk.jit_attempted = false;
         chunk.jit_callees.clear();
         chunk.jit_uses_cons = false;
+        chunk.jit_uses_floats = false;
         if (bc_idx as usize) < self.jit_entries.len() {
             self.jit_entries[bc_idx as usize] = 0;
         }
@@ -3842,7 +5234,7 @@ impl Vm {
             return None;
         }
         let chunk_meta = &self.bytecode_chunks[bc_idx as usize];
-        if chunk_meta.param_spec.is_some()
+        if jit_min_max_arity(chunk_meta).is_none()
             || chunk_meta.has_prologue_box
             || chunk_meta.has_dyn_prologue
             || !chunk_meta.closure_protos.is_empty()
@@ -3868,8 +5260,9 @@ impl Vm {
         let chunk = &self.bytecode_chunks[bc_idx as usize];
         if let Some(jit) = chunk.jit_code.clone() {
             let uses_cons = chunk.jit_uses_cons;
+            let uses_floats = chunk.jit_uses_floats;
             let has_loop = chunk.has_loop;
-            if let Some(val) = self.call_jit_with_vm(&jit, args, uses_cons, has_loop) {
+            if let Some(val) = self.call_jit_with_vm(&jit, args, uses_cons, uses_floats, has_loop) {
                 self.clear_stale_mv();
                 return Some(val);
             }
@@ -4391,6 +5784,22 @@ impl Vm {
                         stack.push(res);
                     }
                 }
+                Op::Div2 => {
+                    self.clear_stale_mv();
+                    let b = stack.pop().unwrap();
+                    let a = stack.pop().unwrap();
+                    if let (Some(fa), Some(fb)) = (a.as_fixnum(), b.as_fixnum())
+                        && fb != 0
+                        && fa % fb == 0
+                        && let Some(q) = fa.checked_div(fb)
+                        && (Value::MOST_NEGATIVE_FIXNUM..=Value::MOST_POSITIVE_FIXNUM).contains(&q)
+                    {
+                        stack.push(Value::from_fixnum(q));
+                    } else {
+                        let res = self.num_div(a, b)?;
+                        stack.push(res);
+                    }
+                }
                 Op::NumEq2 => {
                     self.clear_stale_mv();
                     let b = stack.pop().unwrap();
@@ -4698,6 +6107,94 @@ impl Vm {
                                     continue;
                                 }
                             }
+                            3 => {
+                                let arg_start = fn_pos + 1;
+                                let plan = bc_try_call!(self.resolve_gf_dispatch(
+                                    idx,
+                                    &stack[arg_start..],
+                                    fn_val
+                                ));
+                                match plan {
+                                    crate::CachedDispatch::SinglePrimary(m_fn) => {
+                                        if let Some((mk, midx)) = m_fn.as_function() {
+                                            let (bc_idx, m_closure) = match mk {
+                                                2 => (Some(midx), None),
+                                                0 => {
+                                                    let ci = midx as usize;
+                                                    let bc = if let Some(b) =
+                                                        self.closures[ci].compiled_bc
+                                                    {
+                                                        Some(b)
+                                                    } else if self.evaluator_mode()
+                                                        != crate::EvaluatorMode::Interpret
+                                                    {
+                                                        self.compile_closure_idx(ci).ok().flatten()
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (bc, Some(midx))
+                                                }
+                                                _ => (None, None),
+                                            };
+                                            if let Some(bc_idx) = bc_idx {
+                                                if argc > 0 {
+                                                    stack.copy_within(fn_pos + 1.., fn_pos);
+                                                }
+                                                stack.pop();
+                                                if m_closure.is_none_or(|_| {
+                                                    self.closures[midx as usize]
+                                                        .upval_cells
+                                                        .is_empty()
+                                                }) && let Some(val) =
+                                                    self.maybe_try_jit_idx(bc_idx, &stack[fn_pos..])
+                                                {
+                                                    stack.truncate(fn_pos);
+                                                    stack.push(val);
+                                                    continue;
+                                                }
+                                                frames.push((
+                                                    cur_slot,
+                                                    pc,
+                                                    frame_base,
+                                                    cur_closure,
+                                                ));
+                                                self.enter_chunk_frame(
+                                                    stack, fn_pos, argc, bc_idx, raw_fn,
+                                                )?;
+                                                cur_slot = Some(bc_idx);
+                                                cur_closure = m_closure;
+                                                frame_base = fn_pos;
+                                                pc = 0;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    crate::CachedDispatch::Steps(steps) => {
+                                        let res = if argc <= 8 {
+                                            let mut buf = [Value::NIL; 8];
+                                            buf[..argc].copy_from_slice(&stack[fn_pos + 1..]);
+                                            stack.truncate(fn_pos);
+                                            let mut env = LexicalEnv::new();
+                                            bc_try_call!(self.exec_next_method_chain(
+                                                &buf[..argc],
+                                                &steps,
+                                                &mut env,
+                                                fn_val
+                                            ))
+                                        } else {
+                                            let call_args: Vec<Value> =
+                                                stack.drain(fn_pos + 1..).collect();
+                                            stack.truncate(fn_pos);
+                                            let mut env = LexicalEnv::new();
+                                            bc_try_call!(self.exec_next_method_chain(
+                                                &call_args, &steps, &mut env, fn_val
+                                            ))
+                                        };
+                                        stack.push(res);
+                                        continue;
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -4849,6 +6346,95 @@ impl Vm {
                                         continue;
                                     }
                                 }
+                                3 => {
+                                    let plan = bc_try_call!(self.resolve_gf_dispatch(
+                                        idx,
+                                        &stack[start..],
+                                        fn_val
+                                    ));
+                                    match plan {
+                                        crate::CachedDispatch::SinglePrimary(m_fn) => {
+                                            if let Some((mk, midx)) = m_fn.as_function() {
+                                                let (bc_idx, m_closure) = match mk {
+                                                    2 => (Some(midx), None),
+                                                    0 => {
+                                                        let ci = midx as usize;
+                                                        let bc = if let Some(b) =
+                                                            self.closures[ci].compiled_bc
+                                                        {
+                                                            Some(b)
+                                                        } else if self.evaluator_mode()
+                                                            != crate::EvaluatorMode::Interpret
+                                                        {
+                                                            self.compile_closure_idx(ci)
+                                                                .ok()
+                                                                .flatten()
+                                                        } else {
+                                                            None
+                                                        };
+                                                        (bc, Some(midx))
+                                                    }
+                                                    _ => (None, None),
+                                                };
+                                                if let Some(bc_idx) = bc_idx {
+                                                    if m_closure.is_none_or(|_| {
+                                                        self.closures[midx as usize]
+                                                            .upval_cells
+                                                            .is_empty()
+                                                    }) && let Some(val) = self
+                                                        .maybe_try_jit_idx(bc_idx, &stack[start..])
+                                                    {
+                                                        stack.truncate(start);
+                                                        stack.push(val);
+                                                        continue;
+                                                    }
+                                                    frames.push((
+                                                        cur_slot,
+                                                        pc,
+                                                        frame_base,
+                                                        cur_closure,
+                                                    ));
+                                                    self.enter_chunk_frame(
+                                                        stack,
+                                                        start,
+                                                        argc as usize,
+                                                        bc_idx,
+                                                        Value::from_symbol_raw(sym.0),
+                                                    )?;
+                                                    cur_slot = Some(bc_idx);
+                                                    cur_closure = m_closure;
+                                                    frame_base = start;
+                                                    pc = 0;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        crate::CachedDispatch::Steps(steps) => {
+                                            let res = if argc <= 8 {
+                                                let mut buf = [Value::NIL; 8];
+                                                buf[..argc as usize]
+                                                    .copy_from_slice(&stack[start..]);
+                                                stack.truncate(start);
+                                                let mut env = LexicalEnv::new();
+                                                bc_try_call!(self.exec_next_method_chain(
+                                                    &buf[..argc as usize],
+                                                    &steps,
+                                                    &mut env,
+                                                    fn_val
+                                                ))
+                                            } else {
+                                                let call_args: Vec<Value> =
+                                                    stack.drain(start..).collect();
+                                                let mut env = LexicalEnv::new();
+                                                bc_try_call!(self.exec_next_method_chain(
+                                                    &call_args, &steps, &mut env, fn_val
+                                                ))
+                                            };
+                                            stack.push(res);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -4892,6 +6478,182 @@ impl Vm {
                     let seq = stack.pop().unwrap_or(Value::NIL);
                     let val = self.seq_length(seq)?;
                     stack.push(val);
+                }
+                Op::Schar => {
+                    self.clear_stale_mv();
+                    let idx_val = stack.pop().unwrap_or(Value::NIL);
+                    let str_val = stack.pop().unwrap_or(Value::NIL);
+                    if self.heap.get_str(str_val).is_none() {
+                        return Err(self.make_error("TYPE-ERROR", "Expected STRING", str_val));
+                    }
+                    let idx = idx_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected non-negative index", idx_val)
+                    })? as usize;
+                    let ch = self
+                        .heap
+                        .get_char_at(str_val, idx)
+                        .map_err(|m| self.make_error("INDEX-ERROR", &m, idx_val))?;
+                    stack.push(Value::from_char(ch));
+                }
+                Op::CharCode => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let c = v.as_char().unwrap_or('\0') as i64;
+                    stack.push(Value::from_fixnum(c));
+                }
+                Op::CodeChar => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let code = v.as_fixnum().unwrap_or(0) as u32;
+                    stack.push(char::from_u32(code).map_or(Value::NIL, Value::from_char));
+                }
+                Op::CharEq2 => {
+                    self.clear_stale_mv();
+                    let b = stack.pop().unwrap_or(Value::NIL);
+                    let a = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(match (a.as_char(), b.as_char()) {
+                        (Some(ca), Some(cb)) if ca == cb => Value::T,
+                        (Some(_), Some(_)) => Value::NIL,
+                        _ => {
+                            let bad = if a.as_char().is_none() { a } else { b };
+                            return Err(self.make_error("TYPE-ERROR", "Expected CHARACTER", bad));
+                        }
+                    });
+                }
+                Op::Ash => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(shift)) = (va.as_fixnum(), vb.as_fixnum()) {
+                        if shift <= 0 {
+                            let s = (-shift) as u64;
+                            let r = if s >= 64 {
+                                if a < 0 { -1 } else { 0 }
+                            } else {
+                                a >> (s as u32)
+                            };
+                            stack.push(Value::from_fixnum(r));
+                        } else if shift < 62 {
+                            let shifted = (a as i128) << (shift as u32);
+                            if (Value::MOST_NEGATIVE_FIXNUM as i128
+                                ..=Value::MOST_POSITIVE_FIXNUM as i128)
+                                .contains(&shifted)
+                            {
+                                stack.push(Value::from_fixnum(shifted as i64));
+                            } else {
+                                let res = BigInt::from_i64(a).shl_bits(shift as u32);
+                                stack.push(self.heap.alloc_bigint(res));
+                            }
+                        } else {
+                            let bits = u32::try_from(shift).map_err(|_| {
+                                self.make_error("ARITHMETIC-ERROR", "ASH shift count too large", vb)
+                            })?;
+                            let res = BigInt::from_i64(a).shl_bits(bits);
+                            stack.push(self.heap.alloc_bigint(res));
+                        }
+                    } else {
+                        let n = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
+                        let shift = self.heap.get_int(vb).unwrap_or(0);
+                        let res = if shift >= 0 {
+                            let bits = u32::try_from(shift).map_err(|_| {
+                                self.make_error("ARITHMETIC-ERROR", "ASH shift count too large", vb)
+                            })?;
+                            n.shl_bits(bits)
+                        } else {
+                            let bits = u32::try_from(-shift).unwrap_or(u32::MAX);
+                            n.shr_bits(bits)
+                        };
+                        stack.push(self.heap.alloc_bigint(res));
+                    }
+                }
+                Op::Logand2 => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
+                        stack.push(Value::from_fixnum(a & b));
+                    } else {
+                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
+                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        stack.push(self.heap.alloc_bigint(a.bitand(&b)));
+                    }
+                }
+                Op::Logior2 => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
+                        stack.push(Value::from_fixnum(a | b));
+                    } else {
+                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
+                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        stack.push(self.heap.alloc_bigint(a.bitor(&b)));
+                    }
+                }
+                Op::Logxor2 => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
+                        stack.push(Value::from_fixnum(a ^ b));
+                    } else {
+                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
+                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        stack.push(self.heap.alloc_bigint(a.bitxor(&b)));
+                    }
+                }
+                Op::Mod2 => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum())
+                        && b != 0
+                        && !(a == i64::MIN && b == -1)
+                    {
+                        let rem = a % b;
+                        let m = if rem != 0 && ((rem < 0) != (b < 0)) {
+                            rem + b
+                        } else {
+                            rem
+                        };
+                        stack.push(Value::from_fixnum(m));
+                    } else {
+                        let (_, rv) = crate::real_div_rem::<0>(self, va, vb)?;
+                        stack.push(rv);
+                    }
+                }
+                Op::Zerop => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let is_z = if let Some(n) = v.as_fixnum() {
+                        n == 0
+                    } else {
+                        self.num_partial_cmp(v, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Equal)
+                    };
+                    stack.push(if is_z { Value::T } else { Value::NIL });
+                }
+                Op::Minusp => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let is_m = if let Some(n) = v.as_fixnum() {
+                        n < 0
+                    } else {
+                        self.num_partial_cmp(v, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Less)
+                    };
+                    stack.push(if is_m { Value::T } else { Value::NIL });
+                }
+                Op::Plusp => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let is_p = if let Some(n) = v.as_fixnum() {
+                        n > 0
+                    } else {
+                        self.num_partial_cmp(v, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Greater)
+                    };
+                    stack.push(if is_p { Value::T } else { Value::NIL });
                 }
                 Op::SetCar => {
                     let new_val = stack.pop().unwrap_or(Value::NIL);
@@ -5013,6 +6775,108 @@ impl Vm {
                             value: val,
                         });
                     }
+                }
+                Op::GetSetfFn(sym) => {
+                    self.clear_stale_mv();
+                    let Some(&fn_val) = self.setf_functions.get(&sym) else {
+                        return Err(self.make_error(
+                            "UNDEFINED-FUNCTION",
+                            &format!(
+                                "The function (SETF {}) is undefined.",
+                                self.heap.symbols.name(sym)
+                            ),
+                            Value::from_symbol_raw(sym.0),
+                        ));
+                    };
+                    stack.push(fn_val);
+                }
+                Op::PushMV => {
+                    let primary = stack.pop().unwrap_or(Value::NIL);
+                    let mv_list = if self.multiple_values.is_empty() {
+                        Value::NIL
+                    } else {
+                        let mvs = std::mem::take(&mut self.multiple_values);
+                        self.heap.list(&mvs)
+                    };
+                    stack.push(mv_list);
+                    stack.push(primary);
+                }
+                Op::PopMV => {
+                    let primary = stack.pop().unwrap_or(Value::NIL);
+                    let mv_list = stack.pop().unwrap_or(Value::NIL);
+                    if mv_list.is_nil() {
+                        self.multiple_values.clear();
+                    } else {
+                        self.multiple_values = self.heap.list_to_vec(mv_list).unwrap_or_default();
+                    }
+                    stack.push(primary);
+                }
+                Op::ApplyCollectedMV(n_forms) => {
+                    let n = n_forms as usize;
+                    let fn_pos = stack.len() - n - 1;
+                    let raw_fn = stack[fn_pos];
+                    let fn_val = if raw_fn.is_symbol() {
+                        self.resolve_callable(raw_fn)?
+                    } else {
+                        raw_fn
+                    };
+                    let mut all_args = Vec::new();
+                    for &mv_list in &stack[fn_pos + 1..] {
+                        if let Ok(mut part) = self.heap.list_to_vec(mv_list) {
+                            all_args.append(&mut part);
+                        }
+                    }
+                    stack.truncate(fn_pos);
+                    let mut env = LexicalEnv::new();
+                    let res = bc_try_call!(self.apply_function(fn_val, &all_args, &mut env));
+                    stack.push(res);
+                }
+                Op::SetSlotDynamic => {
+                    let new_val = stack.pop().unwrap_or(Value::NIL);
+                    let slot_val = stack.pop().unwrap_or(Value::NIL);
+                    let inst = stack.pop().unwrap_or(Value::NIL);
+                    let slot_sym = SymbolId(slot_val.as_symbol_raw().unwrap_or(0));
+                    bc_try_call!(self.write_instance_slot(inst, slot_sym, new_val, slot_val));
+                    stack.push(new_val);
+                }
+                Op::SetSubseq(has_end) => {
+                    let new_val = stack.pop().unwrap_or(Value::NIL);
+                    let end_val = if has_end {
+                        stack.pop().unwrap_or(Value::NIL)
+                    } else {
+                        Value::NIL
+                    };
+                    let start_val = stack.pop().unwrap_or(Value::NIL);
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let updated_opt = bc_try_call!(
+                        self.write_subseq_place(seq, start_val, end_val, new_val, seq)
+                    );
+                    stack.push(new_val);
+                    stack.push(updated_opt.unwrap_or(Value::NIL));
+                }
+                Op::SetFillPointer => {
+                    let fp_val = stack.pop().unwrap_or(Value::NIL);
+                    let arr = stack.pop().unwrap_or(Value::NIL);
+                    let fp = fp_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                        self.make_error(
+                            "TYPE-ERROR",
+                            "FILL-POINTER must be a non-negative integer",
+                            fp_val,
+                        )
+                    })? as usize;
+                    self.heap
+                        .set_vector_fill_pointer(arr, fp)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, arr))?;
+                    stack.push(fp_val);
+                }
+                Op::SetSymbolValue => {
+                    let new_val = stack.pop().unwrap_or(Value::NIL);
+                    let sym_val = stack.pop().unwrap_or(Value::NIL);
+                    let Some(sr) = sym_val.as_symbol_raw() else {
+                        return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
+                    };
+                    self.heap.symbols.get_mut(SymbolId(sr)).value = new_val;
+                    stack.push(new_val);
                 }
                 Op::TrimLocals(keep) => {
                     let top_val = stack.pop().unwrap_or(Value::NIL);
@@ -5202,10 +7066,30 @@ const fn is_inline_jit_const(v: Value) -> bool {
     matches!(
         v.tag(),
         Tag::Fixnum | Tag::Symbol | Tag::Char | Tag::SingleFloat
-    )
+    ) || matches!(v.as_heap_number(), Some((0, _)))
+}
+
+fn jit_min_max_arity(chunk: &BytecodeChunk) -> Option<(u16, u16)> {
+    if let Some(ref spec) = chunk.param_spec {
+        if spec.has_rest
+            || spec.has_keys
+            || !spec.opt_supplied_p.iter().all(|&b| !b)
+            || spec
+                .max_arity
+                .is_none_or(|m| m > 8 || m != spec.total_param_slots)
+        {
+            return None;
+        }
+        Some((spec.min_arity, spec.max_arity?))
+    } else if chunk.arity <= 8 {
+        Some((chunk.arity, chunk.arity))
+    } else {
+        None
+    }
 }
 
 fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
+    let (min_a, max_a) = jit_min_max_arity(chunk)?;
     let const_inline = |idx: u32| -> Option<Value> {
         let v = *chunk.consts.get(idx as usize)?;
         is_inline_jit_const(v).then_some(v)
@@ -5222,9 +7106,11 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Jump(t) => JitOp::Jump(t),
         Op::JumpIfNil(t) => JitOp::JumpIfNil(t),
         Op::JumpIfTruthy(t) => JitOp::JumpIfTruthy(t),
+        Op::JumpIfBound { slot, target } => JitOp::JumpIfBound { slot, target },
         Op::Add2 => JitOp::Add2,
         Op::Sub2 => JitOp::Sub2,
         Op::Mul2 => JitOp::Mul2,
+        Op::Div2 => JitOp::Div2,
         Op::NumEq2 => JitOp::Cmp2(JitCmp::NumEq),
         Op::Lt2 => JitOp::Cmp2(JitCmp::Lt),
         Op::Gt2 => JitOp::Cmp2(JitCmp::Gt),
@@ -5237,6 +7123,17 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Cdr => JitOp::Cdr,
         Op::Consp => JitOp::Consp,
         Op::Listp => JitOp::Listp,
+        Op::CharCode => JitOp::CharCode,
+        Op::CodeChar => JitOp::CodeChar,
+        Op::CharEq2 => JitOp::CharEq2,
+        Op::Ash => JitOp::Ash,
+        Op::Logand2 => JitOp::Logand2,
+        Op::Logior2 => JitOp::Logior2,
+        Op::Logxor2 => JitOp::Logxor2,
+        Op::Mod2 => JitOp::Mod2,
+        Op::Zerop => JitOp::Zerop,
+        Op::Minusp => JitOp::Minusp,
+        Op::Plusp => JitOp::Plusp,
         Op::AddLocalLocal { lhs, rhs } => JitOp::AddLocalLocal { lhs, rhs },
         Op::SubLocalLocal { lhs, rhs } => JitOp::SubLocalLocal { lhs, rhs },
         Op::AddLocalConst { slot, const_idx } => JitOp::AddLocalConst {
@@ -5323,11 +7220,14 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::CallGlobal { sym, argc }
             if chunk.allow_self_call
                 && chunk.name == Some(sym)
-                && u16::from(argc) == chunk.arity =>
+                && u16::from(argc) >= min_a
+                && u16::from(argc) <= max_a =>
         {
             JitOp::CallSelf(argc)
         }
-        Op::CallSelf(argc) if u16::from(argc) == chunk.arity => JitOp::CallSelf(argc),
+        Op::CallSelf(argc) if u16::from(argc) >= min_a && u16::from(argc) <= max_a => {
+            JitOp::CallSelf(argc)
+        }
         Op::TailCallSelf(argc) => JitOp::TailCallSelf(argc),
         Op::TrimLocals(k) => JitOp::TrimLocals(k),
         Op::Truncate(k) => JitOp::Truncate(k),
@@ -5383,6 +7283,11 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Cdr
             | Op::Consp
             | Op::Listp
+            | Op::CharCode
+            | Op::CodeChar
+            | Op::Zerop
+            | Op::Minusp
+            | Op::Plusp
             | Op::AddAssignLocal { .. }
             | Op::AddConstAssignLocal { .. }
             | Op::SubConstAssignLocal { .. } => {
@@ -5394,6 +7299,13 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             Op::Add2
             | Op::Sub2
             | Op::Mul2
+            | Op::Div2
+            | Op::Ash
+            | Op::Logand2
+            | Op::Logior2
+            | Op::Logxor2
+            | Op::Mod2
+            | Op::CharEq2
             | Op::NumEq2
             | Op::Lt2
             | Op::Gt2
@@ -5412,7 +7324,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 visit(pc + 1, nd, &mut depths, &mut work)?;
                 visit(t as usize, nd, &mut depths, &mut work)?;
             }
-            Op::JumpIfNotLeLocal { target, .. }
+            Op::JumpIfBound { target, .. }
+            | Op::JumpIfNotLeLocal { target, .. }
             | Op::JumpIfNotLtLocal { target, .. }
             | Op::JumpIfNotGeLocal { target, .. }
             | Op::JumpIfNotGtLocal { target, .. }
@@ -5459,13 +7372,13 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::GetUpval(_)
             | Op::SetUpval(_)
             | Op::MakeClosure(_)
-            | Op::JumpIfBound { .. }
             | Op::Eql2
             | Op::ClearMV
             | Op::CallIndirect(_)
             | Op::RaiseTypeError
             | Op::Aref
             | Op::Length
+            | Op::Schar
             | Op::SetCar
             | Op::SetCdr
             | Op::SetElem(_)
@@ -5478,7 +7391,15 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SignalCondition(_)
             | Op::BindDynamic(_)
             | Op::UnbindDynamic(_)
-            | Op::ReturnFromNonLocal(_) => return None,
+            | Op::ReturnFromNonLocal(_)
+            | Op::GetSetfFn(_)
+            | Op::PushMV
+            | Op::PopMV
+            | Op::ApplyCollectedMV(_)
+            | Op::SetSlotDynamic
+            | Op::SetSubseq(_)
+            | Op::SetFillPointer
+            | Op::SetSymbolValue => return None,
         }
     }
     Some(depths)
@@ -5539,6 +7460,10 @@ const fn relocate_jit_op_slots(op: JitOp, base: u16) -> JitOp {
             imm,
             target,
         },
+        JitOp::JumpIfBound { slot, target } => JitOp::JumpIfBound {
+            slot: slot + base,
+            target,
+        },
         JitOp::TrimLocals(k) => JitOp::TrimLocals(k + base),
         JitOp::Truncate(k) => JitOp::Truncate(k + base),
         other => other,
@@ -5549,6 +7474,7 @@ fn remap_jit_branch_target(op: &mut JitOp, new_target: u32) {
     let (JitOp::Jump(t)
     | JitOp::JumpIfNil(t)
     | JitOp::JumpIfTruthy(t)
+    | JitOp::JumpIfBound { target: t, .. }
     | JitOp::JumpIfNotCmpLocal { target: t, .. }
     | JitOp::JumpIfNotCmpLocalConst { target: t, .. }) = op
     else {
@@ -5561,6 +7487,7 @@ struct LoweredJitOps {
     ops: Vec<JitOp>,
     callees: Vec<(SymbolId, Value)>,
     uses_cons: bool,
+    uses_floats: bool,
 }
 
 fn merge_callees(dst: &mut Vec<(SymbolId, Value)>, items: &[(SymbolId, Value)]) {
@@ -5623,18 +7550,24 @@ impl crate::Vm {
             return false;
         }
         self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
-        visiting.push(bc_idx);
         let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let Some((min_arity, max_arity)) = jit_min_max_arity(&chunk) else {
+            return false;
+        };
+        visiting.push(bc_idx);
         let lowered = self.lower_chunk_to_jit_ops(&chunk, 0, visiting);
         visiting.pop();
 
         let Some(lowered) = lowered else {
             return false;
         };
-        let Some(jit) = compile_jit(&JitProgram {
-            arity: chunk.arity,
-            ops: lowered.ops,
-        }) else {
+        let Some(jit) = compile_jit_with_min_arity(
+            &JitProgram {
+                arity: max_arity,
+                ops: lowered.ops,
+            },
+            min_arity,
+        ) else {
             return false;
         };
         if self.jit_entries.len() < self.bytecode_chunks.len() {
@@ -5644,6 +7577,7 @@ impl crate::Vm {
         let slot = &mut self.bytecode_chunks[bc_idx as usize];
         slot.jit_callees = lowered.callees;
         slot.jit_uses_cons = lowered.uses_cons;
+        slot.jit_uses_floats = lowered.uses_floats;
         slot.jit_code = Some(jit);
         true
     }
@@ -5654,16 +7588,17 @@ impl crate::Vm {
         inline_depth: u8,
         visiting: &mut Vec<u32>,
     ) -> Option<LoweredJitOps> {
-        if chunk.param_spec.is_some() || chunk.has_prologue_box || !chunk.closure_protos.is_empty()
-        {
+        let (min_arity, max_arity) = jit_min_max_arity(chunk)?;
+        if chunk.has_prologue_box || chunk.has_dyn_prologue || !chunk.closure_protos.is_empty() {
             return None;
         }
-        let depths = compute_chunk_depths(&chunk.code, chunk.arity)?;
+        let depths = compute_chunk_depths(&chunk.code, max_arity)?;
         let mut out_ops = Vec::with_capacity(chunk.code.len());
         let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
         let mut caller_jumps = Vec::new();
         let mut callees: Vec<(SymbolId, Value)> = Vec::new();
         let mut uses_cons = false;
+        let mut uses_floats = false;
 
         for (pc, &op) in chunk.code.iter().enumerate() {
             pc_to_out[pc] = out_ops.len() as u32;
@@ -5673,7 +7608,8 @@ impl crate::Vm {
             if let Op::CallGlobal { sym, argc } = op
                 && !(chunk.allow_self_call
                     && chunk.name == Some(sym)
-                    && u16::from(argc) == chunk.arity)
+                    && u16::from(argc) >= min_arity
+                    && u16::from(argc) <= max_arity)
             {
                 let mut fn_val = self.heap.symbols.get(sym).function;
                 if let Some((0, c_idx)) = fn_val.as_function()
@@ -5686,10 +7622,12 @@ impl crate::Vm {
                     return None;
                 };
                 let callee_chunk_meta = &self.bytecode_chunks[callee_bc as usize];
+                let (c_min, c_max) = jit_min_max_arity(callee_chunk_meta)?;
                 if callee_bc > u32::from(u16::MAX)
-                    || callee_chunk_meta.arity != u16::from(argc)
-                    || callee_chunk_meta.param_spec.is_some()
+                    || u16::from(argc) < c_min
+                    || u16::from(argc) > c_max
                     || callee_chunk_meta.has_prologue_box
+                    || callee_chunk_meta.has_dyn_prologue
                     || !callee_chunk_meta.closure_protos.is_empty()
                 {
                     return None;
@@ -5697,6 +7635,7 @@ impl crate::Vm {
                 merge_callees(&mut callees, &[(sym, fn_val)]);
 
                 let can_inline = inline_depth < 2
+                    && u16::from(argc) == c_max
                     && !visiting.contains(&callee_bc)
                     && self.bytecode_chunks[callee_bc as usize].code.len() <= 32
                     && !self.bytecode_chunks[callee_bc as usize].has_backward_jump();
@@ -5709,31 +7648,59 @@ impl crate::Vm {
                     if let Some(sub) = inlined {
                         merge_callees(&mut callees, &sub.callees);
                         uses_cons |= sub.uses_cons;
+                        uses_floats |= sub.uses_floats;
                         let base = d - u16::from(argc);
                         splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
                         continue;
                     }
                 }
 
-                // Fallback to direct cross-chunk BLR (`CallExtern`): eagerly JIT callee!
+                // Fallback to direct cross-chunk BLR (`CallExtern` / `CallExternPadded`): eagerly JIT callee!
                 if !visiting.contains(&callee_bc) {
                     let _ = self.try_compile_chunk_jit_idx(callee_bc, visiting);
                     let callee_slot = &self.bytecode_chunks[callee_bc as usize];
                     let extra_callees = callee_slot.jit_callees.clone();
                     let extra_cons = callee_slot.jit_uses_cons;
+                    let extra_floats = callee_slot.jit_uses_floats;
                     merge_callees(&mut callees, &extra_callees);
                     uses_cons |= extra_cons;
+                    uses_floats |= extra_floats;
                 }
-                out_ops.push(JitOp::CallExtern {
-                    callee_idx: callee_bc as u16,
-                    argc,
-                });
+                if u16::from(argc) == c_max {
+                    out_ops.push(JitOp::CallExtern {
+                        callee_idx: callee_bc as u16,
+                        argc,
+                    });
+                } else {
+                    out_ops.push(JitOp::CallExternPadded {
+                        callee_idx: callee_bc as u16,
+                        argc,
+                        pad_to: c_max as u8,
+                    });
+                }
                 continue;
             }
 
             let jit_op = map_simple_jit_op(chunk, op)?;
             if matches!(jit_op, JitOp::Cons) {
                 uses_cons = true;
+            }
+            if matches!(
+                jit_op,
+                JitOp::Add2
+                    | JitOp::Sub2
+                    | JitOp::Mul2
+                    | JitOp::Div2
+                    | JitOp::AddLocalLocal { .. }
+                    | JitOp::SubLocalLocal { .. }
+                    | JitOp::AddLocalConst { .. }
+                    | JitOp::SubLocalConst { .. }
+                    | JitOp::AddAssignLocal { .. }
+                    | JitOp::AddConstAssignLocal { .. }
+                    | JitOp::SubConstAssignLocal { .. }
+                    | JitOp::Const(_)
+            ) {
+                uses_floats = true;
             }
             if jit_op.branch_target().is_some() {
                 caller_jumps.push(out_ops.len());
@@ -5751,6 +7718,7 @@ impl crate::Vm {
             ops: out_ops,
             callees,
             uses_cons,
+            uses_floats,
         })
     }
 }
@@ -5760,9 +7728,8 @@ impl crate::Vm {
 /// Returns `None` cleanly whenever an opcode or constant requires Tier-1 runtime/heap support.
 #[must_use]
 pub fn compile_chunk_to_jit(chunk: &BytecodeChunk) -> Option<Arc<JitCode>> {
-    if chunk.arity > 8
-        || chunk.code.is_empty()
-        || chunk.param_spec.is_some()
+    let (min_arity, max_arity) = jit_min_max_arity(chunk)?;
+    if chunk.code.is_empty()
         || chunk.has_prologue_box
         || chunk.has_dyn_prologue
         || !chunk.closure_protos.is_empty()
@@ -5773,10 +7740,13 @@ pub fn compile_chunk_to_jit(chunk: &BytecodeChunk) -> Option<Arc<JitCode>> {
     for &op in &chunk.code {
         ops.push(map_simple_jit_op(chunk, op)?);
     }
-    compile_jit(&JitProgram {
-        arity: chunk.arity,
-        ops,
-    })
+    compile_jit_with_min_arity(
+        &JitProgram {
+            arity: max_arity,
+            ops,
+        },
+        min_arity,
+    )
 }
 
 #[inline(always)]

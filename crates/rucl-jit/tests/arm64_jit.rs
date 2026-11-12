@@ -113,12 +113,17 @@ fn jit_compiles_recursive_tak_and_tail_call_self() {
         ]),
         Some(Value::from_fixnum(-5))
     );
+    // Mixed fixnum + single-float now executes natively; non-numbers still deopt cleanly.
     assert_eq!(
         tak_code.call(&[
             Value::from_fixnum(10),
             Value::from_fixnum(5),
             Value::from_f32(1.0),
         ]),
+        Some(Value::from_fixnum(5))
+    );
+    assert_eq!(
+        tak_code.call(&[Value::from_fixnum(10), Value::from_fixnum(5), Value::NIL]),
         None
     );
 
@@ -597,14 +602,24 @@ fn jit_supports_single_float_arith_cmp_and_nan_deopt() {
         .expect("single float arith result");
     assert_eq!(res.as_f32(), Some(8.0_f32));
 
-    // Mixed float + fixnum must deopt cleanly!
-    assert_eq!(
-        arith.call_with_arena(
+    // Mixed float + fixnum promotes cleanly in native ARM64; non-numbers deopt!
+    let mixed = arith
+        .call_with_arena(
             &[
                 Value::from_f32(2.0),
                 Value::from_fixnum(3),
-                Value::from_f32(2.0)
+                Value::from_f32(2.0),
             ],
+            &mut scratch,
+            &[],
+            &mut total,
+            &[],
+        )
+        .expect("mixed single float + fixnum result");
+    assert_eq!(mixed.as_f32(), Some(7.5_f32));
+    assert_eq!(
+        arith.call_with_arena(
+            &[Value::from_f32(2.0), Value::NIL, Value::from_f32(2.0)],
             &mut scratch,
             &[],
             &mut total,
@@ -664,10 +679,21 @@ fn jit_supports_single_float_arith_cmp_and_nan_deopt() {
             Some(Value::NIL),
             "NaN must compare false for {cmp:?}"
         );
-        // Mixed fixnum + float in Cmp2 must deopt cleanly
+        // Mixed fixnum + float in Cmp2 compares natively; non-numbers deopt cleanly!
         assert_eq!(
             p.call_with_arena(
                 &[Value::from_fixnum(1), Value::from_f32(2.0)],
+                &mut scratch,
+                &[],
+                &mut total,
+                &[]
+            ),
+            Some(if expect_1_2 { Value::T } else { Value::NIL }),
+            "1 vs 2.0 for {cmp:?}"
+        );
+        assert_eq!(
+            p.call_with_arena(
+                &[Value::from_fixnum(1), Value::NIL],
                 &mut scratch,
                 &[],
                 &mut total,

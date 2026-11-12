@@ -2079,3 +2079,275 @@ fn ansi_p25_tree_equal_subseq_arrays_and_rotate_byte() {
         "(T T #(20 30) #(20 30) (NIL 0) 5 99 24 -129)"
     );
 }
+
+#[test]
+fn ansi_p26_tier1_no_bailouts() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (defclass p26-box () ((x :initarg :x :accessor p26-box-x)))
+               (defun p26-dolist-dotimes (lst n)
+                 (let ((acc 0))
+                   (dolist (x lst)
+                     (when (> x 10) (return (- x)))
+                     (incf acc x))
+                   (dotimes (i n acc)
+                     (incf acc i))))
+               (defun p26-dbind (tree)
+                 (destructuring-bind (a (b &optional (c 10)) &key (k 2)) tree
+                   (+ a b c k)))
+               (defun p26-mvs-mvp1 (x y)
+                 (let ((a 0) (b 0))
+                   (let ((p (multiple-value-setq (a b) (values x y 99)))
+                         (m (multiple-value-list
+                              (multiple-value-prog1 (values (+ x 1) (+ y 2))
+                                (setq a (+ a 10))))))
+                     (list p a b m))))
+               (defun p26-rotate-shift-psetf (a b c)
+                 (psetf a b b a)
+                 (rotatef a b c)
+                 (let ((old (shiftf a b c 99)))
+                   (list old a b c)))
+               (defun p26-sym-mac-and-wots (s)
+                 (macrolet ((twice (z) `(+ ,z ,z)))
+                   (symbol-macrolet ((bump (twice 5)))
+                     (with-output-to-string (out)
+                       (princ bump out)
+                       (with-input-from-string (in s)
+                         (princ (read in) out))))))
+               (defun p26-slot-and-subseq (box str)
+                 (let ((s (copy-seq str)))
+                   (setf (slot-value box 'x) 42)
+                   (setf (subseq s 1 3) \"ZZ\")
+                   (list (slot-value box 'x) s)))
+               (defun p26-ew-ltv ()
+                 (list (eval-when (:execute) 7)
+                       (eval-when (:compile-toplevel) 8)
+                       (load-time-value (+ 20 22))))
+               (defun (setf p26-acc) (v box)
+                 (setf (p26-box-x box) v))
+               (defun p26-setf-fn-ref (box v)
+                 (funcall #'(setf p26-acc) v box))
+               (dolist (fn '(p26-dolist-dotimes p26-dbind p26-mvs-mvp1
+                             p26-rotate-shift-psetf p26-sym-mac-and-wots
+                             p26-slot-and-subseq p26-ew-ltv p26-setf-fn-ref))
+                 (compile fn))
+               (let ((b (make-instance 'p26-box :x 1)))
+                 (list
+                   (every (lambda (fn)
+                            (not (null (search \"FUNCTION 2:\" (format nil \"~S\" (symbol-function fn))))))
+                          '(p26-dolist-dotimes p26-dbind p26-mvs-mvp1
+                            p26-rotate-shift-psetf p26-sym-mac-and-wots
+                            p26-slot-and-subseq p26-ew-ltv p26-setf-fn-ref))
+                   (p26-dolist-dotimes '(1 2 3) 4)
+                   (p26-dolist-dotimes '(1 15 3) 4)
+                   (p26-dbind '(1 (2 3) :k 4))
+                   (p26-dbind '(1 (2)))
+                   (p26-mvs-mvp1 5 6)
+                   (p26-rotate-shift-psetf 1 2 3)
+                   (p26-sym-mac-and-wots \"abc\")
+                   (p26-slot-and-subseq b \"hello\")
+                   (p26-ew-ltv)
+                   (progn (p26-setf-fn-ref b 77) (p26-box-x b)))))",
+        )
+        .expect("Phase 26 Tier-1 no-bailout test should evaluate cleanly");
+    assert_eq!(
+        vm.heap.prin1(val),
+        "(T 12 7 10 15 (5 15 6 (6 8)) (1 3 2 99) \"10ABC\" (42 \"hZZlo\") (7 NIL 42) 77)"
+    );
+}
+
+#[test]
+fn ansi_p26_clos_cache_and_invalidation() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (defclass p26-base () ((v :initarg :v :reader p26-v)))
+               (defclass p26-sub (p26-base) ())
+               (defgeneric p26-op (x y))
+               (defmethod p26-op ((x p26-base) y) (+ (p26-v x) y))
+               (defmethod p26-op ((x p26-sub) y) (* (p26-v x) y))
+               (defgeneric p26-comb (x))
+               (defmethod p26-comb ((x p26-base)) (list 'base (p26-v x)))
+               (defmethod p26-comb :before ((x p26-sub)) nil)
+               (defmethod p26-comb ((x p26-sub)) (cons 'sub (call-next-method)))
+               (defun p26-call-loop (a b k)
+                 (let ((sum 0))
+                   (dotimes (i 20) (incf sum (p26-op a i)))
+                   (dotimes (i 20) (incf sum (p26-op b i)))
+                   (list sum (p26-comb b) (p26-op k 3))))
+               (compile 'p26-call-loop)
+               (let ((a (make-instance 'p26-base :v 10))
+                     (b (make-instance 'p26-sub :v 10)))
+                 (let ((r1 (p26-call-loop a b a)))
+                   ;; Dynamically redefine specialized + eql methods after cache warmup.
+                   (defmethod p26-op ((x p26-sub) y) (+ 1000 (* (p26-v x) y)))
+                   (defmethod p26-op ((x integer) (y (eql 3))) (+ x 777))
+                   (let ((r2 (p26-call-loop a b 5)))
+                     (list r1 r2)))))",
+        )
+        .expect("CLOS dispatch cache & invalidation test should evaluate");
+    // Before redefinition: a => sum_{0..19}(10+i)=390, b => sum_{0..19}(10*i)=1900 => 2290; (p26-op a 3)=13
+    // After redefinition: b => 20*1000 + 1900 = 21900, + 390 = 22290; (p26-op 5 3)=782
+    assert_eq!(
+        vm.heap.prin1(val),
+        "((2290 (SUB BASE 10) 13) (22290 (SUB BASE 10) 782))"
+    );
+}
+
+#[test]
+fn ansi_p26_fast_opcodes_and_const_fold() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (defun p26-folded ()
+                 (mod (expt 12345 19) 1000000007))
+               (defun p26-fast-ops (s vec n)
+                 (let ((c (schar s 1))
+                       (v (svref vec 2)))
+                   (list c
+                         (char s 0)
+                         (char-code c)
+                         (code-char (+ (char-code c) 1))
+                         (char= c #\\b)
+                         (logand (logior (ash n 2) 3) 255)
+                         (logxor n 5)
+                         (mod n 7)
+                         v
+                         (zerop (- n 19))
+                         (minusp (- n))
+                         (plusp n))))
+               (compile 'p26-folded)
+               (compile 'p26-fast-ops)
+               (list (p26-folded)
+                     (p26-fast-ops \"abc\" #(10 20 30) 19)
+                     (disassemble #'p26-folded)
+                     (disassemble #'p26-fast-ops)))",
+        )
+        .expect("Fast opcodes & const fold test should evaluate");
+    let items = vm.heap.list_to_vec(val).unwrap();
+    assert_eq!(vm.heap.prin1(items[0]), "879946123");
+    assert_eq!(
+        vm.heap.prin1(items[1]),
+        "(#\\b #\\a 98 #\\c T 79 22 5 30 T T T)"
+    );
+    let dis_folded = vm.heap.get_str(items[2]).unwrap();
+    assert!(
+        !dis_folded.contains("CallGlobal"),
+        "p26-folded must constant-fold without CallGlobal, got:\n{dis_folded}"
+    );
+    let dis_fast = vm.heap.get_str(items[3]).unwrap();
+    for expected in [
+        "Schar", "CharCode", "CodeChar", "CharEq2", "Ash", "Logior2", "Logand2", "Logxor2", "Mod2",
+        "Zerop", "Minusp", "Plusp",
+    ] {
+        assert!(
+            dis_fast.contains(expected),
+            "p26-fast-ops must emit {expected}, got:\n{dis_fast}"
+        );
+    }
+    assert_eq!(
+        dis_fast.matches("CallGlobal").count(),
+        1,
+        "p26-fast-ops should only CallGlobal for LIST, got:\n{dis_fast}"
+    );
+}
+
+#[test]
+fn ansi_p26_jit_widened() {
+    let mut vm = Vm::new();
+    let val = vm
+        .eval_str(
+            "(progn
+               (defun p26-jit-opt (a &optional (b 10))
+                 (let ((acc 0))
+                   (dotimes (i b acc)
+                     (setq acc (+ acc (logand (+ a i) 7))))))
+               (defun p26-jit-dfloat (lat min-lat max-lat &optional (n 25))
+                 (let ((lo min-lat)
+                       (hi max-lat)
+                       (bits 0))
+                   (dotimes (i n bits)
+                     (let ((mid (/ (+ lo hi) 2.0d0)))
+                       (if (>= lat mid)
+                           (progn
+                             (setq bits (logior (ash bits 1) 1))
+                             (setq lo mid))
+                           (progn
+                             (setq bits (ash bits 1))
+                             (setq hi mid)))))))
+               (defun p26-jit-bits-chars (ch k)
+                 (let ((code (char-code ch)))
+                   (+ (logxor (logand (ash code 2) 255) (mod k 7))
+                      (if (char= (code-char code) ch) 1 0)
+                      (if (zerop (- k k)) 10 0)
+                      (if (plusp k) 2 0)
+                      (if (minusp (- k)) 3 0))))
+               (defun p26-jit-div-shift (a b s)
+                 (list (/ a b) (ash a s) (mod a b)))
+               (defun p26-jit-caller (x)
+                 (+ (p26-jit-opt x) (p26-jit-opt x 4)))
+               (let ((tier0-df (p26-jit-dfloat 37.7749d0 -90.0d0 90.0d0)))
+                 (dolist (fn '(p26-jit-opt p26-jit-dfloat p26-jit-bits-chars p26-jit-div-shift p26-jit-caller))
+                   (compile fn))
+                 ;; Warm up JIT (> 128 calls in :auto mode promotes non-loop chunks too).
+                 (dotimes (i 135) (declare (ignore i))
+                   (p26-jit-opt 3)
+                   (p26-jit-opt 3 5)
+                   (p26-jit-dfloat 37.7749d0 -90.0d0 90.0d0)
+                   (p26-jit-bits-chars #\\A 19)
+                   (p26-jit-div-shift 4.0d0 2.0d0 3)
+                   (p26-jit-div-shift -42 5 -3)
+                   (p26-jit-caller 3))
+                 (list
+                   (p26-jit-opt 3)
+                   (p26-jit-opt 3 5)
+                   (list (p26-jit-dfloat 37.7749d0 -90.0d0 90.0d0) tier0-df)
+                   (p26-jit-bits-chars #\\A 19)
+                   ;; Exact deopt fallbacks (ratio division & bignum shift) must match ANSI CL:
+                   (p26-jit-div-shift 3 2 62)
+                   (list (p26-jit-div-shift -42 5 -3) (p26-jit-caller 3)))))",
+        )
+        .expect("Widened Tier-2 JIT test should evaluate cleanly");
+    // p26-jit-opt 3 (10 iters): (3+4+5+6+7+0+1+2+3+4) = 35
+    // p26-jit-opt 3 5: (3+4+5+6+7) = 25
+    // p26-jit-bits-chars #\A (65) k=19: (65<<2=260 & 255 = 4) xor (19%7=5) = 1; + 1 + 10 + 2 + 3 = 17
+    // p26-jit-div-shift -42 5 -3: (-42/5, -42>>3 = -6, -42 mod 5 = 3)
+    // p26-jit-caller 3: p26-jit-opt(3)=35 + p26-jit-opt(3,4)=(3+4+5+6)=18 -> 53
+    let items = vm.heap.list_to_vec(val).unwrap();
+    assert_eq!(vm.heap.prin1(items[0]), "35");
+    assert_eq!(vm.heap.prin1(items[1]), "25");
+    let df_pair = vm.heap.list_to_vec(items[2]).unwrap();
+    assert_eq!(df_pair[0], df_pair[1]);
+    assert!(df_pair[0].as_fixnum().is_some_and(|n| n > 0));
+    assert_eq!(vm.heap.prin1(items[3]), "17");
+    assert_eq!(vm.heap.prin1(items[4]), "(3/2 13835058055282163712 1)");
+    assert_eq!(vm.heap.prin1(items[5]), "((-42/5 -6 3) 53)");
+
+    // Also verify all targeted functions compiled cleanly to ARM64 native code!
+    for fname in [
+        "P26-JIT-OPT",
+        "P26-JIT-DFLOAT",
+        "P26-JIT-BITS-CHARS",
+        "P26-JIT-CALLER",
+    ] {
+        let sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, fname)
+            .expect("symbol exists");
+        let fn_val = vm.heap.symbols.get(sym).function;
+        let bc_idx = match fn_val.as_function() {
+            Some((2, i)) => i as usize,
+            Some((0, ci)) => vm.closures[ci as usize].compiled_bc.unwrap() as usize,
+            other => panic!("{fname} unexpected fn kind {other:?}"),
+        };
+        assert!(
+            vm.bytecode_chunks[bc_idx].jit_code.is_some(),
+            "{fname} MUST compile to Tier-2 native ARM64 JIT"
+        );
+    }
+}

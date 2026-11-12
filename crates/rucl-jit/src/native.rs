@@ -25,12 +25,28 @@ pub enum JitOp {
     Jump(u32),
     JumpIfNil(u32),
     JumpIfTruthy(u32),
+    JumpIfBound {
+        slot: u16,
+        target: u32,
+    },
     Add2,
     Sub2,
     Mul2,
+    Div2,
     Cmp2(JitCmp),
     Eq2,
     Not,
+    Ash,
+    Logand2,
+    Logior2,
+    Logxor2,
+    Mod2,
+    CharCode,
+    CodeChar,
+    CharEq2,
+    Zerop,
+    Minusp,
+    Plusp,
     AddLocalLocal {
         lhs: u16,
         rhs: u16,
@@ -77,6 +93,11 @@ pub enum JitOp {
         callee_idx: u16,
         argc: u8,
     },
+    CallExternPadded {
+        callee_idx: u16,
+        argc: u8,
+        pad_to: u8,
+    },
     Cons,
     Car,
     Cdr,
@@ -94,6 +115,7 @@ impl JitOp {
             Self::Jump(t)
             | Self::JumpIfNil(t)
             | Self::JumpIfTruthy(t)
+            | Self::JumpIfBound { target: t, .. }
             | Self::JumpIfNotCmpLocal { target: t, .. }
             | Self::JumpIfNotCmpLocalConst { target: t, .. } => Some(t),
             _ => None,
@@ -205,6 +227,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::AddLocalConst { .. }
         | JitOp::SubLocalConst { .. }
         | JitOp::Jump(_)
+        | JitOp::JumpIfBound { .. }
         | JitOp::JumpIfNotCmpLocal { .. }
         | JitOp::JumpIfNotCmpLocalConst { .. }
         | JitOp::SetLocal(_)
@@ -215,18 +238,34 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         JitOp::Pop
         | JitOp::PopSetLocal(_)
         | JitOp::Not
+        | JitOp::CharCode
+        | JitOp::CodeChar
+        | JitOp::Zerop
+        | JitOp::Minusp
+        | JitOp::Plusp
         | JitOp::Car
         | JitOp::Cdr
         | JitOp::Consp
         | JitOp::Listp
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_) => d.saturating_sub(1),
-        JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 | JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Cons => {
-            d.saturating_sub(2)
-        }
-        JitOp::CallSelf(argc) | JitOp::TailCallSelf(argc) | JitOp::CallExtern { argc, .. } => {
-            d.saturating_sub(argc as u16)
-        }
+        JitOp::Add2
+        | JitOp::Sub2
+        | JitOp::Mul2
+        | JitOp::Div2
+        | JitOp::Ash
+        | JitOp::Logand2
+        | JitOp::Logior2
+        | JitOp::Logxor2
+        | JitOp::Mod2
+        | JitOp::CharEq2
+        | JitOp::Cmp2(_)
+        | JitOp::Eq2
+        | JitOp::Cons => d.saturating_sub(2),
+        JitOp::CallSelf(argc)
+        | JitOp::TailCallSelf(argc)
+        | JitOp::CallExtern { argc, .. }
+        | JitOp::CallExternPadded { argc, .. } => d.saturating_sub(argc as u16),
         JitOp::TrimLocals(keep) | JitOp::Truncate(keep) => keep,
     };
     if slot >= unaffected_limit {
@@ -317,7 +356,7 @@ fn run_forward_masks(
                 if v.as_fixnum().is_some() {
                     st.fixnum |= b;
                 }
-                if v != Value::NIL {
+                if v != Value::NIL && v != Value::UNBOUND {
                     st.non_nil |= b;
                 }
                 if v.as_cons().is_some() {
@@ -358,7 +397,7 @@ fn run_forward_masks(
             JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 => {
                 let b_lhs = TypeMasks::bit(d - 2);
                 let b_rhs = TypeMasks::bit(d - 1);
-                let is_fix = (st.fixnum & (b_lhs | b_rhs)) != 0;
+                let is_fix = (st.fixnum & b_lhs) != 0 && (st.fixnum & b_rhs) != 0;
                 st.clear_slot(d - 2);
                 st.non_nil |= b_lhs;
                 if is_fix {
@@ -367,13 +406,46 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Cmp2(_) | JitOp::Eq2 => {
+            JitOp::Div2 => {
+                let b_lhs = TypeMasks::bit(d - 2);
+                st.clear_slot(d - 2);
+                st.non_nil |= b_lhs;
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Ash | JitOp::Logand2 | JitOp::Logior2 | JitOp::Logxor2 | JitOp::Mod2 => {
+                let b_res = TypeMasks::bit(d - 2);
+                st.clear_slot(d - 2);
+                st.fixnum |= b_res;
+                st.non_nil |= b_res;
+                st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::CharEq2 => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Not | JitOp::Consp | JitOp::Listp => {
+            JitOp::Not
+            | JitOp::Consp
+            | JitOp::Listp
+            | JitOp::Zerop
+            | JitOp::Minusp
+            | JitOp::Plusp => {
                 st.clear_slot(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::CharCode => {
+                let b = TypeMasks::bit(d - 1);
+                st.clear_slot(d - 1);
+                st.fixnum |= b;
+                st.non_nil |= b;
+                push_edge(pc + 1, st);
+            }
+            JitOp::CodeChar => {
+                let b = TypeMasks::bit(d - 1);
+                st.clear_slot(d - 1);
+                st.non_nil |= b;
                 push_edge(pc + 1, st);
             }
             JitOp::Car | JitOp::Cdr => {
@@ -399,10 +471,8 @@ fn run_forward_masks(
                 push_edge(pc + 1, st);
             }
             JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
-                let known_fix = (st.fixnum & (TypeMasks::bit(lhs) | TypeMasks::bit(rhs))) != 0;
-                if known_fix {
-                    st.fixnum |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
-                }
+                let known_fix = (st.fixnum & TypeMasks::bit(lhs)) != 0
+                    && (st.fixnum & TypeMasks::bit(rhs)) != 0;
                 st.non_nil |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
                 st.clear_slot(d);
                 st.non_nil |= TypeMasks::bit(d);
@@ -412,29 +482,37 @@ fn run_forward_masks(
                 push_edge(pc + 1, st);
             }
             JitOp::AddLocalConst { slot, imm } | JitOp::SubLocalConst { slot, imm } => {
+                let known_fix =
+                    imm.as_fixnum().is_some() && (st.fixnum & TypeMasks::bit(slot)) != 0;
                 st.clear_slot(d);
                 st.non_nil |= TypeMasks::bit(d) | TypeMasks::bit(slot);
-                if imm.as_fixnum().is_some() {
-                    st.fixnum |= TypeMasks::bit(slot) | TypeMasks::bit(d);
+                if known_fix {
+                    st.fixnum |= TypeMasks::bit(d);
                 }
                 push_edge(pc + 1, st);
             }
             JitOp::AddAssignLocal { dst, rhs } => {
-                let known_fix = (st.fixnum & (TypeMasks::bit(dst) | TypeMasks::bit(rhs))) != 0;
+                let known_fix = (st.fixnum & TypeMasks::bit(dst)) != 0
+                    && (st.fixnum & TypeMasks::bit(rhs)) != 0;
                 st.clear_slot(dst);
                 st.non_nil |= TypeMasks::bit(dst) | TypeMasks::bit(rhs);
                 if known_fix {
-                    st.fixnum |= TypeMasks::bit(dst) | TypeMasks::bit(rhs);
+                    st.fixnum |= TypeMasks::bit(dst);
                 }
                 push_edge(pc + 1, st);
             }
             JitOp::AddConstAssignLocal { dst, imm } | JitOp::SubConstAssignLocal { dst, imm } => {
+                let known_fix = imm.as_fixnum().is_some() && (st.fixnum & TypeMasks::bit(dst)) != 0;
                 st.clear_slot(dst);
                 st.non_nil |= TypeMasks::bit(dst);
-                if imm.as_fixnum().is_some() {
+                if known_fix {
                     st.fixnum |= TypeMasks::bit(dst);
                 }
                 push_edge(pc + 1, st);
+            }
+            JitOp::JumpIfBound { target, .. } => {
+                push_edge(pc + 1, st);
+                push_edge(target as usize, st);
             }
             JitOp::Jump(target) => {
                 push_edge(target as usize, st);
@@ -476,25 +554,18 @@ fn run_forward_masks(
             JitOp::JumpIfNotCmpLocal {
                 lhs, rhs, target, ..
             } => {
-                let known_fix = (st.fixnum & (TypeMasks::bit(lhs) | TypeMasks::bit(rhs))) != 0;
-                if known_fix {
-                    st.fixnum |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
-                }
                 st.non_nil |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
                 push_edge(pc + 1, st);
                 push_edge(target as usize, st);
             }
-            JitOp::JumpIfNotCmpLocalConst {
-                lhs, imm, target, ..
-            } => {
+            JitOp::JumpIfNotCmpLocalConst { lhs, target, .. } => {
                 st.non_nil |= TypeMasks::bit(lhs);
-                if imm.as_fixnum().is_some() {
-                    st.fixnum |= TypeMasks::bit(lhs);
-                }
                 push_edge(pc + 1, st);
                 push_edge(target as usize, st);
             }
-            JitOp::CallSelf(argc) | JitOp::CallExtern { argc, .. } => {
+            JitOp::CallSelf(argc)
+            | JitOp::CallExtern { argc, .. }
+            | JitOp::CallExternPadded { argc, .. } => {
                 let base = d - u16::from(argc);
                 st.clear_slot(base);
                 st.truncate(base + 1);
@@ -516,12 +587,30 @@ fn run_forward_masks(
     states.into_iter().map(Option::unwrap_or_default).collect()
 }
 
+fn is_float_value(v: Value) -> bool {
+    v.as_f32().is_some() || v.as_heap_number().is_some()
+}
+
 fn compute_preheader_guards(
     program: &JitProgram,
     depths: &[Option<u16>],
     masks: &[TypeMasks],
 ) -> Vec<u64> {
     let len = program.ops.len();
+    if program.ops.iter().any(|op| {
+        matches!(
+            *op,
+            JitOp::Const(v)
+                | JitOp::AddLocalConst { imm: v, .. }
+                | JitOp::SubLocalConst { imm: v, .. }
+                | JitOp::AddConstAssignLocal { imm: v, .. }
+                | JitOp::SubConstAssignLocal { imm: v, .. }
+                | JitOp::JumpIfNotCmpLocalConst { imm: v, .. }
+                if is_float_value(v)
+        ) || matches!(*op, JitOp::Div2)
+    }) {
+        return vec![0_u64; len];
+    }
     let mut max_backedge: Vec<Option<usize>> = vec![None; len];
     let mut forward_branch_to_pc = vec![false; len];
 
@@ -650,8 +739,14 @@ fn analyze_dataflow(
 /// Compute static stack depths across branches and fail cleanly on uneven joins or invalid stacks.
 #[must_use]
 pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
+    verify_layout_with_min(program, program.arity)
+}
+
+/// Verify stack layout and compute typeflow for fixed or `&optional` (`min_arity..=program.arity`) programs.
+#[must_use]
+pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<VerifiedLayout> {
     let len = program.ops.len();
-    if len == 0 || program.arity > 8 {
+    if len == 0 || min_arity > program.arity || program.arity > 8 {
         return None;
     }
     let mut depths = vec![None; len];
@@ -714,13 +809,34 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2 | JitOp::Cmp2(_) | JitOp::Eq2 | JitOp::Cons => {
+            JitOp::Add2
+            | JitOp::Sub2
+            | JitOp::Mul2
+            | JitOp::Div2
+            | JitOp::Ash
+            | JitOp::Logand2
+            | JitOp::Logior2
+            | JitOp::Logxor2
+            | JitOp::Mod2
+            | JitOp::CharEq2
+            | JitOp::Cmp2(_)
+            | JitOp::Eq2
+            | JitOp::Cons => {
                 if d < 2 {
                     return None;
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::Not | JitOp::Car | JitOp::Cdr | JitOp::Consp | JitOp::Listp => {
+            JitOp::Not
+            | JitOp::Car
+            | JitOp::Cdr
+            | JitOp::Consp
+            | JitOp::Listp
+            | JitOp::CharCode
+            | JitOp::CodeChar
+            | JitOp::Zerop
+            | JitOp::Minusp
+            | JitOp::Plusp => {
                 if d == 0 {
                     return None;
                 }
@@ -780,19 +896,38 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
                 visit_edge(target as usize, d, &mut depths, &mut work)?;
             }
-            JitOp::CallSelf(argc) => {
-                if u16::from(argc) != program.arity || d < program.arity {
+            JitOp::JumpIfBound { slot, target } => {
+                if slot >= d {
                     return None;
                 }
-                visit_edge(pc + 1, d - program.arity + 1, &mut depths, &mut work)?;
+                visit_edge(pc + 1, d, &mut depths, &mut work)?;
+                visit_edge(target as usize, d, &mut depths, &mut work)?;
+            }
+            JitOp::CallSelf(argc) => {
+                if u16::from(argc) < min_arity
+                    || u16::from(argc) > program.arity
+                    || d < u16::from(argc)
+                {
+                    return None;
+                }
+                visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
             }
             JitOp::TailCallSelf(argc) => {
-                if u16::from(argc) != program.arity || d < program.arity {
+                if u16::from(argc) < min_arity
+                    || u16::from(argc) > program.arity
+                    || d < u16::from(argc)
+                {
                     return None;
                 }
             }
             JitOp::CallExtern { argc, .. } => {
                 if argc > 8 || d < u16::from(argc) {
+                    return None;
+                }
+                visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
+            }
+            JitOp::CallExternPadded { argc, pad_to, .. } => {
+                if argc > 8 || pad_to > 8 || argc > pad_to || d < u16::from(argc) {
                     return None;
                 }
                 visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
@@ -843,6 +978,9 @@ pub struct JitRuntimeCtx {
     pub old_len: u32,
     pub jit_entries_len: u32,
     pub jit_entries_ptr: *const usize,
+    pub floats_ptr: *mut f64,
+    pub floats_len: u32,
+    pub floats_cap: u32,
 }
 
 /// Native compiled code handle backed by executable memory.
@@ -851,7 +989,8 @@ pub struct JitRuntimeCtx {
 pub struct JitCode {
     pub(crate) ptr: *mut std::ffi::c_void,
     pub(crate) len: usize,
-    pub(crate) arity: u16,
+    pub(crate) min_arity: u16,
+    pub(crate) max_arity: u16,
     pub(crate) entry: unsafe extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64,
     pub(crate) internal_entry: usize,
     pub(crate) code_bytes: usize,
@@ -864,7 +1003,8 @@ unsafe impl Sync for JitCode {}
 impl std::fmt::Debug for JitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JitCode")
-            .field("arity", &self.arity)
+            .field("min_arity", &self.min_arity)
+            .field("max_arity", &self.max_arity)
             .field("code_bytes", &self.code_bytes)
             .finish_non_exhaustive()
     }
@@ -883,6 +1023,9 @@ impl JitCode {
             old_len: 0,
             jit_entries_len: 0,
             jit_entries_ptr: std::ptr::null(),
+            floats_ptr: std::ptr::null_mut(),
+            floats_len: 0,
+            floats_cap: 0,
         };
         self.call_raw(args, &mut ctx)
     }
@@ -898,13 +1041,38 @@ impl JitCode {
         total_cons_allocated: &mut u64,
         jit_entries: &[usize],
     ) -> Option<Value> {
-        if args.len() != usize::from(self.arity) {
+        let mut empty_floats = Vec::new();
+        self.call_with_heaps(
+            args,
+            nursery,
+            old,
+            total_cons_allocated,
+            &mut empty_floats,
+            jit_entries,
+        )
+    }
+
+    /// Execute native code with direct L2 nursery, `f64` heap arena, and cross-chunk JIT table.
+    #[inline]
+    #[must_use]
+    pub fn call_with_heaps(
+        &self,
+        args: &[Value],
+        nursery: &mut Vec<Cons>,
+        old: &[Cons],
+        total_cons_allocated: &mut u64,
+        floats: &mut Vec<f64>,
+        jit_entries: &[usize],
+    ) -> Option<Value> {
+        if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
         let orig_len = nursery.len().min(u32::MAX as usize) as u32;
         let cap = nursery.capacity().min(u32::MAX as usize) as u32;
         let old_len = old.len().min(u32::MAX as usize) as u32;
         let entries_len = jit_entries.len().min(u32::MAX as usize) as u32;
+        let orig_floats = floats.len().min(u32::MAX as usize) as u32;
+        let floats_cap = floats.capacity().min(u32::MAX as usize) as u32;
         let mut ctx = JitRuntimeCtx {
             nursery_ptr: nursery.as_mut_ptr(),
             nursery_len: orig_len,
@@ -913,6 +1081,9 @@ impl JitCode {
             old_len,
             jit_entries_len: entries_len,
             jit_entries_ptr: jit_entries.as_ptr(),
+            floats_ptr: floats.as_mut_ptr(),
+            floats_len: orig_floats,
+            floats_cap,
         };
         let val = self.call_raw(args, &mut ctx)?;
         let final_len = ctx.nursery_len;
@@ -925,17 +1096,33 @@ impl JitCode {
             }
             *total_cons_allocated += added;
         }
+        let final_floats = ctx.floats_len;
+        debug_assert!(final_floats >= orig_floats && final_floats <= floats_cap);
+        if final_floats > orig_floats && final_floats <= floats_cap {
+            // SAFETY: Native `DoubleFloat` boxing initialized every f64 in `orig_floats..final_floats`.
+            unsafe {
+                floats.set_len(final_floats as usize);
+            }
+        }
         Some(val)
     }
 
     #[inline(always)]
     fn call_raw(&self, args: &[Value], ctx: &mut JitRuntimeCtx) -> Option<Value> {
-        if args.len() != usize::from(self.arity) {
+        if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
-        // SAFETY: `Value` is `#[repr(transparent)]` around `u64`, `args` has `arity` elements,
-        // and `ctx` points to valid buffers matching `orig_len..cap` and `old_len`/`jit_entries_len`.
-        let raw = unsafe { (self.entry)(args.as_ptr().cast::<u64>(), ctx) };
+        let mut padded = [Value::UNBOUND; 8];
+        let args_ptr = if args.len() == usize::from(self.max_arity) {
+            args.as_ptr()
+        } else {
+            padded[..args.len()].copy_from_slice(args);
+            padded.as_ptr()
+        };
+        // SAFETY: `Value` is `#[repr(transparent)]` around `u64`, `args_ptr` has `max_arity`
+        // initialized elements (`UNBOUND` for omitted `&optional` parameters),
+        // and `ctx` points to valid buffers matching `orig_len..cap`, `floats`, and `jit_entries`.
+        let raw = unsafe { (self.entry)(args_ptr.cast::<u64>(), ctx) };
         let val = Value(raw);
         if val == Value::UNBOUND {
             None
@@ -970,10 +1157,16 @@ impl Drop for JitCode {
 /// Compile a verified `JitProgram` to native executable machine code on supported architectures.
 #[must_use]
 pub fn compile_jit(program: &JitProgram) -> Option<Arc<JitCode>> {
-    let layout = verify_layout(program)?;
+    compile_jit_with_min_arity(program, program.arity)
+}
+
+/// Compile a `JitProgram` supporting omitted `&optional` parameters (`min_arity..=program.arity`).
+#[must_use]
+pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Option<Arc<JitCode>> {
+    let layout = verify_layout_with_min(program, min_arity)?;
     #[cfg(target_arch = "aarch64")]
     {
-        crate::arm64::compile_arm64(program, &layout)
+        crate::arm64::compile_arm64(program, &layout, min_arity)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
