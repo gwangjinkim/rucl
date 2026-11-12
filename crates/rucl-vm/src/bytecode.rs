@@ -668,8 +668,16 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "THROW"
         | "UNWIND-PROTECT"
         | "HANDLER-CASE"
+        | "HANDLER-BIND"
         | "IGNORE-ERRORS"
         | "RESTART-CASE"
+        | "RESTART-BIND"
+        | "WITH-SIMPLE-RESTART"
+        | "EVAL-WHEN"
+        | "LOAD-TIME-VALUE"
+        | "RETURN"
+        | "DOLIST"
+        | "DOTIMES"
         | "WITH-SLOTS"
         | "WITH-OUTPUT-TO-STRING"
         | "WITH-INPUT-FROM-STRING"
@@ -4963,12 +4971,15 @@ impl Vm {
                     let expr =
                         chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, form_const_idx);
                     let msg = format!("The assertion {} failed.", self.heap.prin1(expr));
-                    return Err(self.make_error("SIMPLE-ERROR", &msg, expr));
+                    let sig = self.make_error("SIMPLE-ERROR", &msg, expr);
+                    let rep = bc_try_call!(self.dispatch_condition_signal(sig));
+                    return Err(ControlSignal::Condition(rep));
                 }
                 Op::SignalCondition(argc) => {
                     let start = stack.len() - argc as usize;
                     let datum_args: Vec<Value> = stack.drain(start..).collect();
-                    return Err(self.signal_condition_datum(&datum_args, Value::NIL));
+                    bc_try_call!(self.dispatch_error_datum(&datum_args, Value::NIL));
+                    self.clear_stale_mv();
                 }
                 Op::BindDynamic(sym) => {
                     let val = stack.pop().unwrap_or(Value::NIL);
