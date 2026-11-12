@@ -2757,7 +2757,8 @@ fn ansi_p29_nth_value_zero_cons() {
         .unwrap();
     let printed = vm.heap.prin1(res);
     assert!(
-        printed.starts_with("((3 (3) 2 (2) NIL T NIL NIL 2) (3 (3) 2 (2) NIL T NIL NIL 3) 100 2 2 "),
+        printed
+            .starts_with("((3 (3) 2 (2) NIL T NIL NIL 2) (3 (3) 2 (2) NIL T NIL NIL 3) 100 2 2 "),
         "unexpected eval result: {printed}"
     );
     assert!(
@@ -2934,8 +2935,7 @@ fn ansi_p29_member_typep_seq_search_and_parse_int() {
         "expected inline Eql2 for literal MEMBER in disassembly, got:\n{printed}"
     );
     assert!(
-        !printed.contains("CallGlobal { sym: SymbolId(")
-            || !printed.contains("MEMBER"),
+        !printed.contains("CallGlobal { sym: SymbolId(") || !printed.contains("MEMBER"),
         "expected literal MEMBER not to emit CallGlobal(MEMBER), got:\n{printed}"
     );
     assert!(
@@ -3039,5 +3039,77 @@ fn ansi_p29_struct_reader_gethash_values_push_extend() {
     assert!(
         d_pair.contains("Values(2)") && !d_pair.contains("CallGlobal"),
         "expected direct Values(2) in p29-pair:\n{d_pair}"
+    );
+}
+
+#[test]
+fn ansi_p29_place_read_and_seq_search_fast_paths() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defstruct p29-c5 n)
+               (defun p29-incf-slot (s) (incf (p29-c5-n s)))
+               (defun p29-incf-ht (k h) (incf (gethash k h 0)))
+               (defun p29-swap-schar (s i) (rotatef (schar s i) (schar s (1+ i))) s)
+               (defun p29-push-fp (v ch) (vector-push ch v) (fill-pointer v))
+               (let ((s (make-p29-c5 :n 10))
+                     (ht (make-hash-table))
+                     (str (make-string 4 :initial-element #\\a))
+                     (arr (make-array 400 :element-type 'character :fill-pointer 0)))
+                 (setf (schar str 0) #\\A (schar str 1) #\\B)
+                 (p29-swap-schar str 0)
+                 (dotimes (i 300)
+                   (p29-incf-slot s)
+                   (p29-incf-ht :hits ht)
+                   (p29-push-fp arr (code-char (+ 97 (mod i 26)))))
+                 (let ((fp-after-push (fill-pointer arr))
+                       (popped (vector-pop arr))
+                       (fp-after-pop (fill-pointer arr)))
+                   (setf (fill-pointer arr) 12)
+                   (list (p29-c5-n s)
+                         (gethash :hits ht)
+                         str
+                         fp-after-push
+                         popped
+                         fp-after-pop
+                         (fill-pointer arr)
+                         (find #\\Tab '(#\\Space #\\Tab #\\Newline))
+                         (find #\\x '(#\\Space #\\Tab))
+                         (position-if #'evenp '(1 3 5 6 7))
+                         (position-if #'evenp nil)
+                         (count 2 '(1 2 3 2 1))
+                         (multiple-value-list (floor 17 5))
+                         (multiple-value-list (truncate -17 5))
+                         (multiple-value-list (ceiling 17 5))
+                         (disassemble #'p29-incf-slot)
+                         (disassemble #'p29-incf-ht)
+                         (disassemble #'p29-swap-schar)))))",
+        )
+        .unwrap();
+    let printed = vm.heap.prin1(res);
+    assert!(
+        printed.starts_with(
+            "(310 300 \"BAaa\" 300 #\\n 299 12 #\\Tab NIL 3 NIL 2 (3 2) (-3 -2) (4 -3) "
+        ),
+        "unexpected eval result: {printed}"
+    );
+    let items = vm.heap.list_to_vec(res).unwrap();
+    let d_slot = vm.heap.get_str(items[items.len() - 3]).unwrap();
+    let d_ht = vm.heap.get_str(items[items.len() - 2]).unwrap();
+    let d_schar = vm.heap.get_str(items[items.len() - 1]).unwrap();
+    assert!(
+        d_slot.contains("InstanceSlotGet(0)")
+            && d_slot.contains("InstanceSlotSet")
+            && !d_slot.contains("CallGlobal"),
+        "expected direct InstanceSlotGet in incf place:\n{d_slot}"
+    );
+    assert!(
+        d_ht.contains("Gethash(true)") && !d_ht.contains("CallGlobal"),
+        "expected direct Gethash(true) in incf place:\n{d_ht}"
+    );
+    assert!(
+        d_schar.contains("Schar") && !d_schar.contains("CallGlobal"),
+        "expected direct Schar in rotatef place:\n{d_schar}"
     );
 }

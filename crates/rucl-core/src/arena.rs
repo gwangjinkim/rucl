@@ -871,6 +871,7 @@ impl Heap {
         if let Some(meta) = self.vector_meta.get_mut(&idx) {
             meta.fill_pointer = Some(fp + 1);
         }
+        self.vectors.mark_dirty(idx);
         self.sync_char_prefix(idx);
         Ok(Some(fp))
     }

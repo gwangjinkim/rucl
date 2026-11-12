@@ -707,6 +707,8 @@ pub struct Vm {
     pub(crate) jit_mv_pair_stash: Value,
     /// Incremental flat vector/string descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_vec_descs: Vec<rucl_jit::JitVecDesc>,
+    /// Incremental flat vector fill-pointer cache mirrored for Tier-2 ARM64 JIT.
+    pub(crate) jit_vec_fps: Vec<i32>,
     /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
     /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
@@ -786,6 +788,7 @@ impl Vm {
             jit_mv_stash: Vec::new(),
             jit_mv_pair_stash: Value::NIL,
             jit_vec_descs: Vec::new(),
+            jit_vec_fps: Vec::new(),
             jit_inst_descs: Vec::new(),
             struct_accessors: HashMap::new(),
             struct_predicates: HashMap::new(),
@@ -9882,7 +9885,9 @@ impl Vm {
         match seq.tag() {
             Tag::ShortStr => self
                 .heap
-                .with_str(seq, |s| s.as_bytes().get(idx).map(|&b| Value::from_char(b as char)))
+                .with_str(seq, |s| {
+                    s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
+                })
                 .flatten(),
             Tag::Vector => {
                 let (_, v_idx) = seq.as_vector()?;
@@ -9891,8 +9896,12 @@ impl Vm {
                         s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
                     }
                     SpecializedVector::General(v) => v.get(idx).copied(),
-                    SpecializedVector::U8(v) => v.get(idx).map(|&b| Value::from_fixnum(i64::from(b))),
-                    SpecializedVector::I32(v) => v.get(idx).map(|&n| Value::from_fixnum(i64::from(n))),
+                    SpecializedVector::U8(v) => {
+                        v.get(idx).map(|&b| Value::from_fixnum(i64::from(b)))
+                    }
+                    SpecializedVector::I32(v) => {
+                        v.get(idx).map(|&n| Value::from_fixnum(i64::from(n)))
+                    }
                     SpecializedVector::F64(_) => None,
                 }
             }
@@ -9900,45 +9909,95 @@ impl Vm {
         }
     }
 
+    fn seq_kw_kind(&self, val: Value) -> Option<u8> {
+        if let Some(sym_raw) = val.as_symbol_raw() {
+            let raw = self.heap.symbols.name(SymbolId(sym_raw));
+            let s = raw
+                .strip_prefix(':')
+                .or_else(|| raw.strip_prefix("GENSYM::"))
+                .unwrap_or(raw);
+            return if s.eq_ignore_ascii_case("FROM-END") {
+                Some(0)
+            } else if s.eq_ignore_ascii_case("START") {
+                Some(1)
+            } else if s.eq_ignore_ascii_case("END") {
+                Some(2)
+            } else if s.eq_ignore_ascii_case("KEY") {
+                Some(3)
+            } else if s.eq_ignore_ascii_case("TEST") {
+                Some(4)
+            } else if s.eq_ignore_ascii_case("TEST-NOT") {
+                Some(5)
+            } else {
+                None
+            };
+        }
+        match self.designator_str(val).as_str() {
+            "FROM-END" => Some(0),
+            "START" => Some(1),
+            "END" => Some(2),
+            "KEY" => Some(3),
+            "TEST" => Some(4),
+            "TEST-NOT" => Some(5),
+            _ => None,
+        }
+    }
+
+    fn seq_item_matches<const NEGATE: bool>(
+        &mut self,
+        query: Value,
+        item: Value,
+        pred: Option<Value>,
+        key_fn: Option<Value>,
+        test_fn: Option<(Value, bool)>,
+        env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        let target = if let Some(kf) = key_fn {
+            self.apply_function(kf, &[item], env)?
+        } else {
+            item
+        };
+        let matched = if let Some(p) = pred {
+            self.apply_function(p, &[target], env)?.is_truthy()
+        } else if let Some((tf, inv)) = test_fn {
+            let raw = self.apply_function(tf, &[query, target], env)?.is_truthy();
+            if inv { !raw } else { raw }
+        } else {
+            self.values_eql(query, target)
+        };
+        Ok(if NEGATE { !matched } else { matched })
+    }
+
     fn eval_seq_search_common<const WANT_POS: bool, const COUNT_ONLY: bool, const NEGATE: bool>(
         &mut self,
         args: &[Value],
         by_predicate: bool,
     ) -> Result<Value, ControlSignal> {
-        let fast_len = self.eval_seq_fast_len(args[1]);
-        let items_vec;
-        let items: &[Value] = if fast_len.is_some() {
-            &[]
-        } else {
-            items_vec = self.sequence_elements(args[1])?;
-            &items_vec
-        };
-        let total_len = fast_len.unwrap_or(items.len());
         let mut from_end = false;
         let mut start_opt: Option<usize> = None;
         let mut end_opt: Option<usize> = None;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
         for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
-            match self.designator_str(pair[0]).as_str() {
-                "FROM-END" => from_end = pair[1].is_truthy(),
-                "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
-                "END" => {
+            match self.seq_kw_kind(pair[0]) {
+                Some(0) => from_end = pair[1].is_truthy(),
+                Some(1) => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
+                Some(2) => {
                     if !pair[1].is_nil() {
                         end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
                     }
                 }
-                "KEY" => {
+                Some(3) => {
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                "TEST" => {
+                Some(4) => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                "TEST-NOT" => {
+                Some(5) => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -9951,36 +10010,73 @@ impl Vm {
         } else {
             None
         };
-        let start = start_opt.unwrap_or(0).min(total_len);
-        let end = end_opt.unwrap_or(total_len).min(total_len).max(start);
         let mut env = LexicalEnv::new();
         let mut count = 0_i64;
+        let fast_len = self.eval_seq_fast_len(args[1]);
+        if fast_len.is_none() && !from_end && args[1].is_cons() {
+            let start = start_opt.unwrap_or(0);
+            let end = end_opt.unwrap_or(usize::MAX);
+            if start < end {
+                let mut cur = args[1];
+                let mut idx = 0_usize;
+                while idx < start
+                    && let Some(cid) = cur.as_cons()
+                {
+                    cur = self.heap.conses.cdr(cid);
+                    idx += 1;
+                }
+                while idx < end
+                    && let Some(cid) = cur.as_cons()
+                {
+                    let item = self.heap.conses.car(cid);
+                    cur = self.heap.conses.cdr(cid);
+                    if self.seq_item_matches::<NEGATE>(
+                        args[0], item, pred, key_fn, test_fn, &mut env,
+                    )? {
+                        if COUNT_ONLY {
+                            count += 1;
+                        } else if WANT_POS {
+                            return Ok(Value::from_fixnum(idx as i64));
+                        } else {
+                            return Ok(item);
+                        }
+                    }
+                    idx += 1;
+                }
+                if idx < end && !cur.is_nil() && !cur.is_cons() {
+                    return Err(self.make_error("TYPE-ERROR", "Proper list expected", args[1]));
+                }
+            }
+            return Ok(if COUNT_ONLY {
+                Value::from_fixnum(count)
+            } else {
+                Value::NIL
+            });
+        }
+        let items_vec;
+        let items: &[Value] = if fast_len.is_some() {
+            &[]
+        } else {
+            items_vec = self.sequence_elements(args[1])?;
+            &items_vec
+        };
+        let total_len = fast_len.unwrap_or(items.len());
+        let start = start_opt.unwrap_or(0).min(total_len);
+        let end = end_opt.unwrap_or(total_len).min(total_len).max(start);
         let steps = end - start;
         for step in 0..steps {
-            let idx = if from_end { end - 1 - step } else { start + step };
+            let idx = if from_end {
+                end - 1 - step
+            } else {
+                start + step
+            };
             let item = if fast_len.is_some() {
                 self.eval_seq_elem_at(args[1], idx)
                     .ok_or_else(|| self.make_error("INDEX-ERROR", "Index out of bounds", args[1]))?
             } else {
                 items[idx]
             };
-            let target = if let Some(kf) = key_fn {
-                self.apply_function(kf, &[item], &mut env)?
-            } else {
-                item
-            };
-            let matched = if let Some(p) = pred {
-                self.apply_function(p, &[target], &mut env)?.is_truthy()
-            } else if let Some((tf, inv)) = test_fn {
-                let raw = self
-                    .apply_function(tf, &[args[0], target], &mut env)?
-                    .is_truthy();
-                if inv { !raw } else { raw }
-            } else {
-                self.values_eql(args[0], target)
-            };
-            let ok = if NEGATE { !matched } else { matched };
-            if ok {
+            if self.seq_item_matches::<NEGATE>(args[0], item, pred, key_fn, test_fn, &mut env)? {
                 if COUNT_ONLY {
                     count += 1;
                 } else if WANT_POS {
@@ -10667,7 +10763,9 @@ impl Vm {
                 .copied()
                 .unwrap_or_else(|| Value::from_fixnum(1));
             let (qv, rv) = real_div_rem::<MODE>(vm, args[0], b)?;
-            vm.multiple_values = vec![qv, rv];
+            vm.multiple_values.clear();
+            vm.multiple_values.push(qv);
+            vm.multiple_values.push(rv);
             Ok(qv)
         }
 

@@ -245,6 +245,7 @@ pub enum JitOp {
     Listp,
     Aref,
     SetElem(u8),
+    FillPointer,
     InstanceSlotGet(u16),
     InstanceSlotSet {
         slot_idx: u16,
@@ -397,6 +398,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::CodeChar
         | JitOp::CharCase { .. }
         | JitOp::Length
+        | JitOp::FillPointer
         | JitOp::Zerop
         | JitOp::Minusp
         | JitOp::Plusp
@@ -613,7 +615,7 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Length => {
+            JitOp::Length | JitOp::FillPointer => {
                 st.clear_slot(d - 1);
                 st.fixnum |= TypeMasks::bit(d - 1);
                 st.non_nil |= TypeMasks::bit(d - 1);
@@ -1054,6 +1056,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
             | JitOp::Length
+            | JitOp::FillPointer
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
             | JitOp::Zerop
@@ -1253,20 +1256,37 @@ impl JitVecDesc {
     }
 }
 
-/// Incrementally synchronize `descs` against `items` in `O(new + dirty)` time.
+/// Incrementally synchronize `descs` and `fps` against `items` in `O(new + dirty)` time.
 pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
     descs: &mut Vec<JitVecDesc>,
+    fps: &mut Vec<i32>,
     items: &mut [SpecializedVector],
     dirty: &mut Vec<u32>,
     meta_map: &HashMap<u32, VectorMeta, S>,
 ) {
     if descs.len() > items.len() {
         descs.clear();
+        fps.clear();
+    }
+    if fps.len() != descs.len() {
+        fps.clear();
+        descs.clear();
     }
     let start = descs.len();
     for (offset, sv) in items[start..].iter_mut().enumerate() {
         let idx = (start + offset) as u32;
-        let ineligible = meta_map.get(&idx).is_some_and(|m| {
+        let meta = meta_map.get(&idx);
+        let fp_i32 = meta.map_or(-1, |m| {
+            if m.displaced_to.is_some() {
+                -1
+            } else {
+                m.fill_pointer
+                    .and_then(|fp| i32::try_from(fp).ok())
+                    .unwrap_or(-1)
+            }
+        });
+        fps.push(fp_i32);
+        let ineligible = meta.is_some_and(|m| {
             m.displaced_to.is_some() || m.fill_pointer.is_some() || m.string_chars.is_some()
         });
         descs.push(if ineligible {
@@ -1280,7 +1300,17 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
         if i >= items.len() {
             continue;
         }
-        let ineligible = meta_map.get(&idx).is_some_and(|m| {
+        let meta = meta_map.get(&idx);
+        fps[i] = meta.map_or(-1, |m| {
+            if m.displaced_to.is_some() {
+                -1
+            } else {
+                m.fill_pointer
+                    .and_then(|fp| i32::try_from(fp).ok())
+                    .unwrap_or(-1)
+            }
+        });
+        let ineligible = meta.is_some_and(|m| {
             m.displaced_to.is_some() || m.fill_pointer.is_some() || m.string_chars.is_some()
         });
         descs[i] = if ineligible {
@@ -1333,6 +1363,8 @@ pub struct JitRuntimeCtx {
     pub vec_descs_ptr: *const JitVecDesc,
     pub inst_descs_ptr: *const JitInstDesc,
     pub inst_descs_len: u32,
+    pub vec_fps_len: u32,
+    pub vec_fps_ptr: *const i32,
 }
 
 impl JitRuntimeCtx {
@@ -1360,6 +1392,8 @@ impl JitRuntimeCtx {
             vec_descs_ptr: std::ptr::null(),
             inst_descs_ptr: std::ptr::null(),
             inst_descs_len: 0,
+            vec_fps_len: 0,
+            vec_fps_ptr: std::ptr::null(),
         }
     }
 
@@ -1368,6 +1402,13 @@ impl JitRuntimeCtx {
     pub fn set_vec_descs(&mut self, descs: &[JitVecDesc]) {
         self.vec_descs_len = descs.len().min(u32::MAX as usize) as u32;
         self.vec_descs_ptr = descs.as_ptr();
+    }
+
+    /// Expose flat fill-pointer `i32` slice (`-1` if absent) to Tier-2 ARM64 JIT (`FillPointer`).
+    #[inline]
+    pub fn set_vec_fps(&mut self, fps: &[i32]) {
+        self.vec_fps_len = fps.len().min(u32::MAX as usize) as u32;
+        self.vec_fps_ptr = fps.as_ptr();
     }
 
     /// Expose flat `JitInstDesc` slice to Tier-2 ARM64 JIT (`InstanceSlotGet`, `InstanceSlotSet`).

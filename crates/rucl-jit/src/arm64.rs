@@ -3,6 +3,15 @@ use rucl_core::Value;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+const _: () = {
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_descs_len) == 84);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_descs_ptr) == 88);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, inst_descs_ptr) == 96);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, inst_descs_len) == 104);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_len) == 108);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_fps_ptr) == 112);
+};
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Cond {
@@ -1591,8 +1600,7 @@ impl Arm64Assembler {
         self.emit(0);
 
         let lbl_unchanged = self.here();
-        self.code[br_unchanged] =
-            enc::b_cond_off(Cond::Hi, (lbl_unchanged - br_unchanged) as i32);
+        self.code[br_unchanged] = enc::b_cond_off(Cond::Hi, (lbl_unchanged - br_unchanged) as i32);
         if rd != ra {
             self.emit(enc::mov_reg(rd, ra));
         }
@@ -1602,13 +1610,7 @@ impl Arm64Assembler {
         self.finish_slot_write(dst_slot, rd);
     }
 
-    fn emit_position2(
-        &mut self,
-        item_slot: u16,
-        seq_slot: u16,
-        dst_slot: u16,
-        return_pc: u32,
-    ) {
+    fn emit_position2(&mut self, item_slot: u16, seq_slot: u16, dst_slot: u16, return_pc: u32) {
         let ra = self.load_slot(item_slot, 9);
         let rb = self.load_slot(seq_slot, 10);
         let fallback_target = self.push_fallback(
@@ -1999,6 +2001,31 @@ impl Arm64Assembler {
         let done = self.here();
         self.code[br_done_nil] = enc::b_off((done - br_done_nil) as i32);
         self.code[br_done_short] = enc::b_off((done - br_done_short) as i32);
+    }
+
+    fn emit_fill_pointer(&mut self, vec_slot: u16, return_pc: u32) {
+        let ra = self.load_slot(vec_slot, 9);
+        let fallback_target = self.push_fallback(
+            host_op::FILL_POINTER,
+            FallbackArg::Slot(vec_slot),
+            None,
+            vec_slot,
+            return_pc,
+        );
+        self.emit(enc::and_imm_0xf(15, ra));
+        self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(11, ra)); // x11 = v_idx
+        self.emit(enc::ldr_w_uimm(12, 28, 108)); // ctx.vec_fps_len
+        self.emit(enc::cmp_reg(11, 12));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        self.emit(enc::ldr_uimm(14, 28, 112)); // ctx.vec_fps_ptr
+        self.emit(enc::ldrsw_reg_lsl2(11, 14, 11)); // fp = vec_fps[v_idx] as i64
+        self.emit(enc::cmp_imm12(11, 0));
+        self.emit_branch(BranchKind::Cond(Cond::Lt), fallback_target);
+        let rd = Self::dst_reg(vec_slot, 11);
+        self.emit(enc::lsl_imm(rd, 11, 3));
+        self.finish_slot_write(vec_slot, rd);
     }
 
     fn emit_cold_stub(&mut self, stub: ColdStub) {
@@ -2970,6 +2997,10 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Length => {
                 asm.emit_length(d - 1, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::FillPointer => {
+                asm.emit_fill_pointer(d - 1, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::CharCase { up } => {

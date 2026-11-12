@@ -2407,7 +2407,6 @@ enum PlacePlan {
         key_expr: Value,
         ht_expr: Value,
         def_expr: Option<Value>,
-        gethash_sym: SymbolId,
     },
     SlotAcc {
         inst_expr: Value,
@@ -2427,7 +2426,6 @@ enum PlacePlan {
     },
     FillPointer {
         arr_expr: Value,
-        reader_sym: SymbolId,
     },
     SymbolValue {
         sym_expr: Value,
@@ -2535,7 +2533,6 @@ impl Vm {
                         key_expr: p_items[1],
                         ht_expr: p_items[2],
                         def_expr: p_items.get(3).copied(),
-                        gethash_sym: op_sym,
                     });
                 }
                 "SLOT-VALUE" if p_items.len() == 3 => {
@@ -2556,7 +2553,6 @@ impl Vm {
                 "FILL-POINTER" if p_items.len() == 2 => {
                     return Ok(PlacePlan::FillPointer {
                         arr_expr: p_items[1],
-                        reader_sym: op_sym,
                     });
                 }
                 "SYMBOL-VALUE" if p_items.len() == 2 => {
@@ -2616,6 +2612,7 @@ impl Vm {
     }
 
     fn emit_read_planned_place(
+        &self,
         plan: &PlacePlan,
         sub_slots: &[u16],
         chunk: &mut BytecodeChunk,
@@ -2634,6 +2631,8 @@ impl Vm {
                 chunk.emit(Op::GetLocal(sub_slots[1]));
                 if *kind == 0 {
                     chunk.emit(Op::Aref);
+                } else if *kind == 1 {
+                    chunk.emit(Op::Schar);
                 } else {
                     chunk.emit(Op::CallGlobal {
                         sym: *reader_sym,
@@ -2641,21 +2640,22 @@ impl Vm {
                     });
                 }
             }
-            PlacePlan::Gethash { gethash_sym, .. } => {
+            PlacePlan::Gethash { def_expr, .. } => {
                 for &slot in sub_slots {
                     chunk.emit(Op::GetLocal(slot));
                 }
-                chunk.emit(Op::CallGlobal {
-                    sym: *gethash_sym,
-                    argc: sub_slots.len() as u8,
-                });
+                chunk.emit(Op::Gethash(def_expr.is_some()));
             }
             PlacePlan::SlotAcc { acc_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
-                chunk.emit(Op::CallGlobal {
-                    sym: *acc_sym,
-                    argc: 1,
-                });
+                if let Some(&(_cid, slot_idx, _)) = self.struct_accessors.get(acc_sym) {
+                    chunk.emit(Op::InstanceSlotGet(slot_idx));
+                } else {
+                    chunk.emit(Op::CallGlobal {
+                        sym: *acc_sym,
+                        argc: 1,
+                    });
+                }
             }
             PlacePlan::SlotValue { sv_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -2674,9 +2674,11 @@ impl Vm {
                     argc: sub_slots.len() as u8,
                 });
             }
-            PlacePlan::FillPointer { reader_sym, .. }
-            | PlacePlan::SymbolValue { reader_sym, .. }
-            | PlacePlan::ListChain { reader_sym, .. } => {
+            PlacePlan::FillPointer { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                chunk.emit(Op::FillPointer);
+            }
+            PlacePlan::SymbolValue { reader_sym, .. } | PlacePlan::ListChain { reader_sym, .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
                 chunk.emit(Op::CallGlobal {
                     sym: *reader_sym,
@@ -3006,7 +3008,7 @@ impl Vm {
                 scope.stack_depth = base_depth + 1;
             }
             RmwOp::Add(delta_opt) => {
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
                 chunk.emit(Op::Add2);
                 scope.stack_depth -= 1;
@@ -3016,7 +3018,7 @@ impl Vm {
                 scope.stack_depth = base_depth + 1;
             }
             RmwOp::Sub(delta_opt) => {
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
                 chunk.emit(Op::Sub2);
                 scope.stack_depth -= 1;
@@ -3027,7 +3029,7 @@ impl Vm {
             }
             RmwOp::Push(item_expr) => {
                 self.compile_expr(item_expr, chunk, scope, macro_env)?;
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 chunk.emit(Op::Cons);
                 scope.stack_depth -= 1;
                 let val_slot = scope.stack_depth - 1;
@@ -3037,7 +3039,7 @@ impl Vm {
             }
             RmwOp::Pop => {
                 let old_slot = scope.stack_depth;
-                Self::emit_read_planned_place(&plan, &sub_slots, chunk, scope);
+                self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
                 chunk.emit(Op::Dup);
                 chunk.emit(Op::Cdr);
                 scope.stack_depth += 1;
@@ -3336,10 +3338,7 @@ impl Vm {
                     return Ok(());
                 }
 
-                if !local_fn_shadowed
-                    && items.len() == 2
-                    && matches!(compile_op, CompileOp::Call)
-                {
+                if !local_fn_shadowed && items.len() == 2 && matches!(compile_op, CompileOp::Call) {
                     if let Some(&(_cid, slot_idx, _)) = self.struct_accessors.get(&sym) {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::InstanceSlotGet(slot_idx));
@@ -4600,10 +4599,9 @@ impl Vm {
                                 let slot = scope.stack_depth;
                                 scope.stack_depth += 1;
                                 chunk.emit(Op::BoxLocal(slot));
-                                scope.local_fns.push((
-                                    fn_sym,
-                                    LocalFnBinding::Closure { slot, boxed: true },
-                                ));
+                                scope
+                                    .local_fns
+                                    .push((fn_sym, LocalFnBinding::Closure { slot, boxed: true }));
                                 slots.push((i, slot));
                             }
                             for (i, slot) in slots {
@@ -4683,8 +4681,7 @@ impl Vm {
                                 if boxed {
                                     chunk.emit(Op::BoxLocal(slot));
                                 }
-                                pending_fns
-                                    .push((fn_sym, LocalFnBinding::Closure { slot, boxed }));
+                                pending_fns.push((fn_sym, LocalFnBinding::Closure { slot, boxed }));
                             }
                             scope.local_fns.extend(pending_fns);
                         }
@@ -5723,7 +5720,7 @@ impl Vm {
             if let PlacePlan::Var(sym) = plan {
                 self.emit_load_var(*sym, chunk, scope)?;
             } else {
-                Self::emit_read_planned_place(plan, sub_slots, chunk, scope);
+                self.emit_read_planned_place(plan, sub_slots, chunk, scope);
             }
             read_slots.push(slot);
         }
@@ -6789,9 +6786,9 @@ impl Vm {
             }
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
-                let c = args[0].as_char().ok_or_else(|| {
-                    self.make_error("TYPE-ERROR", "Expected CHARACTER", args[0])
-                })?;
+                let c = args[0]
+                    .as_char()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
                 let out = if op_kind == host_op::FALLBACK_CHAR_UPCASE {
                     c.to_ascii_uppercase()
                 } else {
@@ -6884,9 +6881,23 @@ impl Vm {
             ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
         }
         let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
-        sync_jit_vec_descs(&mut self.jit_vec_descs, items, dirty, &self.heap.vector_meta);
+        if self.jit_vec_descs.len() != items.len()
+            || self.jit_vec_fps.len() != items.len()
+            || !dirty.is_empty()
+        {
+            sync_jit_vec_descs(
+                &mut self.jit_vec_descs,
+                &mut self.jit_vec_fps,
+                items,
+                dirty,
+                &self.heap.vector_meta,
+            );
+        }
         ctx.set_vec_descs(&self.jit_vec_descs);
-        sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
+        ctx.set_vec_fps(&self.jit_vec_fps);
+        if self.jit_inst_descs.len() != self.heap.instances.len() {
+            sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
+        }
         ctx.set_inst_descs(&self.jit_inst_descs);
     }
 
@@ -8206,9 +8217,9 @@ impl Vm {
                 Op::CharCase { up } => {
                     self.clear_stale_mv();
                     let v = stack.pop().unwrap_or(Value::NIL);
-                    let c = v.as_char().ok_or_else(|| {
-                        self.make_error("TYPE-ERROR", "Expected CHARACTER", v)
-                    })?;
+                    let c = v
+                        .as_char()
+                        .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", v))?;
                     let out = if up {
                         c.to_ascii_uppercase()
                     } else {
@@ -8249,7 +8260,9 @@ impl Vm {
                     };
                     let arr = stack.pop().unwrap_or(Value::NIL);
                     let elt = stack.pop().unwrap_or(Value::NIL);
-                    stack.push(bc_try_call!(self.fast_vector_push_extend(elt, arr, ext_val)));
+                    stack.push(bc_try_call!(
+                        self.fast_vector_push_extend(elt, arr, ext_val)
+                    ));
                 }
                 Op::Gethash(has_default) => {
                     let default_val = if has_default {
@@ -9931,12 +9944,7 @@ impl crate::Vm {
                     pushes: 1,
                     arg: 0,
                 }),
-                Op::FillPointer => out_ops.push(JitOp::HostCall {
-                    kind: host_op::FILL_POINTER as u16,
-                    argc: 1,
-                    pushes: 1,
-                    arg: 0,
-                }),
+                Op::FillPointer => out_ops.push(JitOp::FillPointer),
                 Op::VectorPush2 => out_ops.push(JitOp::HostCall {
                     kind: host_op::VECTOR_PUSH2 as u16,
                     argc: 2,
