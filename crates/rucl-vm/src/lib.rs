@@ -4,7 +4,7 @@
 //! and Speculative `fork-world` Sandboxing.
 
 use rucl_core::{Heap, HeapSnapshot, SpecializedVector, SymbolId, Tag, Value};
-use rucl_reader::Reader;
+use rucl_reader::{ReadEvalContext, Reader};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,6 +12,7 @@ use std::rc::Rc;
 pub mod ansi_symbols;
 pub mod bytecode;
 pub mod ecosystem_intrinsics;
+pub mod loop_expander;
 pub use bytecode::{BytecodeChunk, Op};
 
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
@@ -21,11 +22,42 @@ pub struct LexicalEnv {
     vars: Vec<(SymbolId, Rc<RefCell<Value>>)>,
     funcs: Vec<(SymbolId, Value)>,
     symbol_macros: Vec<(SymbolId, Value)>,
+    local_specials: Vec<(SymbolId, usize)>,
 }
 
 impl LexicalEnv {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn push_local_special(&mut self, sym: SymbolId, vars_threshold: usize) {
+        self.local_specials.push((sym, vars_threshold));
+    }
+
+    pub fn is_locally_special(&self, sym: SymbolId) -> bool {
+        let Some((_, threshold)) = self.local_specials.iter().rev().find(|(s, _)| *s == sym) else {
+            return false;
+        };
+        let latest_var_idx = self.vars.iter().rposition(|(s, _)| *s == sym);
+        match latest_var_idx {
+            None => true,
+            Some(idx) => *threshold > idx,
+        }
+    }
+
+    pub fn is_binding_special(&self, sym: SymbolId) -> bool {
+        self.local_specials
+            .iter()
+            .rev()
+            .any(|(s, threshold)| *s == sym && *threshold == usize::MAX)
+    }
+
+    pub fn finalize_binding_specials(&mut self, from_len: usize, new_threshold: usize) {
+        for (_, threshold) in &mut self.local_specials[from_len..] {
+            if *threshold == usize::MAX {
+                *threshold = new_threshold;
+            }
+        }
     }
 
     pub fn bind_var(&mut self, sym: SymbolId, val: Value) {
@@ -98,12 +130,48 @@ pub enum ParamPattern {
     Destructure(Box<LambdaList>),
 }
 
+#[derive(Clone, Debug)]
+pub struct OptionalParam {
+    pub pattern: ParamPattern,
+    pub default: Value,
+    pub supplied_p: Option<SymbolId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyParam {
+    pub keyword: SymbolId,
+    pub pattern: ParamPattern,
+    pub default: Value,
+    pub supplied_p: Option<SymbolId>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LambdaList {
+    pub whole: Option<SymbolId>,
+    pub environment: Option<SymbolId>,
     pub required: Vec<ParamPattern>,
-    pub optional: Vec<(SymbolId, Value, Option<SymbolId>)>,
-    pub rest: Option<SymbolId>,
-    pub keys: Vec<(SymbolId, SymbolId, Value)>, // (keyword_sym, var_sym, default_expr)
+    pub optional: Vec<OptionalParam>,
+    pub rest: Option<ParamPattern>,
+    pub keys: Vec<KeyParam>,
+    pub has_keys: bool,
+    pub allow_other_keys: bool,
+    pub aux: Vec<(SymbolId, Value)>,
+}
+
+impl LambdaList {
+    /// True when invoking this lambda list binds no parameters, `&whole`/`&env`, or `&aux` vars.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.whole.is_none()
+            && self.environment.is_none()
+            && self.required.is_empty()
+            && self.optional.is_empty()
+            && self.rest.is_none()
+            && !self.has_keys
+            && self.keys.is_empty()
+            && !self.allow_other_keys
+            && self.aux.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +196,12 @@ pub struct ClassMeta {
     pub cpl: Vec<rucl_core::ClassId>,
     /// `(slot_sym, initarg_kw_opt, initform_val)`
     pub slots: Vec<(SymbolId, Option<SymbolId>, Value)>,
+    /// Lazy `:initform` zero-arg closures (evaluated on `make-instance` / condition signaling).
+    pub slot_initfuncs: Vec<Option<Value>>,
+    /// Unevaluated slot initform expressions for `defstruct` fresh per-call evaluation & `:include`.
+    pub struct_initforms: Vec<Value>,
+    /// Per-slot read-only flags (`defstruct` `:read-only t`).
+    pub read_only_slots: Vec<bool>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -142,6 +216,7 @@ pub enum MethodQualifier {
 pub struct MethodEntry {
     pub qualifier: MethodQualifier,
     pub specializer: Option<rucl_core::ClassId>,
+    pub eql_specializer: Option<Value>,
     pub closure: Value,
 }
 
@@ -169,16 +244,64 @@ pub(crate) type BcStackPair = (Vec<Value>, Vec<BcFrame>);
 /// Native zero-AST-overhead combinator closure (`Function` kind `4`).
 #[derive(Clone, Debug)]
 pub enum NativeClosure {
-    Curry1 { func: Value, arg: Value },
-    Curry { func: Value, fixed: Rc<[Value]> },
-    RCurry1 { func: Value, arg: Value },
-    RCurry { func: Value, fixed: Rc<[Value]> },
-    Compose2 { outer: Value, inner: Value },
-    Compose { funcs: Rc<[Value]> },
-    Conjoin2 { p1: Value, p2: Value },
-    Conjoin { preds: Rc<[Value]> },
-    Disjoin2 { p1: Value, p2: Value },
-    Disjoin { preds: Rc<[Value]> },
+    Curry1 {
+        func: Value,
+        arg: Value,
+    },
+    Curry {
+        func: Value,
+        fixed: Rc<[Value]>,
+    },
+    RCurry1 {
+        func: Value,
+        arg: Value,
+    },
+    RCurry {
+        func: Value,
+        fixed: Rc<[Value]>,
+    },
+    Compose2 {
+        outer: Value,
+        inner: Value,
+    },
+    Compose {
+        funcs: Rc<[Value]>,
+    },
+    Conjoin2 {
+        p1: Value,
+        p2: Value,
+    },
+    Conjoin {
+        preds: Rc<[Value]>,
+    },
+    Disjoin2 {
+        p1: Value,
+        p2: Value,
+    },
+    Disjoin {
+        preds: Rc<[Value]>,
+    },
+    ModifyMacro {
+        fn_sym: SymbolId,
+        params: Rc<LambdaList>,
+    },
+    CompilerMacro {
+        inner: Value,
+    },
+    ShortDefsetf {
+        update_fn: Value,
+    },
+    LongDefsetf {
+        op_sym: SymbolId,
+        params: Rc<LambdaList>,
+        store_syms: Vec<SymbolId>,
+        body: Rc<[Value]>,
+        env: LexicalEnv,
+    },
+    Constantly {
+        val: Value,
+    },
+    UnimplementedAnsi(SymbolId),
 }
 
 /// Non-local control transfer or structured Condition signal in the VM.
@@ -243,6 +366,13 @@ impl std::fmt::Display for ControlSignal {
             Self::Condition(c) => write!(f, "{}: {}", c.condition_type, c.message),
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DoSymbolsMode {
+    Package,
+    External,
+    All,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -313,10 +443,18 @@ pub(crate) enum SpecialOp {
     Push,
     Pop,
     Case { exhaustive: bool },
-    Typecase,
+    Typecase { exhaustive: bool },
+    Deftype,
+    DefineSetfExpander,
+    Defsetf,
+    DefineModifyMacro,
+    DefineCompilerMacro,
+    DefineConstant,
     DestructuringBind,
     Defpackage,
     InPackage,
+    Assert,
+    DoSymbols { mode: DoSymbolsMode },
     WithMutex,
     Declaim,
 }
@@ -391,10 +529,27 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "POP" => SpecialOp::Pop,
         "CASE" => SpecialOp::Case { exhaustive: false },
         "ECASE" => SpecialOp::Case { exhaustive: true },
-        "TYPECASE" | "ETYPECASE" => SpecialOp::Typecase,
+        "TYPECASE" => SpecialOp::Typecase { exhaustive: false },
+        "ETYPECASE" | "CTYPECASE" => SpecialOp::Typecase { exhaustive: true },
+        "DEFTYPE" => SpecialOp::Deftype,
+        "DEFINE-SETF-EXPANDER" => SpecialOp::DefineSetfExpander,
+        "DEFSETF" => SpecialOp::Defsetf,
+        "DEFINE-MODIFY-MACRO" => SpecialOp::DefineModifyMacro,
+        "DEFINE-COMPILER-MACRO" => SpecialOp::DefineCompilerMacro,
+        "DEFINE-CONSTANT" => SpecialOp::DefineConstant,
         "DESTRUCTURING-BIND" => SpecialOp::DestructuringBind,
         "DEFPACKAGE" => SpecialOp::Defpackage,
         "IN-PACKAGE" => SpecialOp::InPackage,
+        "ASSERT" => SpecialOp::Assert,
+        "DO-SYMBOLS" => SpecialOp::DoSymbols {
+            mode: DoSymbolsMode::Package,
+        },
+        "DO-EXTERNAL-SYMBOLS" => SpecialOp::DoSymbols {
+            mode: DoSymbolsMode::External,
+        },
+        "DO-ALL-SYMBOLS" => SpecialOp::DoSymbols {
+            mode: DoSymbolsMode::All,
+        },
         "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => SpecialOp::WithMutex,
         "DECLAIM" => SpecialOp::Declaim,
         _ => return None,
@@ -412,6 +567,8 @@ pub enum EvaluatorMode {
     Compile,
 }
 
+pub(crate) type SetfExpansion = (Vec<Value>, Vec<Value>, Vec<Value>, Value, Value);
+
 /// The RUCL Virtual Machine & Compiler Environment.
 #[derive(Clone)]
 pub struct Vm {
@@ -423,6 +580,20 @@ pub struct Vm {
     pub class_by_name: HashMap<SymbolId, rucl_core::ClassId>,
     pub generics: Vec<GenericFunction>,
     pub accessor_slots: HashMap<SymbolId, SymbolId>,
+    /// User-defined `DEFTYPE` expanders keyed by type symbol.
+    pub deftypes: HashMap<SymbolId, Value>,
+    /// `(DEFUN (SETF name) ...)` function bindings keyed by base symbol.
+    pub setf_functions: HashMap<SymbolId, Value>,
+    /// `DEFINE-SETF-EXPANDER` / `DEFSETF` expanders keyed by accessor symbol.
+    pub setf_expanders: HashMap<SymbolId, Value>,
+    /// `DEFINE-COMPILER-MACRO` functions keyed by `(is_setf, symbol)`.
+    pub compiler_macros: HashMap<(bool, SymbolId), Value>,
+    /// `DOCUMENTATION` strings keyed by `(kind_tag, symbol_or_pkg_id)`.
+    pub docstrings: HashMap<(u64, u32), String>,
+    /// Canonical `PACKAGE` CLOS class ID and cached `Value` per `PackageId`.
+    pub package_class_id: rucl_core::ClassId,
+    pub package_values: Vec<Value>,
+    star_package_sym: Option<SymbolId>,
     pub next_method_stack: Vec<(Vec<Value>, Vec<NextMethodStep>)>,
     /// User-defined reader macro character table (`set-macro-character`).
     pub reader_macros: HashMap<char, Value>,
@@ -443,6 +614,8 @@ pub struct Vm {
     kw_auto: Value,
     kw_interpret: Value,
     kw_compile: Value,
+    /// Cached `:ALLOW-OTHER-KEYS` keyword symbol `Value` for fast `&key` validation.
+    kw_allow_other_keys: Value,
     /// Packages whose pre-registered native Rust intrinsics (`kind == 1`) should not be shadowed by slow Lisp `DEFUN`s.
     pub accelerated_pkgs: Vec<rucl_core::PackageId>,
     /// Native combinator closures (`CURRY`, `RCURRY`, `COMPOSE`), indexed by `Function` kind `4`.
@@ -475,6 +648,14 @@ impl Vm {
             class_by_name: HashMap::new(),
             generics: Vec::new(),
             accessor_slots: HashMap::new(),
+            deftypes: HashMap::new(),
+            setf_functions: HashMap::new(),
+            setf_expanders: HashMap::new(),
+            compiler_macros: HashMap::new(),
+            docstrings: HashMap::new(),
+            package_class_id: rucl_core::ClassId(0),
+            package_values: Vec::new(),
+            star_package_sym: None,
             next_method_stack: Vec::new(),
             reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
@@ -496,6 +677,7 @@ impl Vm {
             kw_auto: Value::NIL,
             kw_interpret: Value::NIL,
             kw_compile: Value::NIL,
+            kw_allow_other_keys: Value::NIL,
             accelerated_pkgs: Vec::new(),
             native_closures: Vec::new(),
             cached_anon_thread_name: None,
@@ -505,9 +687,16 @@ impl Vm {
             lexical_cells: Vec::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
+        vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
+        vm.register_builtin_classes();
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
+        vm.init_package_var();
+        let _ = vm.eval_str(
+            "(defgeneric initialize-instance (instance &rest initargs) \
+               (:method (instance &rest initargs) (declare (ignore initargs)) instance))",
+        );
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_user_pkg;
         vm
     }
@@ -703,6 +892,12 @@ impl Vm {
                         | "DEFINE-CONDITION"
                         | "DEFGENERIC"
                         | "DEFMETHOD"
+                        | "DEFTYPE"
+                        | "DEFINE-COMPILER-MACRO"
+                        | "DEFINE-SETF-EXPANDER"
+                        | "DEFINE-MODIFY-MACRO"
+                        | "DEFINE-CONSTANT"
+                        | "DEFSETF"
                 ) {
                     match self.compile_toplevel_form_pure(form) {
                         Ok(chunk) => return self.exec_bytecode(&chunk, &[]),
@@ -716,17 +911,184 @@ impl Vm {
         self.eval(form, &mut env)
     }
 
+    /// Construct a `Reader` synchronized with the current `*FEATURES*` list.
+    pub fn make_reader<'a>(&self, src: &'a str) -> Reader<'a> {
+        let mut reader = Reader::new(src);
+        if let Some(cl_pkg) = self.heap.symbols.find_package("COMMON-LISP")
+            && let Some(feat_sym) = self.heap.symbols.find_in(cl_pkg, "*FEATURES*")
+        {
+            let mut cur = self.heap.symbols.get(feat_sym).value;
+            let mut feats = Vec::new();
+            while let Some(cid) = cur.as_cons() {
+                let item = self.heap.conses.car(cid);
+                if let Some(s) = item.as_symbol_raw() {
+                    let name = self.heap.symbols.name(SymbolId(s));
+                    let clean = name.strip_prefix(':').unwrap_or(name);
+                    feats.push(clean.to_string());
+                }
+                cur = self.heap.conses.cdr(cid);
+            }
+            if !feats.is_empty() {
+                reader.features = feats;
+            }
+        }
+        reader
+    }
+
+    /// Read the next top-level form using this VM for `#.` read-time evaluation.
+    pub fn read_next_with_vm(
+        &mut self,
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<Value>, ControlSignal> {
+        struct VmReadCtx<'a> {
+            vm: &'a mut Vm,
+            signal: Option<ControlSignal>,
+        }
+        impl ReadEvalContext for VmReadCtx<'_> {
+            fn heap(&self) -> &Heap {
+                &self.vm.heap
+            }
+            fn heap_mut(&mut self) -> &mut Heap {
+                &mut self.vm.heap
+            }
+            fn eval_read_time(&mut self, form: Value) -> Result<Value, String> {
+                if let Some(cl_pkg) = self.vm.heap.symbols.find_package("COMMON-LISP")
+                    && let Some(re_sym) = self.vm.heap.symbols.find_in(cl_pkg, "*READ-EVAL*")
+                    && self.vm.heap.symbols.get(re_sym).value.is_nil()
+                {
+                    return Err(
+                        "Read-time evaluation (#.) is disabled because *READ-EVAL* is NIL"
+                            .to_string(),
+                    );
+                }
+                let mut env = LexicalEnv::new();
+                match self.vm.eval(form, &mut env) {
+                    Ok(v) => Ok(v),
+                    Err(sig) => {
+                        let msg = format!("{sig:?}");
+                        self.signal = Some(sig);
+                        Err(msg)
+                    }
+                }
+            }
+        }
+        let mut ctx = VmReadCtx {
+            vm: self,
+            signal: None,
+        };
+        match reader.read_next_with_eval(&mut ctx) {
+            Ok(opt) => Ok(opt),
+            Err(e) => {
+                if let Some(sig) = ctx.signal {
+                    Err(sig)
+                } else {
+                    Err(self.make_error("READER-ERROR", &e.to_string(), Value::NIL))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_input_stream_idx(
+        &mut self,
+        stream_arg: Value,
+    ) -> Result<Option<usize>, ControlSignal> {
+        let resolved = if stream_arg.is_nil() {
+            self.heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*STANDARD-INPUT*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+        } else if stream_arg == Value::T {
+            self.heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+        } else {
+            stream_arg
+        };
+        if resolved == Value::T || resolved.is_nil() {
+            return Ok(None);
+        }
+        if let Some((1, s_idx)) = resolved.as_vector()
+            && matches!(
+                self.heap.vectors.get(s_idx as usize),
+                Some(SpecializedVector::String(_))
+            )
+        {
+            return Ok(Some(s_idx as usize));
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected an input STREAM", stream_arg))
+    }
+
+    pub(crate) fn read_one_from_str(
+        &mut self,
+        src: &str,
+        preserve_whitespace: bool,
+    ) -> Result<Option<(Value, usize)>, ControlSignal> {
+        let cur_pkg = self.current_package_id();
+        self.heap.symbols.current_pkg = cur_pkg;
+        let processed: std::borrow::Cow<'_, str> = if self.reader_macros.is_empty() {
+            std::borrow::Cow::Borrowed(src)
+        } else {
+            std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
+        };
+        let mut reader = self.make_reader(&processed);
+        let Some(val) = self.read_next_with_vm(&mut reader)? else {
+            return Ok(None);
+        };
+        let mut pos = reader.position();
+        if !preserve_whitespace
+            && let Some(b) = processed.as_bytes().get(pos)
+            && b.is_ascii_whitespace()
+            && let Some(ch) = processed[pos..].chars().next()
+        {
+            pos += ch.len_utf8();
+        }
+        Ok(Some((val, pos)))
+    }
+
+    pub(crate) fn eval_stream_read(
+        &mut self,
+        args: &[Value],
+        preserve_whitespace: bool,
+    ) -> Result<Value, ControlSignal> {
+        let stream_val = args.first().copied().unwrap_or(Value::NIL);
+        let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+        let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+        if let Some(s_idx) = self.resolve_input_stream_idx(stream_val)? {
+            let snapshot = match &self.heap.vectors[s_idx] {
+                SpecializedVector::String(s) => s.clone(),
+                _ => String::new(),
+            };
+            match self.read_one_from_str(&snapshot, preserve_whitespace)? {
+                Some((val, consumed)) => {
+                    if let SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+                        let drain_end = consumed.min(buf.len());
+                        buf.drain(..drain_end);
+                    }
+                    return Ok(val);
+                }
+                None => {
+                    if let SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+                        buf.clear();
+                    }
+                }
+            }
+        }
+        if eof_error_p {
+            Err(self.make_error("END-OF-FILE", "End of file in READ", stream_val))
+        } else {
+            Ok(eof_value)
+        }
+    }
+
     /// Parse & evaluate a string of Common Lisp code, returning the last value.
     /// Reads and evaluates form-by-form so `(in-package ...)` and `defpackage`
     /// take effect immediately for subsequent forms in the same file/string!
     pub fn eval_str(&mut self, src: &str) -> Result<Value, ControlSignal> {
         let processed = self.preprocess_reader_macros(src)?;
-        let mut reader = Reader::new(&processed);
+        let mut reader = self.make_reader(&processed);
         let mut last = Value::NIL;
-        while let Some(form) = reader
-            .read_next(&mut self.heap)
-            .map_err(|e| self.make_error("READER-ERROR", &e.to_string(), Value::NIL))?
-        {
+        while let Some(form) = self.read_next_with_vm(&mut reader)? {
             last = self.eval_toplevel(form)?;
         }
         Ok(last)
@@ -802,30 +1164,166 @@ impl Vm {
         Ok(())
     }
 
-    /// Expand macros at top level (`macroexpand-1` loop).
-    pub fn macroexpand(
+    /// Allocate a fresh uninterned symbol using `*GENSYM-COUNTER*`.
+    pub(crate) fn gensym_val(&mut self, prefix: &str) -> Value {
+        let counter_sym_val = self.heap.symbols.intern_cl("*GENSYM-COUNTER*");
+        let counter_sym = SymbolId(counter_sym_val.as_symbol_raw().unwrap_or(0));
+        let cur = self
+            .heap
+            .symbols
+            .get(counter_sym)
+            .value
+            .as_fixnum()
+            .unwrap_or(1)
+            .max(0);
+        self.heap.symbols.get_mut(counter_sym).value = Value::from_fixnum(cur + 1);
+        let sym_name = format!("{prefix}{cur}");
+        let id = self.heap.symbols.make_symbol(&sym_name);
+        Value::from_symbol_raw(id.0)
+    }
+
+    /// Parse a function name specifier (`SYM` or `(SETF SYM)`) into `(is_setf, SymbolId)`.
+    pub(crate) fn parse_fn_specifier(&self, val: Value) -> Option<(bool, SymbolId)> {
+        if let Some(s) = val.as_symbol_raw() {
+            return Some((false, SymbolId(s)));
+        }
+        let cid = val.as_cons()?;
+        let head = self.heap.conses.car(cid).as_symbol_raw()?;
+        if self.heap.symbols.name(SymbolId(head)) != "SETF" {
+            return None;
+        }
+        let tail = self.heap.conses.cdr(cid).as_cons()?;
+        if !self.heap.conses.cdr(tail).is_nil() {
+            return None;
+        }
+        let base_raw = self.heap.conses.car(tail).as_symbol_raw()?;
+        Some((true, SymbolId(base_raw)))
+    }
+
+    /// Parse `(SETF sym)` function name specifier into `Some(sym)`.
+    #[inline]
+    pub(crate) fn parse_setf_fn_name(&self, val: Value) -> Option<SymbolId> {
+        self.parse_fn_specifier(val)
+            .filter(|&(is_setf, _)| is_setf)
+            .map(|(_, sym)| sym)
+    }
+
+    /// Perform at most one macroexpansion step, returning `(expanded_form, did_expand)`.
+    pub fn macroexpand_1_step(
         &mut self,
-        mut form: Value,
+        form: Value,
         env: &mut LexicalEnv,
-    ) -> Result<Value, ControlSignal> {
-        while let Some(cid) = form.as_cons() {
+    ) -> Result<(Value, bool), ControlSignal> {
+        if let Some(sym_raw) = form.as_symbol_raw()
+            && let Some(exp) = env.lookup_symbol_macro(SymbolId(sym_raw))
+        {
+            return Ok((exp, true));
+        }
+        if let Some(cid) = form.as_cons() {
             let head = self.heap.conses.car(cid);
             if let Some(sym_raw) = head.as_symbol_raw() {
                 let sym = SymbolId(sym_raw);
                 let entry = self.heap.symbols.get(sym);
                 if entry.is_macro && entry.function != Value::UNBOUND {
                     let macro_fn = entry.function;
-                    let raw_args = self
-                        .heap
-                        .list_to_vec(self.heap.conses.cdr(cid))
-                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                    form = self.apply_function(macro_fn, &raw_args, env)?;
-                    continue;
+                    let arg_datum = self.heap.conses.cdr(cid);
+                    let expanded = self.invoke_macro_expander(macro_fn, form, arg_datum, env)?;
+                    return Ok((expanded, true));
+                }
+                if entry.package == self.heap.symbols.cl_pkg
+                    && self.heap.symbols.name(sym) == "LOOP"
+                    && env.lookup_func(sym).is_none()
+                {
+                    let tail = self.heap.conses.cdr(cid);
+                    let expanded = loop_expander::LoopExpander::expand(self, tail, form)?;
+                    return Ok((expanded, true));
                 }
             }
-            break;
         }
-        Ok(form)
+        Ok((form, false))
+    }
+
+    /// Expand macros at top level (`macroexpand-1` loop).
+    pub fn macroexpand(
+        &mut self,
+        mut form: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        loop {
+            let (next, expanded) = self.macroexpand_1_step(form, env)?;
+            if !expanded {
+                return Ok(next);
+            }
+            form = next;
+        }
+    }
+
+    fn invoke_macro_expander(
+        &mut self,
+        macro_fn: Value,
+        whole_form: Value,
+        arg_datum: Value,
+        caller_env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        match macro_fn.as_function() {
+            Some((0, idx)) => {
+                let c_idx = idx as usize;
+                let closure_name = self.closures[c_idx].name;
+                let params = Rc::clone(&self.closures[c_idx].params);
+                let closure_body = Rc::clone(&self.closures[c_idx].body);
+                let mut call_env = self.closures[c_idx].env.clone();
+                let mut dynamic_restores = Vec::new();
+                self.bind_destructuring_value(
+                    &params,
+                    arg_datum,
+                    Some(whole_form),
+                    &mut call_env,
+                    &mut dynamic_restores,
+                    whole_form,
+                )?;
+                self.exec_closure_body(closure_name, &closure_body, &mut call_env, dynamic_restores)
+            }
+            Some((4, idx)) => {
+                if let NativeClosure::ModifyMacro { fn_sym, params } =
+                    self.native_closures[idx as usize].clone()
+                {
+                    return self
+                        .expand_modify_macro(fn_sym, &params, arg_datum, whole_form, caller_env);
+                }
+                let raw_args = self
+                    .heap
+                    .list_to_vec(arg_datum)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, whole_form))?;
+                self.apply_function(macro_fn, &raw_args, caller_env)
+            }
+            _ => {
+                let raw_args = self
+                    .heap
+                    .list_to_vec(arg_datum)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, whole_form))?;
+                self.apply_function(macro_fn, &raw_args, caller_env)
+            }
+        }
+    }
+
+    fn exec_closure_body(
+        &mut self,
+        closure_name: Option<SymbolId>,
+        closure_body: &[Value],
+        call_env: &mut LexicalEnv,
+        dynamic_restores: Vec<(SymbolId, Value)>,
+    ) -> Result<Value, ControlSignal> {
+        let res = self.eval_body(closure_body, call_env);
+        for (sym, old_val) in dynamic_restores.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+        match res {
+            Ok(v) => Ok(v),
+            Err(ControlSignal::ReturnFrom { name, value }) if closure_name == Some(name) => {
+                Ok(value)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Core evaluator supporting all 25 ANSI Common Lisp Special Operators + Macros + Function Calls.
@@ -856,8 +1354,8 @@ impl Vm {
                 if entry.is_constant {
                     return Ok(entry.value);
                 }
-                // If NOT proclaimed special, check lexical environment and symbol-macros first
-                if !entry.is_special {
+                // If NOT proclaimed or locally declared special, check lexical environment and symbol-macros first
+                if !(entry.is_special || env.is_locally_special(sym)) {
                     if let Some(val) = env.lookup_var(sym) {
                         return Ok(val);
                     }
@@ -1477,73 +1975,12 @@ impl Vm {
                         let _ = self.eval_body(&args[2..], env)?;
                         Ok(second)
                     }
-                    Some(SpecialOp::Psetq) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        let mut evaluated = Vec::new();
-                        for pair in args.chunks(2) {
-                            if pair.len() == 2 {
-                                evaluated.push((pair[0], self.eval(pair[1], env)?));
-                            }
-                        }
-                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-                        for (place, val) in evaluated {
-                            let quoted = self.heap.list(&[quote_sym, val]);
-                            let setf_tail = self.heap.list(&[place, quoted]);
-                            let _ = self.eval_setf(setf_tail, env, form)?;
-                        }
-                        Ok(Value::NIL)
-                    }
-                    Some(SpecialOp::Rotatef) => {
-                        let places = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if places.len() >= 2 {
-                            let mut vals = Vec::with_capacity(places.len());
-                            for &p in &places {
-                                vals.push(self.eval(p, env)?);
-                            }
-                            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-                            for i in 0..places.len() {
-                                let next_val = vals[(i + 1) % vals.len()];
-                                let quoted = self.heap.list(&[quote_sym, next_val]);
-                                let setf_tail = self.heap.list(&[places[i], quoted]);
-                                let _ = self.eval_setf(setf_tail, env, form)?;
-                            }
-                        }
-                        Ok(Value::NIL)
-                    }
-                    Some(SpecialOp::Shiftf) => {
-                        let args = self
-                            .heap
-                            .list_to_vec(tail)
-                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                        if args.len() < 2 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "SHIFTF requires at least 2 arguments",
-                                form,
-                            ));
-                        }
-                        let mut vals = Vec::with_capacity(args.len());
-                        for &a in &args {
-                            vals.push(self.eval(a, env)?);
-                        }
-                        let first_old = vals[0];
-                        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-                        for i in 0..args.len() - 1 {
-                            let quoted = self.heap.list(&[quote_sym, vals[i + 1]]);
-                            let setf_tail = self.heap.list(&[args[i], quoted]);
-                            let _ = self.eval_setf(setf_tail, env, form)?;
-                        }
-                        Ok(first_old)
-                    }
+                    Some(SpecialOp::Psetq) => self.eval_psetf(tail, env, form),
+                    Some(SpecialOp::Rotatef) => self.eval_rotatef(tail, env, form),
+                    Some(SpecialOp::Shiftf) => self.eval_shiftf(tail, env, form),
                     Some(SpecialOp::Defstruct) => self.eval_defstruct(tail, env, form),
                     Some(SpecialOp::Defclass) => self.eval_defclass(tail, env, form),
-                    Some(SpecialOp::Defgeneric) => self.eval_defgeneric(tail, form),
+                    Some(SpecialOp::Defgeneric) => self.eval_defgeneric(tail, env, form),
                     Some(SpecialOp::Defmethod) => self.eval_defmethod(tail, env, form),
                     Some(SpecialOp::Setf) => self.eval_setf(tail, env, form),
                     Some(SpecialOp::Incf) => self.eval_incf_decf(tail, env, 1, form),
@@ -1554,12 +1991,35 @@ impl Vm {
                         self.eval_case(tail, env, exhaustive, form)
                     }
                     Some(SpecialOp::Declaim) => Ok(Value::NIL),
-                    Some(SpecialOp::Typecase) => self.eval_typecase(tail, env, form),
+                    Some(SpecialOp::Typecase { exhaustive }) => {
+                        self.eval_typecase(tail, env, exhaustive, form)
+                    }
+                    Some(SpecialOp::Deftype) => self.eval_deftype(tail, env, form),
+                    Some(SpecialOp::DefineSetfExpander) => {
+                        self.eval_define_setf_expander(tail, env, form)
+                    }
+                    Some(SpecialOp::Defsetf) => self.eval_defsetf(tail, env, form),
+                    Some(SpecialOp::DefineModifyMacro) => self.eval_define_modify_macro(tail, form),
+                    Some(SpecialOp::DefineCompilerMacro) => {
+                        self.eval_define_compiler_macro(tail, env, form)
+                    }
+                    Some(SpecialOp::DefineConstant) => {
+                        if self.heap.symbols.get(sym).is_macro {
+                            let expanded = self.macroexpand(form, env)?;
+                            self.eval(expanded, env)
+                        } else {
+                            self.eval_define_constant(tail, env, form)
+                        }
+                    }
                     Some(SpecialOp::DestructuringBind) => {
                         self.eval_destructuring_bind(tail, env, form)
                     }
                     Some(SpecialOp::Defpackage) => self.eval_defpackage(tail, form),
                     Some(SpecialOp::InPackage) => self.eval_in_package(tail, form),
+                    Some(SpecialOp::Assert) => self.eval_assert(tail, env, form),
+                    Some(SpecialOp::DoSymbols { mode }) => {
+                        self.eval_do_symbols(tail, env, mode, form)
+                    }
                     Some(SpecialOp::WithMutex) => {
                         if tail.is_nil() {
                             return Ok(Value::NIL);
@@ -1664,23 +2124,74 @@ impl Vm {
         self.eval_body(&forms, env)
     }
 
+    fn collect_declared_specials(&self, forms: &[Value]) -> Vec<SymbolId> {
+        let mut specials = Vec::new();
+        let mut idx = 0;
+        if forms.len() > 1 && self.heap.get_str(forms[0]).is_some() {
+            idx = 1;
+        }
+        while let Some(&f) = forms.get(idx) {
+            let Some(cid) = f.as_cons() else {
+                break;
+            };
+            let Some(s) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(s)) != "DECLARE" {
+                break;
+            }
+            if let Ok(specs) = self.heap.list_to_vec(self.heap.conses.cdr(cid)) {
+                for spec in specs {
+                    if let Ok(parts) = self.heap.list_to_vec(spec)
+                        && let Some(head_s) = parts.first().and_then(|v| v.as_symbol_raw())
+                        && self.heap.symbols.name(SymbolId(head_s)) == "SPECIAL"
+                    {
+                        for &sym_val in &parts[1..] {
+                            if let Some(sym_raw) = sym_val.as_symbol_raw() {
+                                specials.push(SymbolId(sym_raw));
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        specials
+    }
+
+    fn restore_dynamic_vars(&mut self, dynamic_restores: Vec<(SymbolId, Value)>) {
+        for (sym, old_val) in dynamic_restores.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+    }
+
     pub fn eval_body(
         &mut self,
         forms: &[Value],
         env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
+        let saved_specials_len = env.local_specials.len();
+        for sym in self.collect_declared_specials(forms) {
+            env.push_local_special(sym, env.vars.len());
+        }
         let mut last = Value::NIL;
         for &f in forms {
             // Skip `(declare ...)` declarations inside function/let bodies
-            if let Some(cid) = f.as_cons() {
-                if let Some(s) = self.heap.conses.car(cid).as_symbol_raw() {
-                    if self.heap.symbols.name(SymbolId(s)) == "DECLARE" {
-                        continue;
-                    }
+            if let Some(cid) = f.as_cons()
+                && let Some(s) = self.heap.conses.car(cid).as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(s)) == "DECLARE"
+            {
+                continue;
+            }
+            match self.eval(f, env) {
+                Ok(val) => last = val,
+                Err(e) => {
+                    env.local_specials.truncate(saved_specials_len);
+                    return Err(e);
                 }
             }
-            last = self.eval(f, env)?;
         }
+        env.local_specials.truncate(saved_specials_len);
         Ok(last)
     }
 
@@ -1777,7 +2288,9 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
 
+        let body_specials = self.collect_declared_specials(&args[1..]);
         let saved_vars_len = env.vars.len();
+        let saved_specials_len = env.local_specials.len();
         let mut dynamic_restores: Vec<(SymbolId, Value)> = Vec::new();
 
         if sequential {
@@ -1786,6 +2299,8 @@ impl Vm {
                     Ok(pair) => pair,
                     Err(e) => {
                         env.vars.truncate(saved_vars_len);
+                        env.local_specials.truncate(saved_specials_len);
+                        self.restore_dynamic_vars(dynamic_restores);
                         return Err(e);
                     }
                 };
@@ -1793,13 +2308,20 @@ impl Vm {
                     Ok(v) => v,
                     Err(e) => {
                         env.vars.truncate(saved_vars_len);
+                        env.local_specials.truncate(saved_specials_len);
+                        self.restore_dynamic_vars(dynamic_restores);
                         return Err(e);
                     }
                 };
-                if self.heap.symbols.get(sym).is_special {
+                let is_bound_special =
+                    self.heap.symbols.get(sym).is_special || body_specials.contains(&sym);
+                if is_bound_special {
                     let old_val = self.heap.symbols.get(sym).value;
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
+                    if body_specials.contains(&sym) {
+                        env.push_local_special(sym, env.vars.len());
+                    }
                 } else {
                     env.bind_var(sym, val);
                 }
@@ -1812,7 +2334,7 @@ impl Vm {
                 evaluated.push((sym, val));
             }
             for (sym, val) in evaluated {
-                if self.heap.symbols.get(sym).is_special {
+                if self.heap.symbols.get(sym).is_special || body_specials.contains(&sym) {
                     let old_val = self.heap.symbols.get(sym).value;
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
@@ -1821,13 +2343,14 @@ impl Vm {
                 }
             }
         }
+        for sym in &body_specials {
+            env.push_local_special(*sym, env.vars.len());
+        }
 
         let result = self.eval_body(&args[1..], env);
         env.vars.truncate(saved_vars_len);
-        // Always unwind dynamic (`special`) variable bindings!
-        for (sym, old_val) in dynamic_restores.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = old_val;
-        }
+        env.local_specials.truncate(saved_specials_len);
+        self.restore_dynamic_vars(dynamic_restores);
         result
     }
 
@@ -1884,6 +2407,18 @@ impl Vm {
                 ));
             }
             Ok(g_fn)
+        } else if let Some(base_sym) = self.parse_setf_fn_name(target) {
+            if let Some(&setf_fn) = self.setf_functions.get(&base_sym) {
+                return Ok(setf_fn);
+            }
+            Err(self.make_error(
+                "UNDEFINED-FUNCTION",
+                &format!(
+                    "The function (SETF {}) is undefined.",
+                    self.heap.symbols.name(base_sym)
+                ),
+                form,
+            ))
         } else if let Some(cid) = target.as_cons() {
             let head = self.heap.conses.car(cid);
             if let Some(s) = head.as_symbol_raw() {
@@ -1905,6 +2440,36 @@ impl Vm {
         lambda_tail: Value,
         env: &LexicalEnv,
     ) -> Result<Value, ControlSignal> {
+        self.make_closure_inner(name, lambda_tail, env, false)
+    }
+
+    fn make_macro_closure(
+        &mut self,
+        name: Option<SymbolId>,
+        lambda_tail: Value,
+        env: &LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        self.make_closure_inner(name, lambda_tail, env, true)
+    }
+
+    fn make_closure_inner(
+        &mut self,
+        name: Option<SymbolId>,
+        lambda_tail: Value,
+        env: &LexicalEnv,
+        destructuring: bool,
+    ) -> Result<Value, ControlSignal> {
+        self.make_closure_with_opts(name, lambda_tail, env, destructuring, Value::NIL)
+    }
+
+    fn make_closure_with_opts(
+        &mut self,
+        name: Option<SymbolId>,
+        lambda_tail: Value,
+        env: &LexicalEnv,
+        destructuring: bool,
+        omitted_default: Value,
+    ) -> Result<Value, ControlSignal> {
         let Some(cid) = lambda_tail.as_cons() else {
             return Err(self.make_error(
                 "PROGRAM-ERROR",
@@ -1913,7 +2478,11 @@ impl Vm {
             ));
         };
         let params_form = self.heap.conses.car(cid);
-        let params = Rc::new(self.parse_lambda_list(params_form)?);
+        let params = Rc::new(self.parse_lambda_list_with_default(
+            params_form,
+            destructuring,
+            omitted_default,
+        )?);
         let mut body = self
             .heap
             .list_to_vec(self.heap.conses.cdr(cid))
@@ -1939,32 +2508,132 @@ impl Vm {
         Ok(Value::from_function(0, idx))
     }
 
-    fn parse_lambda_list(&mut self, list: Value) -> Result<LambdaList, ControlSignal> {
+    fn parse_param_pattern(
+        &mut self,
+        pat_form: Value,
+        destructuring: bool,
+        omitted_default: Value,
+    ) -> Result<ParamPattern, ControlSignal> {
+        if let Some(s) = pat_form.as_symbol_raw() {
+            Ok(ParamPattern::Symbol(SymbolId(s)))
+        } else if pat_form.is_cons() && destructuring {
+            let sub_ll = self.parse_lambda_list_with_default(pat_form, true, omitted_default)?;
+            Ok(ParamPattern::Destructure(Box::new(sub_ll)))
+        } else if pat_form.is_nil() && destructuring {
+            Ok(ParamPattern::Destructure(Box::default()))
+        } else {
+            Err(self.make_error("PROGRAM-ERROR", "Invalid parameter pattern", pat_form))
+        }
+    }
+
+    fn intern_keyword_for_var(
+        &mut self,
+        pat: &ParamPattern,
+        site: Value,
+    ) -> Result<SymbolId, ControlSignal> {
+        match pat {
+            ParamPattern::Symbol(sym) => {
+                let kw_name = self.heap.symbols.name(*sym).to_string();
+                let kw_val = self
+                    .heap
+                    .symbols
+                    .intern_in(self.heap.symbols.keyword_pkg, &kw_name);
+                Ok(kw_val)
+            }
+            ParamPattern::Destructure(_) => Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Destructuring &key parameter requires explicit ((keyword pattern) ...) spec",
+                site,
+            )),
+        }
+    }
+
+    fn parse_lambda_list(
+        &mut self,
+        list: Value,
+        destructuring: bool,
+    ) -> Result<LambdaList, ControlSignal> {
+        self.parse_lambda_list_with_default(list, destructuring, Value::NIL)
+    }
+
+    fn parse_lambda_list_with_default(
+        &mut self,
+        list: Value,
+        destructuring: bool,
+        omitted_default: Value,
+    ) -> Result<LambdaList, ControlSignal> {
         if list.is_nil() {
             return Ok(LambdaList::default());
         }
-        let items = self
-            .heap
-            .list_to_vec(list)
-            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, list))?;
+        let mut whole = None;
+        let mut environment = None;
         let mut required = Vec::new();
         let mut optional = Vec::new();
-        let mut rest = None;
+        let mut rest: Option<ParamPattern> = None;
         let mut keys = Vec::new();
+        let mut has_keys = false;
+        let mut allow_other_keys = false;
+        let mut aux = Vec::new();
 
-        #[derive(PartialEq)]
+        #[derive(Copy, Clone, PartialEq, Eq)]
         enum Mode {
             Req,
             Opt,
             Rest,
+            AfterRest,
             Key,
+            Aux,
         }
         let mut mode = Mode::Req;
+        let mut cur = list;
 
-        for item in items {
+        while let Some(cid) = cur.as_cons() {
+            let item = self.heap.conses.car(cid);
+            cur = self.heap.conses.cdr(cid);
+
             if let Some(s) = item.as_symbol_raw() {
                 let sym = SymbolId(s);
                 match self.heap.symbols.name(sym) {
+                    "&WHOLE" if destructuring => {
+                        let Some(ncid) = cur.as_cons() else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "&WHOLE requires a variable name",
+                                list,
+                            ));
+                        };
+                        let w_val = self.heap.conses.car(ncid);
+                        cur = self.heap.conses.cdr(ncid);
+                        let Some(w_raw) = w_val.as_symbol_raw() else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "&WHOLE target must be a symbol",
+                                w_val,
+                            ));
+                        };
+                        whole = Some(SymbolId(w_raw));
+                        continue;
+                    }
+                    "&ENVIRONMENT" if destructuring => {
+                        let Some(ncid) = cur.as_cons() else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "&ENVIRONMENT requires a variable name",
+                                list,
+                            ));
+                        };
+                        let e_val = self.heap.conses.car(ncid);
+                        cur = self.heap.conses.cdr(ncid);
+                        let Some(e_raw) = e_val.as_symbol_raw() else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "&ENVIRONMENT target must be a symbol",
+                                e_val,
+                            ));
+                        };
+                        environment = Some(SymbolId(e_raw));
+                        continue;
+                    }
                     "&OPTIONAL" => {
                         mode = Mode::Opt;
                         continue;
@@ -1974,67 +2643,234 @@ impl Vm {
                         continue;
                     }
                     "&KEY" => {
+                        has_keys = true;
                         mode = Mode::Key;
                         continue;
                     }
-                    "&AUX" | "&ALLOW-OTHER-KEYS" => continue,
+                    "&ALLOW-OTHER-KEYS" => {
+                        allow_other_keys = true;
+                        continue;
+                    }
+                    "&AUX" => {
+                        mode = Mode::Aux;
+                        continue;
+                    }
                     _ => {}
                 }
-                match mode {
-                    Mode::Req => required.push(ParamPattern::Symbol(sym)),
-                    Mode::Opt => optional.push((sym, Value::NIL, None)),
-                    Mode::Rest => {
-                        rest = Some(sym);
-                        mode = Mode::Key;
-                    }
-                    Mode::Key => {
-                        let kw_name = self.heap.symbols.name(sym).to_string();
-                        let kw_sym = self
+            }
+
+            match mode {
+                Mode::Req => {
+                    let pat = self.parse_param_pattern(item, destructuring, omitted_default)?;
+                    required.push(pat);
+                }
+                Mode::Opt => {
+                    if let Some(s) = item.as_symbol_raw() {
+                        optional.push(OptionalParam {
+                            pattern: ParamPattern::Symbol(SymbolId(s)),
+                            default: omitted_default,
+                            supplied_p: None,
+                        });
+                    } else if item.is_cons() {
+                        let spec = self
                             .heap
-                            .symbols
-                            .intern_in(self.heap.symbols.keyword_pkg, &kw_name);
-                        keys.push((kw_sym, sym, Value::NIL));
+                            .list_to_vec(item)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
+                        if spec.is_empty() || spec.len() > 3 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid &OPTIONAL parameter spec",
+                                item,
+                            ));
+                        }
+                        let pattern =
+                            self.parse_param_pattern(spec[0], destructuring, omitted_default)?;
+                        let default = spec.get(1).copied().unwrap_or(omitted_default);
+                        let supplied_p = spec
+                            .get(2)
+                            .and_then(|v| v.as_symbol_raw())
+                            .filter(|_| !spec[2].is_nil())
+                            .map(SymbolId);
+                        optional.push(OptionalParam {
+                            pattern,
+                            default,
+                            supplied_p,
+                        });
+                    } else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Invalid &OPTIONAL parameter spec",
+                            item,
+                        ));
                     }
                 }
-            } else if item.is_cons() {
-                if mode == Mode::Req {
-                    // Nested macro destructuring pattern: `((var expr) &body body)`
-                    let sub_ll = self.parse_lambda_list(item)?;
-                    required.push(ParamPattern::Destructure(Box::new(sub_ll)));
-                    continue;
+                Mode::Rest => {
+                    if rest.is_some() {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate &REST/&BODY parameter",
+                            item,
+                        ));
+                    }
+                    rest = Some(self.parse_param_pattern(item, destructuring, omitted_default)?);
+                    mode = Mode::AfterRest;
                 }
-                let spec = self
-                    .heap
-                    .list_to_vec(item)
-                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
-                let Some(s) = spec[0].as_symbol_raw() else {
-                    return Err(self.make_error("PROGRAM-ERROR", "Invalid parameter spec", item));
-                };
-                let sym = SymbolId(s);
-                let default_expr = if spec.len() >= 2 { spec[1] } else { Value::NIL };
-                let supplied_p = if spec.len() >= 3 {
-                    spec[2].as_symbol_raw().map(SymbolId)
-                } else {
-                    None
-                };
-                if mode == Mode::Opt {
-                    optional.push((sym, default_expr, supplied_p));
-                } else if mode == Mode::Key {
-                    let kw_name = self.heap.symbols.name(sym).to_string();
-                    let kw_sym = self
-                        .heap
-                        .symbols
-                        .intern_in(self.heap.symbols.keyword_pkg, &kw_name);
-                    keys.push((kw_sym, sym, default_expr));
+                Mode::AfterRest => {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Unexpected parameter after &REST/&BODY before lambda-list keyword",
+                        item,
+                    ));
+                }
+                Mode::Key => {
+                    if let Some(s) = item.as_symbol_raw() {
+                        let sym = SymbolId(s);
+                        let pat = ParamPattern::Symbol(sym);
+                        let kw_sym = self.intern_keyword_for_var(&pat, item)?;
+                        keys.push(KeyParam {
+                            keyword: kw_sym,
+                            pattern: pat,
+                            default: omitted_default,
+                            supplied_p: None,
+                        });
+                    } else if item.is_cons() {
+                        let spec = self
+                            .heap
+                            .list_to_vec(item)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
+                        if spec.is_empty() || spec.len() > 3 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid &KEY parameter spec",
+                                item,
+                            ));
+                        }
+                        let (keyword, pattern) = if let Some(s) = spec[0].as_symbol_raw() {
+                            let pat = ParamPattern::Symbol(SymbolId(s));
+                            let kw = self.intern_keyword_for_var(&pat, item)?;
+                            (kw, pat)
+                        } else if spec[0].is_cons() {
+                            let kw_pair = self
+                                .heap
+                                .list_to_vec(spec[0])
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec[0]))?;
+                            if kw_pair.len() != 2 {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Invalid &KEY ((keyword var) ...) spec",
+                                    item,
+                                ));
+                            }
+                            let Some(kw_raw) = kw_pair[0].as_symbol_raw() else {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "&KEY keyword name must be a symbol",
+                                    kw_pair[0],
+                                ));
+                            };
+                            let pat = self.parse_param_pattern(
+                                kw_pair[1],
+                                destructuring,
+                                omitted_default,
+                            )?;
+                            (SymbolId(kw_raw), pat)
+                        } else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid parameter spec",
+                                item,
+                            ));
+                        };
+                        let default = spec.get(1).copied().unwrap_or(omitted_default);
+                        let supplied_p = spec
+                            .get(2)
+                            .and_then(|v| v.as_symbol_raw())
+                            .filter(|_| !spec[2].is_nil())
+                            .map(SymbolId);
+                        keys.push(KeyParam {
+                            keyword,
+                            pattern,
+                            default,
+                            supplied_p,
+                        });
+                    } else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Invalid &KEY parameter spec",
+                            item,
+                        ));
+                    }
+                }
+                Mode::Aux => {
+                    if let Some(s) = item.as_symbol_raw() {
+                        aux.push((SymbolId(s), Value::NIL));
+                    } else if item.is_cons() {
+                        let spec = self
+                            .heap
+                            .list_to_vec(item)
+                            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
+                        if spec.is_empty() || spec.len() > 2 {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid &AUX parameter spec",
+                                item,
+                            ));
+                        }
+                        let Some(s) = spec[0].as_symbol_raw() else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "&AUX variable must be a symbol",
+                                spec[0],
+                            ));
+                        };
+                        let init = spec.get(1).copied().unwrap_or(Value::NIL);
+                        aux.push((SymbolId(s), init));
+                    } else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Invalid &AUX parameter spec",
+                            item,
+                        ));
+                    }
                 }
             }
         }
 
+        if !cur.is_nil() {
+            if !destructuring {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Ordinary lambda list cannot be dotted",
+                    list,
+                ));
+            }
+            if rest.is_some() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Cannot combine &REST/&BODY with dotted tail",
+                    list,
+                ));
+            }
+            let Some(tail_raw) = cur.as_symbol_raw() else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Dotted lambda list tail must be a symbol",
+                    cur,
+                ));
+            };
+            rest = Some(ParamPattern::Symbol(SymbolId(tail_raw)));
+        }
+
         Ok(LambdaList {
+            whole,
+            environment,
             required,
             optional,
             rest,
             keys,
+            has_keys,
+            allow_other_keys,
+            aux,
         })
     }
 
@@ -2055,8 +2891,19 @@ impl Vm {
                 form,
             ));
         }
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        if let Some(base_sym) = self.parse_setf_fn_name(parts[0]) {
+            let closure_val = self.make_closure(Some(base_sym), lambda_tail, env)?;
+            self.setf_functions.insert(base_sym, closure_val);
+            self.maybe_compile_closure_eager(closure_val);
+            return Ok(parts[0]);
+        }
         let Some(name_raw) = parts[0].as_symbol_raw() else {
-            return Err(self.make_error("PROGRAM-ERROR", "DEFUN name must be a symbol", form));
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFUN name must be a symbol or (SETF symbol)",
+                form,
+            ));
         };
         let name_sym = SymbolId(name_raw);
         let existing = self.heap.symbols.get(name_sym);
@@ -2065,7 +2912,6 @@ impl Vm {
         {
             return Ok(parts[0]);
         }
-        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
@@ -2096,7 +2942,7 @@ impl Vm {
         };
         let name_sym = SymbolId(name_raw);
         let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
-        let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
+        let closure_val = self.make_macro_closure(Some(name_sym), lambda_tail, env)?;
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
         entry.is_macro = true;
@@ -2227,7 +3073,7 @@ impl Vm {
             let prev_mac = self.heap.symbols.get(sym).is_macro;
             saved.push((sym, prev_fn, prev_mac));
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
-            let cval = self.make_closure(Some(sym), lambda_tail, env)?;
+            let cval = self.make_macro_closure(Some(sym), lambda_tail, env)?;
             let entry = self.heap.symbols.get_mut(sym);
             entry.function = cval;
             entry.is_macro = true;
@@ -2607,262 +3453,241 @@ impl Vm {
         env: &mut LexicalEnv,
         form: Value,
     ) -> Result<Value, ControlSignal> {
-        let tokens = self
+        let expanded = loop_expander::LoopExpander::expand(self, tail, form)?;
+        self.eval(expanded, env)
+    }
+
+    fn register_struct_closure(
+        &mut self,
+        fn_sym: SymbolId,
+        params: LambdaList,
+        body_form: Value,
+        env: &LexicalEnv,
+    ) {
+        let idx = self.closures.len() as u32;
+        self.closures.push(Closure {
+            name: Some(fn_sym),
+            params: Rc::new(params),
+            body: Rc::from([body_form]),
+            env: env.clone(),
+            docstring: None,
+            call_count: 0,
+            compiled_bc: None,
+            upval_cells: Vec::new(),
+        });
+        self.heap.symbols.get_mut(fn_sym).function = Value::from_function(0, idx);
+    }
+
+    fn parse_defstruct_slot_spec(
+        &self,
+        spec: Value,
+        form: Value,
+    ) -> Result<(SymbolId, Value, bool), ControlSignal> {
+        if let Some(s_raw) = spec.as_symbol_raw() {
+            return Ok((SymbolId(s_raw), Value::NIL, false));
+        }
+        let s_parts = self
             .heap
-            .list_to_vec(tail)
+            .list_to_vec(spec)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-
-        // Simple infinite `(loop (form1) (form2))` when all items are lists
-        if tokens.iter().all(|t| t.is_cons()) {
-            let nil_sym = SymbolId(0);
-            loop {
-                self.tick_fuel(form)?;
-                match self.eval_body(&tokens, env) {
-                    Ok(_) => {}
-                    Err(ControlSignal::ReturnFrom { name, value }) if name == nil_sym => {
-                        return Ok(value);
-                    }
-                    Err(other) => return Err(other),
+        let Some(s_raw) = s_parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFSTRUCT slot name must be a symbol",
+                spec,
+            ));
+        };
+        let initform = s_parts.get(1).copied().unwrap_or(Value::NIL);
+        let mut read_only = false;
+        if s_parts.len() > 2 {
+            for pair in s_parts[2..].as_chunks::<2>().0 {
+                if let Some(k_raw) = pair[0].as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(k_raw)) == "READ-ONLY"
+                {
+                    read_only = !pair[1].is_nil();
                 }
             }
         }
+        Ok((SymbolId(s_raw), initform, read_only))
+    }
 
-        // `(loop while <cond> do <body...>)` or `(loop until <cond> do <body...>)`
-        if let Some(first_sym) = tokens.first().and_then(|v| v.as_symbol_raw()) {
-            let first_kw = self.heap.symbols.name(SymbolId(first_sym));
-            if (first_kw == "WHILE" || first_kw == "UNTIL") && tokens.len() >= 3 {
-                let is_while = first_kw == "WHILE";
-                let cond_form = tokens[1];
-                let body_start = if tokens
-                    .get(2)
-                    .and_then(|v| v.as_symbol_raw())
-                    .is_some_and(|s| {
-                        let n = self.heap.symbols.name(SymbolId(s));
-                        n == "DO" || n == "DOING"
-                    }) {
-                    3
+    fn collect_lambda_bound_syms(ll: &LambdaList, out: &mut Vec<SymbolId>) {
+        fn push_pat(pat: &ParamPattern, out: &mut Vec<SymbolId>) {
+            match pat {
+                ParamPattern::Symbol(s) => out.push(*s),
+                ParamPattern::Destructure(sub) => Vm::collect_lambda_bound_syms(sub, out),
+            }
+        }
+        if let Some(w) = ll.whole {
+            out.push(w);
+        }
+        if let Some(e) = ll.environment {
+            out.push(e);
+        }
+        for p in &ll.required {
+            push_pat(p, out);
+        }
+        for o in &ll.optional {
+            push_pat(&o.pattern, out);
+            if let Some(sp) = o.supplied_p {
+                out.push(sp);
+            }
+        }
+        if let Some(r) = &ll.rest {
+            push_pat(r, out);
+        }
+        for k in &ll.keys {
+            push_pat(&k.pattern, out);
+            if let Some(sp) = k.supplied_p {
+                out.push(sp);
+            }
+        }
+        for (a, _) in &ll.aux {
+            out.push(*a);
+        }
+    }
+
+    fn fill_boa_omitted_defaults(
+        &self,
+        boa_raw: Value,
+        ll: &mut LambdaList,
+        slots: &[(SymbolId, Value, bool)],
+    ) {
+        let Ok(items) = self.heap.list_to_vec(boa_raw) else {
+            return;
+        };
+        let slot_default_for = |sym: SymbolId| -> Option<Value> {
+            let name = self.heap.symbols.name(sym);
+            slots
+                .iter()
+                .find(|(s, _, _)| *s == sym || self.heap.symbols.name(*s) == name)
+                .map(|(_, init, _)| *init)
+        };
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum Sec {
+            Other,
+            Opt,
+            Key,
+        }
+        let mut sec = Sec::Other;
+        let mut opt_idx = 0usize;
+        let mut key_idx = 0usize;
+        for item in items {
+            if let Some(s) = item.as_symbol_raw() {
+                match self.heap.symbols.name(SymbolId(s)) {
+                    "&OPTIONAL" => {
+                        sec = Sec::Opt;
+                        continue;
+                    }
+                    "&KEY" => {
+                        sec = Sec::Key;
+                        continue;
+                    }
+                    "&REST" | "&BODY" | "&AUX" => {
+                        sec = Sec::Other;
+                        continue;
+                    }
+                    "&ALLOW-OTHER-KEYS" => continue,
+                    _ => {}
+                }
+            }
+            let has_explicit_default = item
+                .as_cons()
+                .and_then(|cid| self.heap.list_to_vec(Value::from_cons(cid)).ok())
+                .is_some_and(|v| v.len() >= 2);
+            match sec {
+                Sec::Opt => {
+                    if !has_explicit_default
+                        && let Some(opt) = ll.optional.get_mut(opt_idx)
+                        && let ParamPattern::Symbol(sym) = opt.pattern
+                        && let Some(slot_def) = slot_default_for(sym)
+                    {
+                        opt.default = slot_def;
+                    }
+                    opt_idx += 1;
+                }
+                Sec::Key => {
+                    if !has_explicit_default
+                        && let Some(kp) = ll.keys.get_mut(key_idx)
+                        && let ParamPattern::Symbol(sym) = kp.pattern
+                        && let Some(slot_def) = slot_default_for(sym)
+                    {
+                        kp.default = slot_def;
+                    }
+                    key_idx += 1;
+                }
+                Sec::Other => {}
+            }
+        }
+    }
+
+    fn build_defstruct_constructor(
+        &mut self,
+        class_id: rucl_core::ClassId,
+        slots: &[(SymbolId, Value, bool)],
+        ctor_sym: SymbolId,
+        boa_ll_opt: Option<Value>,
+        env: &LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let make_struct_sym = self.heap.symbols.intern_cl("RUCL-MAKE-STRUCT");
+        let (ll, slot_arg_syms) = if let Some(boa_raw) = boa_ll_opt {
+            let mut ll = self.parse_lambda_list(boa_raw, false)?;
+            self.fill_boa_omitted_defaults(boa_raw, &mut ll, slots);
+            let mut bound = Vec::new();
+            Self::collect_lambda_bound_syms(&ll, &mut bound);
+            let mut arg_syms = Vec::with_capacity(slots.len());
+            for &(slot_sym, slot_init, _) in slots {
+                let sname = self.heap.symbols.name(slot_sym);
+                if let Some(&bs) = bound
+                    .iter()
+                    .find(|&&b| b == slot_sym || self.heap.symbols.name(b) == sname)
+                {
+                    arg_syms.push(Value::from_symbol_raw(bs.0));
                 } else {
-                    2
-                };
-                let body_forms = &tokens[body_start..];
-                loop {
-                    self.tick_fuel(form)?;
-                    let c_val = self.eval(cond_form, env)?;
-                    if c_val.is_truthy() != is_while {
-                        return Ok(Value::NIL);
-                    }
-                    match self.eval_body(body_forms, env) {
-                        Ok(_) => {}
-                        Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                            return Ok(value);
-                        }
-                        Err(other) => return Err(other),
-                    }
+                    ll.aux.push((slot_sym, slot_init));
+                    arg_syms.push(Value::from_symbol_raw(slot_sym.0));
                 }
             }
-        }
-
-        // Extended ANSI `LOOP`: parse `for var in list` or `for var from a to b`, `when`/`unless`, `do`/`collect`/`sum`
-        let mut idx = 0;
-        let mut var_sym = SymbolId(0);
-        let mut iter_values = Vec::new();
-
-        if idx < tokens.len()
-            && tokens[idx]
-                .as_symbol_raw()
-                .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "FOR")
-        {
-            idx += 1;
-            var_sym = SymbolId(tokens[idx].as_symbol_raw().unwrap_or(0));
-            idx += 1;
-            let mode_kw = tokens[idx]
-                .as_symbol_raw()
-                .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
-                .unwrap_or_default();
-            idx += 1;
-            if mode_kw == "IN" {
-                let list_val = self.eval(tokens[idx], env)?;
-                idx += 1;
-                iter_values = self
+            (ll, arg_syms)
+        } else {
+            let mut keys = Vec::with_capacity(slots.len());
+            let mut arg_syms = Vec::with_capacity(slots.len());
+            for &(slot_sym, slot_init, _) in slots {
+                let sname = self.heap.symbols.name(slot_sym).to_string();
+                let kw = self
                     .heap
-                    .list_to_vec(list_val)
-                    .map_err(|m| self.make_error("TYPE-ERROR", &m, list_val))?;
-            } else if mode_kw == "ACROSS" {
-                let vec_val = self.eval(tokens[idx], env)?;
-                idx += 1;
-                if let Some(s) = self.heap.get_str(vec_val) {
-                    iter_values = s.chars().map(Value::from_char).collect();
-                } else if let Some((_, v_idx)) = vec_val.as_vector() {
-                    if let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize] {
-                        iter_values.clone_from(items);
-                    }
-                }
-            } else if mode_kw == "FROM" {
-                let start_n = self.eval(tokens[idx], env)?.as_fixnum().unwrap_or(0);
-                idx += 1;
-                let dir_kw = tokens[idx]
-                    .as_symbol_raw()
-                    .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
-                    .unwrap_or_default();
-                idx += 1;
-                let end_n = self.eval(tokens[idx], env)?.as_fixnum().unwrap_or(0);
-                idx += 1;
-                if dir_kw == "BELOW" {
-                    for n in start_n..end_n {
-                        iter_values.push(Value::from_fixnum(n));
-                    }
-                } else {
-                    for n in start_n..=end_n {
-                        iter_values.push(Value::from_fixnum(n));
-                    }
-                }
+                    .symbols
+                    .intern_in(self.heap.symbols.keyword_pkg, &sname);
+                keys.push(KeyParam {
+                    keyword: kw,
+                    pattern: ParamPattern::Symbol(slot_sym),
+                    default: slot_init,
+                    supplied_p: None,
+                });
+                arg_syms.push(Value::from_symbol_raw(slot_sym.0));
             }
-        }
-
-        let mut cond_expr: Option<(bool, Value)> = None;
-        if idx < tokens.len()
-            && let Some(s) = tokens[idx].as_symbol_raw()
-        {
-            let kw = self.heap.symbols.name(SymbolId(s));
-            if kw == "WHEN" || kw == "IF" {
-                cond_expr = Some((true, tokens[idx + 1]));
-                idx += 2;
-            } else if kw == "UNLESS" {
-                cond_expr = Some((false, tokens[idx + 1]));
-                idx += 2;
-            }
-        }
-
-        let action_kw = tokens
-            .get(idx)
-            .and_then(|v| v.as_symbol_raw())
-            .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
-            .unwrap_or_default();
-        let body_expr = tokens.get(idx + 1).copied().unwrap_or(Value::NIL);
-
-        let saved_vars_len = env.vars.len();
-        let cell = Rc::new(RefCell::new(Value::NIL));
-        env.vars.push((var_sym, Rc::clone(&cell)));
-        let mut collected = Vec::new();
-        let mut sum_acc = 0_i64;
-        let mut count_acc = 0_i64;
-        let mut max_acc: Option<i64> = None;
-        let mut min_acc: Option<i64> = None;
-
-        for item in iter_values {
-            *cell.borrow_mut() = item;
-            if let Some((expect_truthy, c_expr)) = cond_expr {
-                let c_val = match self.eval(c_expr, env) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        env.vars.truncate(saved_vars_len);
-                        return Err(e);
-                    }
-                };
-                if c_val.is_truthy() != expect_truthy {
-                    continue;
-                }
-            }
-            let step_res: Result<Option<Value>, ControlSignal> = (|| match action_kw.as_str() {
-                "COLLECT" | "COLLECTING" => {
-                    collected.push(self.eval(body_expr, env)?);
-                    Ok(None)
-                }
-                "APPEND" | "APPENDING" | "NCONC" | "NCONCING" => {
-                    let sub_val = self.eval(body_expr, env)?;
-                    if let Ok(sub_items) = self.heap.list_to_vec(sub_val) {
-                        collected.extend(sub_items);
-                    }
-                    Ok(None)
-                }
-                "SUM" | "SUMMING" => {
-                    let v = self.eval(body_expr, env)?;
-                    sum_acc += v.as_fixnum().unwrap_or(0);
-                    Ok(None)
-                }
-                "COUNT" | "COUNTING" => {
-                    let v = self.eval(body_expr, env)?;
-                    if v.is_truthy() {
-                        count_acc += 1;
-                    }
-                    Ok(None)
-                }
-                "MAXIMIZE" | "MAXIMIZING" => {
-                    let n = self.eval(body_expr, env)?.as_fixnum().unwrap_or(0);
-                    max_acc = Some(max_acc.map_or(n, |m| m.max(n)));
-                    Ok(None)
-                }
-                "MINIMIZE" | "MINIMIZING" => {
-                    let n = self.eval(body_expr, env)?.as_fixnum().unwrap_or(0);
-                    min_acc = Some(min_acc.map_or(n, |m| m.min(n)));
-                    Ok(None)
-                }
-                "ALWAYS" => {
-                    let v = self.eval(body_expr, env)?;
-                    if v.is_nil() {
-                        return Ok(Some(Value::NIL));
-                    }
-                    Ok(None)
-                }
-                "NEVER" => {
-                    let v = self.eval(body_expr, env)?;
-                    if v.is_truthy() {
-                        return Ok(Some(Value::NIL));
-                    }
-                    Ok(None)
-                }
-                "THEREIS" => {
-                    let v = self.eval(body_expr, env)?;
-                    if v.is_truthy() {
-                        return Ok(Some(v));
-                    }
-                    Ok(None)
-                }
-                "DO" | "DOING" => {
-                    for &e in &tokens[idx + 1..] {
-                        match self.eval(e, env) {
-                            Ok(_) => {}
-                            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                                return Ok(Some(value));
-                            }
-                            Err(other) => return Err(other),
-                        }
-                    }
-                    Ok(None)
-                }
-                _ => Ok(None),
-            })();
-            match step_res {
-                Ok(Some(early_val)) => {
-                    env.vars.truncate(saved_vars_len);
-                    return Ok(early_val);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    env.vars.truncate(saved_vars_len);
-                    return Err(e);
-                }
-            }
-        }
-        env.vars.truncate(saved_vars_len);
-
-        match action_kw.as_str() {
-            "COLLECT" | "COLLECTING" | "APPEND" | "APPENDING" | "NCONC" | "NCONCING" => {
-                Ok(self.heap.list(&collected))
-            }
-            "SUM" | "SUMMING" => Ok(Value::from_fixnum(sum_acc)),
-            "COUNT" | "COUNTING" => Ok(Value::from_fixnum(count_acc)),
-            "MAXIMIZE" | "MAXIMIZING" => Ok(Value::from_fixnum(max_acc.unwrap_or(0))),
-            "MINIMIZE" | "MINIMIZING" => Ok(Value::from_fixnum(min_acc.unwrap_or(0))),
-            "ALWAYS" | "NEVER" => Ok(Value::T),
-            _ => Ok(Value::NIL),
-        }
+            (
+                LambdaList {
+                    has_keys: !keys.is_empty(),
+                    keys,
+                    ..LambdaList::default()
+                },
+                arg_syms,
+            )
+        };
+        let mut call_items = Vec::with_capacity(slot_arg_syms.len() + 2);
+        call_items.push(make_struct_sym);
+        call_items.push(Value::from_fixnum(class_id.0 as i64));
+        call_items.extend(slot_arg_syms);
+        let body_form = self.heap.list(&call_items);
+        self.register_struct_closure(ctor_sym, ll, body_form, env);
+        Ok(())
     }
 
     fn eval_defstruct(
         &mut self,
         tail: Value,
-        _env: &mut LexicalEnv,
+        env: &mut LexicalEnv,
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let parts = self
@@ -2872,126 +3697,259 @@ impl Vm {
         if parts.is_empty() {
             return Err(self.make_error("PROGRAM-ERROR", "DEFSTRUCT missing name", form));
         }
-        let struct_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+
+        // Parse name and options `(name opt1 opt2 ...)` or bare symbol `name`
+        let (name_val, option_vals) = if let Some(s) = parts[0].as_symbol_raw() {
+            (Value::from_symbol_raw(s), Vec::new())
+        } else if parts[0].is_cons() {
+            let head_parts = self
+                .heap
+                .list_to_vec(parts[0])
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[0]))?;
+            if head_parts.is_empty() || head_parts[0].as_symbol_raw().is_none() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "DEFSTRUCT name must be a symbol",
+                    parts[0],
+                ));
+            }
+            (head_parts[0], head_parts[1..].to_vec())
+        } else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFSTRUCT invalid name spec", form));
+        };
+
+        let struct_sym = SymbolId(name_val.as_symbol_raw().unwrap());
         let struct_name = self.heap.symbols.name(struct_sym).to_string();
         let class_id = rucl_core::ClassId(self.classes.len() as u32);
 
-        let mut slots = Vec::new();
-        for &s_val in &parts[1..] {
-            if let Some(s_raw) = s_val.as_symbol_raw() {
-                let s_sym = SymbolId(s_raw);
-                let s_name = self.heap.symbols.name(s_sym).to_string();
-                let kw_sym = self
+        let intern_sym_id = |vm: &mut Self, s: &str| -> SymbolId {
+            let v = vm.heap.symbols.intern(s);
+            SymbolId(v.as_symbol_raw().unwrap())
+        };
+        let default_ctor_sym = intern_sym_id(self, &format!("MAKE-{struct_name}"));
+        let default_pred_sym = intern_sym_id(self, &format!("{struct_name}-P"));
+        let default_copier_sym = intern_sym_id(self, &format!("COPY-{struct_name}"));
+
+        let mut conc_name = format!("{struct_name}-");
+        let mut constructors: Vec<(SymbolId, Option<Value>)> = Vec::new();
+        let mut saw_constructor_opt = false;
+        let mut predicate: Option<SymbolId> = Some(default_pred_sym);
+        let mut copier: Option<SymbolId> = Some(default_copier_sym);
+        let mut include_spec: Option<(SymbolId, Vec<Value>)> = None;
+
+        for opt in option_vals {
+            if let Some(s) = opt.as_symbol_raw() {
+                match self.heap.symbols.name(SymbolId(s)) {
+                    "CONC-NAME" => conc_name.clear(),
+                    "CONSTRUCTOR" => {
+                        saw_constructor_opt = true;
+                        constructors.push((default_ctor_sym, None));
+                    }
+                    "PREDICATE" => predicate = Some(default_pred_sym),
+                    "COPIER" => copier = Some(default_copier_sym),
+                    _ => {}
+                }
+            } else if opt.is_cons() {
+                let opt_parts = self
                     .heap
-                    .symbols
-                    .intern_in(self.heap.symbols.keyword_pkg, &s_name);
-                slots.push((s_sym, Some(kw_sym), Value::NIL));
+                    .list_to_vec(opt)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, opt))?;
+                let Some(kw_raw) = opt_parts.first().and_then(|v| v.as_symbol_raw()) else {
+                    continue;
+                };
+                match self.heap.symbols.name(SymbolId(kw_raw)) {
+                    "CONC-NAME" => {
+                        conc_name = match opt_parts.get(1).copied() {
+                            None => String::new(),
+                            Some(v) if v.is_nil() => String::new(),
+                            Some(v) => self.designator_str(v),
+                        };
+                    }
+                    "CONSTRUCTOR" => {
+                        saw_constructor_opt = true;
+                        match opt_parts.get(1).copied() {
+                            None => constructors.push((default_ctor_sym, None)),
+                            Some(v) if v.is_nil() => {}
+                            Some(v) => {
+                                let Some(c_raw) = v.as_symbol_raw() else {
+                                    return Err(self.make_error(
+                                        "PROGRAM-ERROR",
+                                        "DEFSTRUCT :constructor name must be a symbol",
+                                        v,
+                                    ));
+                                };
+                                let boa = opt_parts.get(2).copied();
+                                constructors.push((SymbolId(c_raw), boa));
+                            }
+                        }
+                    }
+                    "PREDICATE" => {
+                        predicate = match opt_parts.get(1).copied() {
+                            None => Some(default_pred_sym),
+                            Some(v) if v.is_nil() => None,
+                            Some(v) => v.as_symbol_raw().map(SymbolId),
+                        };
+                    }
+                    "COPIER" => {
+                        copier = match opt_parts.get(1).copied() {
+                            None => Some(default_copier_sym),
+                            Some(v) if v.is_nil() => None,
+                            Some(v) => v.as_symbol_raw().map(SymbolId),
+                        };
+                    }
+                    "INCLUDE" => {
+                        if let Some(p_raw) = opt_parts.get(1).and_then(|v| v.as_symbol_raw()) {
+                            include_spec = Some((SymbolId(p_raw), opt_parts[2..].to_vec()));
+                        } else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "DEFSTRUCT :include requires parent structure symbol",
+                                opt,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        if !saw_constructor_opt {
+            constructors.push((default_ctor_sym, None));
+        }
+
+        // Assemble slots (inheriting parent slots first when `:include` is given)
+        let mut cpl = vec![class_id];
+        let mut parsed_slots: Vec<(SymbolId, Value, bool)> = Vec::new();
+        if let Some((parent_sym, overrides)) = include_spec {
+            let Some(&parent_cid) = self.class_by_name.get(&parent_sym) else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "DEFSTRUCT :include parent structure not found",
+                    Value::from_symbol_raw(parent_sym.0),
+                ));
+            };
+            let parent_meta = self.classes[parent_cid.0 as usize].clone();
+            for &anc in &parent_meta.cpl {
+                if !cpl.contains(&anc) {
+                    cpl.push(anc);
+                }
+            }
+            for (idx, (ps, _, _)) in parent_meta.slots.iter().enumerate() {
+                let initform = parent_meta
+                    .struct_initforms
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(Value::NIL);
+                let ro = parent_meta
+                    .read_only_slots
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(false);
+                parsed_slots.push((*ps, initform, ro));
+            }
+            for ov in overrides {
+                let (ov_sym, ov_init, ov_ro) = self.parse_defstruct_slot_spec(ov, form)?;
+                let ov_name = self.heap.symbols.name(ov_sym);
+                if let Some(slot) = parsed_slots
+                    .iter_mut()
+                    .find(|(ps, _, _)| *ps == ov_sym || self.heap.symbols.name(*ps) == ov_name)
+                {
+                    slot.1 = ov_init;
+                    slot.2 = slot.2 || ov_ro;
+                }
+            }
+        }
+
+        // Skip optional leading docstring before slot specifications
+        let slot_start = if parts.len() > 1 && self.heap.get_str(parts[1]).is_some() {
+            2
+        } else {
+            1
+        };
+        for &s_val in &parts[slot_start..] {
+            let (s_sym, initform, read_only) = self.parse_defstruct_slot_spec(s_val, form)?;
+            let sname = self.heap.symbols.name(s_sym);
+            if let Some(existing) = parsed_slots
+                .iter_mut()
+                .find(|(es, _, _)| *es == s_sym || self.heap.symbols.name(*es) == sname)
+            {
+                existing.1 = initform;
+                existing.2 = existing.2 || read_only;
+            } else {
+                parsed_slots.push((s_sym, initform, read_only));
+            }
+        }
+
+        let mut class_slots = Vec::with_capacity(parsed_slots.len());
+        let mut struct_initforms = Vec::with_capacity(parsed_slots.len());
+        let mut read_only_slots = Vec::with_capacity(parsed_slots.len());
+        for &(s_sym, initform, ro) in &parsed_slots {
+            let sname = self.heap.symbols.name(s_sym).to_string();
+            let kw = self
+                .heap
+                .symbols
+                .intern_in(self.heap.symbols.keyword_pkg, &sname);
+            class_slots.push((s_sym, Some(kw), Value::NIL));
+            struct_initforms.push(initform);
+            read_only_slots.push(ro);
         }
 
         self.classes.push(ClassMeta {
             id: class_id,
             name: struct_sym,
-            cpl: vec![class_id],
-            slots: slots.clone(),
+            cpl,
+            slots: class_slots,
+            slot_initfuncs: vec![None; struct_initforms.len()],
+            struct_initforms,
+            read_only_slots,
         });
         self.class_by_name.insert(struct_sym, class_id);
 
-        // 1. Define `MAKE-<NAME>` constructor macro/function via CLOS `MAKE-INSTANCE`
-        let make_name = format!("MAKE-{struct_name}");
-        let make_sym_val = self.heap.symbols.intern(&make_name);
-        let make_sym = SymbolId(make_sym_val.as_symbol_raw().unwrap());
-        let rest_sym_val = self.heap.symbols.intern("ARGS");
-        let rest_sym = SymbolId(rest_sym_val.as_symbol_raw().unwrap());
-        let apply_sym = self.heap.symbols.intern_cl("APPLY");
-        let make_inst_sym = self.heap.symbols.intern_cl("MAKE-INSTANCE");
-        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-        let quoted_struct = self.heap.list(&[quote_sym, parts[0]]);
-        let quoted_mi = self.heap.list(&[quote_sym, make_inst_sym]);
-        let body_form = self
-            .heap
-            .list(&[apply_sym, quoted_mi, quoted_struct, rest_sym_val]);
-        let c_idx = self.closures.len() as u32;
-        self.closures.push(Closure {
-            name: Some(make_sym),
-            params: Rc::new(LambdaList {
-                required: Vec::new(),
-                optional: Vec::new(),
-                rest: Some(rest_sym),
-                keys: Vec::new(),
-            }),
-            body: Rc::from([body_form]),
-            env: LexicalEnv::new(),
-            docstring: None,
-            call_count: 0,
-            compiled_bc: None,
-            upval_cells: Vec::new(),
-        });
-        self.heap.symbols.get_mut(make_sym).function = Value::from_function(0, c_idx);
+        // 1. Constructors (keyword and/or BOA, possibly multiple or nil-suppressed)
+        for (ctor_sym, boa_opt) in constructors {
+            self.build_defstruct_constructor(class_id, &parsed_slots, ctor_sym, boa_opt, env)?;
+        }
 
-        // 2. Define `<NAME>-P` 1-cycle inline `ClassId` predicate!
-        let pred_name = format!("{struct_name}-P");
-        let pred_sym_val = self.heap.symbols.intern(&pred_name);
-        let pred_sym = SymbolId(pred_sym_val.as_symbol_raw().unwrap());
         let obj_sym_val = self.heap.symbols.intern("OBJ");
         let obj_sym = SymbolId(obj_sym_val.as_symbol_raw().unwrap());
-        let class_eq_sym = self.heap.symbols.intern_cl("RUCL-INSTANCE-OF-P");
-        let pred_body = self.heap.list(&[
-            class_eq_sym,
-            obj_sym_val,
-            Value::from_fixnum(class_id.0 as i64),
-        ]);
-        let p_idx = self.closures.len() as u32;
-        self.closures.push(Closure {
-            name: Some(pred_sym),
-            params: Rc::new(LambdaList {
-                required: vec![ParamPattern::Symbol(obj_sym)],
-                optional: Vec::new(),
-                rest: None,
-                keys: Vec::new(),
-            }),
-            body: Rc::from([pred_body]),
-            env: LexicalEnv::new(),
-            docstring: None,
-            call_count: 0,
-            compiled_bc: None,
-            upval_cells: Vec::new(),
-        });
-        self.heap.symbols.get_mut(pred_sym).function = Value::from_function(0, p_idx);
+        let single_obj_ll = LambdaList {
+            required: vec![ParamPattern::Symbol(obj_sym)],
+            ..LambdaList::default()
+        };
 
-        // 3. Define `<NAME>-<SLOT>` accessors!
-        for (slot_idx, &(slot_sym, _, _)) in slots.iter().enumerate() {
+        // 2. Predicate `<NAME>-P` or custom `:predicate` (or omitted when `:predicate nil`)
+        if let Some(pred_sym) = predicate {
+            let class_eq_sym = self.heap.symbols.intern_cl("RUCL-INSTANCE-OF-P");
+            let pred_body = self.heap.list(&[
+                class_eq_sym,
+                obj_sym_val,
+                Value::from_fixnum(class_id.0 as i64),
+            ]);
+            self.register_struct_closure(pred_sym, single_obj_ll.clone(), pred_body, env);
+        }
+
+        // 3. Copier `COPY-<NAME>` or custom `:copier` (or omitted when `:copier nil`)
+        if let Some(copier_sym) = copier {
+            let copy_fn_sym = self.heap.symbols.intern_cl("COPY-STRUCTURE");
+            let copy_body = self.heap.list(&[copy_fn_sym, obj_sym_val]);
+            self.register_struct_closure(copier_sym, single_obj_ll.clone(), copy_body, env);
+        }
+
+        // 4. Accessors `<CONC-NAME><SLOT>` (and SETF registration for mutable slots)
+        let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
+        for (slot_idx, &(slot_sym, _, _)) in parsed_slots.iter().enumerate() {
             let slot_name = self.heap.symbols.name(slot_sym).to_string();
-            let acc_name = format!("{struct_name}-{slot_name}");
-            let acc_sym_val = self.heap.symbols.intern(&acc_name);
-            let acc_sym = SymbolId(acc_sym_val.as_symbol_raw().unwrap());
+            let acc_name = format!("{conc_name}{slot_name}");
+            let acc_sym = intern_sym_id(self, &acc_name);
             self.accessor_slots.insert(acc_sym, slot_sym);
-            let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
             let acc_body = self.heap.list(&[
                 slot_ref_sym,
                 obj_sym_val,
                 Value::from_fixnum(slot_idx as i64),
             ]);
-            let a_idx = self.closures.len() as u32;
-            self.closures.push(Closure {
-                name: Some(acc_sym),
-                params: Rc::new(LambdaList {
-                    required: vec![ParamPattern::Symbol(obj_sym)],
-                    optional: Vec::new(),
-                    rest: None,
-                    keys: Vec::new(),
-                }),
-                body: Rc::from([acc_body]),
-                env: LexicalEnv::new(),
-                docstring: None,
-                call_count: 0,
-                compiled_bc: None,
-                upval_cells: Vec::new(),
-            });
-            self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
+            self.register_struct_closure(acc_sym, single_obj_ll.clone(), acc_body, env);
         }
 
-        Ok(parts[0])
+        Ok(name_val)
     }
 
     fn eval_defclass(
@@ -3021,6 +3979,7 @@ impl Vm {
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[1]))?;
         let mut cpl = vec![class_id];
         let mut slots = Vec::new();
+        let mut slot_initfuncs: Vec<Option<Value>> = Vec::new();
         for s_val in super_syms {
             if let Some(s_raw) = s_val.as_symbol_raw()
                 && let Some(&parent_cid) = self.class_by_name.get(&SymbolId(s_raw))
@@ -3031,9 +3990,11 @@ impl Vm {
                         cpl.push(anc);
                     }
                 }
-                for &(ps, pi, pv) in &parent_meta.slots {
+                for (idx, &(ps, pi, pv)) in parent_meta.slots.iter().enumerate() {
+                    let p_fn = parent_meta.slot_initfuncs.get(idx).copied().flatten();
                     if !slots.iter().any(|(existing_s, _, _)| *existing_s == ps) {
                         slots.push((ps, pi, pv));
+                        slot_initfuncs.push(p_fn);
                     }
                 }
             }
@@ -3049,11 +4010,12 @@ impl Vm {
                 let s_sym = SymbolId(s_raw);
                 if !slots.iter().any(|(existing, _, _)| *existing == s_sym) {
                     slots.push((s_sym, None, Value::UNBOUND));
+                    slot_initfuncs.push(None);
                 }
             } else if let Ok(s_parts) = self.heap.list_to_vec(spec) {
                 let s_sym = SymbolId(s_parts[0].as_symbol_raw().unwrap_or(0));
                 let mut initarg = None;
-                let mut initform = Value::UNBOUND;
+                let mut initfunc = None;
                 let mut accessors = Vec::new();
                 for pair in s_parts[1..].chunks(2) {
                     if pair.len() == 2
@@ -3064,7 +4026,21 @@ impl Vm {
                                 initarg = pair[1].as_symbol_raw().map(SymbolId);
                             }
                             "INITFORM" => {
-                                initform = self.eval(pair[1], env)?;
+                                // Evaluate `:initform` lazily in the `defclass` lexical env
+                                // per ANSI CL 7.1.3 so forward class references and mutable
+                                // defaults behave properly.
+                                let fn_idx = self.closures.len() as u32;
+                                self.closures.push(Closure {
+                                    name: None,
+                                    params: Rc::new(LambdaList::default()),
+                                    body: Rc::from([pair[1]]),
+                                    env: env.clone(),
+                                    docstring: None,
+                                    call_count: 0,
+                                    compiled_bc: None,
+                                    upval_cells: Vec::new(),
+                                });
+                                initfunc = Some(Value::from_function(0, fn_idx));
                             }
                             "ACCESSOR" | "READER" => {
                                 if let Some(acc_raw) = pair[1].as_symbol_raw() {
@@ -3075,15 +4051,17 @@ impl Vm {
                         }
                     }
                 }
-                if let Some(existing) = slots.iter_mut().find(|(es, _, _)| *es == s_sym) {
+                if let Some(existing_idx) = slots.iter().position(|(es, _, _)| *es == s_sym) {
                     if initarg.is_some() {
-                        existing.1 = initarg;
+                        slots[existing_idx].1 = initarg;
                     }
-                    if initform != Value::UNBOUND {
-                        existing.2 = initform;
+                    if initfunc.is_some() {
+                        slots[existing_idx].2 = Value::UNBOUND;
+                        slot_initfuncs[existing_idx] = initfunc;
                     }
                 } else {
-                    slots.push((s_sym, initarg, initform));
+                    slots.push((s_sym, initarg, Value::UNBOUND));
+                    slot_initfuncs.push(initfunc);
                 }
 
                 // Register `:accessor` / `:reader` functions and SETF places!
@@ -3102,9 +4080,7 @@ impl Vm {
                         name: Some(acc_sym),
                         params: Rc::new(LambdaList {
                             required: vec![ParamPattern::Symbol(obj_sym)],
-                            optional: Vec::new(),
-                            rest: None,
-                            keys: Vec::new(),
+                            ..LambdaList::default()
                         }),
                         body: Rc::from([reader_body]),
                         env: LexicalEnv::new(),
@@ -3113,7 +4089,16 @@ impl Vm {
                         compiled_bc: None,
                         upval_cells: Vec::new(),
                     });
-                    self.heap.symbols.get_mut(acc_sym).function = Value::from_function(0, a_idx);
+                    let gf_idx = self.ensure_generic_function(acc_sym);
+                    self.add_or_replace_method(
+                        gf_idx,
+                        MethodEntry {
+                            qualifier: MethodQualifier::Primary,
+                            specializer: Some(class_id),
+                            eql_specializer: None,
+                            closure: Value::from_function(0, a_idx),
+                        },
+                    );
                 }
             }
         }
@@ -3122,13 +4107,52 @@ impl Vm {
             id: class_id,
             name: class_sym,
             cpl,
+            read_only_slots: vec![false; slots.len()],
+            struct_initforms: Vec::new(),
+            slot_initfuncs,
             slots,
         });
         self.class_by_name.insert(class_sym, class_id);
         Ok(parts[0])
     }
 
-    fn eval_defgeneric(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
+    fn ensure_generic_function(&mut self, gf_sym: SymbolId) -> u32 {
+        if let Some((3, gf_idx)) = self.heap.symbols.get(gf_sym).function.as_function() {
+            return gf_idx;
+        }
+        let gf_idx = self.generics.len() as u32;
+        self.generics.push(GenericFunction {
+            name: gf_sym,
+            methods: Vec::new(),
+        });
+        self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
+        gf_idx
+    }
+
+    fn add_or_replace_method(&mut self, gf_idx: u32, entry: MethodEntry) {
+        let existing_idx = self.generics[gf_idx as usize].methods.iter().position(|m| {
+            if m.qualifier != entry.qualifier {
+                return false;
+            }
+            match (m.eql_specializer, entry.eql_specializer) {
+                (Some(a), Some(b)) => self.values_eql(a, b),
+                (None, None) => m.specializer == entry.specializer,
+                _ => false,
+            }
+        });
+        if let Some(ei) = existing_idx {
+            self.generics[gf_idx as usize].methods[ei].closure = entry.closure;
+        } else {
+            self.generics[gf_idx as usize].methods.push(entry);
+        }
+    }
+
+    fn eval_defgeneric(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
         let parts = self
             .heap
             .list_to_vec(tail)
@@ -3137,16 +4161,16 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFGENERIC missing name", form));
         }
         let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
-        if !matches!(
-            self.heap.symbols.get(gf_sym).function.as_function(),
-            Some((3, _))
-        ) {
-            let gf_idx = self.generics.len() as u32;
-            self.generics.push(GenericFunction {
-                name: gf_sym,
-                methods: Vec::new(),
-            });
-            self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
+        let _ = self.ensure_generic_function(gf_sym);
+        for &opt in parts.iter().skip(2) {
+            if let Ok(clause) = self.heap.list_to_vec(opt)
+                && let Some(head_raw) = clause.first().and_then(|v| v.as_symbol_raw())
+                && self.heap.symbols.name(SymbolId(head_raw)) == "METHOD"
+            {
+                let rest_list = self.heap.list(&clause[1..]);
+                let method_tail = self.heap.cons(parts[0], rest_list);
+                self.eval_defmethod(method_tail, env, opt)?;
+            }
         }
         Ok(parts[0])
     }
@@ -3165,15 +4189,7 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMETHOD missing args", form));
         }
         let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
-        if !matches!(
-            self.heap.symbols.get(gf_sym).function.as_function(),
-            Some((3, _))
-        ) {
-            let _ = self.eval_defgeneric(tail, form)?;
-        }
-        let Some((3, gf_idx)) = self.heap.symbols.get(gf_sym).function.as_function() else {
-            unreachable!()
-        };
+        let gf_idx = self.ensure_generic_function(gf_sym);
 
         // Check for optional method qualifier (`:BEFORE`, `:AFTER`, `:AROUND`)
         let (qualifier, ll_idx) = if let Some(q_raw) = parts[1].as_symbol_raw() {
@@ -3193,16 +4209,35 @@ impl Vm {
             .list_to_vec(parts[ll_idx])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[ll_idx]))?;
         let mut specializer_class = None;
+        let mut eql_specializer: Option<Value> = None;
         let mut clean_params = Vec::new();
+        let mut seen_ll_kw = false;
         for (i, p) in raw_params.into_iter().enumerate() {
-            if let Ok(spec_pair) = self.heap.list_to_vec(p)
+            if let Some(s) = p.as_symbol_raw()
+                && matches!(
+                    self.heap.symbols.name(SymbolId(s)),
+                    "&OPTIONAL" | "&REST" | "&BODY" | "&KEY" | "&ALLOW-OTHER-KEYS" | "&AUX"
+                )
+            {
+                seen_ll_kw = true;
+                clean_params.push(p);
+                continue;
+            }
+            if !seen_ll_kw
+                && let Ok(spec_pair) = self.heap.list_to_vec(p)
                 && spec_pair.len() == 2
             {
                 clean_params.push(spec_pair[0]);
-                if i == 0
-                    && let Some(cls_raw) = spec_pair[1].as_symbol_raw()
-                {
-                    specializer_class = self.class_by_name.get(&SymbolId(cls_raw)).copied();
+                if i == 0 {
+                    if let Some(cls_raw) = spec_pair[1].as_symbol_raw() {
+                        specializer_class = self.class_by_name.get(&SymbolId(cls_raw)).copied();
+                    } else if let Ok(eql_parts) = self.heap.list_to_vec(spec_pair[1])
+                        && eql_parts.len() == 2
+                        && let Some(op_raw) = eql_parts[0].as_symbol_raw()
+                        && self.heap.symbols.name(SymbolId(op_raw)) == "EQL"
+                    {
+                        eql_specializer = Some(self.eval(eql_parts[1], env)?);
+                    }
                 }
             } else {
                 clean_params.push(p);
@@ -3214,29 +4249,831 @@ impl Vm {
         let lambda_tail = self.heap.list(&lambda_parts);
         let closure_val = self.make_closure(Some(gf_sym), lambda_tail, env)?;
 
-        let gf = &mut self.generics[gf_idx as usize];
-        if let Some(existing) = gf
-            .methods
-            .iter_mut()
-            .find(|m| m.qualifier == qualifier && m.specializer == specializer_class)
-        {
-            existing.closure = closure_val;
-        } else {
-            gf.methods.push(MethodEntry {
+        self.add_or_replace_method(
+            gf_idx,
+            MethodEntry {
                 qualifier,
                 specializer: specializer_class,
+                eql_specializer,
                 closure: closure_val,
-            });
-        }
+            },
+        );
         Ok(parts[0])
+    }
+
+    fn write_instance_slot(
+        &mut self,
+        inst: Value,
+        slot_sym: SymbolId,
+        new_val: Value,
+        place: Value,
+    ) -> Result<(), ControlSignal> {
+        let (class_id, _) = inst
+            .as_instance()
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected INSTANCE", inst))?;
+        let slot_name = self.heap.symbols.name(slot_sym);
+        let meta = &self.classes[class_id.0 as usize];
+        if let Some(slot_idx) = meta
+            .slots
+            .iter()
+            .position(|(s, _, _)| *s == slot_sym || self.heap.symbols.name(*s) == slot_name)
+        {
+            if meta.read_only_slots.get(slot_idx).copied().unwrap_or(false) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Cannot modify read-only slot {slot_name}"),
+                    place,
+                ));
+            }
+            self.heap.set_instance_slot(inst, slot_idx, new_val);
+        }
+        Ok(())
     }
 
     #[inline]
     fn set_symbol_var(&mut self, sym: SymbolId, val: Value, env: &mut LexicalEnv) {
-        if !self.heap.symbols.get(sym).is_special && env.set_var(sym, val) {
+        if !(self.heap.symbols.get(sym).is_special || env.is_locally_special(sym))
+            && env.set_var(sym, val)
+        {
             // updated lexical variable
         } else {
             self.heap.symbols.get_mut(sym).value = val;
+        }
+    }
+
+    fn add_or_sub_numbers(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        sign: i64,
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        if let (Some(a), Some(b)) = (lhs.as_fixnum(), rhs.as_fixnum())
+            && let Some(delta) = b.checked_mul(sign)
+            && let Some(sum) = a.checked_add(delta)
+            && (-(1_i64 << 60)..=(1_i64 << 60) - 1).contains(&sum)
+        {
+            return Ok(Value::from_fixnum(sum));
+        }
+        let op_sym_val = self
+            .heap
+            .symbols
+            .intern_cl(if sign >= 0 { "+" } else { "-" });
+        let op_fn = self
+            .heap
+            .symbols
+            .get(SymbolId(op_sym_val.as_symbol_raw().unwrap_or(0)))
+            .function;
+        self.apply_function(op_fn, &[lhs, rhs], env)
+    }
+
+    fn write_array_elem(
+        &mut self,
+        arr: Value,
+        idx: usize,
+        new_val: Value,
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        let f_opt = new_val
+            .as_fixnum()
+            .map(|n| n as f64)
+            .or_else(|| new_val.as_f32().map(|f| f as f64))
+            .or_else(|| self.heap.get_f64(new_val));
+        if let Some((sub, v_idx)) = arr.as_vector() {
+            if sub == 1 {
+                let ch = new_val.as_char().ok_or_else(|| {
+                    self.make_error(
+                        "TYPE-ERROR",
+                        "String array element must be CHARACTER",
+                        new_val,
+                    )
+                })?;
+                return self
+                    .heap
+                    .set_char_at(arr, idx, ch)
+                    .map_err(|m| self.make_error("INDEX-ERROR", &m, site));
+            }
+            match &mut self.heap.vectors[v_idx as usize] {
+                SpecializedVector::General(vec) => {
+                    if idx < vec.len() {
+                        vec[idx] = new_val;
+                    }
+                }
+                SpecializedVector::F64(vec) => {
+                    if idx < vec.len() {
+                        vec[idx] = f_opt.unwrap_or(0.0);
+                    }
+                }
+                SpecializedVector::I32(vec) => {
+                    if idx < vec.len() {
+                        vec[idx] = new_val.as_fixnum().unwrap_or(0) as i32;
+                    }
+                }
+                SpecializedVector::U8(vec) => {
+                    if idx < vec.len() {
+                        vec[idx] = new_val.as_fixnum().unwrap_or(0) as u8;
+                    }
+                }
+                SpecializedVector::String(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_list_place(name: &str) -> Option<Vec<bool>> {
+        let ord_cdrs = match name {
+            "SECOND" => Some(1),
+            "THIRD" => Some(2),
+            "FOURTH" => Some(3),
+            "FIFTH" => Some(4),
+            "SIXTH" => Some(5),
+            "SEVENTH" => Some(6),
+            "EIGHTH" => Some(7),
+            "NINTH" => Some(8),
+            "TENTH" => Some(9),
+            _ => None,
+        };
+        if let Some(n) = ord_cdrs {
+            let mut ops = Vec::with_capacity(1 + n);
+            ops.push(true);
+            ops.resize(1 + n, false);
+            return Some(ops);
+        }
+        let mid = name.strip_prefix('C')?.strip_suffix('R')?;
+        if (2..=4).contains(&mid.len()) && mid.bytes().all(|b| b == b'A' || b == b'D') {
+            return Some(mid.bytes().map(|b| b == b'A').collect());
+        }
+        None
+    }
+
+    pub(crate) fn get_setf_expansion_parts(
+        &mut self,
+        place: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<SetfExpansion, ControlSignal> {
+        if let Some(sym_raw) = place.as_symbol_raw() {
+            if let Some(sm) = env.lookup_symbol_macro(SymbolId(sym_raw)) {
+                return self.get_setf_expansion_parts(sm, env);
+            }
+            let store_var = self.gensym_val("NEW");
+            let setq_sym = self.heap.symbols.intern_cl("SETQ");
+            let writer = self.heap.list(&[setq_sym, place, store_var]);
+            return Ok((Vec::new(), Vec::new(), vec![store_var], writer, place));
+        }
+
+        let p_items = self
+            .heap
+            .list_to_vec(place)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, place))?;
+        let Some(op_raw) = p_items.first().and_then(|v| v.as_symbol_raw()) else {
+            return Err(self.make_error("PROGRAM-ERROR", "Invalid SETF place", place));
+        };
+        let op_sym = SymbolId(op_raw);
+        if self.heap.symbols.name(op_sym) == "THE" && p_items.len() == 3 {
+            return self.get_setf_expansion_parts(p_items[2], env);
+        }
+
+        if let Some(&expander_fn) = self.setf_expanders.get(&op_sym) {
+            if let Some((4, n_idx)) = expander_fn.as_function() {
+                match self.native_closures[n_idx as usize].clone() {
+                    NativeClosure::ShortDefsetf { update_fn } => {
+                        let mut dummies = Vec::with_capacity(p_items.len().saturating_sub(1));
+                        for _ in 1..p_items.len() {
+                            dummies.push(self.gensym_val("G"));
+                        }
+                        let vals = p_items[1..].to_vec();
+                        let store_var = self.gensym_val("NEW");
+                        let mut reader_args = Vec::with_capacity(1 + dummies.len());
+                        reader_args.push(p_items[0]);
+                        reader_args.extend_from_slice(&dummies);
+                        let reader = self.heap.list(&reader_args);
+                        let mut writer_args = Vec::with_capacity(2 + dummies.len());
+                        writer_args.push(update_fn);
+                        writer_args.extend_from_slice(&dummies);
+                        writer_args.push(store_var);
+                        let writer = self.heap.list(&writer_args);
+                        return Ok((dummies, vals, vec![store_var], writer, reader));
+                    }
+                    NativeClosure::LongDefsetf {
+                        op_sym: df_sym,
+                        params,
+                        store_syms,
+                        body,
+                        env: df_env,
+                    } => {
+                        let mut dummies = Vec::with_capacity(p_items.len().saturating_sub(1));
+                        for _ in 1..p_items.len() {
+                            dummies.push(self.gensym_val("G"));
+                        }
+                        let vals = p_items[1..].to_vec();
+                        let dummies_list = self.heap.list(&dummies);
+                        let mut call_env = df_env;
+                        let mut dynamic_restores = Vec::new();
+                        self.bind_destructuring_value(
+                            &params,
+                            dummies_list,
+                            None,
+                            &mut call_env,
+                            &mut dynamic_restores,
+                            place,
+                        )?;
+                        let mut store_vars = Vec::with_capacity(store_syms.len());
+                        for &s_sym in &store_syms {
+                            let s_var = self.gensym_val("NEW");
+                            call_env.bind_var(s_sym, s_var);
+                            store_vars.push(s_var);
+                        }
+                        let writer = self.exec_closure_body(
+                            Some(df_sym),
+                            &body,
+                            &mut call_env,
+                            dynamic_restores,
+                        )?;
+                        let mut reader_args = Vec::with_capacity(1 + dummies.len());
+                        reader_args.push(p_items[0]);
+                        reader_args.extend_from_slice(&dummies);
+                        let reader = self.heap.list(&reader_args);
+                        return Ok((dummies, vals, store_vars, writer, reader));
+                    }
+                    _ => {}
+                }
+            }
+            let tail = self.heap.cdr(place).unwrap_or(Value::NIL);
+            let _ = self.invoke_macro_expander(expander_fn, place, tail, env)?;
+            let mvs = std::mem::take(&mut self.multiple_values);
+            if mvs.len() < 5 {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "SETF expander must return 5 values",
+                    place,
+                ));
+            }
+            let dummies = self
+                .heap
+                .list_to_vec(mvs[0])
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, mvs[0]))?;
+            let vals = self
+                .heap
+                .list_to_vec(mvs[1])
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, mvs[1]))?;
+            let store_vars = self
+                .heap
+                .list_to_vec(mvs[2])
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, mvs[2]))?;
+            return Ok((dummies, vals, store_vars, mvs[3], mvs[4]));
+        }
+
+        let op_name = self.heap.symbols.name(op_sym).to_string();
+        if op_name == "VALUES" {
+            let mut all_dummies = Vec::new();
+            let mut all_vals = Vec::new();
+            let mut all_stores = Vec::with_capacity(p_items.len().saturating_sub(1));
+            let mut all_readers = Vec::with_capacity(p_items.len().saturating_sub(1));
+            let mut sub_writers = Vec::with_capacity(p_items.len().saturating_sub(1));
+            let let_sym = self.heap.symbols.intern_cl("LET");
+            for &sub_place in &p_items[1..] {
+                let (dummies, vals, stores, writer, reader) =
+                    self.get_setf_expansion_parts(sub_place, env)?;
+                all_dummies.extend(dummies);
+                all_vals.extend(vals);
+                let top_store = self.gensym_val("NEW");
+                all_stores.push(top_store);
+                all_readers.push(reader);
+                if stores.is_empty() {
+                    sub_writers.push(writer);
+                } else {
+                    let mut bindings = Vec::with_capacity(stores.len());
+                    for (idx, &s_var) in stores.iter().enumerate() {
+                        let init = if idx == 0 { top_store } else { Value::NIL };
+                        bindings.push(self.heap.list(&[s_var, init]));
+                    }
+                    let bindings_list = self.heap.list(&bindings);
+                    sub_writers.push(self.heap.list(&[let_sym, bindings_list, writer]));
+                }
+            }
+            let values_sym = self.heap.symbols.intern_cl("VALUES");
+            let progn_sym = self.heap.symbols.intern_cl("PROGN");
+            let mut reader_items = Vec::with_capacity(1 + all_readers.len());
+            reader_items.push(values_sym);
+            reader_items.extend_from_slice(&all_readers);
+            let reader = self.heap.list(&reader_items);
+
+            let mut ret_items = Vec::with_capacity(1 + all_stores.len());
+            ret_items.push(values_sym);
+            ret_items.extend_from_slice(&all_stores);
+            let ret_values = self.heap.list(&ret_items);
+
+            let mut writer_items = Vec::with_capacity(2 + sub_writers.len());
+            writer_items.push(progn_sym);
+            writer_items.extend(sub_writers);
+            writer_items.push(ret_values);
+            let writer = self.heap.list(&writer_items);
+            return Ok((all_dummies, all_vals, all_stores, writer, reader));
+        }
+
+        let is_builtin_place = matches!(
+            op_name.as_str(),
+            "CAR"
+                | "FIRST"
+                | "CDR"
+                | "REST"
+                | "AREF"
+                | "SVREF"
+                | "BIT"
+                | "SBIT"
+                | "CHAR"
+                | "SCHAR"
+                | "FILL-POINTER"
+                | "ELT"
+                | "NTH"
+                | "GETHASH"
+                | "SLOT-VALUE"
+                | "GET"
+                | "SYMBOL-VALUE"
+                | "SYMBOL-FUNCTION"
+                | "FDEFINITION"
+                | "MACRO-FUNCTION"
+                | "COMPILER-MACRO-FUNCTION"
+                | "DOCUMENTATION"
+        ) || Self::parse_list_place(&op_name).is_some();
+        if is_builtin_place
+            || self.setf_functions.contains_key(&op_sym)
+            || self.accessor_slots.contains_key(&op_sym)
+        {
+            let mut dummies = Vec::with_capacity(p_items.len().saturating_sub(1));
+            for _ in 1..p_items.len() {
+                dummies.push(self.gensym_val("G"));
+            }
+            let vals = p_items[1..].to_vec();
+            let store_var = self.gensym_val("NEW");
+            let mut reader_args = Vec::with_capacity(1 + dummies.len());
+            reader_args.push(p_items[0]);
+            reader_args.extend_from_slice(&dummies);
+            let reader = self.heap.list(&reader_args);
+            let setf_sym = self.heap.symbols.intern_cl("SETF");
+            let writer = self.heap.list(&[setf_sym, reader, store_var]);
+            return Ok((dummies, vals, vec![store_var], writer, reader));
+        }
+
+        if op_name == "GETF" && p_items.len() >= 3 {
+            let (mut dummies, mut vals, p_stores, p_writer, p_reader) =
+                self.get_setf_expansion_parts(p_items[1], env)?;
+            let g_ind = self.gensym_val("IND");
+            dummies.push(g_ind);
+            vals.push(p_items[2]);
+            let mut reader_args = vec![p_items[0], p_reader, g_ind];
+            if let Some(&def_expr) = p_items.get(3) {
+                let g_def = self.gensym_val("DEF");
+                dummies.push(g_def);
+                vals.push(def_expr);
+                reader_args.push(g_def);
+            }
+            let store_var = self.gensym_val("NEW");
+            let reader = self.heap.list(&reader_args);
+            let setf_sym = self.heap.symbols.intern_cl("SETF");
+            let writer = if p_stores.len() == 1 {
+                let direct_place = self.heap.list(&[p_items[0], p_reader, g_ind]);
+                self.heap.list(&[setf_sym, direct_place, store_var])
+            } else {
+                p_writer
+            };
+            return Ok((dummies, vals, vec![store_var], writer, reader));
+        }
+
+        if self.heap.symbols.get(op_sym).is_macro {
+            let (expanded, did) = self.macroexpand_1_step(place, env)?;
+            if did {
+                return self.get_setf_expansion_parts(expanded, env);
+            }
+        }
+
+        Err(self.make_error(
+            "PROGRAM-ERROR",
+            &format!("Unsupported SETF place: {op_name}"),
+            place,
+        ))
+    }
+
+    fn eval_setf_expansion_write<F>(
+        &mut self,
+        place: Value,
+        env: &mut LexicalEnv,
+        compute_store_vals: F,
+    ) -> Result<Value, ControlSignal>
+    where
+        F: FnOnce(&mut Self, &mut LexicalEnv, Value) -> Result<Vec<Value>, ControlSignal>,
+    {
+        let (dummies, vals, store_vars, writer, reader) =
+            self.get_setf_expansion_parts(place, env)?;
+        let mut sub_env = env.clone();
+        for (&d, &v_form) in dummies.iter().zip(&vals) {
+            let Some(d_raw) = d.as_symbol_raw() else {
+                return Err(self.make_error("PROGRAM-ERROR", "SETF temp must be a symbol", d));
+            };
+            let val = self.eval(v_form, &mut sub_env)?;
+            sub_env.bind_var(SymbolId(d_raw), val);
+        }
+        let store_vals = compute_store_vals(self, &mut sub_env, reader)?;
+        for (idx, &s) in store_vars.iter().enumerate() {
+            let Some(s_raw) = s.as_symbol_raw() else {
+                return Err(self.make_error("PROGRAM-ERROR", "SETF store var must be a symbol", s));
+            };
+            let v = store_vals.get(idx).copied().unwrap_or(Value::NIL);
+            sub_env.bind_var(SymbolId(s_raw), v);
+        }
+        self.eval(writer, &mut sub_env)
+    }
+
+    fn update_plist(items: &mut Vec<Value>, indicator: Value, new_val: Value) {
+        let mut updated = false;
+        for pair in items.chunks_mut(2) {
+            if pair.len() == 2 && pair[0] == indicator {
+                pair[1] = new_val;
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
+            items.push(indicator);
+            items.push(new_val);
+        }
+    }
+
+    fn eval_setf_pair(
+        &mut self,
+        place: Value,
+        val_expr: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        if let Some(sym_raw) = place.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            if let Some(sm) = env.lookup_symbol_macro(sym) {
+                return self.eval_setf_pair(sm, val_expr, env);
+            }
+            let new_val = self.eval(val_expr, env)?;
+            self.set_symbol_var(sym, new_val, env);
+            return Ok(new_val);
+        }
+
+        let p_items = self
+            .heap
+            .list_to_vec(place)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, place))?;
+        let Some(op_raw) = p_items.first().and_then(|v| v.as_symbol_raw()) else {
+            return Err(self.make_error("PROGRAM-ERROR", "Invalid SETF place", place));
+        };
+        let op_sym = SymbolId(op_raw);
+
+        if self.setf_expanders.contains_key(&op_sym) {
+            return self.eval_setf_expansion_write(place, env, |vm, sub_env, _| {
+                let primary = vm.eval(val_expr, sub_env)?;
+                if vm.multiple_values.is_empty() {
+                    Ok(vec![primary])
+                } else {
+                    Ok(std::mem::take(&mut vm.multiple_values))
+                }
+            });
+        }
+
+        let op = self.heap.symbols.name(op_sym).to_string();
+        match op.as_str() {
+            "CAR" | "FIRST" => {
+                let target = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let Some(cid) = target.as_cons() else {
+                    return Err(self.make_error("TYPE-ERROR", "SETF CAR expects CONS", target));
+                };
+                self.heap.conses.set_car(cid, new_val);
+                Ok(new_val)
+            }
+            "CDR" | "REST" => {
+                let target = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let Some(cid) = target.as_cons() else {
+                    return Err(self.make_error("TYPE-ERROR", "SETF CDR expects CONS", target));
+                };
+                self.heap.conses.set_cdr(cid, new_val);
+                Ok(new_val)
+            }
+            "AREF" | "SVREF" | "BIT" | "SBIT" => {
+                let arr = self.eval(p_items[1], env)?;
+                let idx = self.eval(p_items[2], env)?.as_fixnum().unwrap_or(0) as usize;
+                let new_val = self.eval(val_expr, env)?;
+                self.write_array_elem(arr, idx, new_val, p_items[2])?;
+                Ok(new_val)
+            }
+            "CHAR" | "SCHAR" => {
+                let str_val = self.eval(p_items[1], env)?;
+                let idx = self
+                    .eval(p_items[2], env)?
+                    .as_fixnum()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected non-negative index", p_items[2])
+                    })? as usize;
+                let new_val = self.eval(val_expr, env)?;
+                let ch = new_val
+                    .as_char()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", new_val))?;
+                self.heap
+                    .set_char_at(str_val, idx, ch)
+                    .map_err(|m| self.make_error("INDEX-ERROR", &m, p_items[2]))?;
+                Ok(new_val)
+            }
+            "FILL-POINTER" => {
+                let arr = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let fp = new_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                    self.make_error(
+                        "TYPE-ERROR",
+                        "FILL-POINTER must be a non-negative integer",
+                        new_val,
+                    )
+                })? as usize;
+                self.heap
+                    .set_vector_fill_pointer(arr, fp)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, arr))?;
+                Ok(new_val)
+            }
+            "ELT" => {
+                let seq = self.eval(p_items[1], env)?;
+                let idx = self
+                    .eval(p_items[2], env)?
+                    .as_fixnum()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected non-negative index", p_items[2])
+                    })? as usize;
+                let new_val = self.eval(val_expr, env)?;
+                if seq.is_cons() {
+                    let mut cur = seq;
+                    for _ in 0..idx {
+                        let Some(cid) = cur.as_cons() else {
+                            return Err(self.make_error(
+                                "INDEX-ERROR",
+                                "List index out of bounds",
+                                p_items[2],
+                            ));
+                        };
+                        cur = self.heap.conses.cdr(cid);
+                    }
+                    let Some(cid) = cur.as_cons() else {
+                        return Err(self.make_error(
+                            "INDEX-ERROR",
+                            "List index out of bounds",
+                            p_items[2],
+                        ));
+                    };
+                    self.heap.conses.set_car(cid, new_val);
+                } else {
+                    self.write_array_elem(seq, idx, new_val, p_items[2])?;
+                }
+                Ok(new_val)
+            }
+            "NTH" => {
+                let idx = self
+                    .eval(p_items[1], env)?
+                    .as_fixnum()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected non-negative index", p_items[1])
+                    })? as usize;
+                let mut cur = self.eval(p_items[2], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                for _ in 0..idx {
+                    let Some(cid) = cur.as_cons() else {
+                        return Err(self.make_error(
+                            "INDEX-ERROR",
+                            "NTH index out of bounds",
+                            p_items[1],
+                        ));
+                    };
+                    cur = self.heap.conses.cdr(cid);
+                }
+                let Some(cid) = cur.as_cons() else {
+                    return Err(self.make_error(
+                        "INDEX-ERROR",
+                        "NTH index out of bounds",
+                        p_items[1],
+                    ));
+                };
+                self.heap.conses.set_car(cid, new_val);
+                Ok(new_val)
+            }
+            "GETHASH" => {
+                let key = self.eval(p_items[1], env)?;
+                let ht = self.eval(p_items[2], env)?;
+                if let Some(&def_expr) = p_items.get(3) {
+                    let _ = self.eval(def_expr, env)?;
+                }
+                let new_val = self.eval(val_expr, env)?;
+                let Some(ht_id) = self.heap.hash_table_id(ht) else {
+                    return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
+                };
+                self.heap.hash_table_set(ht_id, key, new_val);
+                Ok(new_val)
+            }
+            "SLOT-VALUE" => {
+                let inst = self.eval(p_items[1], env)?;
+                let slot_val = self.eval(p_items[2], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let slot_sym = SymbolId(slot_val.as_symbol_raw().unwrap_or(0));
+                self.write_instance_slot(inst, slot_sym, new_val, place)?;
+                Ok(new_val)
+            }
+            "GET" => {
+                let sym_val = self.eval(p_items[1], env)?;
+                let indicator = self.eval(p_items[2], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                let old_plist = self.heap.symbols.get(sym).plist;
+                let mut items = self.heap.list_to_vec(old_plist).unwrap_or_default();
+                Self::update_plist(&mut items, indicator, new_val);
+                let new_plist = self.heap.list(&items);
+                self.heap.symbols.get_mut(sym).plist = new_plist;
+                Ok(new_val)
+            }
+            "GETF" => {
+                let plist_place = p_items[1];
+                let mut stored_val = Value::NIL;
+                self.eval_setf_expansion_write(plist_place, env, |vm, sub_env, reader| {
+                    let cur_plist = vm.eval(reader, sub_env)?;
+                    let indicator = vm.eval(p_items[2], sub_env)?;
+                    if let Some(&def_expr) = p_items.get(3) {
+                        let _ = vm.eval(def_expr, sub_env)?;
+                    }
+                    let new_val = vm.eval(val_expr, sub_env)?;
+                    stored_val = new_val;
+                    let mut items = vm.heap.list_to_vec(cur_plist).unwrap_or_default();
+                    Self::update_plist(&mut items, indicator, new_val);
+                    Ok(vec![vm.heap.list(&items)])
+                })?;
+                Ok(stored_val)
+            }
+            "SYMBOL-VALUE" => {
+                let sym_val = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                self.heap.symbols.get_mut(sym).value = new_val;
+                Ok(new_val)
+            }
+            "SYMBOL-FUNCTION" => {
+                let sym_val = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
+                let entry = self.heap.symbols.get_mut(sym);
+                entry.function = new_val;
+                entry.is_macro = false;
+                Ok(new_val)
+            }
+            "FDEFINITION" => {
+                let fn_spec = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let Some((is_setf, base_sym)) = self.parse_fn_specifier(fn_spec) else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "FDEFINITION expects a function name",
+                        fn_spec,
+                    ));
+                };
+                if is_setf {
+                    self.setf_functions.insert(base_sym, new_val);
+                } else {
+                    let entry = self.heap.symbols.get_mut(base_sym);
+                    entry.function = new_val;
+                    entry.is_macro = false;
+                }
+                Ok(new_val)
+            }
+            "MACRO-FUNCTION" => {
+                let sym_val = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let Some(sym_raw) = sym_val.as_symbol_raw() else {
+                    return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
+                };
+                let entry = self.heap.symbols.get_mut(SymbolId(sym_raw));
+                if new_val.is_nil() {
+                    entry.is_macro = false;
+                    entry.function = Value::UNBOUND;
+                } else {
+                    entry.function = new_val;
+                    entry.is_macro = true;
+                }
+                Ok(new_val)
+            }
+            "COMPILER-MACRO-FUNCTION" => {
+                let fn_spec = self.eval(p_items[1], env)?;
+                if let Some(&env_expr) = p_items.get(2) {
+                    let _ = self.eval(env_expr, env)?;
+                }
+                let new_val = self.eval(val_expr, env)?;
+                let Some(key) = self.parse_fn_specifier(fn_spec) else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "COMPILER-MACRO-FUNCTION expects a function name",
+                        fn_spec,
+                    ));
+                };
+                if new_val.is_nil() {
+                    self.compiler_macros.remove(&key);
+                } else {
+                    self.compiler_macros.insert(key, new_val);
+                }
+                Ok(new_val)
+            }
+            "DOCUMENTATION" => {
+                let obj = self.eval(p_items[1], env)?;
+                let doc_ty = self.eval(p_items[2], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let doc_opt = if new_val.is_nil() {
+                    None
+                } else if let Some(s) = self.heap.get_str(new_val) {
+                    Some(s)
+                } else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "(SETF DOCUMENTATION) value must be a STRING or NIL",
+                        new_val,
+                    ));
+                };
+                self.set_documentation(obj, doc_ty, doc_opt);
+                Ok(new_val)
+            }
+            "THE" if p_items.len() == 3 => self.eval_setf_pair(p_items[2], val_expr, env),
+            "VALUES" => self.eval_setf_expansion_write(place, env, |vm, sub_env, _| {
+                vm.multiple_values.clear();
+                let primary = vm.eval(val_expr, sub_env)?;
+                if vm.multiple_values.is_empty() {
+                    Ok(vec![primary])
+                } else {
+                    Ok(std::mem::take(&mut vm.multiple_values))
+                }
+            }),
+            _ => {
+                if let Some(ops) = Self::parse_list_place(&op) {
+                    if p_items.len() != 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "List accessor SETF expects 1 argument",
+                            place,
+                        ));
+                    }
+                    let mut cur = self.eval(p_items[1], env)?;
+                    let new_val = self.eval(val_expr, env)?;
+                    for &is_car in ops[1..].iter().rev() {
+                        cur = if is_car {
+                            self.heap.car(cur)
+                        } else {
+                            self.heap.cdr(cur)
+                        }
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, cur))?;
+                    }
+                    let Some(cid) = cur.as_cons() else {
+                        return Err(self.make_error(
+                            "TYPE-ERROR",
+                            "SETF list place expects CONS",
+                            cur,
+                        ));
+                    };
+                    if ops[0] {
+                        self.heap.conses.set_car(cid, new_val);
+                    } else {
+                        self.heap.conses.set_cdr(cid, new_val);
+                    }
+                    return Ok(new_val);
+                }
+                if let Some(&setf_fn) = self.setf_functions.get(&op_sym) {
+                    let mut sub_vals = Vec::with_capacity(p_items.len());
+                    sub_vals.push(Value::NIL);
+                    for &sub_expr in &p_items[1..] {
+                        sub_vals.push(self.eval(sub_expr, env)?);
+                    }
+                    let new_val = self.eval(val_expr, env)?;
+                    sub_vals[0] = new_val;
+                    self.apply_function(setf_fn, &sub_vals, env)
+                } else if let Some(&slot_sym) = self.accessor_slots.get(&op_sym) {
+                    let inst = self.eval(p_items[1], env)?;
+                    let new_val = self.eval(val_expr, env)?;
+                    self.write_instance_slot(inst, slot_sym, new_val, place)?;
+                    Ok(new_val)
+                } else if self.heap.symbols.get(op_sym).is_macro {
+                    let (expanded, did) = self.macroexpand_1_step(place, env)?;
+                    if did {
+                        return self.eval_setf_pair(expanded, val_expr, env);
+                    }
+                    Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unsupported SETF place: {op}"),
+                        place,
+                    ))
+                } else {
+                    Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unsupported SETF place: {op}"),
+                        place,
+                    ))
+                }
+            }
         }
     }
 
@@ -3250,145 +5087,12 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        if args.len() % 2 != 0 {
+        if !args.len().is_multiple_of(2) {
             return Err(self.make_error("PROGRAM-ERROR", "SETF requires place/value pairs", form));
         }
         let mut last = Value::NIL;
         for pair in args.as_chunks::<2>().0 {
-            let place = pair[0];
-            let new_val = self.eval(pair[1], env)?;
-            if place.is_symbol() {
-                let sym = SymbolId(place.as_symbol_raw().unwrap());
-                self.set_symbol_var(sym, new_val, env);
-            } else if let Ok(p_items) = self.heap.list_to_vec(place)
-                && !p_items.is_empty()
-                && let Some(op_raw) = p_items[0].as_symbol_raw()
-            {
-                let op_sym = SymbolId(op_raw);
-                let op = self.heap.symbols.name(op_sym).to_string();
-                match op.as_str() {
-                    "CAR" | "FIRST" => {
-                        let target = self.eval(p_items[1], env)?;
-                        let Some(cid) = target.as_cons() else {
-                            return Err(self.make_error(
-                                "TYPE-ERROR",
-                                "SETF CAR expects CONS",
-                                target,
-                            ));
-                        };
-                        self.heap.conses.set_car(cid, new_val);
-                    }
-                    "CDR" | "REST" => {
-                        let target = self.eval(p_items[1], env)?;
-                        let Some(cid) = target.as_cons() else {
-                            return Err(self.make_error(
-                                "TYPE-ERROR",
-                                "SETF CDR expects CONS",
-                                target,
-                            ));
-                        };
-                        self.heap.conses.set_cdr(cid, new_val);
-                    }
-                    "AREF" => {
-                        let arr = self.eval(p_items[1], env)?;
-                        let idx = self.eval(p_items[2], env)?.as_fixnum().unwrap_or(0) as usize;
-                        let f_opt = new_val
-                            .as_fixnum()
-                            .map(|n| n as f64)
-                            .or_else(|| new_val.as_f32().map(|f| f as f64))
-                            .or_else(|| self.heap.get_f64(new_val));
-                        if let Some((_, v_idx)) = arr.as_vector() {
-                            match &mut self.heap.vectors[v_idx as usize] {
-                                SpecializedVector::General(vec) => {
-                                    if idx < vec.len() {
-                                        vec[idx] = new_val;
-                                    }
-                                }
-                                SpecializedVector::F64(vec) => {
-                                    if idx < vec.len() {
-                                        vec[idx] = f_opt.unwrap_or(0.0);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "GETHASH" => {
-                        let key = self.eval(p_items[1], env)?;
-                        let ht = self.eval(p_items[2], env)?;
-                        let Some(ht_id) = self.heap.hash_table_id(ht) else {
-                            return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
-                        };
-                        self.heap.hash_table_set(ht_id, key, new_val);
-                    }
-                    "SLOT-VALUE" => {
-                        let inst = self.eval(p_items[1], env)?;
-                        let slot_val = self.eval(p_items[2], env)?;
-                        let (class_id, _) = inst.as_instance().ok_or_else(|| {
-                            self.make_error("TYPE-ERROR", "Expected INSTANCE", inst)
-                        })?;
-                        let slot_sym = SymbolId(slot_val.as_symbol_raw().unwrap_or(0));
-                        let meta = &self.classes[class_id.0 as usize];
-                        if let Some(slot_idx) =
-                            meta.slots.iter().position(|(s, _, _)| *s == slot_sym)
-                        {
-                            self.heap.set_instance_slot(inst, slot_idx, new_val);
-                        }
-                    }
-                    "GET" => {
-                        let sym_val = self.eval(p_items[1], env)?;
-                        let indicator = self.eval(p_items[2], env)?;
-                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
-                        let old_plist = self.heap.symbols.get(sym).plist;
-                        let mut items = self.heap.list_to_vec(old_plist).unwrap_or_default();
-                        let mut updated = false;
-                        for pair in items.chunks_mut(2) {
-                            if pair.len() == 2 && pair[0] == indicator {
-                                pair[1] = new_val;
-                                updated = true;
-                                break;
-                            }
-                        }
-                        if !updated {
-                            items.push(indicator);
-                            items.push(new_val);
-                        }
-                        let new_plist = self.heap.list(&items);
-                        self.heap.symbols.get_mut(sym).plist = new_plist;
-                    }
-                    "SYMBOL-VALUE" => {
-                        let sym_val = self.eval(p_items[1], env)?;
-                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
-                        self.heap.symbols.get_mut(sym).value = new_val;
-                    }
-                    "SYMBOL-FUNCTION" | "FDEFINITION" => {
-                        let sym_val = self.eval(p_items[1], env)?;
-                        let sym = SymbolId(sym_val.as_symbol_raw().unwrap_or(0));
-                        self.heap.symbols.get_mut(sym).function = new_val;
-                    }
-                    _ => {
-                        if let Some(&slot_sym) = self.accessor_slots.get(&op_sym) {
-                            let inst = self.eval(p_items[1], env)?;
-                            let (class_id, _) = inst.as_instance().ok_or_else(|| {
-                                self.make_error("TYPE-ERROR", "Expected INSTANCE", inst)
-                            })?;
-                            let meta = &self.classes[class_id.0 as usize];
-                            if let Some(slot_idx) =
-                                meta.slots.iter().position(|(s, _, _)| *s == slot_sym)
-                            {
-                                self.heap.set_instance_slot(inst, slot_idx, new_val);
-                            }
-                        } else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                &format!("Unsupported SETF place: {op}"),
-                                place,
-                            ));
-                        }
-                    }
-                }
-            }
-            last = new_val;
+            last = self.eval_setf_pair(pair[0], pair[1], env)?;
         }
         Ok(last)
     }
@@ -3405,24 +5109,31 @@ impl Vm {
         };
         let place = self.heap.conses.car(c0);
         let rest = self.heap.conses.cdr(c0);
-        let delta = if let Some(c1) = rest.as_cons() {
-            self.eval(self.heap.conses.car(c1), env)?
-                .as_fixnum()
-                .unwrap_or(1)
-        } else {
-            1
-        };
-        if let Some(sym_raw) = place.as_symbol_raw() {
+        let delta_expr = rest.as_cons().map(|c1| self.heap.conses.car(c1));
+        if let Some(sym_raw) = place.as_symbol_raw()
+            && env.lookup_symbol_macro(SymbolId(sym_raw)).is_none()
+        {
             let sym = SymbolId(sym_raw);
-            let cur = self.eval(place, env)?.as_fixnum().unwrap_or(0);
-            let next = Value::from_fixnum(cur + sign * delta);
+            let cur = self.eval(place, env)?;
+            let delta = if let Some(de) = delta_expr {
+                self.eval(de, env)?
+            } else {
+                Value::from_fixnum(1)
+            };
+            let next = self.add_or_sub_numbers(cur, delta, sign, env)?;
             self.set_symbol_var(sym, next, env);
             return Ok(next);
         }
-        let cur = self.eval(place, env)?.as_fixnum().unwrap_or(0);
-        let next = Value::from_fixnum(cur + sign * delta);
-        let pair = self.heap.list(&[place, next]);
-        self.eval_setf(pair, env, form)
+        self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
+            let cur = vm.eval(reader, sub_env)?;
+            let delta = if let Some(de) = delta_expr {
+                vm.eval(de, sub_env)?
+            } else {
+                Value::from_fixnum(1)
+            };
+            let next = vm.add_or_sub_numbers(cur, delta, sign, sub_env)?;
+            Ok(vec![next])
+        })
     }
 
     fn eval_push(
@@ -3441,16 +5152,18 @@ impl Vm {
         };
         let item = self.eval(item_expr, env)?;
         let place = self.heap.conses.car(c1);
-        let cur_list = self.eval(place, env)?;
-        let new_list = self.heap.cons(item, cur_list);
-        if let Some(sym_raw) = place.as_symbol_raw() {
+        if let Some(sym_raw) = place.as_symbol_raw()
+            && env.lookup_symbol_macro(SymbolId(sym_raw)).is_none()
+        {
+            let cur_list = self.eval(place, env)?;
+            let new_list = self.heap.cons(item, cur_list);
             self.set_symbol_var(SymbolId(sym_raw), new_list, env);
             return Ok(new_list);
         }
-        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-        let quoted_new = self.heap.list(&[quote_sym, new_list]);
-        let setf_tail = self.heap.list(&[place, quoted_new]);
-        self.eval_setf(setf_tail, env, form)
+        self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
+            let cur_list = vm.eval(reader, sub_env)?;
+            Ok(vec![vm.heap.cons(item, cur_list)])
+        })
     }
 
     fn eval_pop(
@@ -3463,15 +5176,472 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        let place = args[0];
-        let cur_list = self.eval(place, env)?;
-        let first = self.heap.car(cur_list).unwrap_or(Value::NIL);
-        let rest = self.heap.cdr(cur_list).unwrap_or(Value::NIL);
-        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-        let quoted_rest = self.heap.list(&[quote_sym, rest]);
-        let setf_tail = self.heap.list(&[place, quoted_rest]);
-        let _ = self.eval_setf(setf_tail, env, form)?;
-        Ok(first)
+        let place = *args
+            .first()
+            .ok_or_else(|| self.make_error("PROGRAM-ERROR", "POP requires a place", form))?;
+        if let Some(sym_raw) = place.as_symbol_raw()
+            && env.lookup_symbol_macro(SymbolId(sym_raw)).is_none()
+        {
+            let cur_list = self.eval(place, env)?;
+            let first = self.heap.car(cur_list).unwrap_or(Value::NIL);
+            let rest = self.heap.cdr(cur_list).unwrap_or(Value::NIL);
+            self.set_symbol_var(SymbolId(sym_raw), rest, env);
+            return Ok(first);
+        }
+        let mut popped = Value::NIL;
+        let _ = self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
+            let cur_list = vm.eval(reader, sub_env)?;
+            popped = vm.heap.car(cur_list).unwrap_or(Value::NIL);
+            let rest = vm.heap.cdr(cur_list).unwrap_or(Value::NIL);
+            Ok(vec![rest])
+        })?;
+        Ok(popped)
+    }
+
+    fn eval_psetf(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if !args.len().is_multiple_of(2) {
+            return Err(self.make_error("PROGRAM-ERROR", "PSETF requires place/value pairs", form));
+        }
+        struct PendingWrite {
+            sub_env: LexicalEnv,
+            store_vars: Vec<Value>,
+            writer: Value,
+            new_vals: Vec<Value>,
+        }
+        let mut writes = Vec::new();
+        for pair in args.as_chunks::<2>().0 {
+            let (dummies, vals, store_vars, writer, _reader) =
+                self.get_setf_expansion_parts(pair[0], env)?;
+            let mut sub_env = env.clone();
+            for (&d, &v_form) in dummies.iter().zip(&vals) {
+                let d_sym = SymbolId(d.as_symbol_raw().unwrap_or(0));
+                let val = self.eval(v_form, &mut sub_env)?;
+                sub_env.bind_var(d_sym, val);
+            }
+            let primary = self.eval(pair[1], &mut sub_env)?;
+            let new_vals = if self.multiple_values.is_empty() {
+                vec![primary]
+            } else {
+                std::mem::take(&mut self.multiple_values)
+            };
+            writes.push(PendingWrite {
+                sub_env,
+                store_vars,
+                writer,
+                new_vals,
+            });
+        }
+        for mut w in writes {
+            for (idx, &s) in w.store_vars.iter().enumerate() {
+                let s_sym = SymbolId(s.as_symbol_raw().unwrap_or(0));
+                let v = w.new_vals.get(idx).copied().unwrap_or(Value::NIL);
+                w.sub_env.bind_var(s_sym, v);
+            }
+            let _ = self.eval(w.writer, &mut w.sub_env)?;
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_rotatef(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let places = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if places.len() >= 2 {
+            let mut prepared = Vec::with_capacity(places.len());
+            for &p in &places {
+                let (dummies, vals, store_vars, writer, reader) =
+                    self.get_setf_expansion_parts(p, env)?;
+                let mut sub_env = env.clone();
+                for (&d, &v_form) in dummies.iter().zip(&vals) {
+                    let d_sym = SymbolId(d.as_symbol_raw().unwrap_or(0));
+                    let val = self.eval(v_form, &mut sub_env)?;
+                    sub_env.bind_var(d_sym, val);
+                }
+                prepared.push((sub_env, store_vars, writer, reader));
+            }
+            let mut read_vals = Vec::with_capacity(prepared.len());
+            for (sub_env, _, _, reader) in &mut prepared {
+                read_vals.push(self.eval(*reader, sub_env)?);
+            }
+            let n = prepared.len();
+            for (i, (mut sub_env, store_vars, writer, _)) in prepared.into_iter().enumerate() {
+                let next_val = read_vals[(i + 1) % n];
+                if let Some(&s) = store_vars.first() {
+                    sub_env.bind_var(SymbolId(s.as_symbol_raw().unwrap_or(0)), next_val);
+                }
+                let _ = self.eval(writer, &mut sub_env)?;
+            }
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_shiftf(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "SHIFTF requires at least 2 arguments",
+                form,
+            ));
+        }
+        let n_places = args.len() - 1;
+        let mut prepared = Vec::with_capacity(n_places);
+        for &p in &args[..n_places] {
+            let (dummies, vals, store_vars, writer, reader) =
+                self.get_setf_expansion_parts(p, env)?;
+            let mut sub_env = env.clone();
+            for (&d, &v_form) in dummies.iter().zip(&vals) {
+                let d_sym = SymbolId(d.as_symbol_raw().unwrap_or(0));
+                let val = self.eval(v_form, &mut sub_env)?;
+                sub_env.bind_var(d_sym, val);
+            }
+            prepared.push((sub_env, store_vars, writer, reader));
+        }
+        let mut read_vals = Vec::with_capacity(args.len());
+        for (sub_env, _, _, reader) in &mut prepared {
+            read_vals.push(self.eval(*reader, sub_env)?);
+        }
+        read_vals.push(self.eval(args[n_places], env)?);
+        let first_old = read_vals[0];
+        for (i, (mut sub_env, store_vars, writer, _)) in prepared.into_iter().enumerate() {
+            if let Some(&s) = store_vars.first() {
+                sub_env.bind_var(SymbolId(s.as_symbol_raw().unwrap_or(0)), read_vals[i + 1]);
+            }
+            let _ = self.eval(writer, &mut sub_env)?;
+        }
+        Ok(first_old)
+    }
+
+    fn eval_define_setf_expander(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-SETF-EXPANDER requires access-fn and lambda-list",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-SETF-EXPANDER name must be a symbol",
+                form,
+            ));
+        };
+        let sym = SymbolId(name_raw);
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        let expander_fn = self.make_macro_closure(Some(sym), lambda_tail, env)?;
+        self.setf_expanders.insert(sym, expander_fn);
+        Ok(parts[0])
+    }
+
+    fn eval_defsetf(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFSETF requires access-fn and update-fn or lambda-list",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFSETF name must be a symbol", form));
+        };
+        let sym = SymbolId(name_raw);
+        if parts[1].as_symbol_raw().is_some() {
+            let expander = self.alloc_native_closure(NativeClosure::ShortDefsetf {
+                update_fn: parts[1],
+            });
+            self.setf_expanders.insert(sym, expander);
+            return Ok(parts[0]);
+        }
+        if parts.len() >= 3 {
+            let store_list = self
+                .heap
+                .list_to_vec(parts[2])
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[2]))?;
+            let store_syms: Vec<SymbolId> = store_list
+                .iter()
+                .filter_map(|v| v.as_symbol_raw().map(SymbolId))
+                .collect();
+            let mut body_slice = &parts[3..];
+            if body_slice.len() > 1 && self.heap.get_str(body_slice[0]).is_some() {
+                body_slice = &body_slice[1..];
+            }
+            let params =
+                Rc::new(self.parse_lambda_list_with_default(parts[1], false, Value::NIL)?);
+            let expander = self.alloc_native_closure(NativeClosure::LongDefsetf {
+                op_sym: sym,
+                params,
+                store_syms,
+                body: Rc::from(body_slice),
+                env: env.clone(),
+            });
+            self.setf_expanders.insert(sym, expander);
+            return Ok(parts[0]);
+        }
+        Err(self.make_error("PROGRAM-ERROR", "Invalid DEFSETF syntax", form))
+    }
+
+    fn eval_define_modify_macro(
+        &mut self,
+        tail: Value,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-MODIFY-MACRO requires name, lambda-list, and function",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-MODIFY-MACRO name must be a symbol",
+                form,
+            ));
+        };
+        let Some(fn_raw) = parts[2].as_symbol_raw() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-MODIFY-MACRO function must be a symbol",
+                form,
+            ));
+        };
+        let params = Rc::new(self.parse_lambda_list_with_default(parts[1], false, Value::NIL)?);
+        let macro_val = self.alloc_native_closure(NativeClosure::ModifyMacro {
+            fn_sym: SymbolId(fn_raw),
+            params,
+        });
+        let entry = self.heap.symbols.get_mut(SymbolId(name_raw));
+        entry.function = macro_val;
+        entry.is_macro = true;
+        Ok(parts[0])
+    }
+
+    fn expand_modify_macro(
+        &mut self,
+        fn_sym: SymbolId,
+        params: &LambdaList,
+        arg_datum: Value,
+        whole_form: Value,
+        caller_env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        let Some(c0) = arg_datum.as_cons() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Modify macro requires at least a place argument",
+                whole_form,
+            ));
+        };
+        let place = self.heap.conses.car(c0);
+        let macro_args = self.heap.conses.cdr(c0);
+
+        let mut call_env = LexicalEnv::new();
+        let mut dynamic_restores = Vec::new();
+        self.bind_destructuring_value(
+            params,
+            macro_args,
+            None,
+            &mut call_env,
+            &mut dynamic_restores,
+            whole_form,
+        )?;
+
+        let mut extra_arg_forms = Vec::new();
+        for pat in &params.required {
+            if let ParamPattern::Symbol(s) = pat {
+                let v = call_env
+                    .lookup_var(*s)
+                    .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+                extra_arg_forms.push(v);
+            }
+        }
+        for opt in &params.optional {
+            if let ParamPattern::Symbol(s) = &opt.pattern {
+                let v = call_env
+                    .lookup_var(*s)
+                    .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+                extra_arg_forms.push(v);
+            }
+        }
+        if let Some(ParamPattern::Symbol(s)) = &params.rest {
+            let rest_list = call_env
+                .lookup_var(*s)
+                .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+            let rest_vec = self
+                .heap
+                .list_to_vec(rest_list)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, whole_form))?;
+            extra_arg_forms.extend(rest_vec);
+        }
+        for (sym, old_val) in dynamic_restores.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = old_val;
+        }
+
+        let (dummies, vals, store_vars, writer, reader) =
+            self.get_setf_expansion_parts(place, caller_env)?;
+
+        let mut fn_call_args = Vec::with_capacity(2 + extra_arg_forms.len());
+        fn_call_args.push(Value::from_symbol_raw(fn_sym.0));
+        fn_call_args.push(reader);
+        fn_call_args.extend(extra_arg_forms);
+        let new_val_expr = self.heap.list(&fn_call_args);
+
+        let let_star_sym = self.heap.symbols.intern_cl("LET*");
+        let mut bindings = Vec::with_capacity(dummies.len() + 1);
+        for (&d, &v) in dummies.iter().zip(&vals) {
+            bindings.push(self.heap.list(&[d, v]));
+        }
+        if store_vars.len() == 1 {
+            bindings.push(self.heap.list(&[store_vars[0], new_val_expr]));
+            let bindings_list = self.heap.list(&bindings);
+            Ok(self.heap.list(&[let_star_sym, bindings_list, writer]))
+        } else {
+            let mvb_sym = self.heap.symbols.intern_cl("MULTIPLE-VALUE-BIND");
+            let store_list = self.heap.list(&store_vars);
+            let mvb_form = self.heap.list(&[mvb_sym, store_list, new_val_expr, writer]);
+            let bindings_list = self.heap.list(&bindings);
+            Ok(self.heap.list(&[let_star_sym, bindings_list, mvb_form]))
+        }
+    }
+
+    fn eval_define_compiler_macro(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-COMPILER-MACRO requires name and lambda-list",
+                form,
+            ));
+        }
+        let Some((is_setf, base_sym)) = self.parse_fn_specifier(parts[0]) else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-COMPILER-MACRO name must be a symbol or (SETF symbol)",
+                form,
+            ));
+        };
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        let inner = self.make_macro_closure(Some(base_sym), lambda_tail, env)?;
+        let wrapper = self.alloc_native_closure(NativeClosure::CompilerMacro { inner });
+        self.compiler_macros.insert((is_setf, base_sym), wrapper);
+        Ok(parts[0])
+    }
+
+    fn eval_define_constant(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-CONSTANT requires name and initial-value",
+                form,
+            ));
+        }
+        let Some(sym_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFINE-CONSTANT target must be a symbol",
+                form,
+            ));
+        };
+        let sym = SymbolId(sym_raw);
+        let mut test_expr = None;
+        for pair in parts[2..].as_chunks::<2>().0 {
+            let kw = self.designator_str(pair[0]);
+            if kw == "TEST" {
+                test_expr = Some(pair[1]);
+            }
+        }
+        let new_val = self.eval(parts[1], env)?;
+        let cur_val = self.heap.symbols.get(sym).value;
+        if cur_val != Value::UNBOUND {
+            let test_fn = if let Some(te) = test_expr {
+                self.eval(te, env)?
+            } else {
+                self.heap.symbols.intern_cl("EQL")
+            };
+            let equiv = self.apply_function(test_fn, &[cur_val, new_val], env)?;
+            if equiv.is_nil() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!(
+                        "Constant {} redefined with non-equivalent value",
+                        self.heap.symbols.name(sym)
+                    ),
+                    form,
+                ));
+            }
+            let entry = self.heap.symbols.get_mut(sym);
+            entry.is_constant = true;
+            entry.is_special = true;
+            return Ok(parts[0]);
+        }
+        let entry = self.heap.symbols.get_mut(sym);
+        entry.value = new_val;
+        entry.is_constant = true;
+        entry.is_special = true;
+        Ok(parts[0])
     }
 
     fn eval_case(
@@ -3524,15 +5694,654 @@ impl Vm {
 
     #[inline]
     pub(crate) fn values_eql(&self, a: Value, b: Value) -> bool {
-        a == b
-            || (self.heap.get_double_f64(a).is_some()
-                && self.heap.get_double_f64(a) == self.heap.get_double_f64(b))
+        if a == b {
+            return true;
+        }
+        if let (Some(fa), Some(fb)) = (a.as_f32(), b.as_f32()) {
+            return fa == fb;
+        }
+        if let (Some((k1, _)), Some((k2, _))) = (a.as_heap_number(), b.as_heap_number())
+            && k1 == k2
+        {
+            match k1 {
+                0 => {
+                    return self.heap.get_f64(a) == self.heap.get_f64(b);
+                }
+                1 => return self.heap.get_int(a) == self.heap.get_int(b),
+                2 => {
+                    if let (Some((n1, d1)), Some((n2, d2))) =
+                        (self.heap.get_rational(a), self.heap.get_rational(b))
+                    {
+                        return n1 == n2 && d1 == d2;
+                    }
+                }
+                3 => {
+                    if let (Some((r1, i1)), Some((r2, i2))) =
+                        (self.heap.get_complex(a), self.heap.get_complex(b))
+                    {
+                        return self.values_eql(r1, r2) && self.values_eql(i1, i2);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn eval_deftype(
+        &mut self,
+        tail: Value,
+        _env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFTYPE requires name and lambda-list",
+                form,
+            ));
+        }
+        let Some(name_raw) = parts[0].as_symbol_raw() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFTYPE name must be a symbol", form));
+        };
+        let name_sym = SymbolId(name_raw);
+        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+        let star_sym = self.heap.symbols.intern_cl("*");
+        let quote_star = self.heap.list(&[quote_sym, star_sym]);
+        let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
+        let closure_val = self.make_closure_with_opts(
+            Some(name_sym),
+            lambda_tail,
+            &LexicalEnv::new(),
+            true,
+            quote_star,
+        )?;
+        self.deftypes.insert(name_sym, closure_val);
+        Ok(parts[0])
+    }
+
+    fn values_equal(&self, a: Value, b: Value) -> bool {
+        if self.values_eql(a, b) {
+            return true;
+        }
+        if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
+            return self.values_equal(self.heap.conses.car(ca), self.heap.conses.car(cb))
+                && self.values_equal(self.heap.conses.cdr(ca), self.heap.conses.cdr(cb));
+        }
+        if let (Some(sa), Some(sb)) = (self.heap.get_str(a), self.heap.get_str(b)) {
+            return sa == sb;
+        }
+        false
+    }
+
+    fn expand_type_spec(&mut self, mut spec: Value) -> Result<Value, ControlSignal> {
+        let mut env = LexicalEnv::new();
+        for _ in 0..32 {
+            if let Some(s) = spec.as_symbol_raw() {
+                let sym = SymbolId(s);
+                if let Some(&expander) = self.deftypes.get(&sym) {
+                    let whole = self.heap.list(&[spec]);
+                    spec = self.invoke_macro_expander(expander, whole, Value::NIL, &mut env)?;
+                    continue;
+                }
+            } else if let Some(cid) = spec.as_cons()
+                && let Some(h) = self.heap.conses.car(cid).as_symbol_raw()
+            {
+                let sym = SymbolId(h);
+                if let Some(&expander) = self.deftypes.get(&sym) {
+                    let tail = self.heap.conses.cdr(cid);
+                    spec = self.invoke_macro_expander(expander, spec, tail, &mut env)?;
+                    continue;
+                }
+            }
+            break;
+        }
+        Ok(spec)
+    }
+
+    fn is_wildcard_type(&self, v: Value) -> bool {
+        v.as_symbol_raw()
+            .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "*")
+    }
+
+    fn parse_int_bound(&self, bound: Value, is_lower: bool) -> Result<Option<i128>, ()> {
+        if self.is_wildcard_type(bound) {
+            return Ok(None);
+        }
+        if let Some(n) = self.heap.get_int(bound) {
+            return Ok(Some(n));
+        }
+        if let Some(cid) = bound.as_cons()
+            && self.heap.conses.cdr(cid).is_nil()
+            && let Some(n) = self.heap.get_int(self.heap.conses.car(cid))
+        {
+            return Ok(Some(if is_lower {
+                n.saturating_add(1)
+            } else {
+                n.saturating_sub(1)
+            }));
+        }
+        Err(())
+    }
+
+    fn parse_int_interval(
+        &self,
+        head_name: &str,
+        args: &[Value],
+    ) -> Option<(Option<i128>, Option<i128>)> {
+        match head_name {
+            "INTEGER" => {
+                let lo = match args.first() {
+                    None => None,
+                    Some(&v) => self.parse_int_bound(v, true).ok()?,
+                };
+                let hi = match args.get(1) {
+                    None => None,
+                    Some(&v) => self.parse_int_bound(v, false).ok()?,
+                };
+                Some((lo, hi))
+            }
+            "FIXNUM" => Some((Some(-(1_i128 << 55)), Some((1_i128 << 55) - 1))),
+            "BIT" => Some((Some(0), Some(1))),
+            "MOD" => {
+                let n = self.heap.get_int(*args.first()?)?;
+                Some((Some(0), Some(n.saturating_sub(1))))
+            }
+            "UNSIGNED-BYTE" => {
+                let Some(&bits_v) = args.first() else {
+                    return Some((Some(0), None));
+                };
+                if self.is_wildcard_type(bits_v) {
+                    return Some((Some(0), None));
+                }
+                let bits = u32::try_from(self.heap.get_int(bits_v)?).ok()?;
+                let hi = 1_u128
+                    .checked_shl(bits)
+                    .and_then(|x| i128::try_from(x.saturating_sub(1)).ok());
+                Some((Some(0), hi))
+            }
+            "SIGNED-BYTE" => {
+                let Some(&bits_v) = args.first() else {
+                    return Some((None, None));
+                };
+                if self.is_wildcard_type(bits_v) {
+                    return Some((None, None));
+                }
+                let bits = u32::try_from(self.heap.get_int(bits_v)?).ok()?;
+                if bits == 0 {
+                    return None;
+                }
+                if bits >= 128 {
+                    return Some((None, None));
+                }
+                let half = 1_i128 << (bits - 1);
+                Some((Some(-half), Some(half - 1)))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_f64_bounds(&self, val: f64, args: &[Value]) -> bool {
+        let check_one = |bound_v: Value, is_lower: bool| -> bool {
+            if self.is_wildcard_type(bound_v) {
+                return true;
+            }
+            if let Some(lim) = self.heap.get_f64(bound_v) {
+                return if is_lower { val >= lim } else { val <= lim };
+            }
+            if let Some(cid) = bound_v.as_cons()
+                && self.heap.conses.cdr(cid).is_nil()
+                && let Some(lim) = self.heap.get_f64(self.heap.conses.car(cid))
+            {
+                return if is_lower { val > lim } else { val < lim };
+            }
+            false
+        };
+        let lo_ok = args.first().is_none_or(|&b| check_one(b, true));
+        let hi_ok = args.get(1).is_none_or(|&b| check_one(b, false));
+        lo_ok && hi_ok
+    }
+
+    #[inline]
+    fn is_vector_or_str(&self, val: Value) -> bool {
+        (val.as_vector().is_some() && self.heap.hash_table_id(val).is_none())
+            || self.heap.get_str(val).is_some()
+    }
+
+    pub(crate) fn check_typep(
+        &mut self,
+        val: Value,
+        raw_spec: Value,
+    ) -> Result<bool, ControlSignal> {
+        let spec = self.expand_type_spec(raw_spec)?;
+        if let Some(ty_raw) = spec.as_symbol_raw() {
+            let ty_sym = SymbolId(ty_raw);
+            let ty_name = self.heap.symbols.name(ty_sym);
+            return Ok(match ty_name {
+                "T" => true,
+                "NIL" => false,
+                "NULL" => val.is_nil(),
+                "ATOM" => !val.is_cons(),
+                "CONS" => val.is_cons(),
+                "LIST" => val.is_list(),
+                "SEQUENCE" => val.is_list() || self.is_vector_or_str(val),
+                "INTEGER" | "SIGNED-BYTE" => self.heap.get_int(val).is_some(),
+                "FIXNUM" => val.is_fixnum(),
+                "BIGNUM" => self.heap.get_int(val).is_some() && !val.is_fixnum(),
+                "BIT" => val == Value::from_fixnum(0) || val == Value::from_fixnum(1),
+                "UNSIGNED-BYTE" => self.heap.get_int(val).is_some_and(|n| n >= 0),
+                "RATIO" => {
+                    self.heap.get_rational(val).is_some() && self.heap.get_int(val).is_none()
+                }
+                "RATIONAL" => self.heap.get_rational(val).is_some(),
+                "FLOAT" => {
+                    self.heap.get_f64(val).is_some() && self.heap.get_rational(val).is_none()
+                }
+                "SINGLE-FLOAT" | "SHORT-FLOAT" => val.as_f32().is_some(),
+                "DOUBLE-FLOAT" | "LONG-FLOAT" => self.heap.get_double_f64(val).is_some(),
+                "REAL" => {
+                    self.heap.get_rational(val).is_some()
+                        || (self.heap.get_f64(val).is_some()
+                            && self.heap.get_complex(val).is_none())
+                }
+                "COMPLEX" => self.heap.get_complex(val).is_some(),
+                "NUMBER" => {
+                    self.heap.get_rational(val).is_some()
+                        || self.heap.get_f64(val).is_some()
+                        || self.heap.get_complex(val).is_some()
+                }
+                "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" | "EXTENDED-CHAR" => {
+                    val.as_char().is_some()
+                }
+                "SYMBOL" => val.is_symbol(),
+                "KEYWORD" => val
+                    .as_symbol_raw()
+                    .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s))),
+                "BOOLEAN" => val.is_nil() || val == Value::T,
+                "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                    self.heap.get_str(val).is_some()
+                }
+                "BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| sub == 5),
+                "SIMPLE-BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| {
+                    sub == 5
+                        && self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                }),
+                "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => self.is_vector_or_str(val),
+                "HASH-TABLE" => self.heap.hash_table_id(val).is_some(),
+                "FUNCTION" => val.tag() == Tag::Function,
+                "COMPILED-FUNCTION" => match val.as_function() {
+                    Some((1 | 2 | 4, _)) => true,
+                    Some((0, c_idx)) => self.closures[c_idx as usize].compiled_bc.is_some(),
+                    _ => false,
+                },
+                _ => {
+                    if let Some((inst_cid, _)) = val.as_instance()
+                        && let Some(&expected_cid) = self.class_by_name.get(&ty_sym)
+                    {
+                        self.classes[inst_cid.0 as usize]
+                            .cpl
+                            .contains(&expected_cid)
+                    } else {
+                        false
+                    }
+                }
+            });
+        }
+
+        let Ok(parts) = self.heap.list_to_vec(spec) else {
+            return Ok(false);
+        };
+        let Some(head_raw) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return Ok(false);
+        };
+        let head_name = self.heap.symbols.name(SymbolId(head_raw)).to_string();
+        let args = &parts[1..];
+        match head_name.as_str() {
+            "OR" => {
+                for &sub in args {
+                    if self.check_typep(val, sub)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            "AND" => {
+                for &sub in args {
+                    if !self.check_typep(val, sub)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "NOT" => {
+                let Some(&inner) = args.first() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "NOT type specifier requires 1 argument",
+                        spec,
+                    ));
+                };
+                Ok(!self.check_typep(val, inner)?)
+            }
+            "EQL" => Ok(args.first().is_some_and(|&x| self.values_eql(val, x))),
+            "MEMBER" => Ok(args.iter().any(|&x| self.values_eql(val, x))),
+            "SATISFIES" => {
+                let Some(pred_raw) = args.first().and_then(|v| v.as_symbol_raw()) else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "SATISFIES requires predicate symbol",
+                        spec,
+                    ));
+                };
+                let pred_fn = self.heap.symbols.get(SymbolId(pred_raw)).function;
+                if pred_fn == Value::UNBOUND {
+                    return Err(self.make_error(
+                        "UNDEFINED-FUNCTION",
+                        "Undefined SATISFIES predicate",
+                        spec,
+                    ));
+                }
+                let mut env = LexicalEnv::new();
+                let res = self.apply_function(pred_fn, &[val], &mut env)?;
+                Ok(!res.is_nil())
+            }
+            "INTEGER" | "MOD" | "UNSIGNED-BYTE" | "SIGNED-BYTE" => {
+                let Some(n) = self.heap.get_int(val) else {
+                    return Ok(false);
+                };
+                let Some((lo, hi)) = self.parse_int_interval(&head_name, args) else {
+                    return Ok(false);
+                };
+                Ok(lo.is_none_or(|l| n >= l) && hi.is_none_or(|h| n <= h))
+            }
+            "RATIONAL" => Ok(self.heap.get_rational(val).is_some()
+                && self
+                    .heap
+                    .get_f64(val)
+                    .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "REAL" => Ok((self.heap.get_rational(val).is_some()
+                || (self.heap.get_f64(val).is_some() && self.heap.get_complex(val).is_none()))
+                && self
+                    .heap
+                    .get_f64(val)
+                    .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "FLOAT" => Ok(self.heap.get_f64(val).is_some()
+                && self.heap.get_rational(val).is_none()
+                && self
+                    .heap
+                    .get_f64(val)
+                    .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "SINGLE-FLOAT" | "SHORT-FLOAT" => Ok(val
+                .as_f32()
+                .is_some_and(|f| self.check_f64_bounds(f as f64, args))),
+            "DOUBLE-FLOAT" | "LONG-FLOAT" => Ok(self
+                .heap
+                .get_double_f64(val)
+                .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "CONS" => {
+                let Some(cid) = val.as_cons() else {
+                    return Ok(false);
+                };
+                if let Some(&ct) = args.first()
+                    && !self.is_wildcard_type(ct)
+                    && !self.check_typep(self.heap.conses.car(cid), ct)?
+                {
+                    return Ok(false);
+                }
+                if let Some(&dt) = args.get(1)
+                    && !self.is_wildcard_type(dt)
+                    && !self.check_typep(self.heap.conses.cdr(cid), dt)?
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                let Some(s) = self.heap.get_str(val) else {
+                    return Ok(false);
+                };
+                if let Some(&len_v) = args.first()
+                    && !self.is_wildcard_type(len_v)
+                {
+                    return Ok(self.heap.get_int(len_v) == Some(s.chars().count() as i128));
+                }
+                Ok(true)
+            }
+            "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => {
+                if !self.is_vector_or_str(val) {
+                    return Ok(false);
+                }
+                let Some(actual_len_usize) = self.heap.vector_total_size(val) else {
+                    return Ok(false);
+                };
+                let actual_len = actual_len_usize as i128;
+                if head_name == "SIMPLE-VECTOR" {
+                    if let Some(&len_v) = args.first()
+                        && !self.is_wildcard_type(len_v)
+                    {
+                        return Ok(self.heap.get_int(len_v) == Some(actual_len));
+                    }
+                    return Ok(true);
+                }
+                if let Some(&et) = args.first()
+                    && !self.is_wildcard_type(et)
+                    && let Some(es) = et.as_symbol_raw()
+                {
+                    let ename = self.heap.symbols.name(SymbolId(es));
+                    if matches!(ename, "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                        && self.heap.get_str(val).is_none()
+                    {
+                        return Ok(false);
+                    }
+                    if ename == "DOUBLE-FLOAT" && val.as_vector().is_none_or(|(sub, _)| sub != 2) {
+                        return Ok(false);
+                    }
+                }
+                if let Some(&dim_v) = args.get(1)
+                    && !self.is_wildcard_type(dim_v)
+                {
+                    if let Some(d) = self.heap.get_int(dim_v) {
+                        return Ok(actual_len == d);
+                    }
+                    if let Ok(dims) = self.heap.list_to_vec(dim_v)
+                        && dims.len() == 1
+                        && !self.is_wildcard_type(dims[0])
+                    {
+                        return Ok(self.heap.get_int(dims[0]) == Some(actual_len));
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn type_spec_int_interval(&self, spec: Value) -> Option<(Option<i128>, Option<i128>)> {
+        if let Some(s) = spec.as_symbol_raw() {
+            return self.parse_int_interval(self.heap.symbols.name(SymbolId(s)), &[]);
+        }
+        if let Ok(parts) = self.heap.list_to_vec(spec)
+            && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+        {
+            return self.parse_int_interval(self.heap.symbols.name(SymbolId(h)), &parts[1..]);
+        }
+        None
+    }
+
+    fn type_spec_head_name(&self, spec: Value) -> Option<&str> {
+        if let Some(s) = spec.as_symbol_raw() {
+            return Some(self.heap.symbols.name(SymbolId(s)));
+        }
+        if let Some(cid) = spec.as_cons()
+            && let Some(h) = self.heap.conses.car(cid).as_symbol_raw()
+        {
+            return Some(self.heap.symbols.name(SymbolId(h)));
+        }
+        None
+    }
+
+    fn check_subtypep(
+        &mut self,
+        raw_t1: Value,
+        raw_t2: Value,
+    ) -> Result<(bool, bool), ControlSignal> {
+        let t1 = self.expand_type_spec(raw_t1)?;
+        let t2 = self.expand_type_spec(raw_t2)?;
+
+        if self.values_equal(t1, t2) {
+            return Ok((true, true));
+        }
+        if t1.is_nil() {
+            return Ok((true, true));
+        }
+        if t2 == Value::T {
+            return Ok((true, true));
+        }
+
+        // Compound OR/AND/MEMBER/EQL decomposition
+        if let Ok(p2) = self.heap.list_to_vec(t2)
+            && let Some(h2) = p2.first().and_then(|v| v.as_symbol_raw())
+        {
+            match self.heap.symbols.name(SymbolId(h2)) {
+                "OR" => {
+                    for &sub in &p2[1..] {
+                        if self.check_subtypep(t1, sub)?.0 {
+                            return Ok((true, true));
+                        }
+                    }
+                }
+                "AND" => {
+                    let mut all_ok = true;
+                    for &sub in &p2[1..] {
+                        let (s, v) = self.check_subtypep(t1, sub)?;
+                        if !s {
+                            if v {
+                                return Ok((false, true));
+                            }
+                            all_ok = false;
+                        }
+                    }
+                    if all_ok {
+                        return Ok((true, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Ok(p1) = self.heap.list_to_vec(t1)
+            && let Some(h1) = p1.first().and_then(|v| v.as_symbol_raw())
+        {
+            match self.heap.symbols.name(SymbolId(h1)) {
+                "OR" => {
+                    for &sub in &p1[1..] {
+                        let (s, v) = self.check_subtypep(sub, t2)?;
+                        if !s {
+                            return Ok((false, v));
+                        }
+                    }
+                    return Ok((true, true));
+                }
+                "AND" => {
+                    for &sub in &p1[1..] {
+                        if self.check_subtypep(sub, t2)?.0 {
+                            return Ok((true, true));
+                        }
+                    }
+                }
+                "EQL" | "MEMBER" => {
+                    for &m in &p1[1..] {
+                        if !self.check_typep(m, t2)? {
+                            return Ok((false, true));
+                        }
+                    }
+                    return Ok((true, true));
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some((lo1, hi1)), Some((lo2, hi2))) = (
+            self.type_spec_int_interval(t1),
+            self.type_spec_int_interval(t2),
+        ) {
+            let lo_ok = match (lo2, lo1) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(olo), Some(ilo)) => ilo >= olo,
+            };
+            let hi_ok = match (hi2, hi1) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(ohi), Some(ihi)) => ihi <= ohi,
+            };
+            return Ok((lo_ok && hi_ok, true));
+        }
+
+        let n1 = self.type_spec_head_name(t1);
+        let n2 = self.type_spec_head_name(t2);
+        if let (Some(k1), Some(k2)) = (n1, n2) {
+            if self.type_spec_int_interval(t1).is_some()
+                && matches!(k2, "INTEGER" | "RATIONAL" | "REAL" | "NUMBER")
+            {
+                return Ok((true, true));
+            }
+            let is_known_sub = matches!(
+                (k1, k2),
+                ("BIGNUM", "INTEGER" | "RATIONAL" | "REAL" | "NUMBER")
+                    | ("RATIO", "RATIONAL" | "REAL" | "NUMBER")
+                    | ("RATIONAL" | "FLOAT", "REAL" | "NUMBER")
+                    | (
+                        "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT",
+                        "FLOAT" | "REAL" | "NUMBER"
+                    )
+                    | ("REAL" | "COMPLEX", "NUMBER")
+                    | ("NULL", "LIST" | "SEQUENCE" | "SYMBOL" | "BOOLEAN" | "ATOM")
+                    | ("CONS", "LIST" | "SEQUENCE")
+                    | ("LIST", "SEQUENCE")
+                    | ("KEYWORD", "SYMBOL" | "ATOM")
+                    | (
+                        "BASE-CHAR" | "STANDARD-CHAR" | "EXTENDED-CHAR",
+                        "CHARACTER" | "ATOM"
+                    )
+                    | (
+                        "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING",
+                        "STRING" | "VECTOR" | "ARRAY" | "SEQUENCE" | "ATOM"
+                    )
+                    | (
+                        "SIMPLE-VECTOR" | "VECTOR",
+                        "VECTOR" | "ARRAY" | "SEQUENCE" | "ATOM"
+                    )
+                    | ("SIMPLE-ARRAY", "ARRAY" | "ATOM")
+                    | ("COMPILED-FUNCTION", "FUNCTION" | "ATOM")
+            );
+            if is_known_sub {
+                return Ok((true, true));
+            }
+            if let (Some(s1), Some(s2)) = (t1.as_symbol_raw(), t2.as_symbol_raw())
+                && let (Some(&c1), Some(&c2)) = (
+                    self.class_by_name.get(&SymbolId(s1)),
+                    self.class_by_name.get(&SymbolId(s2)),
+                )
+            {
+                return Ok((self.classes[c1.0 as usize].cpl.contains(&c2), true));
+            }
+            if k2 != "SATISFIES" && k1 != "SATISFIES" && k1 != "NOT" && k2 != "NOT" {
+                return Ok((false, true));
+            }
+        }
+        Ok((false, false))
     }
 
     fn eval_typecase(
         &mut self,
         tail: Value,
         env: &mut LexicalEnv,
+        exhaustive: bool,
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let args = self
@@ -3548,27 +6357,23 @@ impl Vm {
             if parts.is_empty() {
                 continue;
             }
-            let Some(ty_raw) = parts[0].as_symbol_raw() else {
-                continue;
-            };
-            let ty_name = self.heap.symbols.name(SymbolId(ty_raw));
-            let matched = match ty_name {
-                "T" | "OTHERWISE" => true,
-                "INTEGER" | "FIXNUM" => target.is_fixnum(),
-                "FLOAT" => self.heap.get_f64(target).is_some(),
-                "DOUBLE-FLOAT" => self.heap.get_double_f64(target).is_some(),
-                "SINGLE-FLOAT" => target.as_f32().is_some(),
-                "NUMBER" => target.is_fixnum() || self.heap.get_f64(target).is_some(),
-                "STRING" => self.heap.get_str(target).is_some(),
-                "SYMBOL" => target.is_symbol(),
-                "CONS" => target.is_cons(),
-                "LIST" => target.is_list(),
-                "VECTOR" => target.as_vector().is_some(),
-                _ => false,
+            let matched = if let Some(ty_raw) = parts[0].as_symbol_raw()
+                && matches!(self.heap.symbols.name(SymbolId(ty_raw)), "T" | "OTHERWISE")
+            {
+                true
+            } else {
+                self.check_typep(target, parts[0])?
             };
             if matched {
                 return self.eval_body(&parts[1..], env);
             }
+        }
+        if exhaustive {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                &format!("{} fell through ETYPECASE", self.heap.prin1(target)),
+                target,
+            ));
         }
         Ok(Value::NIL)
     }
@@ -3590,18 +6395,15 @@ impl Vm {
                 form,
             ));
         }
-        let pattern = self.parse_lambda_list(args[0])?;
+        let pattern = self.parse_lambda_list(args[0], true)?;
         let list_val = self.eval(args[1], env)?;
-        let list_items = self
-            .heap
-            .list_to_vec(list_val)
-            .map_err(|m| self.make_error("TYPE-ERROR", &m, list_val))?;
 
         let mut new_env = env.clone();
         let mut dynamic_restores = Vec::new();
-        self.bind_lambda_list(
+        self.bind_destructuring_value(
             &pattern,
-            &list_items,
+            list_val,
+            None,
             &mut new_env,
             &mut dynamic_restores,
             form,
@@ -3610,6 +6412,515 @@ impl Vm {
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
             self.heap.symbols.get_mut(sym).value = old_val;
         }
+        res
+    }
+
+    fn register_builtin_class_hierarchy(
+        &mut self,
+        name: &str,
+        supers: &[&str],
+    ) -> rucl_core::ClassId {
+        let sym_val = self.heap.symbols.intern_cl(name);
+        let sym = SymbolId(sym_val.as_symbol_raw().unwrap());
+        let class_id = rucl_core::ClassId(self.classes.len() as u32);
+        let mut cpl = vec![class_id];
+        for super_name in supers {
+            let s_val = self.heap.symbols.intern_cl(super_name);
+            let s_sym = SymbolId(s_val.as_symbol_raw().unwrap());
+            if let Some(&sup_id) = self.class_by_name.get(&s_sym) {
+                for &anc in &self.classes[sup_id.0 as usize].cpl {
+                    if !cpl.contains(&anc) {
+                        cpl.push(anc);
+                    }
+                }
+            }
+        }
+        self.classes.push(ClassMeta {
+            id: class_id,
+            name: sym,
+            cpl,
+            slots: Vec::new(),
+            slot_initfuncs: Vec::new(),
+            struct_initforms: Vec::new(),
+            read_only_slots: Vec::new(),
+        });
+        self.class_by_name.insert(sym, class_id);
+        class_id
+    }
+
+    fn builtin_class_id(&self, val: Value) -> Option<rucl_core::ClassId> {
+        let name = match val.tag() {
+            Tag::Fixnum => "FIXNUM",
+            Tag::SingleFloat => "SINGLE-FLOAT",
+            Tag::HeapNumber => match val.as_heap_number()?.0 {
+                0 => "DOUBLE-FLOAT",
+                1 => "INTEGER",
+                2 => "RATIO",
+                3 => "COMPLEX",
+                _ => "NUMBER",
+            },
+            Tag::Char => "CHARACTER",
+            Tag::Symbol => {
+                if val.is_nil() {
+                    "NULL"
+                } else {
+                    "SYMBOL"
+                }
+            }
+            Tag::Cons => "CONS",
+            Tag::Function => "FUNCTION",
+            Tag::ShortStr => "STRING",
+            Tag::Vector => match val.as_vector()?.0 {
+                1 => "STRING",
+                9 => "HASH-TABLE",
+                _ => "VECTOR",
+            },
+            Tag::Instance | Tag::Unbound => return None,
+        };
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let sym = self.heap.symbols.find_in(cl_pkg, name)?;
+        self.class_by_name.get(&sym).copied()
+    }
+
+    fn register_builtin_classes(&mut self) {
+        self.package_class_id = self.register_builtin_class_hierarchy("PACKAGE", &[]);
+        self.register_builtin_class_hierarchy("SEQUENCE", &[]);
+        self.register_builtin_class_hierarchy("ARRAY", &[]);
+        self.register_builtin_class_hierarchy("VECTOR", &["ARRAY", "SEQUENCE"]);
+        self.register_builtin_class_hierarchy("STRING", &["VECTOR", "ARRAY", "SEQUENCE"]);
+        self.register_builtin_class_hierarchy(
+            "SIMPLE-STRING",
+            &["STRING", "VECTOR", "ARRAY", "SEQUENCE"],
+        );
+        self.register_builtin_class_hierarchy("LIST", &["SEQUENCE"]);
+        self.register_builtin_class_hierarchy("CONS", &["LIST", "SEQUENCE"]);
+        self.register_builtin_class_hierarchy("SYMBOL", &[]);
+        self.register_builtin_class_hierarchy("NULL", &["SYMBOL", "LIST", "SEQUENCE"]);
+        self.register_builtin_class_hierarchy("NUMBER", &[]);
+        self.register_builtin_class_hierarchy("REAL", &["NUMBER"]);
+        self.register_builtin_class_hierarchy("RATIONAL", &["REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("INTEGER", &["RATIONAL", "REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("FIXNUM", &["INTEGER", "RATIONAL", "REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("RATIO", &["RATIONAL", "REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("FLOAT", &["REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("SINGLE-FLOAT", &["FLOAT", "REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("DOUBLE-FLOAT", &["FLOAT", "REAL", "NUMBER"]);
+        self.register_builtin_class_hierarchy("COMPLEX", &["NUMBER"]);
+        self.register_builtin_class_hierarchy("CHARACTER", &[]);
+        self.register_builtin_class_hierarchy("HASH-TABLE", &[]);
+        self.register_builtin_class_hierarchy("FUNCTION", &[]);
+        self.register_builtin_class_hierarchy("STREAM", &[]);
+    }
+
+    fn init_package_var(&mut self) {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let sym_id = self.heap.symbols.intern_in(cl_pkg, "*PACKAGE*");
+        let cur_pkg_val = self.package_value(self.heap.symbols.cl_user_pkg);
+        let entry = self.heap.symbols.get_mut(sym_id);
+        entry.is_special = true;
+        entry.value = cur_pkg_val;
+        self.star_package_sym = Some(sym_id);
+    }
+
+    pub(crate) fn package_value(&mut self, pkg_id: rucl_core::PackageId) -> Value {
+        let idx = pkg_id.0 as usize;
+        if let Some(&cached) = self.package_values.get(idx)
+            && !cached.is_nil()
+        {
+            return cached;
+        }
+        if self.package_values.len() <= idx {
+            self.package_values.resize(idx + 1, Value::NIL);
+        }
+        let pkg_name = self.heap.symbols.package_name(pkg_id).to_string();
+        let name_val = self.heap.alloc_str(&pkg_name);
+        let id_val = Value::from_fixnum(i64::from(pkg_id.0));
+        let inst = self
+            .heap
+            .alloc_instance(self.package_class_id, vec![name_val, id_val]);
+        self.package_values[idx] = inst;
+        inst
+    }
+
+    pub(crate) fn resolve_package_id(&self, designator: Value) -> Option<rucl_core::PackageId> {
+        if let Some((cid, _)) = designator.as_instance()
+            && cid == self.package_class_id
+            && let Some(id_val) = self.heap.instance_slot(designator, 1)
+            && let Some(raw_id) = id_val.as_fixnum()
+        {
+            return Some(rucl_core::PackageId(raw_id as u32));
+        }
+        if let Some(s) = self.heap.get_str(designator) {
+            return self.heap.symbols.find_package(&s);
+        }
+        if let Some(sym_raw) = designator.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            if sym_raw == 0 {
+                return None;
+            }
+            let name = self.heap.symbols.name(sym);
+            return self.heap.symbols.find_package(name);
+        }
+        if let Some(ch) = designator.as_char() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            return self.heap.symbols.find_package(s);
+        }
+        None
+    }
+
+    pub(crate) fn current_package_id(&self) -> rucl_core::PackageId {
+        if let Some(sp_sym) = self.star_package_sym {
+            let val = self.heap.symbols.get(sp_sym).value;
+            if val != Value::UNBOUND
+                && let Some(pid) = self.resolve_package_id(val)
+            {
+                return pid;
+            }
+        }
+        self.heap.symbols.current_pkg
+    }
+
+    pub(crate) fn symbol_status_val(&mut self, status: Option<rucl_core::SymbolStatus>) -> Value {
+        match status {
+            Some(rucl_core::SymbolStatus::Internal) => self.heap.symbols.intern(":INTERNAL"),
+            Some(rucl_core::SymbolStatus::External) => self.heap.symbols.intern(":EXTERNAL"),
+            Some(rucl_core::SymbolStatus::Inherited) => self.heap.symbols.intern(":INHERITED"),
+            None => Value::NIL,
+        }
+    }
+
+    pub(crate) fn resolve_opt_package(
+        &self,
+        opt_arg: Option<&Value>,
+        form: Value,
+    ) -> Result<rucl_core::PackageId, ControlSignal> {
+        match opt_arg {
+            None => Ok(self.current_package_id()),
+            Some(&val) => self.resolve_package_id(val).ok_or_else(|| {
+                self.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", self.heap.prin1(val)),
+                    form,
+                )
+            }),
+        }
+    }
+
+    pub(crate) fn string_designator_exact(&self, val: Value) -> Result<String, ControlSignal> {
+        if let Some(s) = self.heap.get_str(val) {
+            return Ok(s);
+        }
+        if let Some(sym_raw) = val.as_symbol_raw() {
+            return Ok(self.heap.symbols.name(SymbolId(sym_raw)).to_string());
+        }
+        if let Some(ch) = val.as_char() {
+            return Ok(ch.to_string());
+        }
+        Err(self.make_error(
+            "TYPE-ERROR",
+            "Expected string designator (string, symbol, or character)",
+            val,
+        ))
+    }
+
+    pub(crate) fn collect_designator_names(
+        &self,
+        val: Value,
+    ) -> Result<Vec<String>, ControlSignal> {
+        if val.is_nil() {
+            return Ok(Vec::new());
+        }
+        if val.as_cons().is_some() {
+            let items = self
+                .heap
+                .list_to_vec(val)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, val))?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(self.string_designator_exact(item)?);
+            }
+            return Ok(out);
+        }
+        Ok(vec![self.string_designator_exact(val)?])
+    }
+
+    pub(crate) fn collect_symbol_ids(&self, val: Value) -> Result<Vec<SymbolId>, ControlSignal> {
+        if val.is_nil() {
+            return Ok(Vec::new());
+        }
+        if val.as_cons().is_some() {
+            let items = self
+                .heap
+                .list_to_vec(val)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, val))?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let sym_raw = item
+                    .as_symbol_raw()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected SYMBOL", item))?;
+                out.push(SymbolId(sym_raw));
+            }
+            return Ok(out);
+        }
+        let sym_raw = val.as_symbol_raw().ok_or_else(|| {
+            self.make_error("TYPE-ERROR", "Expected SYMBOL or list of SYMBOLs", val)
+        })?;
+        Ok(vec![SymbolId(sym_raw)])
+    }
+
+    fn doc_key(&self, obj: Value, doc_type: Value) -> Option<(u64, u32)> {
+        let ty = self.designator_str(doc_type);
+        match ty.as_str() {
+            "FUNCTION" => {
+                if let Some((is_setf, sym)) = self.parse_fn_specifier(obj) {
+                    Some((if is_setf { 2 } else { 1 }, sym.0))
+                } else if let Some((0, c_idx)) = obj.as_function() {
+                    Some((7, c_idx))
+                } else {
+                    None
+                }
+            }
+            "VARIABLE" => obj.as_symbol_raw().map(|s| (0, s)),
+            "TYPE" | "STRUCTURE" => obj.as_symbol_raw().map(|s| (3, s)),
+            "SETF" => obj.as_symbol_raw().map(|s| (4, s)),
+            "COMPILER-MACRO" => obj.as_symbol_raw().map(|s| (5, s)),
+            "T" => self.resolve_package_id(obj).map(|p| (6, p.0)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_documentation(&self, obj: Value, doc_type: Value) -> Option<String> {
+        let key = self.doc_key(obj, doc_type)?;
+        if let Some(doc) = self.docstrings.get(&key) {
+            return Some(doc.clone());
+        }
+        if key.0 == 1
+            && let Some((0, c_idx)) = self
+                .heap
+                .symbols
+                .get(SymbolId(key.1))
+                .function
+                .as_function()
+        {
+            return self.closures[c_idx as usize].docstring.clone();
+        }
+        if key.0 == 7 {
+            return self.closures[key.1 as usize].docstring.clone();
+        }
+        None
+    }
+
+    pub(crate) fn set_documentation(&mut self, obj: Value, doc_type: Value, doc: Option<String>) {
+        let Some(key) = self.doc_key(obj, doc_type) else {
+            return;
+        };
+        if let Some(ref s) = doc {
+            self.docstrings.insert(key, s.clone());
+        } else {
+            self.docstrings.remove(&key);
+        }
+        if key.0 == 1
+            && let Some((0, c_idx)) = self
+                .heap
+                .symbols
+                .get(SymbolId(key.1))
+                .function
+                .as_function()
+        {
+            self.closures[c_idx as usize].docstring = doc;
+        } else if key.0 == 7 {
+            self.closures[key.1 as usize].docstring = doc;
+        }
+    }
+
+    fn eval_class_initargs(
+        &mut self,
+        meta: &ClassMeta,
+        kw_args: &[Value],
+    ) -> Result<Vec<Value>, ControlSignal> {
+        let mut slot_vals = Vec::with_capacity(meta.slots.len());
+        let mut init_env = LexicalEnv::new();
+        for (idx, &(_, initarg_opt, default_val)) in meta.slots.iter().enumerate() {
+            let mut found = None;
+            if let Some(init_kw) = initarg_opt {
+                let kw_val = Value::from_symbol_raw(init_kw.0);
+                for pair in kw_args.chunks(2) {
+                    if pair.len() == 2 && pair[0] == kw_val {
+                        found = Some(pair[1]);
+                        break;
+                    }
+                }
+            }
+            let val = if let Some(v) = found {
+                v
+            } else if let Some(Some(thunk)) = meta.slot_initfuncs.get(idx).copied() {
+                self.apply_function(thunk, &[], &mut init_env)?
+            } else {
+                default_val
+            };
+            slot_vals.push(val);
+        }
+        Ok(slot_vals)
+    }
+
+    pub(crate) fn signal_condition_datum(&mut self, args: &[Value], form: Value) -> ControlSignal {
+        if let Some(&first) = args.first() {
+            if let Some(fmt_str) = self.heap.get_str(first) {
+                let (msg, _, _) = self.format_control(&fmt_str, &args[1..]);
+                return self.make_error("SIMPLE-ERROR", &msg, form);
+            }
+            if let Some(sym_raw) = first.as_symbol_raw() {
+                let sym = SymbolId(sym_raw);
+                let cond_name = self.heap.symbols.name(sym).to_string();
+                let mut formatted_msg: Option<String> = None;
+                let mut fmt_ctrl: Option<String> = None;
+                let mut fmt_args: Vec<Value> = Vec::new();
+                for pair in args[1..].chunks(2) {
+                    if pair.len() == 2
+                        && let Some(k_raw) = pair[0].as_symbol_raw()
+                    {
+                        let k_name = self.heap.symbols.name(SymbolId(k_raw));
+                        if k_name == "FORMAT-CONTROL" {
+                            fmt_ctrl = self.heap.get_str(pair[1]);
+                        } else if k_name == "FORMAT-ARGUMENTS" {
+                            fmt_args = self.heap.list_to_vec(pair[1]).unwrap_or_default();
+                        }
+                    }
+                }
+                if let Some(ctrl) = fmt_ctrl {
+                    let (out, _, _) = self.format_control(&ctrl, &fmt_args);
+                    formatted_msg = Some(out);
+                }
+                if let Some(&class_id) = self.class_by_name.get(&sym) {
+                    let meta = self.classes[class_id.0 as usize].clone();
+                    let slot_vals = match self.eval_class_initargs(&meta, &args[1..]) {
+                        Ok(vals) => vals,
+                        Err(sig) => return sig,
+                    };
+                    let inst = self.heap.alloc_instance(class_id, slot_vals);
+                    return ControlSignal::Condition(ConditionReport {
+                        condition_type: cond_name.clone(),
+                        message: formatted_msg.unwrap_or(cond_name),
+                        form: self.heap.prin1(form),
+                        restarts: self.active_restarts.clone(),
+                        instance: Some(inst),
+                    });
+                }
+                return self.make_error(
+                    &cond_name,
+                    &formatted_msg.unwrap_or_else(|| cond_name.clone()),
+                    form,
+                );
+            }
+            let msg = self.heap.princ(first);
+            return self.make_error("SIMPLE-ERROR", &msg, form);
+        }
+        self.make_error("SIMPLE-ERROR", "Error signaled", form)
+    }
+
+    fn eval_assert(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let parts = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if parts.is_empty() {
+            return Err(self.make_error("PROGRAM-ERROR", "ASSERT requires test-form", form));
+        }
+        let test_val = self.eval(parts[0], env)?;
+        if test_val.is_truthy() {
+            return Ok(Value::NIL);
+        }
+        if parts.len() <= 2 {
+            let msg = format!("The assertion {} failed.", self.heap.prin1(parts[0]));
+            return Err(self.make_error("SIMPLE-ERROR", &msg, form));
+        }
+        let mut datum_args = Vec::with_capacity(parts.len() - 2);
+        for &expr in &parts[2..] {
+            datum_args.push(self.eval(expr, env)?);
+        }
+        Err(self.signal_condition_datum(&datum_args, form))
+    }
+
+    fn eval_do_symbols(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        mode: DoSymbolsMode,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let Some(c0) = tail.as_cons() else {
+            return Err(self.make_error("PROGRAM-ERROR", "DO-SYMBOLS missing header", form));
+        };
+        let header = self.heap.conses.car(c0);
+        let body = self.heap.conses.cdr(c0);
+        let h_items = self
+            .heap
+            .list_to_vec(header)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, header))?;
+        let Some(var_sym) = h_items
+            .first()
+            .and_then(|v| v.as_symbol_raw())
+            .map(SymbolId)
+        else {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DO-SYMBOLS header needs symbol var",
+                header,
+            ));
+        };
+        let (syms, result_form): (Vec<SymbolId>, Option<Value>) = match mode {
+            DoSymbolsMode::All => (
+                self.heap.symbols.all_interned_symbols(),
+                h_items.get(1).copied(),
+            ),
+            DoSymbolsMode::Package | DoSymbolsMode::External => {
+                let pkg_id = match h_items.get(1) {
+                    Some(&pkg_expr) => {
+                        let pkg_val = self.eval(pkg_expr, env)?;
+                        self.resolve_package_id(pkg_val).ok_or_else(|| {
+                            self.make_error("PACKAGE-ERROR", "Package not found", pkg_val)
+                        })?
+                    }
+                    None => self.current_package_id(),
+                };
+                let syms = if mode == DoSymbolsMode::External {
+                    self.heap.symbols.package_external_symbols(pkg_id)
+                } else {
+                    self.heap.symbols.package_symbols(pkg_id)
+                };
+                (syms, h_items.get(2).copied())
+            }
+        };
+        let saved_vars_len = env.vars.len();
+        let cell = Rc::new(RefCell::new(Value::NIL));
+        env.vars.push((var_sym, Rc::clone(&cell)));
+        for sym_id in syms {
+            *cell.borrow_mut() = Value::from_symbol_raw(sym_id.0);
+            match self.eval_progn(body, env) {
+                Ok(_) => {}
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                    env.vars.truncate(saved_vars_len);
+                    return Ok(value);
+                }
+                Err(other) => {
+                    env.vars.truncate(saved_vars_len);
+                    return Err(other);
+                }
+            }
+        }
+        *cell.borrow_mut() = Value::NIL;
+        let res = if let Some(rf) = result_form {
+            self.eval(rf, env)
+        } else {
+            Ok(Value::NIL)
+        };
+        env.vars.truncate(saved_vars_len);
         res
     }
 
@@ -3623,7 +6934,17 @@ impl Vm {
         }
         let pkg_name = self.designator_str(parts[0]);
         let cl_pkg = self.heap.symbols.cl_pkg;
+        let existed = self.heap.symbols.find_package(&pkg_name).is_some();
         let pkg_id = self.heap.symbols.make_package(&pkg_name, &[], &[cl_pkg]);
+
+        let mut nicknames = Vec::new();
+        let mut shadows = Vec::new();
+        let mut shadowing_imports: Vec<(String, Vec<String>)> = Vec::new();
+        let mut has_use = false;
+        let mut use_names = Vec::new();
+        let mut imports: Vec<(String, Vec<String>)> = Vec::new();
+        let mut interns = Vec::new();
+        let mut exports = Vec::new();
 
         for &opt in &parts[1..] {
             if let Ok(opt_items) = self.heap.list_to_vec(opt)
@@ -3632,32 +6953,133 @@ impl Vm {
                 let head = self.designator_str(opt_items[0]);
                 match head.as_str() {
                     "NICKNAMES" => {
-                        let nicks: Vec<String> = opt_items[1..]
-                            .iter()
-                            .map(|&x| self.designator_str(x))
-                            .collect();
-                        self.heap.symbols.add_nicknames(pkg_id, &nicks);
+                        for &x in &opt_items[1..] {
+                            nicknames.push(self.designator_str(x));
+                        }
+                    }
+                    "DOCUMENTATION" => {
+                        if let Some(&doc_val) = opt_items.get(1)
+                            && let Some(doc_str) = self.heap.get_str(doc_val)
+                        {
+                            self.docstrings.insert((6, pkg_id.0), doc_str);
+                        }
+                    }
+                    "SHADOW" => {
+                        for &s in &opt_items[1..] {
+                            shadows.push(self.string_designator_exact(s)?);
+                        }
+                    }
+                    "SHADOWING-IMPORT-FROM" => {
+                        if let Some(&src) = opt_items.get(1) {
+                            let src_name = self.designator_str(src);
+                            let mut syms = Vec::with_capacity(opt_items.len().saturating_sub(2));
+                            for &s in &opt_items[2..] {
+                                syms.push(self.string_designator_exact(s)?);
+                            }
+                            shadowing_imports.push((src_name, syms));
+                        }
                     }
                     "USE" => {
+                        has_use = true;
                         for &u in &opt_items[1..] {
-                            let u_name = self.designator_str(u);
-                            if let Some(u_id) = self.heap.symbols.find_package(&u_name) {
-                                self.heap.symbols.use_package(pkg_id, u_id);
+                            use_names.push(self.designator_str(u));
+                        }
+                    }
+                    "IMPORT-FROM" => {
+                        if let Some(&src) = opt_items.get(1) {
+                            let src_name = self.designator_str(src);
+                            let mut syms = Vec::with_capacity(opt_items.len().saturating_sub(2));
+                            for &s in &opt_items[2..] {
+                                syms.push(self.string_designator_exact(s)?);
                             }
+                            imports.push((src_name, syms));
+                        }
+                    }
+                    "INTERN" => {
+                        for &s in &opt_items[1..] {
+                            interns.push(self.string_designator_exact(s)?);
                         }
                     }
                     "EXPORT" => {
-                        for &exp in &opt_items[1..] {
-                            let s_name = self.designator_str(exp);
-                            let sym_id = self.heap.symbols.intern_in(pkg_id, &s_name);
-                            self.heap.symbols.export(pkg_id, sym_id);
+                        for &s in &opt_items[1..] {
+                            exports.push(self.string_designator_exact(s)?);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        Ok(self.heap.alloc_str(&pkg_name))
+
+        if !nicknames.is_empty() {
+            self.heap.symbols.add_nicknames(pkg_id, &nicknames);
+        }
+        for s_name in shadows {
+            self.heap.symbols.shadow_in(pkg_id, &s_name);
+        }
+        for (src_name, sym_names) in shadowing_imports {
+            self.apply_import_from(pkg_id, &src_name, &sym_names, true, form)?;
+        }
+        if has_use {
+            let mut uses = Vec::with_capacity(use_names.len());
+            for u_name in use_names {
+                if let Some(u_id) = self.heap.symbols.find_package(&u_name)
+                    && !uses.contains(&u_id)
+                {
+                    uses.push(u_id);
+                }
+            }
+            if existed {
+                for u_id in uses {
+                    self.heap.symbols.use_package(pkg_id, u_id);
+                }
+            } else {
+                self.heap.symbols.set_use_list(pkg_id, uses);
+            }
+        }
+        for (src_name, sym_names) in imports {
+            self.apply_import_from(pkg_id, &src_name, &sym_names, false, form)?;
+        }
+        for s_name in interns {
+            self.heap.symbols.intern_in(pkg_id, &s_name);
+        }
+        for s_name in exports {
+            let sym_id = self.heap.symbols.intern_in(pkg_id, &s_name);
+            self.heap.symbols.export(pkg_id, sym_id);
+        }
+        Ok(self.package_value(pkg_id))
+    }
+
+    fn apply_import_from(
+        &mut self,
+        dst_pkg: rucl_core::PackageId,
+        src_name: &str,
+        sym_names: &[String],
+        shadowing: bool,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        let src_pkg = self.heap.symbols.find_package(src_name).ok_or_else(|| {
+            self.make_error(
+                "PACKAGE-ERROR",
+                &format!("Package {src_name} not found"),
+                form,
+            )
+        })?;
+        for s_name in sym_names {
+            let sym_id = self
+                .heap
+                .symbols
+                .find_symbol_with_status(src_pkg, s_name)
+                .map_or_else(
+                    || self.heap.symbols.intern_in(src_pkg, s_name),
+                    |(id, _)| id,
+                );
+            if shadowing {
+                self.heap.symbols.shadowing_import_in(dst_pkg, sym_id);
+            } else {
+                self.heap.symbols.import_in(dst_pkg, sym_id);
+            }
+        }
+        Ok(())
     }
 
     fn eval_in_package(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
@@ -3671,8 +7093,17 @@ impl Vm {
         let pkg_name = self.designator_str(parts[0]);
         if let Some(pkg_id) = self.heap.symbols.find_package(&pkg_name) {
             self.heap.symbols.current_pkg = pkg_id;
+            let pkg_val = self.package_value(pkg_id);
+            if let Some(sp_sym) = self.star_package_sym {
+                self.heap.symbols.get_mut(sp_sym).value = pkg_val;
+            }
+            return Ok(pkg_val);
         }
-        Ok(self.heap.alloc_str(&pkg_name))
+        Err(self.make_error(
+            "PACKAGE-ERROR",
+            &format!("The name {pkg_name} does not designate any package."),
+            form,
+        ))
     }
 
     fn eval_do(
@@ -3937,6 +7368,41 @@ impl Vm {
                 }
                 Ok(Value::NIL)
             }
+            NativeClosure::ModifyMacro { fn_sym, params } => {
+                let form = args.first().copied().unwrap_or(Value::NIL);
+                let arg_datum = self.heap.cdr(form).unwrap_or(Value::NIL);
+                self.expand_modify_macro(fn_sym, &params, arg_datum, form, caller_env)
+            }
+            NativeClosure::CompilerMacro { inner } => {
+                let cm_form = args.first().copied().unwrap_or(Value::NIL);
+                let Some(cid) = cm_form.as_cons() else {
+                    return Ok(cm_form);
+                };
+                let head = self.heap.conses.car(cid);
+                let mut arg_datum = self.heap.conses.cdr(cid);
+                if let Some(h_raw) = head.as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(h_raw)) == "FUNCALL"
+                    && let Some(c1) = arg_datum.as_cons()
+                {
+                    arg_datum = self.heap.conses.cdr(c1);
+                }
+                self.invoke_macro_expander(inner, cm_form, arg_datum, caller_env)
+            }
+            NativeClosure::ShortDefsetf { .. } | NativeClosure::LongDefsetf { .. } => Err(self
+                .make_error(
+                    "PROGRAM-ERROR",
+                    "SETF expander is not directly callable as a function",
+                    Value::NIL,
+                )),
+            NativeClosure::Constantly { val } => Ok(val),
+            NativeClosure::UnimplementedAnsi(sym) => {
+                let name = self.heap.symbols.name(sym).to_string();
+                Err(self.make_error(
+                    "UNDEFINED-FUNCTION",
+                    &format!("Unimplemented ANSI Common Lisp operator: {name}"),
+                    Value::from_symbol_raw(sym.0),
+                ))
+            }
         }
     }
 
@@ -3977,11 +7443,14 @@ impl Vm {
                 let closure_name = self.closures[c_idx].name;
                 let closure_body = Rc::clone(&self.closures[c_idx].body);
                 let mut call_env = self.closures[c_idx].env.clone();
-                let nullary = self.closures[c_idx].params.required.is_empty()
-                    && self.closures[c_idx].params.optional.is_empty()
-                    && self.closures[c_idx].params.rest.is_none()
-                    && self.closures[c_idx].params.keys.is_empty();
-                let res = if nullary {
+                let nullary = self.closures[c_idx].params.is_empty();
+                let mut dynamic_restores = Vec::new();
+                let closure_specials = self.collect_declared_specials(&closure_body);
+                let saved_specials_len = call_env.local_specials.len();
+                for sym in &closure_specials {
+                    call_env.push_local_special(*sym, usize::MAX);
+                }
+                if nullary {
                     if !args.is_empty() {
                         return Err(self.make_error(
                             "PROGRAM-ERROR",
@@ -3992,32 +7461,21 @@ impl Vm {
                             func,
                         ));
                     }
-                    self.eval_body(&closure_body, &mut call_env)
                 } else {
                     let params = Rc::clone(&self.closures[c_idx].params);
-                    let mut dynamic_restores = Vec::new();
-                    self.bind_lambda_list(
+                    if let Err(e) = self.bind_lambda_list(
                         &params,
                         args,
                         &mut call_env,
                         &mut dynamic_restores,
                         func,
-                    )?;
-                    let r = self.eval_body(&closure_body, &mut call_env);
-                    for (sym, old_val) in dynamic_restores.into_iter().rev() {
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                    ) {
+                        self.restore_dynamic_vars(dynamic_restores);
+                        return Err(e);
                     }
-                    r
-                };
-                match res {
-                    Ok(v) => Ok(v),
-                    Err(ControlSignal::ReturnFrom { name, value })
-                        if closure_name == Some(name) =>
-                    {
-                        Ok(value)
-                    }
-                    Err(other) => Err(other),
                 }
+                call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
+                self.exec_closure_body(closure_name, &closure_body, &mut call_env, dynamic_restores)
             }
             1 => {
                 // Builtin Rust Primitive
@@ -4032,7 +7490,12 @@ impl Vm {
             3 => {
                 // Full CLOS Generic Function Dispatch with CPL, :around/:before/:after, and call-next-method!
                 let mut cpl_specs: Vec<Option<rucl_core::ClassId>> = Vec::new();
-                if let Some((cid, _)) = args.first().and_then(|v| v.as_instance()) {
+                let arg_cid = args.first().and_then(|&v| {
+                    v.as_instance()
+                        .map(|(cid, _)| cid)
+                        .or_else(|| self.builtin_class_id(v))
+                });
+                if let Some(cid) = arg_cid {
                     for &anc in &self.classes[cid.0 as usize].cpl {
                         cpl_specs.push(Some(anc));
                     }
@@ -4045,15 +7508,26 @@ impl Vm {
                 let mut primary = Vec::new();
                 let mut after = Vec::new();
 
+                let mut push_method = |m: &MethodEntry| match m.qualifier {
+                    MethodQualifier::Around => around.push(m.closure),
+                    MethodQualifier::Before => before.push(m.closure),
+                    MethodQualifier::Primary => primary.push(m.closure),
+                    MethodQualifier::After => after.push(m.closure),
+                };
+
+                if let Some(&first_arg) = args.first() {
+                    for m in &gf.methods {
+                        if let Some(eql_val) = m.eql_specializer
+                            && self.values_eql(first_arg, eql_val)
+                        {
+                            push_method(m);
+                        }
+                    }
+                }
                 for spec in &cpl_specs {
                     for m in &gf.methods {
-                        if m.specializer == *spec {
-                            match m.qualifier {
-                                MethodQualifier::Around => around.push(m.closure),
-                                MethodQualifier::Before => before.push(m.closure),
-                                MethodQualifier::Primary => primary.push(m.closure),
-                                MethodQualifier::After => after.push(m.closure),
-                            }
+                        if m.eql_specializer.is_none() && m.specializer == *spec {
+                            push_method(m);
                         }
                     }
                 }
@@ -4129,6 +7603,200 @@ impl Vm {
         }
     }
 
+    fn bind_pattern(
+        &mut self,
+        pat: &ParamPattern,
+        val: Value,
+        call_env: &mut LexicalEnv,
+        dynamic_restores: &mut Vec<(SymbolId, Value)>,
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        match pat {
+            ParamPattern::Symbol(sym) => {
+                self.bind_param(*sym, val, call_env, dynamic_restores);
+                Ok(())
+            }
+            ParamPattern::Destructure(sub_ll) => {
+                self.bind_destructuring_value(sub_ll, val, None, call_env, dynamic_restores, site)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lookup_keyword_pair(key_slice: &[Value], kw_val: Value) -> Option<Value> {
+        key_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|pair| pair[0] == kw_val)
+            .map(|pair| pair[1])
+    }
+
+    pub(crate) fn check_keyword_pairs(
+        heap: &Heap,
+        aok_val: Value,
+        key_slice: &[Value],
+        keys: &[SymbolId],
+        allow_other_keys: bool,
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        let make_err = |msg: String| {
+            ControlSignal::Condition(ConditionReport {
+                condition_type: "PROGRAM-ERROR".to_string(),
+                message: msg,
+                form: heap.prin1(site),
+                restarts: Vec::new(),
+                instance: None,
+            })
+        };
+        if !key_slice.len().is_multiple_of(2) {
+            return Err(make_err("Odd number of keyword arguments".to_string()));
+        }
+        let first_aok = Self::lookup_keyword_pair(key_slice, aok_val);
+        if allow_other_keys || first_aok.is_some_and(Value::is_truthy) {
+            return Ok(());
+        }
+        for pair in key_slice.as_chunks::<2>().0 {
+            let k = pair[0];
+            if k == aok_val {
+                continue;
+            }
+            let known = keys
+                .iter()
+                .any(|&kw_sym| Value::from_symbol_raw(kw_sym.0) == k);
+            if !known {
+                return Err(make_err(format!(
+                    "Unknown keyword argument {}",
+                    heap.prin1(k)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_keys_and_aux(
+        &mut self,
+        params: &LambdaList,
+        key_slice: &[Value],
+        call_env: &mut LexicalEnv,
+        dynamic_restores: &mut Vec<(SymbolId, Value)>,
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        if params.has_keys || !params.keys.is_empty() || params.allow_other_keys {
+            let kw_syms: Vec<SymbolId> = params.keys.iter().map(|kp| kp.keyword).collect();
+            Self::check_keyword_pairs(
+                &self.heap,
+                self.kw_allow_other_keys,
+                key_slice,
+                &kw_syms,
+                params.allow_other_keys,
+                site,
+            )?;
+            for kp in &params.keys {
+                let kw_val = Value::from_symbol_raw(kp.keyword.0);
+                let found = Self::lookup_keyword_pair(key_slice, kw_val);
+                let (val, supplied) = if let Some(v) = found {
+                    (v, Value::T)
+                } else {
+                    let v = self.eval(kp.default, call_env)?;
+                    (v, Value::NIL)
+                };
+                self.bind_pattern(&kp.pattern, val, call_env, dynamic_restores, site)?;
+                if let Some(sp_sym) = kp.supplied_p {
+                    self.bind_param(sp_sym, supplied, call_env, dynamic_restores);
+                }
+            }
+        }
+        for &(aux_sym, aux_init) in &params.aux {
+            let val = if aux_init.is_nil() {
+                Value::NIL
+            } else {
+                self.eval(aux_init, call_env)?
+            };
+            self.bind_param(aux_sym, val, call_env, dynamic_restores);
+        }
+        Ok(())
+    }
+
+    fn bind_destructuring_value(
+        &mut self,
+        params: &LambdaList,
+        datum: Value,
+        whole_override: Option<Value>,
+        call_env: &mut LexicalEnv,
+        dynamic_restores: &mut Vec<(SymbolId, Value)>,
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        if let Some(w_sym) = params.whole {
+            self.bind_param(
+                w_sym,
+                whole_override.unwrap_or(datum),
+                call_env,
+                dynamic_restores,
+            );
+        }
+        if let Some(e_sym) = params.environment {
+            self.bind_param(e_sym, Value::NIL, call_env, dynamic_restores);
+        }
+
+        let mut cur = datum;
+        for req_pat in &params.required {
+            let Some(cid) = cur.as_cons() else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Too few elements while destructuring lambda list",
+                    datum,
+                ));
+            };
+            let val = self.heap.conses.car(cid);
+            cur = self.heap.conses.cdr(cid);
+            self.bind_pattern(req_pat, val, call_env, dynamic_restores, site)?;
+        }
+
+        for opt in &params.optional {
+            let (val, was_supplied) = if let Some(cid) = cur.as_cons() {
+                let v = self.heap.conses.car(cid);
+                cur = self.heap.conses.cdr(cid);
+                (v, Value::T)
+            } else if cur.is_nil() {
+                let v = self.eval(opt.default, call_env)?;
+                (v, Value::NIL)
+            } else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Improper dotted tail while destructuring optional parameter",
+                    datum,
+                ));
+            };
+            self.bind_pattern(&opt.pattern, val, call_env, dynamic_restores, site)?;
+            if let Some(sp_sym) = opt.supplied_p {
+                self.bind_param(sp_sym, was_supplied, call_env, dynamic_restores);
+            }
+        }
+
+        if let Some(rest_pat) = &params.rest {
+            self.bind_pattern(rest_pat, cur, call_env, dynamic_restores, site)?;
+        }
+
+        if params.has_keys || !params.keys.is_empty() || params.allow_other_keys {
+            let key_items = self
+                .heap
+                .list_to_vec(cur)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, datum))?;
+            self.bind_keys_and_aux(params, &key_items, call_env, dynamic_restores, site)?;
+        } else {
+            if params.rest.is_none() && !cur.is_nil() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Excess elements while destructuring lambda list",
+                    datum,
+                ));
+            }
+            self.bind_keys_and_aux(params, &[], call_env, dynamic_restores, site)?;
+        }
+        Ok(())
+    }
+
     fn bind_lambda_list(
         &mut self,
         params: &LambdaList,
@@ -4137,6 +7805,14 @@ impl Vm {
         dynamic_restores: &mut Vec<(SymbolId, Value)>,
         func: Value,
     ) -> Result<(), ControlSignal> {
+        if let Some(w_sym) = params.whole {
+            let whole_list = self.heap.list(args);
+            self.bind_param(w_sym, whole_list, call_env, dynamic_restores);
+        }
+        if let Some(e_sym) = params.environment {
+            self.bind_param(e_sym, Value::NIL, call_env, dynamic_restores);
+        }
+
         let mut arg_idx = 0;
 
         // 1. Bind required parameters (including recursive destructuring patterns!)
@@ -4154,67 +7830,44 @@ impl Vm {
         for req_pat in &params.required {
             let val = args[arg_idx];
             arg_idx += 1;
-            match req_pat {
-                ParamPattern::Symbol(req_sym) => {
-                    self.bind_param(*req_sym, val, call_env, dynamic_restores);
-                }
-                ParamPattern::Destructure(sub_ll) => {
-                    let sub_args = self
-                        .heap
-                        .list_to_vec(val)
-                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, val))?;
-                    self.bind_lambda_list(sub_ll, &sub_args, call_env, dynamic_restores, func)?;
-                }
-            }
+            self.bind_pattern(req_pat, val, call_env, dynamic_restores, func)?;
         }
 
         // 2. Bind `&optional` parameters
-        for &(opt_sym, default_expr, supplied_p) in &params.optional {
+        for opt in &params.optional {
             let (val, was_supplied) = if arg_idx < args.len() {
                 let v = args[arg_idx];
                 arg_idx += 1;
                 (v, Value::T)
             } else {
-                let v = self.eval(default_expr, call_env)?;
+                let v = self.eval(opt.default, call_env)?;
                 (v, Value::NIL)
             };
-            self.bind_param(opt_sym, val, call_env, dynamic_restores);
-            if let Some(sp_sym) = supplied_p {
+            self.bind_pattern(&opt.pattern, val, call_env, dynamic_restores, func)?;
+            if let Some(sp_sym) = opt.supplied_p {
                 self.bind_param(sp_sym, was_supplied, call_env, dynamic_restores);
             }
         }
 
-        // 3. Bind `&rest` parameter
-        if let Some(rest_sym) = params.rest {
+        // 3. Bind `&rest`/`&body` parameter
+        if let Some(rest_pat) = &params.rest {
             let rest_list = self.heap.list(&args[arg_idx..]);
-            self.bind_param(rest_sym, rest_list, call_env, dynamic_restores);
+            self.bind_pattern(rest_pat, rest_list, call_env, dynamic_restores, func)?;
         }
 
-        // 4. Bind `&key` parameters
-        if !params.keys.is_empty() {
-            let key_slice = &args[arg_idx..];
-            for &(kw_sym, var_sym, default_expr) in &params.keys {
-                let kw_val = Value::from_symbol_raw(kw_sym.0);
-                let mut found = None;
-                for pair in key_slice.chunks(2) {
-                    if pair.len() == 2 && pair[0] == kw_val {
-                        found = Some(pair[1]);
-                        break;
-                    }
-                }
-                let val = if let Some(v) = found {
-                    v
-                } else {
-                    self.eval(default_expr, call_env)?
-                };
-                self.bind_param(var_sym, val, call_env, dynamic_restores);
+        // 4. Bind `&key` and `&aux` parameters
+        let tail_slice = &args[arg_idx..];
+        if !params.has_keys && params.keys.is_empty() && !params.allow_other_keys {
+            if params.rest.is_none() && arg_idx < args.len() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Too many arguments: got {}", args.len()),
+                    func,
+                ));
             }
-        } else if params.rest.is_none() && arg_idx < args.len() {
-            return Err(self.make_error(
-                "PROGRAM-ERROR",
-                &format!("Too many arguments: got {}", args.len()),
-                func,
-            ));
+            self.bind_keys_and_aux(params, &[], call_env, dynamic_restores, func)?;
+        } else {
+            self.bind_keys_and_aux(params, tail_slice, call_env, dynamic_restores, func)?;
         }
 
         Ok(())
@@ -4227,7 +7880,7 @@ impl Vm {
         env: &mut LexicalEnv,
         dynamic_restores: &mut Vec<(SymbolId, Value)>,
     ) {
-        if self.heap.symbols.get(sym).is_special {
+        if self.heap.symbols.get(sym).is_special || env.is_binding_special(sym) {
             let old = self.heap.symbols.get(sym).value;
             dynamic_restores.push((sym, old));
             self.heap.symbols.get_mut(sym).value = val;
@@ -4585,6 +8238,132 @@ impl Vm {
         self.heap.symbols.get_mut(sym).function = Value::from_function(1, idx);
     }
 
+    fn sequence_elements(&mut self, seq: Value) -> Result<Vec<Value>, ControlSignal> {
+        if seq.is_list() {
+            return self
+                .heap
+                .list_to_vec(seq)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, seq));
+        }
+        if let Some(s) = self.heap.get_str(seq) {
+            let active = self
+                .heap
+                .vector_active_len(seq)
+                .unwrap_or_else(|| s.chars().count());
+            return Ok(s.chars().take(active).map(Value::from_char).collect());
+        }
+        if let Some((_, v_idx)) = seq.as_vector() {
+            let active = self.heap.vector_active_len(seq).unwrap_or(0);
+            return match self.heap.vectors[v_idx as usize].clone() {
+                SpecializedVector::General(v) => Ok(v.into_iter().take(active).collect()),
+                SpecializedVector::I32(v) => Ok(v
+                    .into_iter()
+                    .take(active)
+                    .map(|n| Value::from_fixnum(i64::from(n)))
+                    .collect()),
+                SpecializedVector::U8(v) => Ok(v
+                    .into_iter()
+                    .take(active)
+                    .map(|n| Value::from_fixnum(i64::from(n)))
+                    .collect()),
+                SpecializedVector::F64(v) => Ok(v
+                    .into_iter()
+                    .take(active)
+                    .map(|f| self.heap.alloc_f64(f))
+                    .collect()),
+                SpecializedVector::String(_) => Ok(Vec::new()),
+            };
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
+    }
+
+    fn eval_seq_search_common<const WANT_POS: bool, const COUNT_ONLY: bool, const NEGATE: bool>(
+        &mut self,
+        args: &[Value],
+        by_predicate: bool,
+    ) -> Result<Value, ControlSignal> {
+        let items = self.sequence_elements(args[1])?;
+        let mut from_end = false;
+        let mut start_opt: Option<usize> = None;
+        let mut end_opt: Option<usize> = None;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
+                "END" => {
+                    if !pair[1].is_nil() {
+                        end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
+                    }
+                }
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pred = if by_predicate {
+            Some(self.resolve_callable(args[0])?)
+        } else {
+            None
+        };
+        let start = start_opt.unwrap_or(0).min(items.len());
+        let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+        let mut env = LexicalEnv::new();
+        let mut count = 0_i64;
+        let indices: Box<dyn Iterator<Item = usize>> = if from_end {
+            Box::new((start..end).rev())
+        } else {
+            Box::new(start..end)
+        };
+        for idx in indices {
+            let item = items[idx];
+            let target = if let Some(kf) = key_fn {
+                self.apply_function(kf, &[item], &mut env)?
+            } else {
+                item
+            };
+            let matched = if let Some(p) = pred {
+                self.apply_function(p, &[target], &mut env)?.is_truthy()
+            } else if let Some((tf, inv)) = test_fn {
+                let raw = self
+                    .apply_function(tf, &[args[0], target], &mut env)?
+                    .is_truthy();
+                if inv { !raw } else { raw }
+            } else {
+                self.values_eql(args[0], target)
+            };
+            let ok = if NEGATE { !matched } else { matched };
+            if ok {
+                if COUNT_ONLY {
+                    count += 1;
+                } else if WANT_POS {
+                    return Ok(Value::from_fixnum(idx as i64));
+                } else {
+                    return Ok(item);
+                }
+            }
+        }
+        Ok(if COUNT_ONLY {
+            Value::from_fixnum(count)
+        } else {
+            Value::NIL
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn register_core_primitives(&mut self) {
         // Cons & List Primitives
@@ -4633,6 +8412,20 @@ impl Vm {
             Ok(args[0])
         });
         self.def_builtin("LIST", |vm, args| Ok(vm.heap.list(args)));
+        self.def_builtin("LIST*", |vm, args| {
+            let Some((&last, prefix)) = args.split_last() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LIST* requires at least 1 argument",
+                    Value::NIL,
+                ));
+            };
+            let mut acc = last;
+            for &item in prefix.iter().rev() {
+                acc = vm.heap.cons(item, acc);
+            }
+            Ok(acc)
+        });
         self.def_builtin("APPEND", |vm, args| {
             if args.is_empty() {
                 return Ok(Value::NIL);
@@ -4670,16 +8463,7 @@ impl Vm {
                     .list_to_vec(v)
                     .map_err(|m| vm.make_error("TYPE-ERROR", &m, v))?;
                 Ok(Value::from_fixnum(items.len() as i64))
-            } else if let Some(s) = vm.heap.get_str(v) {
-                Ok(Value::from_fixnum(s.chars().count() as i64))
-            } else if let Some((_, idx)) = v.as_vector() {
-                let len = match &vm.heap.vectors[idx as usize] {
-                    SpecializedVector::General(vec) => vec.len(),
-                    SpecializedVector::String(s) => s.len(),
-                    SpecializedVector::F64(vec) => vec.len(),
-                    SpecializedVector::I32(vec) => vec.len(),
-                    SpecializedVector::U8(vec) => vec.len(),
-                };
+            } else if let Some(len) = vm.heap.vector_active_len(v) {
                 Ok(Value::from_fixnum(len as i64))
             } else {
                 Err(vm.make_error("TYPE-ERROR", "Not a sequence", v))
@@ -4705,10 +8489,11 @@ impl Vm {
             })
         });
         self.def_builtin("EQL", |vm, args| {
-            let eq = args[0] == args[1]
-                || (vm.heap.get_double_f64(args[0]).is_some()
-                    && vm.heap.get_double_f64(args[0]) == vm.heap.get_double_f64(args[1]));
-            Ok(if eq { Value::T } else { Value::NIL })
+            Ok(if vm.values_eql(args[0], args[1]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
         self.def_builtin("EQUAL", |vm, args| {
             Ok(if vm.heap.prin1(args[0]) == vm.heap.prin1(args[1]) {
@@ -4751,6 +8536,59 @@ impl Vm {
             } else {
                 Value::NIL
             })
+        });
+        self.def_builtin("ENDP", |vm, args| {
+            let v = args[0];
+            if v.is_nil() {
+                Ok(Value::T)
+            } else if v.is_cons() {
+                Ok(Value::NIL)
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "ENDP expects a LIST", v))
+            }
+        });
+        self.def_builtin_in_pkg("RUCL-RUNTIME", "LOOP-HT-PAIRS", |vm, args| {
+            let ht_val = args.first().copied().unwrap_or(Value::NIL);
+            let Some(ht_id) = vm.heap.hash_table_id(ht_val) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht_val));
+            };
+            let entries: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id]
+                .iter()
+                .map(|(_, k, v)| (*k, *v))
+                .collect();
+            let mut list = Value::NIL;
+            for (k, v) in entries.into_iter().rev() {
+                let pair = vm.heap.cons(k, v);
+                list = vm.heap.cons(pair, list);
+            }
+            Ok(list)
+        });
+        self.def_builtin_in_pkg("RUCL-RUNTIME", "LOOP-PKG-SYMS", |vm, args| {
+            let mode = args
+                .first()
+                .and_then(|v| v.as_symbol_raw())
+                .map(|raw| vm.heap.symbols.name(SymbolId(raw)).to_string())
+                .unwrap_or_default();
+            let pkg_id = match args.get(1).copied() {
+                Some(pkg_val) if !pkg_val.is_nil() => vm
+                    .resolve_package_id(pkg_val)
+                    .ok_or_else(|| vm.make_error("PACKAGE-ERROR", "Package not found", pkg_val))?,
+                _ => vm.current_package_id(),
+            };
+            let syms = match mode.as_str() {
+                "EXTERNAL-SYMBOL" | "EXTERNAL-SYMBOLS" => {
+                    vm.heap.symbols.package_external_symbols(pkg_id)
+                }
+                "PRESENT-SYMBOL" | "PRESENT-SYMBOLS" => {
+                    vm.heap.symbols.package_present_symbols(pkg_id)
+                }
+                _ => vm.heap.symbols.package_symbols(pkg_id),
+            };
+            let mut list = Value::NIL;
+            for sym in syms.into_iter().rev() {
+                list = vm.heap.cons(Value::from_symbol_raw(sym.0), list);
+            }
+            Ok(list)
         });
         self.def_builtin("SYMBOLP", |_, args| {
             Ok(if args[0].is_symbol() {
@@ -4808,6 +8646,46 @@ impl Vm {
             } else {
                 Value::NIL
             })
+        });
+        self.def_builtin("SIMPLE-STRING-P", |vm, args| {
+            let v = args[0];
+            Ok(
+                if vm.heap.get_str(v).is_some()
+                    && vm.heap.vector_fill_pointer(v).is_none()
+                    && !vm.heap.vector_adjustable(v)
+                {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
+        });
+        self.def_builtin("ARRAYP", |vm, args| {
+            Ok(if vm.is_vector_or_str(args[0]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("VECTORP", |vm, args| {
+            Ok(if vm.is_vector_or_str(args[0]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("SIMPLE-VECTOR-P", |vm, args| {
+            let v = args[0];
+            Ok(
+                if v.as_vector().is_some_and(|(sub, _)| sub == 0)
+                    && vm.heap.vector_fill_pointer(v).is_none()
+                    && !vm.heap.vector_adjustable(v)
+                {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
         });
         self.def_builtin("FUNCTIONP", |_, args| {
             Ok(if args[0].tag() == Tag::Function {
@@ -5028,86 +8906,95 @@ impl Vm {
             Ok(vm.heap.alloc_int(acc as i128))
         });
 
-        self.def_builtin("FLOOR", |vm, args| {
-            let a = vm
-                .heap
-                .get_int(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
-            let b = args
-                .get(1)
-                .map_or(Some(1), |&v| vm.heap.get_int(v))
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
-            if b == 0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "FLOOR by zero", args[0]));
+        fn real_div_rem<const MODE: u8>(
+            vm: &mut Vm,
+            a_val: Value,
+            b_val: Value,
+        ) -> Result<(Value, Value), ControlSignal> {
+            // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING
+            if let (Some(a), Some(b)) = (vm.heap.get_int(a_val), vm.heap.get_int(b_val)) {
+                if b == 0 {
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+                }
+                let mut q = a / b;
+                let r_trunc = a % b;
+                match MODE {
+                    0 if r_trunc != 0 && ((a < 0) != (b < 0)) => q -= 1,
+                    2 if r_trunc != 0 && ((a < 0) == (b < 0)) => q += 1,
+                    _ => {}
+                }
+                let r = a - q * b;
+                return Ok((vm.heap.alloc_int(q), vm.heap.alloc_int(r)));
             }
-            let q = a.div_euclid(b);
-            let r = a.rem_euclid(b);
-            let qv = vm.heap.alloc_int(q);
-            let rv = vm.heap.alloc_int(r);
-            vm.multiple_values = vec![qv, rv];
-            Ok(qv)
-        });
+            if let (Some((n1, d1)), Some((n2, d2))) =
+                (vm.heap.get_rational(a_val), vm.heap.get_rational(b_val))
+            {
+                let num = n1.saturating_mul(d2);
+                let den = d1.saturating_mul(n2);
+                if den == 0 {
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+                }
+                let mut q = num / den;
+                let rem = num % den;
+                match MODE {
+                    0 if rem != 0 && ((num < 0) != (den < 0)) => q -= 1,
+                    2 if rem != 0 && ((num < 0) == (den < 0)) => q += 1,
+                    _ => {}
+                }
+                let r_num = num - q * den;
+                let r_den = d1.saturating_mul(d2);
+                let rem_val = vm
+                    .heap
+                    .alloc_ratio(r_num, r_den)
+                    .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, b_val))?;
+                return Ok((vm.heap.alloc_int(q), rem_val));
+            }
+            let fa = vm.num_to_f64(a_val)?;
+            let fb = vm.num_to_f64(b_val)?;
+            if fb == 0.0 {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+            }
+            let ratio = fa / fb;
+            let qf = match MODE {
+                0 => ratio.floor(),
+                1 => ratio.trunc(),
+                _ => ratio.ceil(),
+            };
+            let rf = fa - qf * fb;
+            let is_double = vm.heap.get_f64(a_val).is_some() || vm.heap.get_f64(b_val).is_some();
+            let rv = if is_double {
+                vm.heap.alloc_f64(rf)
+            } else {
+                Value::from_f32(rf as f32)
+            };
+            Ok((vm.heap.alloc_int(qf as i128), rv))
+        }
 
-        self.def_builtin("TRUNCATE", |vm, args| {
-            let a = vm
-                .heap
-                .get_int(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
+        fn eval_div_builtin<const MODE: u8>(
+            vm: &mut Vm,
+            args: &[Value],
+        ) -> Result<Value, ControlSignal> {
             let b = args
                 .get(1)
-                .map_or(Some(1), |&v| vm.heap.get_int(v))
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
-            if b == 0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "TRUNCATE by zero", args[0]));
-            }
-            let q = a / b;
-            let r = a % b;
-            let qv = vm.heap.alloc_int(q);
-            let rv = vm.heap.alloc_int(r);
+                .copied()
+                .unwrap_or_else(|| Value::from_fixnum(1));
+            let (qv, rv) = real_div_rem::<MODE>(vm, args[0], b)?;
             vm.multiple_values = vec![qv, rv];
             Ok(qv)
-        });
+        }
 
-        self.def_builtin("CEILING", |vm, args| {
-            let a = vm
-                .heap
-                .get_int(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[0]))?;
-            let b = args
-                .get(1)
-                .map_or(Some(1), |&v| vm.heap.get_int(v))
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected INTEGER", args[1]))?;
-            if b == 0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "CEILING by zero", args[0]));
-            }
-            let mut q = a / b;
-            let r_trunc = a % b;
-            if r_trunc != 0 && ((a > 0) == (b > 0)) {
-                q += 1;
-            }
-            let r = a - q * b;
-            let qv = vm.heap.alloc_int(q);
-            let rv = vm.heap.alloc_int(r);
-            vm.multiple_values = vec![qv, rv];
-            Ok(qv)
-        });
+        self.def_builtin("FLOOR", eval_div_builtin::<0>);
+        self.def_builtin("TRUNCATE", eval_div_builtin::<1>);
+        self.def_builtin("CEILING", eval_div_builtin::<2>);
 
         self.def_builtin("MOD", |vm, args| {
-            let a = vm.heap.get_int(args[0]).unwrap_or(0);
-            let b = vm.heap.get_int(args[1]).unwrap_or(1);
-            if b == 0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "MOD by zero", args[1]));
-            }
-            Ok(vm.heap.alloc_int(a.rem_euclid(b)))
+            let (_, rv) = real_div_rem::<0>(vm, args[0], args[1])?;
+            Ok(rv)
         });
 
         self.def_builtin("REM", |vm, args| {
-            let a = vm.heap.get_int(args[0]).unwrap_or(0);
-            let b = vm.heap.get_int(args[1]).unwrap_or(1);
-            if b == 0 {
-                return Err(vm.make_error("DIVISION-BY-ZERO", "REM by zero", args[1]));
-            }
-            Ok(vm.heap.alloc_int(a % b))
+            let (_, rv) = real_div_rem::<1>(vm, args[0], args[1])?;
+            Ok(rv)
         });
 
         // Bitwise Integer Operations (`LOGAND`, `LOGIOR`, `LOGXOR`, `LOGNOT`, `ASH`)
@@ -5150,25 +9037,60 @@ impl Vm {
         self.def_builtin("1+", |vm, args| vm.num_add(args[0], Value::from_fixnum(1)));
         self.def_builtin("1-", |vm, args| vm.num_sub(args[0], Value::from_fixnum(1)));
 
+        fn numbers_equal(vm: &mut Vm, a: Value, b: Value) -> Result<bool, ControlSignal> {
+            if let (Some((r1, i1)), Some((r2, i2))) =
+                (vm.heap.get_complex(a), vm.heap.get_complex(b))
+            {
+                return Ok(
+                    vm.num_partial_cmp(r1, r2)? == Some(std::cmp::Ordering::Equal)
+                        && vm.num_partial_cmp(i1, i2)? == Some(std::cmp::Ordering::Equal),
+                );
+            }
+            if vm.heap.get_complex(a).is_some() || vm.heap.get_complex(b).is_some() {
+                return Ok(false);
+            }
+            Ok(vm.num_partial_cmp(a, b)? == Some(std::cmp::Ordering::Equal))
+        }
+
         // Numeric Comparisons (`=`, `/=`, `<`, `<=`, `>`, `>=`) across the entire Numerical Tower!
         self.def_builtin("=", |vm, args| {
             for w in args.windows(2) {
-                if let (Some((r1, i1)), Some((r2, i2))) =
-                    (vm.heap.get_complex(w[0]), vm.heap.get_complex(w[1]))
-                {
-                    if vm.num_partial_cmp(r1, r2)? != Some(std::cmp::Ordering::Equal)
-                        || vm.num_partial_cmp(i1, i2)? != Some(std::cmp::Ordering::Equal)
-                    {
-                        return Ok(Value::NIL);
-                    }
-                } else if vm.heap.get_complex(w[0]).is_some()
-                    || vm.heap.get_complex(w[1]).is_some()
-                    || vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Equal)
-                {
+                if !numbers_equal(vm, w[0], w[1])? {
                     return Ok(Value::NIL);
                 }
             }
             Ok(Value::T)
+        });
+        self.def_builtin("/=", |vm, args| {
+            for (i, &a) in args.iter().enumerate() {
+                for &b in &args[i + 1..] {
+                    if numbers_equal(vm, a, b)? {
+                        return Ok(Value::NIL);
+                    }
+                }
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("FLOAT", |vm, args| {
+            let Some(&num) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT requires at least 1 argument",
+                    Value::NIL,
+                ));
+            };
+            let f = vm.num_to_f64(num)?;
+            if let Some(&proto) = args.get(1) {
+                if vm.heap.get_f64(proto).is_some() {
+                    Ok(vm.heap.alloc_f64(f))
+                } else {
+                    Ok(Value::from_f32(f as f32))
+                }
+            } else if vm.heap.get_f64(num).is_some() {
+                Ok(num)
+            } else {
+                Ok(Value::from_f32(f as f32))
+            }
         });
         self.def_builtin("<", |vm, args| {
             for w in args.windows(2) {
@@ -5262,42 +9184,7 @@ impl Vm {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
-            if let Some(&first) = args.first()
-                && let Some(sym_raw) = first.as_symbol_raw()
-                && let Some(&class_id) = vm.class_by_name.get(&SymbolId(sym_raw))
-            {
-                let cond_name = vm.heap.symbols.name(SymbolId(sym_raw)).to_string();
-                let meta = vm.classes[class_id.0 as usize].clone();
-                let mut slot_vals = Vec::with_capacity(meta.slots.len());
-                let kw_args = &args[1..];
-                for &(_, initarg_opt, default_val) in &meta.slots {
-                    let mut found = None;
-                    if let Some(init_kw) = initarg_opt {
-                        let kw_val = Value::from_symbol_raw(init_kw.0);
-                        for pair in kw_args.chunks(2) {
-                            if pair.len() == 2 && pair[0] == kw_val {
-                                found = Some(pair[1]);
-                                break;
-                            }
-                        }
-                    }
-                    slot_vals.push(found.unwrap_or(default_val));
-                }
-                let inst = vm.heap.alloc_instance(class_id, slot_vals);
-                return Err(ControlSignal::Condition(ConditionReport {
-                    condition_type: cond_name.clone(),
-                    message: cond_name,
-                    form: "NIL".to_string(),
-                    restarts: vm.active_restarts.clone(),
-                    instance: Some(inst),
-                }));
-            }
-            let msg = if let Some(first) = args.first() {
-                vm.heap.princ(*first)
-            } else {
-                "Error signaled".to_string()
-            };
-            Err(vm.make_error("SIMPLE-ERROR", &msg, Value::NIL))
+            Err(vm.signal_condition_datum(args, Value::NIL))
         });
 
         // Rich `FORMAT` (supports `nil`, `t`, or string-stream, `~A`, `~S`, `~D`, `~X`, `~B`, `~O`, `~{...~^...~}`, `~[...~]`, `~%`, `~~`)
@@ -5399,13 +9286,159 @@ impl Vm {
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected a STRING", args[0]))?;
-            let s = vm.preprocess_reader_macros(&raw_s)?;
-            let mut reader = Reader::new(&s);
-            let val = reader
-                .read_next(&mut vm.heap)
-                .map_err(|e| vm.make_error("READER-ERROR", &e.to_string(), args[0]))?
-                .unwrap_or(Value::NIL);
-            Ok(val)
+            let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+            let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            let char_count = raw_s.chars().count();
+            let mut start = 0usize;
+            let mut end = char_count;
+            let mut preserve_ws = false;
+            if args.len() > 3 {
+                for pair in args[3..].as_chunks::<2>().0 {
+                    match vm.designator_str(pair[0]).as_str() {
+                        "START" => {
+                            start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
+                        }
+                        "END" if !pair[1].is_nil() => {
+                            end = pair[1].as_fixnum().unwrap_or(char_count as i64).max(0) as usize;
+                        }
+                        "PRESERVE-WHITESPACE" => preserve_ws = !pair[1].is_nil(),
+                        _ => {}
+                    }
+                }
+            }
+            let start = start.min(char_count);
+            let end = end.clamp(start, char_count);
+            let byte_start = raw_s
+                .char_indices()
+                .nth(start)
+                .map_or(raw_s.len(), |(i, _)| i);
+            let byte_end = raw_s
+                .char_indices()
+                .nth(end)
+                .map_or(raw_s.len(), |(i, _)| i);
+            let slice = &raw_s[byte_start..byte_end];
+            match vm.read_one_from_str(slice, preserve_ws)? {
+                Some((val, byte_pos)) => {
+                    let consumed_chars = slice[..byte_pos.min(slice.len())].chars().count();
+                    let next_idx = Value::from_fixnum((start + consumed_chars) as i64);
+                    vm.multiple_values = vec![val, next_idx];
+                    Ok(val)
+                }
+                None => {
+                    if eof_error_p {
+                        Err(vm.make_error(
+                            "END-OF-FILE",
+                            "End of string in READ-FROM-STRING",
+                            args[0],
+                        ))
+                    } else {
+                        let next_idx = Value::from_fixnum(end as i64);
+                        vm.multiple_values = vec![eof_value, next_idx];
+                        Ok(eof_value)
+                    }
+                }
+            }
+        });
+        self.def_builtin("READ", |vm, args| vm.eval_stream_read(args, false));
+        self.def_builtin("READ-PRESERVING-WHITESPACE", |vm, args| {
+            vm.eval_stream_read(args, true)
+        });
+        let read_char_fn: crate::BuiltinFn = |vm, args| {
+            let stream_val = args.first().copied().unwrap_or(Value::NIL);
+            let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+            let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
+                && let Some(ch) = buf.chars().next()
+            {
+                buf.drain(..ch.len_utf8());
+                return Ok(Value::from_char(ch));
+            }
+            if eof_error_p {
+                Err(vm.make_error("END-OF-FILE", "End of file in READ-CHAR", stream_val))
+            } else {
+                Ok(eof_value)
+            }
+        };
+        self.def_builtin("READ-CHAR", read_char_fn);
+        self.def_builtin("READ-CHAR-NO-HANG", read_char_fn);
+        self.def_builtin("PEEK-CHAR", |vm, args| {
+            let peek_type = args.first().copied().unwrap_or(Value::NIL);
+            let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let eof_error_p = !args.get(2).is_some_and(|v| v.is_nil());
+            let eof_value = args.get(3).copied().unwrap_or(Value::NIL);
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
+            {
+                if peek_type == Value::T {
+                    while let Some(ch) = buf.chars().next() {
+                        if ch.is_whitespace() {
+                            buf.drain(..ch.len_utf8());
+                        } else {
+                            break;
+                        }
+                    }
+                } else if let Some(target) = peek_type.as_char() {
+                    while let Some(ch) = buf.chars().next() {
+                        if ch != target {
+                            buf.drain(..ch.len_utf8());
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Some(ch) = buf.chars().next() {
+                    return Ok(Value::from_char(ch));
+                }
+            }
+            if eof_error_p {
+                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+            } else {
+                Ok(eof_value)
+            }
+        });
+        self.def_builtin("UNREAD-CHAR", |vm, args| {
+            let ch = args
+                .first()
+                .and_then(|v| v.as_char())
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", Value::NIL))?;
+            let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
+            {
+                buf.insert(0, ch);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LISTEN", |vm, args| {
+            let stream_val = args.first().copied().unwrap_or(Value::NIL);
+            let has_data = vm
+                .resolve_input_stream_idx(stream_val)?
+                .and_then(|s_idx| match &vm.heap.vectors[s_idx] {
+                    SpecializedVector::String(buf) => Some(!buf.is_empty()),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            Ok(if has_data { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("MAKE-STRING-INPUT-STREAM", |vm, args| {
+            let raw_s = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
+            let char_count = raw_s.chars().count();
+            let start = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0).max(0) as usize;
+            let end = args
+                .get(2)
+                .filter(|v| !v.is_nil())
+                .and_then(|v| v.as_fixnum())
+                .map_or(char_count, |n| n.max(0) as usize);
+            let start = start.min(char_count);
+            let end = end.clamp(start, char_count);
+            let slice: String = raw_s.chars().skip(start).take(end - start).collect();
+            let idx = vm.heap.vectors.len() as u32;
+            vm.heap.vectors.push(SpecializedVector::String(slice));
+            Ok(Value::from_vector(1, idx))
         });
         self.def_builtin("SET-MACRO-CHARACTER", |vm, args| {
             let ch = args[0]
@@ -5471,13 +9504,204 @@ impl Vm {
             } else {
                 0
             };
-            let mut init_elem = Value::NIL;
-            for pair in args[1..].chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
-                    init_elem = pair[1];
+            let mut init_elem: Option<Value> = None;
+            let mut init_contents: Option<Value> = None;
+            let mut elem_type: Option<String> = None;
+            let mut is_bit_elem = false;
+            let mut fill_pointer: Option<usize> = None;
+            let mut adjustable = false;
+            for pair in args[1..].as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "INITIAL-ELEMENT" => init_elem = Some(pair[1]),
+                    "INITIAL-CONTENTS" => init_contents = Some(pair[1]),
+                    "ELEMENT-TYPE" => {
+                        if let Some(s) = pair[1].as_symbol_raw() {
+                            let ty = vm.heap.symbols.name(SymbolId(s)).to_string();
+                            is_bit_elem = ty == "BIT";
+                            elem_type = Some(ty);
+                        } else if let Ok(parts) = vm.heap.list_to_vec(pair[1])
+                            && parts.len() == 2
+                            && parts[0].as_symbol_raw().is_some_and(|s| {
+                                vm.heap.symbols.name(SymbolId(s)) == "UNSIGNED-BYTE"
+                            })
+                            && parts[1].as_fixnum() == Some(1)
+                        {
+                            is_bit_elem = true;
+                        }
+                    }
+                    "FILL-POINTER" => {
+                        if pair[1] == Value::T {
+                            fill_pointer = Some(total_len);
+                        } else if pair[1].is_nil() {
+                            fill_pointer = None;
+                        } else if let Some(fp) = pair[1].as_fixnum() {
+                            fill_pointer = Some(fp.max(0) as usize);
+                        }
+                    }
+                    "ADJUSTABLE" => adjustable = !pair[1].is_nil(),
+                    _ => {}
                 }
             }
-            Ok(vm.heap.alloc_vector(vec![init_elem; total_len]))
+            if is_bit_elem {
+                let bits = if let Some(contents) = init_contents {
+                    if contents.is_list() {
+                        vm.heap
+                            .list_to_vec(contents)
+                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
+                            .into_iter()
+                            .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
+                            .collect()
+                    } else if let Some((_, v_idx)) = contents.as_vector() {
+                        match &vm.heap.vectors[v_idx as usize] {
+                            SpecializedVector::U8(v) => v.clone(),
+                            SpecializedVector::General(v) => v
+                                .iter()
+                                .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
+                                .collect(),
+                            _ => vec![0u8; total_len],
+                        }
+                    } else {
+                        vec![0u8; total_len]
+                    }
+                } else {
+                    let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
+                    vec![b; total_len]
+                };
+                return Ok(vm.heap.alloc_bit_vector(bits, fill_pointer, adjustable));
+            }
+            if matches!(
+                elem_type.as_deref(),
+                Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+            ) {
+                let chars = if let Some(contents) = init_contents {
+                    if let Some(s) = vm.heap.get_str(contents) {
+                        s.chars().collect()
+                    } else if contents.is_list() {
+                        vm.heap
+                            .list_to_vec(contents)
+                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
+                            .into_iter()
+                            .map(|v| v.as_char().unwrap_or('\0'))
+                            .collect()
+                    } else {
+                        vec!['\0'; total_len]
+                    }
+                } else {
+                    let ch = init_elem.and_then(Value::as_char).unwrap_or('\0');
+                    vec![ch; total_len]
+                };
+                return Ok(vm
+                    .heap
+                    .alloc_managed_char_array(chars, fill_pointer, adjustable));
+            }
+            let elems = if let Some(contents) = init_contents {
+                if contents.is_list() {
+                    vm.heap
+                        .list_to_vec(contents)
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
+                } else if let Some((_, v_idx)) = contents.as_vector() {
+                    match &vm.heap.vectors[v_idx as usize] {
+                        SpecializedVector::General(v) => v.clone(),
+                        _ => vec![init_elem.unwrap_or(Value::NIL); total_len],
+                    }
+                } else {
+                    vec![init_elem.unwrap_or(Value::NIL); total_len]
+                }
+            } else {
+                vec![init_elem.unwrap_or(Value::NIL); total_len]
+            };
+            if fill_pointer.is_some() || adjustable {
+                Ok(vm
+                    .heap
+                    .alloc_managed_general_array(elems, fill_pointer, adjustable))
+            } else {
+                Ok(vm.heap.alloc_vector(elems))
+            }
+        });
+        self.def_builtin("MAKE-SEQUENCE", |vm, args| {
+            let result_type = args.first().copied().unwrap_or(Value::NIL);
+            let size = args
+                .get(1)
+                .and_then(|v| v.as_fixnum())
+                .ok_or_else(|| {
+                    vm.make_error(
+                        "TYPE-ERROR",
+                        "MAKE-SEQUENCE expects a non-negative integer size",
+                        args.get(1).copied().unwrap_or(Value::NIL),
+                    )
+                })?
+                .max(0) as usize;
+            let mut init_elem: Option<Value> = None;
+            if args.len() > 2 {
+                for pair in args[2..].as_chunks::<2>().0 {
+                    if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+                        init_elem = Some(pair[1]);
+                    }
+                }
+            }
+            let (base_ty, elem_ty) = if let Some(s_raw) = result_type.as_symbol_raw() {
+                (vm.heap.symbols.name(SymbolId(s_raw)).to_string(), None)
+            } else if let Ok(parts) = vm.heap.list_to_vec(result_type)
+                && !parts.is_empty()
+            {
+                let head = parts[0]
+                    .as_symbol_raw()
+                    .map(|s| vm.heap.symbols.name(SymbolId(s)).to_string())
+                    .unwrap_or_default();
+                let elem = parts
+                    .get(1)
+                    .and_then(|v| v.as_symbol_raw())
+                    .map(|s| vm.heap.symbols.name(SymbolId(s)).to_string());
+                (head, elem)
+            } else {
+                (String::new(), None)
+            };
+            match base_ty.as_str() {
+                "LIST" | "CONS" | "NULL" => {
+                    let elems = vec![init_elem.unwrap_or(Value::NIL); size];
+                    Ok(vm.heap.list(&elems))
+                }
+                "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                    let ch = match init_elem {
+                        Some(v) => v.as_char().ok_or_else(|| {
+                            vm.make_error("TYPE-ERROR", "Expected CHARACTER initial-element", v)
+                        })?,
+                        None => '\0',
+                    };
+                    let s: String = std::iter::repeat_n(ch, size).collect();
+                    Ok(vm.heap.alloc_str(&s))
+                }
+                "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                    let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
+                    Ok(vm.heap.alloc_bit_vector(vec![b; size], None, false))
+                }
+                "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" | "SEQUENCE" => {
+                    if matches!(
+                        elem_ty.as_deref(),
+                        Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                    ) {
+                        let ch = match init_elem {
+                            Some(v) => v.as_char().ok_or_else(|| {
+                                vm.make_error("TYPE-ERROR", "Expected CHARACTER initial-element", v)
+                            })?,
+                            None => '\0',
+                        };
+                        let s: String = std::iter::repeat_n(ch, size).collect();
+                        return Ok(vm.heap.alloc_str(&s));
+                    }
+                    if elem_ty.as_deref() == Some("BIT") {
+                        let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
+                        return Ok(vm.heap.alloc_bit_vector(vec![b; size], None, false));
+                    }
+                    let elems = vec![init_elem.unwrap_or(Value::NIL); size];
+                    Ok(vm.heap.alloc_vector(elems))
+                }
+                _ => Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Invalid sequence type in MAKE-SEQUENCE",
+                    result_type,
+                )),
+            }
         });
         self.def_builtin("PROBE-FILE", |vm, args| {
             let p = vm
@@ -5556,22 +9780,110 @@ impl Vm {
             let dot: f64 = xs.iter().zip(ys.iter()).map(|(a, b)| a * b).sum();
             Ok(vm.heap.alloc_f64(dot))
         });
-        self.def_builtin("AREF", |vm, args| {
+        let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> = |vm, args| {
             let idx = args[1].as_fixnum().unwrap_or(0) as usize;
             if let Some((_, v_idx)) = args[0].as_vector() {
                 match &vm.heap.vectors[v_idx as usize] {
                     SpecializedVector::General(vec) => {
                         Ok(vec.get(idx).copied().unwrap_or(Value::NIL))
                     }
+                    SpecializedVector::String(_) => {
+                        let ch = vm
+                            .heap
+                            .get_char_at(args[0], idx)
+                            .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
+                        Ok(Value::from_char(ch))
+                    }
                     SpecializedVector::F64(vec) => {
                         let f = vec.get(idx).copied().unwrap_or(0.0);
                         Ok(vm.heap.alloc_f64(f))
                     }
-                    _ => Err(vm.make_error("TYPE-ERROR", "Unsupported AREF vector", args[0])),
+                    SpecializedVector::I32(vec) => Ok(Value::from_fixnum(i64::from(
+                        vec.get(idx).copied().unwrap_or(0),
+                    ))),
+                    SpecializedVector::U8(vec) => Ok(Value::from_fixnum(i64::from(
+                        vec.get(idx).copied().unwrap_or(0),
+                    ))),
                 }
+            } else if vm.heap.get_str(args[0]).is_some() {
+                let ch = vm
+                    .heap
+                    .get_char_at(args[0], idx)
+                    .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
+                Ok(Value::from_char(ch))
             } else {
                 Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
             }
+        };
+        self.def_builtin("AREF", read_array_at);
+        self.def_builtin("SVREF", read_array_at);
+        self.def_builtin("FILL-POINTER", |vm, args| {
+            vm.heap
+                .vector_fill_pointer(args[0])
+                .map(|fp| Value::from_fixnum(fp as i64))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Vector does not have a fill pointer", args[0])
+                })
+        });
+        self.def_builtin("ARRAY-HAS-FILL-POINTER-P", |vm, args| {
+            Ok(if vm.heap.vector_fill_pointer(args[0]).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("ADJUSTABLE-ARRAY-P", |vm, args| {
+            Ok(if vm.heap.vector_adjustable(args[0]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("ARRAY-TOTAL-SIZE", |vm, args| {
+            vm.heap
+                .vector_total_size(args[0])
+                .map(|sz| Value::from_fixnum(sz as i64))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
+        });
+        self.def_builtin("ARRAY-DIMENSION", |vm, args| {
+            let axis = args[1].as_fixnum().unwrap_or(0);
+            if axis != 0 {
+                return Err(vm.make_error("TYPE-ERROR", "Invalid axis for 1D array", args[1]));
+            }
+            vm.heap
+                .vector_total_size(args[0])
+                .map(|sz| Value::from_fixnum(sz as i64))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
+        });
+        self.def_builtin("ARRAY-DIMENSIONS", |vm, args| {
+            let sz = vm
+                .heap
+                .vector_total_size(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))?;
+            Ok(vm.heap.list(&[Value::from_fixnum(sz as i64)]))
+        });
+        self.def_builtin("VECTOR-PUSH", |vm, args| {
+            match vm.heap.vector_push(args[0], args[1], None) {
+                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+                Ok(None) => Ok(Value::NIL),
+                Err(m) => Err(vm.make_error("TYPE-ERROR", &m, args[1])),
+            }
+        });
+        self.def_builtin("VECTOR-PUSH-EXTEND", |vm, args| {
+            let ext = args
+                .get(2)
+                .and_then(|v| v.as_fixnum())
+                .map_or(1usize, |n| n.max(1) as usize);
+            match vm.heap.vector_push(args[0], args[1], Some(ext)) {
+                Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
+                Ok(None) => Ok(Value::NIL),
+                Err(m) => Err(vm.make_error("TYPE-ERROR", &m, args[1])),
+            }
+        });
+        self.def_builtin("VECTOR-POP", |vm, args| {
+            vm.heap
+                .vector_pop(args[0])
+                .map_err(|m| vm.make_error("ERROR", &m, args[0]))
         });
 
         // AI-Agent & World-Branching Primitives (`FORK-WORLD`, `ROLLBACK-WORLD`)
@@ -5595,22 +9907,28 @@ impl Vm {
                 ));
             };
             let meta = vm.classes[class_id.0 as usize].clone();
-            let mut slot_vals = Vec::with_capacity(meta.slots.len());
-            let kw_args = &args[1..];
-            for &(_, initarg_opt, default_val) in &meta.slots {
-                let mut found = None;
-                if let Some(init_kw) = initarg_opt {
-                    let kw_val = Value::from_symbol_raw(init_kw.0);
-                    for pair in kw_args.chunks(2) {
-                        if pair.len() == 2 && pair[0] == kw_val {
-                            found = Some(pair[1]);
-                            break;
-                        }
-                    }
-                }
-                slot_vals.push(found.unwrap_or(default_val));
+            let slot_vals = vm.eval_class_initargs(&meta, &args[1..])?;
+            let inst = vm.heap.alloc_instance(class_id, slot_vals);
+            let ii_sym = SymbolId(
+                vm.heap
+                    .symbols
+                    .intern_cl("INITIALIZE-INSTANCE")
+                    .as_symbol_raw()
+                    .unwrap_or(0),
+            );
+            let ii_fn = vm.heap.symbols.get(ii_sym).function;
+            if let Some((3, gf_idx)) = ii_fn.as_function()
+                && vm
+                    .generics
+                    .get(gf_idx as usize)
+                    .is_some_and(|gf| gf.methods.len() > 1)
+            {
+                let mut init_args = Vec::with_capacity(args.len());
+                init_args.push(inst);
+                init_args.extend_from_slice(&args[1..]);
+                return vm.apply_function(ii_fn, &init_args, &mut LexicalEnv::new());
             }
-            Ok(vm.heap.alloc_instance(class_id, slot_vals))
+            Ok(inst)
         });
 
         self.def_builtin("SLOT-VALUE", |vm, args| {
@@ -5632,11 +9950,24 @@ impl Vm {
                 .unwrap_or(Value::NIL))
         });
 
-        self.def_builtin("RUCL-INSTANCE-OF-P", |_, args| {
-            let expected_cid = args[1].as_fixnum().unwrap_or(-1) as u32;
-            let matched = args[0]
-                .as_instance()
-                .is_some_and(|(cid, _)| cid.0 == expected_cid);
+        self.def_builtin("RUCL-MAKE-STRUCT", |vm, args| {
+            let class_id = rucl_core::ClassId(args[0].as_fixnum().unwrap_or(0) as u32);
+            Ok(vm.heap.alloc_instance(class_id, args[1..].to_vec()))
+        });
+
+        self.def_builtin("COPY-STRUCTURE", |vm, args| {
+            vm.heap
+                .copy_instance(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected structure instance", args[0]))
+        });
+
+        self.def_builtin("RUCL-INSTANCE-OF-P", |vm, args| {
+            let expected_cid = rucl_core::ClassId(args[1].as_fixnum().unwrap_or(-1) as u32);
+            let matched = args[0].as_instance().is_some_and(|(cid, _)| {
+                vm.classes
+                    .get(cid.0 as usize)
+                    .is_some_and(|meta| meta.cpl.contains(&expected_cid))
+            });
             Ok(if matched { Value::T } else { Value::NIL })
         });
 
@@ -5694,45 +10025,15 @@ impl Vm {
         });
 
         self.def_builtin("TYPEP", |vm, args| {
-            let target = args[0];
-            let Some(ty_raw) = args[1].as_symbol_raw() else {
-                return Ok(Value::NIL);
-            };
-            let ty_sym = SymbolId(ty_raw);
-            let ty_name = vm.heap.symbols.name(ty_sym);
-            let matched = match ty_name {
-                "T" => true,
-                "NIL" => false,
-                "NULL" => target.is_nil(),
-                "INTEGER" => vm.heap.get_int(target).is_some(),
-                "FIXNUM" => target.is_fixnum(),
-                "RATIONAL" => vm.heap.get_rational(target).is_some(),
-                "FLOAT" => vm.heap.get_f64(target).is_some(),
-                "SINGLE-FLOAT" => target.as_f32().is_some(),
-                "DOUBLE-FLOAT" => vm.heap.get_double_f64(target).is_some(),
-                "COMPLEX" => vm.heap.get_complex(target).is_some(),
-                "NUMBER" => {
-                    vm.heap.get_rational(target).is_some()
-                        || vm.heap.get_f64(target).is_some()
-                        || vm.heap.get_complex(target).is_some()
-                }
-                "STRING" => vm.heap.get_str(target).is_some(),
-                "SYMBOL" => target.is_symbol(),
-                "CONS" => target.is_cons(),
-                "LIST" => target.is_list(),
-                "VECTOR" => target.as_vector().is_some(),
-                "FUNCTION" => target.tag() == Tag::Function,
-                _ => {
-                    if let Some((inst_cid, _)) = target.as_instance()
-                        && let Some(&expected_cid) = vm.class_by_name.get(&ty_sym)
-                    {
-                        vm.classes[inst_cid.0 as usize].cpl.contains(&expected_cid)
-                    } else {
-                        false
-                    }
-                }
-            };
+            let matched = vm.check_typep(args[0], args[1])?;
             Ok(if matched { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("SUBTYPEP", |vm, args| {
+            let (sub, valid) = vm.check_subtypep(args[0], args[1])?;
+            let v1 = if sub { Value::T } else { Value::NIL };
+            let v2 = if valid { Value::T } else { Value::NIL };
+            vm.multiple_values = vec![v1, v2];
+            Ok(v1)
         });
 
         // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`)
@@ -5793,9 +10094,38 @@ impl Vm {
         });
         self.def_builtin("MEMBER", |vm, args| {
             let item = args[0];
+            let mut key_fn: Option<Value> = None;
+            let mut test_fn: Option<(Value, bool)> = None;
+            for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "KEY" if !pair[1].is_nil() => key_fn = Some(vm.resolve_callable(pair[1])?),
+                    "TEST" if !pair[1].is_nil() => {
+                        test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                    }
+                    "TEST-NOT" if !pair[1].is_nil() => {
+                        test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                    }
+                    _ => {}
+                }
+            }
+            let mut env = LexicalEnv::new();
             let mut cur = args[1];
             while let Some(cid) = cur.as_cons() {
-                if vm.heap.conses.car(cid) == item {
+                let raw_el = vm.heap.conses.car(cid);
+                let target = if let Some(kf) = key_fn {
+                    vm.apply_function(kf, &[raw_el], &mut env)?
+                } else {
+                    raw_el
+                };
+                let matched = if let Some((tf, inv)) = test_fn {
+                    let r = vm
+                        .apply_function(tf, &[item, target], &mut env)?
+                        .is_truthy();
+                    if inv { !r } else { r }
+                } else {
+                    vm.values_eql(item, target)
+                };
+                if matched {
                     return Ok(cur);
                 }
                 cur = vm.heap.conses.cdr(cid);
@@ -5803,35 +10133,13 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("FIND", |vm, args| {
-            let target = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            Ok(items
-                .into_iter()
-                .find(|&x| x == target)
-                .unwrap_or(Value::NIL))
+            vm.eval_seq_search_common::<false, false, false>(args, false)
         });
         self.def_builtin("POSITION", |vm, args| {
-            let target = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            Ok(items
-                .iter()
-                .position(|&x| x == target)
-                .map_or(Value::NIL, |i| Value::from_fixnum(i as i64)))
+            vm.eval_seq_search_common::<true, false, false>(args, false)
         });
         self.def_builtin("COUNT", |vm, args| {
-            let target = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let cnt = items.iter().filter(|&&x| x == target).count();
-            Ok(Value::from_fixnum(cnt as i64))
+            vm.eval_seq_search_common::<false, true, false>(args, false)
         });
         self.def_builtin("EVERY", |vm, args| {
             let pred = args[0];
@@ -5863,17 +10171,31 @@ impl Vm {
             }
             Ok(Value::NIL)
         });
-        self.def_builtin("SORT", |vm, args| {
-            let mut items = vm
-                .heap
-                .list_to_vec(args[0])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
-            let pred = args[1];
+        fn eval_sort_seq(vm: &mut Vm, args: &[Value]) -> Result<Value, ControlSignal> {
+            let seq = args[0];
+            let pred = vm.resolve_callable(args[1])?;
+            let mut key_fn: Option<Value> = None;
+            for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+                if vm.designator_str(pair[0]) == "KEY" && !pair[1].is_nil() {
+                    key_fn = Some(vm.resolve_callable(pair[1])?);
+                }
+            }
+            let mut items = vm.sequence_elements(seq)?;
             let mut env = LexicalEnv::new();
             for i in 1..items.len() {
                 let mut j = i;
                 while j > 0 {
-                    let cmp = vm.apply_function(pred, &[items[j], items[j - 1]], &mut env)?;
+                    let a = if let Some(kf) = key_fn {
+                        vm.apply_function(kf, &[items[j]], &mut env)?
+                    } else {
+                        items[j]
+                    };
+                    let b = if let Some(kf) = key_fn {
+                        vm.apply_function(kf, &[items[j - 1]], &mut env)?
+                    } else {
+                        items[j - 1]
+                    };
+                    let cmp = vm.apply_function(pred, &[a, b], &mut env)?;
                     if cmp.is_truthy() {
                         items.swap(j, j - 1);
                         j -= 1;
@@ -5882,8 +10204,25 @@ impl Vm {
                     }
                 }
             }
-            Ok(vm.heap.list(&items))
-        });
+            if seq.is_list() {
+                Ok(vm.heap.list(&items))
+            } else if vm.heap.get_str(seq).is_some() {
+                let s: String = items.into_iter().filter_map(Value::as_char).collect();
+                Ok(vm.heap.alloc_mutable_string(s))
+            } else {
+                if let Some((0, v_idx)) = seq.as_vector()
+                    && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
+                {
+                    for (slot, val) in vec.iter_mut().zip(items.iter().copied()) {
+                        *slot = val;
+                    }
+                    return Ok(seq);
+                }
+                Ok(vm.heap.alloc_vector(items))
+            }
+        }
+        self.def_builtin("SORT", eval_sort_seq);
+        self.def_builtin("STABLE-SORT", eval_sort_seq);
 
         fn nth_cdr_car(vm: &Vm, mut cur: Value, cdrs: usize) -> Result<Value, ControlSignal> {
             for _ in 0..cdrs {
@@ -5975,11 +10314,14 @@ impl Vm {
             Err(vm.make_error("TYPE-ERROR", "ODDP requires an integer", v))
         });
 
-        self.def_builtin("MAPCAR", |vm, args| {
+        fn eval_map_lists<const COLLECT: bool>(
+            vm: &mut Vm,
+            args: &[Value],
+        ) -> Result<Value, ControlSignal> {
             if args.len() < 2 {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "MAPCAR requires function and at least 1 list",
+                    "MAPCAR/MAPC requires function and at least 1 list",
                     Value::NIL,
                 ));
             }
@@ -5991,13 +10333,16 @@ impl Vm {
                 while let Some(cid) = cur.as_cons() {
                     let item = vm.heap.conses.car(cid);
                     let next = vm.heap.conses.cdr(cid);
-                    out.push(vm.apply_function(fn_val, &[item], &mut env)?);
+                    let res = vm.apply_function(fn_val, &[item], &mut env)?;
+                    if COLLECT {
+                        out.push(res);
+                    }
                     cur = next;
                 }
                 if !cur.is_nil() {
                     return Err(vm.make_error("TYPE-ERROR", "Expected proper list", args[1]));
                 }
-                return Ok(vm.heap.list(&out));
+                return Ok(if COLLECT { vm.heap.list(&out) } else { args[1] });
             }
             let mut cursors: Vec<Value> = args[1..].to_vec();
             let mut out = Vec::new();
@@ -6019,10 +10364,15 @@ impl Vm {
                 if done {
                     break;
                 }
-                out.push(vm.apply_function(fn_val, &row, &mut env)?);
+                let res = vm.apply_function(fn_val, &row, &mut env)?;
+                if COLLECT {
+                    out.push(res);
+                }
             }
-            Ok(vm.heap.list(&out))
-        });
+            Ok(if COLLECT { vm.heap.list(&out) } else { args[1] })
+        }
+        self.def_builtin("MAPCAR", eval_map_lists::<true>);
+        self.def_builtin("MAPC", eval_map_lists::<false>);
 
         fn filter_if_list(
             vm: &mut Vm,
@@ -6199,49 +10549,37 @@ impl Vm {
         });
 
         self.def_builtin("FIND-IF", |vm, args| {
-            let pred = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let mut env = LexicalEnv::new();
-            for item in items {
-                if vm.apply_function(pred, &[item], &mut env)?.is_truthy() {
-                    return Ok(item);
-                }
-            }
-            Ok(Value::NIL)
+            vm.eval_seq_search_common::<false, false, false>(args, true)
         });
-
+        self.def_builtin("FIND-IF-NOT", |vm, args| {
+            vm.eval_seq_search_common::<false, false, true>(args, true)
+        });
         self.def_builtin("POSITION-IF", |vm, args| {
-            let pred = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let mut env = LexicalEnv::new();
-            for (idx, item) in items.into_iter().enumerate() {
-                if vm.apply_function(pred, &[item], &mut env)?.is_truthy() {
-                    return Ok(Value::from_fixnum(idx as i64));
-                }
-            }
-            Ok(Value::NIL)
+            vm.eval_seq_search_common::<true, false, false>(args, true)
         });
-
+        self.def_builtin("POSITION-IF-NOT", |vm, args| {
+            vm.eval_seq_search_common::<true, false, true>(args, true)
+        });
         self.def_builtin("COUNT-IF", |vm, args| {
-            let pred = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let mut env = LexicalEnv::new();
-            let mut cnt = 0_i64;
-            for item in items {
-                if vm.apply_function(pred, &[item], &mut env)?.is_truthy() {
-                    cnt += 1;
-                }
+            vm.eval_seq_search_common::<false, true, false>(args, true)
+        });
+        self.def_builtin("COUNT-IF-NOT", |vm, args| {
+            vm.eval_seq_search_common::<false, true, true>(args, true)
+        });
+        self.def_builtin("FINISH-OUTPUT", |_, _| Ok(Value::NIL));
+        self.def_builtin("FORCE-OUTPUT", |_, _| Ok(Value::NIL));
+        self.def_builtin("CLEAR-OUTPUT", |_, _| Ok(Value::NIL));
+        self.def_builtin("COPY-SEQ", |vm, args| {
+            let seq = args.first().copied().unwrap_or(Value::NIL);
+            let elems = vm.sequence_elements(seq)?;
+            if seq.is_list() {
+                Ok(vm.heap.list(&elems))
+            } else if vm.heap.get_str(seq).is_some() {
+                let s: String = elems.into_iter().filter_map(Value::as_char).collect();
+                Ok(vm.heap.alloc_mutable_string(s))
+            } else {
+                Ok(vm.heap.alloc_vector(elems))
             }
-            Ok(Value::from_fixnum(cnt))
         });
 
         self.def_builtin("MAPCAN", |vm, args| {
@@ -6328,41 +10666,77 @@ impl Vm {
             }
         });
 
-        // String & Character Primitives (`STRING-UPCASE`, `STRING-DOWNCASE`, `CHAR`, `STRING=`, `SUBSEQ`, `CONCATENATE`)
-        self.def_builtin("STRING-UPCASE", |vm, args| {
-            let s = vm
+        // String & Character Primitives (`STRING-UPCASE`, `STRING-DOWNCASE`, `STRING-CAPITALIZE`, `CHAR`, `STRING=`, `SUBSEQ`, `CONCATENATE`)
+        fn string_case_fn<const MODE: u8>(
+            vm: &mut Vm,
+            args: &[Value],
+        ) -> Result<Value, ControlSignal> {
+            let raw = vm.string_designator_exact(args[0])?;
+            let chars: Vec<char> = raw.chars().collect();
+            let mut start = 0usize;
+            let mut end = chars.len();
+            for pair in args.get(1..).unwrap_or(&[]).as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "START" => {
+                        start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
+                    }
+                    "END" => {
+                        if !pair[1].is_nil() {
+                            end = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let s = start.min(chars.len());
+            let e = end.min(chars.len()).max(s);
+            let mut out = String::with_capacity(raw.len());
+            for &c in &chars[..s] {
+                out.push(c);
+            }
+            let mut cap_next = true;
+            for &c in &chars[s..e] {
+                match MODE {
+                    0 => out.extend(c.to_uppercase()),
+                    1 => out.extend(c.to_lowercase()),
+                    _ => {
+                        if c.is_alphanumeric() {
+                            if cap_next {
+                                out.extend(c.to_uppercase());
+                                cap_next = false;
+                            } else {
+                                out.extend(c.to_lowercase());
+                            }
+                        } else {
+                            out.push(c);
+                            cap_next = true;
+                        }
+                    }
+                }
+            }
+            for &c in &chars[e..] {
+                out.push(c);
+            }
+            Ok(vm.heap.alloc_str(&out))
+        }
+        self.def_builtin("STRING-UPCASE", string_case_fn::<0>);
+        self.def_builtin("STRING-DOWNCASE", string_case_fn::<1>);
+        self.def_builtin("STRING-CAPITALIZE", string_case_fn::<2>);
+        let read_char_at = |vm: &mut Self, args: &[Value]| -> Result<Value, ControlSignal> {
+            if vm.heap.get_str(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected STRING", args[0]));
+            }
+            let idx = args[1].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected non-negative index", args[1])
+            })? as usize;
+            let ch = vm
                 .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
-            Ok(vm.heap.alloc_str(&s.to_uppercase()))
-        });
-        self.def_builtin("STRING-DOWNCASE", |vm, args| {
-            let s = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
-            Ok(vm.heap.alloc_str(&s.to_lowercase()))
-        });
-        self.def_builtin("CHAR", |vm, args| {
-            let s = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected STRING", args[0]))?;
-            let idx = args[1].as_fixnum().unwrap_or(0) as usize;
-            let ch = s.chars().nth(idx).ok_or_else(|| {
-                vm.make_error("INDEX-ERROR", "String index out of bounds", args[1])
-            })?;
+                .get_char_at(args[0], idx)
+                .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
             Ok(Value::from_char(ch))
-        });
-        self.def_builtin("STRING=", |vm, args| {
-            let s1 = vm.heap.get_str(args[0]);
-            let s2 = vm.heap.get_str(args[1]);
-            Ok(if s1.is_some() && s1 == s2 {
-                Value::T
-            } else {
-                Value::NIL
-            })
-        });
+        };
+        self.def_builtin("CHAR", read_char_at);
+        self.def_builtin("SCHAR", read_char_at);
         self.def_builtin("SUBSEQ", |vm, args| {
             let start = args[1].as_fixnum().unwrap_or(0) as usize;
             if let Some(s) = vm.heap.get_str(args[0]) {
@@ -6424,6 +10798,9 @@ impl Vm {
             ":UNIX",
             ":SBCL-COMPAT",
             ":SBCL",
+            ":SB-THREAD",
+            ":BORDEAUX-THREADS",
+            ":THREAD-SUPPORT",
         ]
         .iter()
         .map(|k| self.heap.symbols.intern(k))

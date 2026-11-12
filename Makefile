@@ -21,7 +21,7 @@ test-ansi:
 	@cargo test --workspace --test ansi_compliance --quiet
 
 bench:
-	@cargo test --workspace --release -- --ignored --nocapture bench_
+	@cargo bench -p rucl-core --bench arena_bench && cargo bench -p rucl-vm --bench vm_bench
 
 build:
 	@cargo build --workspace --release --quiet

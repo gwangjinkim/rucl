@@ -6,5 +6,5 @@ pub mod symbol;
 pub mod value;
 
 pub use arena::{Cons, ConsArena, Heap, HeapSnapshot, SpecializedVector};
-pub use symbol::{PackageId, SymbolId, SymbolTable};
+pub use symbol::{PackageId, SymbolId, SymbolStatus, SymbolTable};
 pub use value::{ClassId, ConsId, Tag, Value};
