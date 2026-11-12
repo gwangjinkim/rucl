@@ -2993,10 +2993,7 @@ impl Vm {
             ));
         };
         let name_sym = SymbolId(name_raw);
-        let existing = self.heap.symbols.get(name_sym);
-        if self.accelerated_pkgs.contains(&existing.package)
-            && existing.function.as_function().is_some_and(|(k, _)| k == 1)
-        {
+        if self.is_protected_intrinsic(name_sym) {
             return Ok(parts[0]);
         }
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
@@ -4730,6 +4727,15 @@ impl Vm {
         Ok(parts[0])
     }
 
+    /// Returns `true` if `sym` belongs to an accelerated ecosystem package and is
+    /// already bound to a native Rust intrinsic (`kind == 1`), so Lisp `DEFUN`,
+    /// `DEFGENERIC`, or `DEFMETHOD` redefinitions will not overwrite it.
+    fn is_protected_intrinsic(&self, sym: SymbolId) -> bool {
+        let existing = self.heap.symbols.get(sym);
+        self.accelerated_pkgs.contains(&existing.package)
+            && existing.function.as_function().is_some_and(|(k, _)| k == 1)
+    }
+
     fn ensure_generic_function(&mut self, gf_sym: SymbolId) -> u32 {
         if let Some((3, gf_idx)) = self.heap.symbols.get(gf_sym).function.as_function() {
             return gf_idx;
@@ -4797,6 +4803,12 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFGENERIC missing name", form));
         }
         let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        if parts[0]
+            .as_symbol_raw()
+            .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
+        {
+            return Ok(parts[0]);
+        }
         let _ = self.ensure_generic_function(gf_sym);
         for &opt in parts.iter().skip(2) {
             if let Ok(clause) = self.heap.list_to_vec(opt)
@@ -4825,6 +4837,12 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMETHOD missing args", form));
         }
         let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        if parts[0]
+            .as_symbol_raw()
+            .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
+        {
+            return Ok(parts[0]);
+        }
         let gf_idx = self.ensure_generic_function(gf_sym);
 
         // Check for optional method qualifier (`:BEFORE`, `:AFTER`, `:AROUND`)

@@ -622,8 +622,34 @@ impl Vm {
             }
         }
 
-        self.def_builtin_in_pkg("CL-PPCRE", "CREATE-SCANNER", |_vm, args| {
-            Ok(args.first().copied().unwrap_or(Value::NIL))
+        self.def_builtin_in_pkg("CL-PPCRE", "CREATE-SCANNER", |vm, args| {
+            let Some(&first) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CREATE-SCANNER requires a regex",
+                    Value::NIL,
+                ));
+            };
+            if first.as_function().is_some() {
+                return Ok(first);
+            }
+            if let Some(pat) = vm.heap.get_str(first) {
+                let case_insensitive = lookup_kw(vm, &args[1..], "CASE-INSENSITIVE-MODE")
+                    .is_some_and(Value::is_truthy);
+                let final_pat = if case_insensitive && !pat.starts_with("(?i)") {
+                    format!("(?i){pat}")
+                } else {
+                    pat
+                };
+                compile_cached_regex(&final_pat)
+                    .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, first))?;
+                return Ok(if case_insensitive {
+                    vm.heap.alloc_str(&final_pat)
+                } else {
+                    first
+                });
+            }
+            Ok(first)
         });
 
         self.def_builtin_in_pkg("CL-PPCRE", "SCAN", |vm, args| {

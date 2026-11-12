@@ -2546,3 +2546,27 @@ fn ansi_p27_jit_strings_vectors_closures_dyn() {
         );
     }
 }
+
+deftest_ansi!(
+    ansi_p28_defgeneric_defmethod_do_not_overwrite_accelerated_intrinsics,
+    "(progn
+       (defgeneric cl-ppcre:create-scanner (regex &key case-insensitive-mode))
+       (defmethod cl-ppcre:create-scanner ((regex string) &key case-insensitive-mode)
+         (declare (ignore regex case-insensitive-mode))
+         :should-not-overwrite)
+       (defgeneric cl-ppcre:scan (regex target-string &key start end))
+       (defmethod cl-ppcre:scan ((regex string) target-string &key start end)
+         (declare (ignore regex target-string start end))
+         :should-not-overwrite)
+       (defgeneric p28-user-gf (x))
+       (defmethod p28-user-gf ((x string)) (list :user-str x))
+       (let ((sc (cl-ppcre:create-scanner \"([a-z]+)([0-9]+)\"))
+             (sci (cl-ppcre:create-scanner \"abc\" :case-insensitive-mode t)))
+         (list
+           (sb-ext:function-tier #'cl-ppcre:create-scanner)
+           (sb-ext:function-tier #'cl-ppcre:scan)
+           (multiple-value-list (cl-ppcre:scan sc \"__foo123yy\"))
+           (multiple-value-list (cl-ppcre:scan sci \"zzABCww\"))
+           (p28-user-gf \"ok\"))))",
+    "(2 2 (2 8 #(2 5) #(5 8)) (2 5 #() #()) (:USER-STR \"ok\"))"
+);
