@@ -200,6 +200,10 @@ pub enum Op {
     },
     /// Fast 1D array/vector/string element read: pops `[arr, idx]`, pushes element.
     Aref,
+    /// Fast list NTH: pops `[n, list]`, pushes element.
+    Nth,
+    /// Fast 1-arg LAST: pops `[list]`, pushes last cons cell or atom.
+    Last1,
     /// Fast sequence length: pops `[seq]`, pushes fixnum length.
     Length,
     /// Mutate `CAR` of cons: pops `[cons, val]`, pushes `val`.
@@ -701,6 +705,8 @@ enum CompileOp {
     Consp,
     Listp,
     Aref,
+    Nth,
+    Last,
     Length,
     Schar,
     CharCode,
@@ -810,6 +816,8 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CONSP" => CompileOp::Consp,
         "LISTP" => CompileOp::Listp,
         "AREF" | "SVREF" => CompileOp::Aref,
+        "NTH" => CompileOp::Nth,
+        "LAST" => CompileOp::Last,
         "LENGTH" => CompileOp::Length,
         "SCHAR" | "CHAR" => CompileOp::Schar,
         "CHAR-CODE" => CompileOp::CharCode,
@@ -3185,6 +3193,37 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
+    fn compile_unary_op(
+        &mut self,
+        arg: Value,
+        op: Op,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        self.compile_expr(arg, chunk, scope, macro_env)?;
+        chunk.emit(op);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compile_binary_op(
+        &mut self,
+        arg0: Value,
+        arg1: Value,
+        op: Op,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        self.compile_expr(arg0, chunk, scope, macro_env)?;
+        self.compile_expr(arg1, chunk, scope, macro_env)?;
+        chunk.emit(op);
+        scope.stack_depth -= 1;
+        Ok(())
+    }
+
     fn compile_expr(
         &mut self,
         raw_form: Value,
@@ -3379,6 +3418,8 @@ impl Vm {
                             | CompileOp::Consp
                             | CompileOp::Listp
                             | CompileOp::Aref
+                            | CompileOp::Nth
+                            | CompileOp::Last
                             | CompileOp::Length
                             | CompileOp::Schar
                             | CompileOp::CharCode
@@ -5001,36 +5042,52 @@ impl Vm {
                         }
                     }
                     CompileOp::Car if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Car);
+                        self.compile_unary_op(items[1], Op::Car, chunk, scope, macro_env)?;
                     }
                     CompileOp::Cdr if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Cdr);
+                        self.compile_unary_op(items[1], Op::Cdr, chunk, scope, macro_env)?;
                     }
                     CompileOp::Consp if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Consp);
+                        self.compile_unary_op(items[1], Op::Consp, chunk, scope, macro_env)?;
                     }
                     CompileOp::Listp if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Listp);
+                        self.compile_unary_op(items[1], Op::Listp, chunk, scope, macro_env)?;
                     }
                     CompileOp::Aref if items.len() == 3 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        self.compile_expr(items[2], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Aref);
-                        scope.stack_depth -= 1;
+                        self.compile_binary_op(
+                            items[1],
+                            items[2],
+                            Op::Aref,
+                            chunk,
+                            scope,
+                            macro_env,
+                        )?;
+                    }
+                    CompileOp::Nth if items.len() == 3 => {
+                        self.compile_binary_op(
+                            items[1],
+                            items[2],
+                            Op::Nth,
+                            chunk,
+                            scope,
+                            macro_env,
+                        )?;
+                    }
+                    CompileOp::Last if items.len() == 2 => {
+                        self.compile_unary_op(items[1], Op::Last1, chunk, scope, macro_env)?;
                     }
                     CompileOp::Length if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Length);
+                        self.compile_unary_op(items[1], Op::Length, chunk, scope, macro_env)?;
                     }
                     CompileOp::Schar if items.len() == 3 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        self.compile_expr(items[2], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Schar);
-                        scope.stack_depth -= 1;
+                        self.compile_binary_op(
+                            items[1],
+                            items[2],
+                            Op::Schar,
+                            chunk,
+                            scope,
+                            macro_env,
+                        )?;
                     }
                     CompileOp::CharCode if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -5607,6 +5664,8 @@ impl Vm {
                 | CompileOp::Consp
                 | CompileOp::Listp
                 | CompileOp::Aref
+                | CompileOp::Nth
+                | CompileOp::Last
                 | CompileOp::Length
                 | CompileOp::Schar
                 | CompileOp::CharCode
@@ -7304,6 +7363,8 @@ impl Vm {
                 Ok(Value::from_char(ch))
             }
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
+            host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
+            host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
                 let c = args[0]
                     .as_char()
@@ -8796,6 +8857,18 @@ impl Vm {
                     let val = self.read_array_elem(arr, idx_val, idx_val)?;
                     stack.push(val);
                 }
+                Op::Nth => {
+                    self.clear_stale_mv();
+                    let list = stack.pop().unwrap_or(Value::NIL);
+                    let n_val = stack.pop().unwrap_or(Value::NIL);
+                    let val = self.list_nth(n_val, list)?;
+                    stack.push(val);
+                }
+                Op::Last1 => {
+                    self.clear_stale_mv();
+                    let list = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(self.list_last1(list));
+                }
                 Op::Length => {
                     self.clear_stale_mv();
                     let seq = stack.pop().unwrap_or(Value::NIL);
@@ -9655,6 +9728,8 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Schar => JitOp::Schar,
         Op::Aref => JitOp::Aref,
         Op::SetElem(k) => JitOp::SetElem(k),
+        Op::Nth => JitOp::Nth,
+        Op::Last1 => JitOp::Last1,
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
@@ -9842,6 +9917,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetGlobal(_)
             | Op::SetUpval(_)
             | Op::TypepConst(_)
+            | Op::Last1
             | Op::Length
             | Op::FillPointer
             | Op::InstanceSlotGet(_)
@@ -9857,6 +9933,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Sub2
             | Op::Mul2
             | Op::Div2
+            | Op::Nth
             | Op::Ash
             | Op::Logand2
             | Op::Logior2

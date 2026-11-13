@@ -2528,7 +2528,10 @@ impl Vm {
         });
         self.def_builtin("LAST", |vm, args| {
             let list = args.first().copied().unwrap_or(Value::NIL);
-            let n = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(1).max(0) as usize;
+            if args.len() <= 1 {
+                return Ok(vm.list_last1(list));
+            }
+            let n = args[1].as_fixnum().unwrap_or(1).max(0) as usize;
             if !list.is_cons() {
                 return Ok(list);
             }

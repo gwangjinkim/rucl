@@ -89,6 +89,8 @@ pub mod host_op {
     pub const FALLBACK_CHAR_UPCASE: u32 = 0x801C;
     pub const FALLBACK_POSITION2: u32 = 0x801D;
     pub const FALLBACK_STR_EQ2: u32 = 0x801E;
+    pub const FALLBACK_NTH: u32 = 0x801F;
+    pub const FALLBACK_LAST1: u32 = 0x8020;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -284,6 +286,8 @@ pub enum JitOp {
     Cons,
     Car,
     Cdr,
+    Nth,
+    Last1,
     Consp,
     Listp,
     Aref,
@@ -452,6 +456,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::CodeChar
         | JitOp::CharCase { .. }
         | JitOp::Length
+        | JitOp::Last1
         | JitOp::FillPointer
         | JitOp::Zerop
         | JitOp::Minusp
@@ -480,6 +485,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::CharEq2
         | JitOp::StrEq2
         | JitOp::Position2
+        | JitOp::Nth
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
@@ -657,6 +663,7 @@ fn run_forward_masks(
             | JitOp::CharEq2
             | JitOp::StrEq2
             | JitOp::Position2
+            | JitOp::Nth
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
@@ -697,6 +704,7 @@ fn run_forward_masks(
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::Last1
             | JitOp::CallGeneric1 { .. } => {
                 st.clear_slot(d - 1);
                 push_edge(pc + 1, st);
@@ -1116,6 +1124,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::CharEq2
             | JitOp::StrEq2
             | JitOp::Position2
+            | JitOp::Nth
             | JitOp::Schar
             | JitOp::Aref
             | JitOp::InstanceSlotSet { .. }
@@ -1145,6 +1154,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
             | JitOp::Length
+            | JitOp::Last1
             | JitOp::FillPointer
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)

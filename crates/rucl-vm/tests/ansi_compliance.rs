@@ -233,6 +233,22 @@ deftest_ansi!(
 );
 
 deftest_ansi!(
+    ansi_nth_and_last_fast_path,
+    "(list
+       (nth 0 '(a b c))
+       (nth 2 '(a b c))
+       (nth 5 '(a b c))
+       (nth 0 nil)
+       (last '(a b c))
+       (last nil)
+       (last '(a . b))
+       (last '(a b c) 2)
+       (handler-case (nth -1 '(a b)) (type-error () :neg))
+       (handler-case (nth 1 '(a . b)) (type-error () :dotted)))",
+    "(A C NIL NIL (C) NIL (A . B) (B C) :NEG :DOTTED)"
+);
+
+deftest_ansi!(
     ansi_defstruct_constructor_predicate_and_accessors,
     "(progn
        (defstruct point x y)

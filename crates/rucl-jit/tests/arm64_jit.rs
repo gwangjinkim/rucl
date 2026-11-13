@@ -2716,3 +2716,108 @@ fn jit_2arg_batch_and_inline_str_eq2() {
         Err((10, JitHostCallResult::HostError))
     );
 }
+
+#[test]
+fn jit_nth_and_last1_fast_path() {
+    use rucl_core::{ConsArena, Value};
+    use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
+
+    struct NthLastHost {
+        fallbacks: Vec<u32>,
+    }
+    impl JitHost for NthLastHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            op_kind: u32,
+            _op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            self.fallbacks.push(op_kind);
+            if matches!(op_kind, host_op::FALLBACK_NTH | host_op::FALLBACK_LAST1) {
+                Some(Value::from_fixnum(-99))
+            } else {
+                None
+            }
+        }
+    }
+
+    let nth_fn = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Nth,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile Nth");
+    let last_fn = compile_jit(&JitProgram {
+        arity: 1,
+        ops: vec![JitOp::GetLocal(0), JitOp::Last1, JitOp::Return],
+    })
+    .expect("compile Last1");
+
+    let mut arena = ConsArena::with_nursery_capacity(64);
+    // Mixed nursery + old-gen 5-element list (10 20 30 40 50)
+    let c5 = arena.cons_old(Value::from_fixnum(50), Value::NIL);
+    let c4 = arena.cons_old(Value::from_fixnum(40), c5);
+    let c3 = arena.cons(Value::from_fixnum(30), c4);
+    let c2 = arena.cons(Value::from_fixnum(20), c3);
+    let c1 = arena.cons(Value::from_fixnum(10), c2);
+    // Dotted list (10 . 99)
+    let dotted = arena.cons(Value::from_fixnum(10), Value::from_fixnum(99));
+
+    let (nursery, old, _) = arena.jit_buffers_mut(0);
+    let mut floats = Vec::new();
+    let entries = Vec::new();
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    ctx.refresh_from_vecs(nursery, old, &mut floats, &entries);
+    let mut host = NthLastHost {
+        fallbacks: Vec::new(),
+    };
+
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(0), c1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(10))
+    );
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(4), c1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(50))
+    );
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(9), c1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(0), Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        last_fn.call_with_ctx(&[c1], &mut ctx, &mut host),
+        JitHostCallResult::Value(c5)
+    );
+    assert_eq!(
+        last_fn.call_with_ctx(&[Value::NIL], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::NIL)
+    );
+    assert_eq!(
+        last_fn.call_with_ctx(&[dotted], &mut ctx, &mut host),
+        JitHostCallResult::Value(dotted)
+    );
+    assert_eq!(host.fallbacks, Vec::new());
+
+    // Negative index and dotted-tail NTH fall back cleanly
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(-1), c1], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-99))
+    );
+    assert_eq!(
+        nth_fn.call_with_ctx(&[Value::from_fixnum(1), dotted], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-99))
+    );
+    assert_eq!(
+        host.fallbacks,
+        vec![host_op::FALLBACK_NTH, host_op::FALLBACK_NTH]
+    );
+}

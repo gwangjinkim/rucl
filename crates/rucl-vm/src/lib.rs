@@ -5182,6 +5182,40 @@ impl Vm {
     }
 
     /// Return active length of a proper list or vector/string sequence (`LENGTH`).
+    pub(crate) fn list_nth(&mut self, n_val: Value, list: Value) -> Result<Value, ControlSignal> {
+        let n = n_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+            self.make_error("TYPE-ERROR", "Expected non-negative integer index", n_val)
+        })?;
+        let mut cur = list;
+        for _ in 0..n {
+            if let Some(cid) = cur.as_cons() {
+                cur = self.heap.conses.cdr(cid);
+            } else if cur.is_nil() {
+                return Ok(Value::NIL);
+            } else {
+                return Err(self.make_error("TYPE-ERROR", "Expected LIST", list));
+            }
+        }
+        self.heap
+            .car(cur)
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, list))
+    }
+
+    pub(crate) fn list_last1(&self, list: Value) -> Value {
+        if !list.is_cons() {
+            return list;
+        }
+        let mut cur = list;
+        while let Some(cid) = cur.as_cons() {
+            let next = self.heap.conses.cdr(cid);
+            if !next.is_cons() {
+                return cur;
+            }
+            cur = next;
+        }
+        cur
+    }
+
     pub(crate) fn seq_length(&mut self, v: Value) -> Result<Value, ControlSignal> {
         if v.is_list() {
             let mut cur = v;
@@ -10356,24 +10390,7 @@ impl Vm {
             Ok(vm.heap.alloc_vector(items))
         });
         self.def_builtin("LENGTH", |vm, args| vm.seq_length(args[0]));
-        self.def_builtin("NTH", |vm, args| {
-            let n = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
-                vm.make_error("TYPE-ERROR", "Expected non-negative integer index", args[0])
-            })?;
-            let mut cur = args[1];
-            for _ in 0..n {
-                if let Some(cid) = cur.as_cons() {
-                    cur = vm.heap.conses.cdr(cid);
-                } else if cur.is_nil() {
-                    return Ok(Value::NIL);
-                } else {
-                    return Err(vm.make_error("TYPE-ERROR", "Expected LIST", args[1]));
-                }
-            }
-            vm.heap
-                .car(cur)
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))
-        });
+        self.def_builtin("NTH", |vm, args| vm.list_nth(args[0], args[1]));
 
         // Type Predicates & Equality
         self.def_builtin("EQ", |_, args| {
