@@ -2869,3 +2869,30 @@ fn jit_safety_zero_elides_fixnum_tag_checks() {
         safe_fn.code_len()
     );
 }
+
+#[test]
+fn jit_return_type_derivation_known_host_ops() {
+    use rucl_core::Value;
+    use rucl_jit::{host_op, verify_layout};
+
+    let prog = JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::HostCall {
+                kind: host_op::VECTOR_PUSH_EXTEND as u16,
+                argc: 2,
+                pushes: 1,
+                arg: 0,
+            },
+            JitOp::Const(Value::from_fixnum(1)),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    };
+    let layout = verify_layout(&prog).expect("verify layout");
+    // At Add2 (pc = 4), params are slots 0..2 and stack operands are slots 2..4 (push_res, 1).
+    assert_eq!(layout.fixnum_masks[4] & 0b1100, 0b1100);
+    assert_eq!(layout.non_nil_masks[4] & 0b1100, 0b1100);
+}

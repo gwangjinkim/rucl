@@ -3268,6 +3268,55 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
+    fn compile_concat_str(
+        &mut self,
+        args: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        if args.is_empty() {
+            let empty = self.heap.alloc_str("");
+            let c = chunk.add_const(empty);
+            chunk.emit(Op::Const(c));
+            scope.stack_depth += 1;
+            return Ok(());
+        }
+        let mut folded: Vec<Value> = Vec::with_capacity(args.len());
+        let mut lit_run = String::new();
+        let mut in_run = false;
+        for &arg in args {
+            if let Some(s) = self.heap.get_str(arg) {
+                lit_run.push_str(&s);
+                in_run = true;
+            } else {
+                if in_run {
+                    folded.push(self.heap.alloc_str(&lit_run));
+                    lit_run.clear();
+                    in_run = false;
+                }
+                folded.push(arg);
+            }
+        }
+        if in_run {
+            folded.push(self.heap.alloc_str(&lit_run));
+        }
+        if folded.len() == 1 && self.heap.is_str(folded[0]) {
+            let c = chunk.add_const(folded[0]);
+            chunk.emit(Op::Const(c));
+            scope.stack_depth += 1;
+        } else {
+            let n = folded.len();
+            for arg in folded {
+                self.compile_expr(arg, chunk, scope, macro_env)?;
+            }
+            chunk.emit(Op::ConcatStr(n as u8));
+            scope.stack_depth -= n as u16 - 1;
+        }
+        Ok(())
+    }
+
     fn compile_expr(
         &mut self,
         raw_form: Value,
@@ -5204,19 +5253,7 @@ impl Vm {
                                 .quoted_const_arg(items[1])
                                 .is_some_and(|spec| self.is_string_type_spec(spec)) =>
                     {
-                        let n = items.len() - 2;
-                        if n == 0 {
-                            let empty = self.heap.alloc_str("");
-                            let c = chunk.add_const(empty);
-                            chunk.emit(Op::Const(c));
-                            scope.stack_depth += 1;
-                        } else {
-                            for &arg in &items[2..] {
-                                self.compile_expr(arg, chunk, scope, macro_env)?;
-                            }
-                            chunk.emit(Op::ConcatStr(n as u8));
-                            scope.stack_depth -= n as u16 - 1;
-                        }
+                        self.compile_concat_str(&items[2..], chunk, scope, macro_env)?;
                     }
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
