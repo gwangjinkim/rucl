@@ -62,6 +62,7 @@ enum ListAccKind {
 struct ListAcc {
     head_var: Value,
     tail_var: Value,
+    explicit_into: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub(crate) struct LoopExpander<'a> {
     block_name: Value,
     end_tag: Value,
     first_flag: Value,
+    first_flag_used: bool,
     wrappers: Vec<Wrap>,
     initially: Vec<Value>,
     body_forms: Vec<Value>,
@@ -129,6 +131,7 @@ impl<'a> LoopExpander<'a> {
             block_name: Value::NIL,
             end_tag,
             first_flag,
+            first_flag_used: false,
             wrappers: Vec::new(),
             initially: Vec::new(),
             body_forms: Vec::new(),
@@ -402,12 +405,24 @@ impl<'a> LoopExpander<'a> {
                 let tail_var = self.vm.gensym_val("TAIL");
                 self.wrappers.push(Wrap::SeqBind(tail_var, list_expr));
 
-                let when_sym = self.cl_sym("WHEN");
+                let unless_sym = self.cl_sym("UNLESS");
+                let consp_sym = self.cl_sym("CONSP");
                 let go_sym = self.cl_sym("GO");
-                let pred_sym = self.cl_sym(if prep == "IN" { "ENDP" } else { "ATOM" });
-                let test = self.vm.heap.list(&[pred_sym, tail_var]);
+                let consp_test = self.vm.heap.list(&[consp_sym, tail_var]);
                 let go_end = self.vm.heap.list(&[go_sym, self.end_tag]);
-                let check = self.vm.heap.list(&[when_sym, test, go_end]);
+                let check = if prep == "IN" {
+                    // Use inline CONSP on the hot path; only call ENDP on non-nil atom tails to
+                    // preserve ANSI type-error signaling for improper lists.
+                    let when_sym = self.cl_sym("WHEN");
+                    let endp_sym = self.cl_sym("ENDP");
+                    let endp_call = self.vm.heap.list(&[endp_sym, tail_var]);
+                    let improper_check = self.vm.heap.list(&[when_sym, tail_var, endp_call]);
+                    self.vm
+                        .heap
+                        .list(&[unless_sym, consp_test, improper_check, go_end])
+                } else {
+                    self.vm.heap.list(&[unless_sym, consp_test, go_end])
+                };
 
                 let rhs_expr = if prep == "IN" {
                     let car_sym = self.cl_sym("CAR");
@@ -472,6 +487,7 @@ impl<'a> LoopExpander<'a> {
                     self.pos += 1;
                     let step_expr = self.next_token("FOR THEN stepper")?;
                     let if_sym = self.cl_sym("IF");
+                    self.first_flag_used = true;
                     self.vm
                         .heap
                         .list(&[if_sym, self.first_flag, init_expr, step_expr])
@@ -693,6 +709,7 @@ impl<'a> LoopExpander<'a> {
         let arith_sym = self.cl_sym(if descending { "-" } else { "+" });
         let stepped = self.vm.heap.list(&[arith_sym, cur_var, step_var]);
         let set_cur = self.vm.heap.list(&[setq_sym, cur_var, stepped]);
+        self.first_flag_used = true;
         check_exprs.push(self.vm.heap.list(&[unless_sym, self.first_flag, set_cur]));
 
         if let Some((limit_expr, inclusive)) = end_expr {
@@ -861,17 +878,34 @@ impl<'a> LoopExpander<'a> {
             Some((name, val)) => (format!("USER:{name}"), val, true),
             None => ("DEFAULT".to_string(), self.vm.gensym_val("ACC"), false),
         };
-        let (head_var, tail_var) = if let Some(existing) = self.list_accs.get(&key) {
-            (existing.head_var, existing.tail_var)
+        let (head_var, tail_var, explicit_into) = if let Some(existing) = self.list_accs.get(&key) {
+            (existing.head_var, existing.tail_var, existing.explicit_into)
         } else {
             let tail_var = self.vm.gensym_val("TAIL");
-            self.wrappers.push(Wrap::SeqBind(head_var, Value::NIL));
-            self.wrappers.push(Wrap::SeqBind(tail_var, Value::NIL));
-            if !explicit_into && self.default_ret.is_none() {
-                self.default_ret = Some(head_var);
+            if explicit_into {
+                self.wrappers.push(Wrap::SeqBind(head_var, Value::NIL));
+                self.wrappers.push(Wrap::SeqBind(tail_var, Value::NIL));
+            } else {
+                // Use a dummy sentinel cons so DEFAULT collect/append never needs a per-iteration
+                // `(if tail ...)` branch; return `(cdr head_var)` on loop exit.
+                let cons_sym = self.cl_sym("CONS");
+                let cdr_sym = self.cl_sym("CDR");
+                let sentinel = self.vm.heap.list(&[cons_sym, Value::NIL, Value::NIL]);
+                self.wrappers.push(Wrap::SeqBind(head_var, sentinel));
+                self.wrappers.push(Wrap::SeqBind(tail_var, head_var));
+                if self.default_ret.is_none() {
+                    self.default_ret = Some(self.vm.heap.list(&[cdr_sym, head_var]));
+                }
             }
-            self.list_accs.insert(key, ListAcc { head_var, tail_var });
-            (head_var, tail_var)
+            self.list_accs.insert(
+                key,
+                ListAcc {
+                    head_var,
+                    tail_var,
+                    explicit_into,
+                },
+            );
+            (head_var, tail_var, explicit_into)
         };
 
         let let_sym = self.cl_sym("LET");
@@ -883,8 +917,13 @@ impl<'a> LoopExpander<'a> {
 
         match kind {
             ListAccKind::Collect => {
-                let cell_var = self.vm.gensym_val("CELL");
                 let new_cell = self.vm.heap.list(&[cons_sym, expr, Value::NIL]);
+                if !explicit_into {
+                    let tail_cdr = self.vm.heap.list(&[cdr_sym, tail_var]);
+                    let link_tail = self.vm.heap.list(&[setf_sym, tail_cdr, new_cell]);
+                    return Ok(self.vm.heap.list(&[setq_sym, tail_var, link_tail]));
+                }
+                let cell_var = self.vm.gensym_val("CELL");
                 let binding = self.single_binding(cell_var, new_cell);
                 let tail_cdr = self.vm.heap.list(&[cdr_sym, tail_var]);
                 let link_tail = self.vm.heap.list(&[setf_sym, tail_cdr, cell_var]);
@@ -909,10 +948,14 @@ impl<'a> LoopExpander<'a> {
                 let binding = self.single_binding(seg_var, seg_init);
                 let tail_cdr = self.vm.heap.list(&[cdr_sym, tail_var]);
                 let link_tail = self.vm.heap.list(&[setf_sym, tail_cdr, seg_var]);
-                let init_head = self.vm.heap.list(&[setq_sym, head_var, seg_var]);
-                let splice = self.vm.heap.list(&[if_sym, tail_var, link_tail, init_head]);
                 let last_seg = self.vm.heap.list(&[last_sym, seg_var]);
                 let adv_tail = self.vm.heap.list(&[setq_sym, tail_var, last_seg]);
+                if !explicit_into {
+                    let body = self.vm.heap.list(&[when_sym, seg_var, link_tail, adv_tail]);
+                    return Ok(self.vm.heap.list(&[let_sym, binding, body]));
+                }
+                let init_head = self.vm.heap.list(&[setq_sym, head_var, seg_var]);
+                let splice = self.vm.heap.list(&[if_sym, tail_var, link_tail, init_head]);
                 let body = self.vm.heap.list(&[when_sym, seg_var, splice, adv_tail]);
                 Ok(self.vm.heap.list(&[let_sym, binding, body, head_var]))
             }
@@ -1046,7 +1089,9 @@ impl<'a> LoopExpander<'a> {
         tb_items.extend_from_slice(&self.initially);
         tb_items.push(loop_tag);
         tb_items.extend_from_slice(&self.body_forms);
-        tb_items.push(self.vm.heap.list(&[setq_sym, self.first_flag, Value::NIL]));
+        if self.first_flag_used {
+            tb_items.push(self.vm.heap.list(&[setq_sym, self.first_flag, Value::NIL]));
+        }
         tb_items.push(self.vm.heap.list(&[go_sym, loop_tag]));
         tb_items.push(self.end_tag);
         tb_items.extend_from_slice(&self.finally);
@@ -1087,9 +1132,11 @@ impl<'a> LoopExpander<'a> {
                 }
             }
         }
-        let let_sym = self.cl_sym("LET");
-        let first_bind = self.single_binding(self.first_flag, Value::T);
-        inner = self.vm.heap.list(&[let_sym, first_bind, inner]);
+        if self.first_flag_used {
+            let let_sym = self.cl_sym("LET");
+            let first_bind = self.single_binding(self.first_flag, Value::T);
+            inner = self.vm.heap.list(&[let_sym, first_bind, inner]);
+        }
 
         Ok(self.vm.heap.list(&[block_sym, self.block_name, inner]))
     }

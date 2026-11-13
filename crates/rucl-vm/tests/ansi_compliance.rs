@@ -221,6 +221,18 @@ deftest_ansi!(
 );
 
 deftest_ansi!(
+    ansi_loop_collect_sentinel_into_and_improper_list,
+    "(list
+       (loop for x in nil collect x)
+       (loop for i from 1 to 3 collect i append (list (* i 10)))
+       (loop for i from 1 to 3 collect i into acc finally (return acc))
+       (handler-case (loop for x in '(1 2 . 3) collect x)
+         (type-error () :caught))
+       (loop for x on '(1 2 . 3) collect (car x)))",
+    "(NIL (1 10 2 20 3 30) (1 2 3) :CAUGHT (1 2))"
+);
+
+deftest_ansi!(
     ansi_defstruct_constructor_predicate_and_accessors,
     "(progn
        (defstruct point x y)
