@@ -2532,6 +2532,7 @@ pub(crate) fn compile_arm64(
     program: &JitProgram,
     layout: &VerifiedLayout,
     min_arity: u16,
+    safety_zero: bool,
 ) -> Option<Arc<JitCode>> {
     // Frame capacity bound keeps `sub sp, sp, #frame_bytes` within imm12 (`<= 4080` bytes).
     if layout.max_slots > 450
@@ -2642,7 +2643,11 @@ pub(crate) fn compile_arm64(
     let mut op_offsets = vec![0_usize; program.ops.len()];
     let mut skip_next = false;
     for (pc, &op) in program.ops.iter().enumerate() {
-        let pre_guards = layout.preheader_fixnum_guards[pc];
+        let pre_guards = if safety_zero {
+            0
+        } else {
+            layout.preheader_fixnum_guards[pc]
+        };
         if pre_guards != 0 && layout.depths[pc].is_some() {
             for s in 0..layout.max_slots.min(64) {
                 if Arm64Assembler::is_known(pre_guards, s) {
@@ -2660,7 +2665,11 @@ pub(crate) fn compile_arm64(
         let Some(d) = layout.depths[pc] else {
             continue;
         };
-        let fixnum_mask = layout.fixnum_masks[pc];
+        let fixnum_mask = if safety_zero {
+            u64::MAX
+        } else {
+            layout.fixnum_masks[pc]
+        };
         let non_nil_mask = layout.non_nil_masks[pc];
         let cons_mask = layout.cons_masks[pc];
         let next_pc = (pc + 1) as u32;

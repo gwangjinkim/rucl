@@ -1693,6 +1693,13 @@ impl std::fmt::Debug for JitCode {
 }
 
 impl JitCode {
+    /// Emitted native machine code size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn code_len(&self) -> usize {
+        self.code_bytes
+    }
+
     /// Execute native code with `args`, returning `None` if execution deoptimized (e.g. non-fixnum or overflow).
     #[inline]
     #[must_use]
@@ -1922,14 +1929,24 @@ pub fn compile_jit(program: &JitProgram) -> Option<Arc<JitCode>> {
 /// Compile a `JitProgram` supporting omitted `&optional` parameters (`min_arity..=program.arity`).
 #[must_use]
 pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Option<Arc<JitCode>> {
+    compile_jit_with_opts(program, min_arity, false)
+}
+
+/// Compile a `JitProgram` with optional `(optimize (safety 0))` check elision.
+#[must_use]
+pub fn compile_jit_with_opts(
+    program: &JitProgram,
+    min_arity: u16,
+    safety_zero: bool,
+) -> Option<Arc<JitCode>> {
     let layout = verify_layout_with_min(program, min_arity)?;
     #[cfg(target_arch = "aarch64")]
     {
-        crate::arm64::compile_arm64(program, &layout, min_arity)
+        crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = layout;
+        let _ = (layout, safety_zero);
         None
     }
 }

@@ -8,7 +8,7 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    compile_jit_with_min_arity, host_op, sync_jit_inst_descs, sync_jit_vec_descs,
+    compile_jit_with_opts, host_op, sync_jit_inst_descs, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -386,6 +386,8 @@ pub struct BytecodeChunk {
     pub has_prologue_box: bool,
     /// True if prologue dynamically binds special parameters via `Op::BindDynamic`.
     pub has_dyn_prologue: bool,
+    /// True if function declared `(optimize ... (safety 0) ...)`, enabling JIT tag-check elision.
+    pub safety_zero: bool,
     /// Nested closure prototypes referenced by `Op::MakeClosure`.
     pub closure_protos: Vec<ClosureProto>,
     /// Lexically catchable `(block sym ...)` PC ranges for non-local `RETURN-FROM`.
@@ -1714,6 +1716,47 @@ impl Vm {
         Ok(true)
     }
 
+    /// Returns `true` if leading `(declare ...)` forms specify `(optimize ... (safety 0) ...)`.
+    fn body_has_safety_zero(&self, body: &[Value]) -> bool {
+        for &form in body {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let Some(head_raw) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(head_raw)) != "DECLARE" {
+                break;
+            }
+            let Ok(items) = self.heap.list_to_vec(form) else {
+                continue;
+            };
+            for &clause in &items[1..] {
+                let Ok(parts) = self.heap.list_to_vec(clause) else {
+                    continue;
+                };
+                if parts
+                    .first()
+                    .and_then(|v| v.as_symbol_raw())
+                    .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "OPTIMIZE")
+                {
+                    for &spec in &parts[1..] {
+                        if let Ok(pair) = self.heap.list_to_vec(spec)
+                            && pair.len() >= 2
+                            && pair[0]
+                                .as_symbol_raw()
+                                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "SAFETY")
+                            && pair[1].as_fixnum() == Some(0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Compile and execute a Common Lisp source string using the Tier-1 Bytecode Compiler & VM!
     pub fn compile_and_run_bytecode(&mut self, src: &str) -> Result<Value, ControlSignal> {
         let mut reader = self.make_reader(src);
@@ -2078,6 +2121,7 @@ impl Vm {
         for &sp in &body_specials {
             fn_scope.mark_special(sp);
         }
+        fn_chunk.safety_zero = self.body_has_safety_zero(body);
         for &sym in captured_env_vars {
             if !fn_scope.is_special(self, sym)
                 && fn_scope.resolve_upvalue(sym, false).is_none()
@@ -10396,12 +10440,13 @@ impl crate::Vm {
         let Some(lowered) = lowered else {
             return false;
         };
-        let Some(jit) = compile_jit_with_min_arity(
+        let Some(jit) = compile_jit_with_opts(
             &JitProgram {
                 arity: abi.frame_param_slots,
                 ops: lowered.ops,
             },
             abi.min_arity,
+            chunk.safety_zero,
         ) else {
             return false;
         };
@@ -11234,12 +11279,13 @@ pub fn compile_chunk_to_jit(chunk: &BytecodeChunk) -> Option<Arc<JitCode>> {
     for &op in &chunk.code {
         ops.push(map_simple_jit_op(chunk, op)?);
     }
-    compile_jit_with_min_arity(
+    compile_jit_with_opts(
         &JitProgram {
             arity: max_arity,
             ops,
         },
         min_arity,
+        chunk.safety_zero,
     )
 }
 

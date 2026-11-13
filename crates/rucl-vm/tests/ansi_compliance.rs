@@ -249,6 +249,18 @@ deftest_ansi!(
 );
 
 deftest_ansi!(
+    ansi_declare_optimize_safety_zero,
+    "(progn
+       (defun opt-sum-fast (n)
+         (declare (optimize (speed 3) (safety 0)))
+         (let ((acc 0))
+           (dotimes (i n acc)
+             (incf acc i))))
+       (opt-sum-fast 100))",
+    "4950"
+);
+
+deftest_ansi!(
     ansi_defstruct_constructor_predicate_and_accessors,
     "(progn
        (defstruct point x y)

@@ -2821,3 +2821,51 @@ fn jit_nth_and_last1_fast_path() {
         vec![host_op::FALLBACK_NTH, host_op::FALLBACK_NTH]
     );
 }
+
+#[test]
+fn jit_safety_zero_elides_fixnum_tag_checks() {
+    use rucl_core::Value;
+    use rucl_jit::{JitHostCallResult, JitRuntimeCtx, compile_jit_with_opts};
+
+    struct NoHost;
+    impl rucl_jit::JitHost for NoHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            _op_kind: u32,
+            _op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            None
+        }
+    }
+
+    let prog = JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    };
+    let safe_fn = compile_jit(&prog).expect("compile safe");
+    let fast_fn = compile_jit_with_opts(&prog, 2, true).expect("compile safety 0");
+
+    let mut ctx = JitRuntimeCtx::new_empty(None);
+    let mut host = NoHost;
+    assert_eq!(
+        fast_fn.call_with_ctx(
+            &[Value::from_fixnum(19), Value::from_fixnum(23)],
+            &mut ctx,
+            &mut host
+        ),
+        JitHostCallResult::Value(Value::from_fixnum(42))
+    );
+    assert!(
+        fast_fn.code_len() < safe_fn.code_len(),
+        "expected safety_zero code ({}) to be shorter than checked code ({})",
+        fast_fn.code_len(),
+        safe_fn.code_len()
+    );
+}
