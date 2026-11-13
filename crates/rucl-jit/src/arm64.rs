@@ -1921,6 +1921,138 @@ impl Arm64Assembler {
         self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
     }
 
+    /// Emit inline `(subseq seq start [end])` returning a `ShortStr` directly in registers for
+    /// `<= 6`-byte slices of ASCII `ShortStr` or `KIND_ASCII_STR`, falling back to `host_op::SUBSEQ`.
+    fn emit_subseq(
+        &mut self,
+        seq_slot: u16,
+        start_slot: u16,
+        end_slot: Option<u16>,
+        return_pc: u32,
+    ) {
+        let ra = self.load_slot(seq_slot, 9);
+        let rb = self.load_slot(start_slot, 10);
+        let argc = if end_slot.is_some() { 3 } else { 2 };
+        let cold_id = self.push_cold(ColdStub::HostFallback {
+            kind: host_op::SUBSEQ,
+            op_arg: 0,
+            arg0: None,
+            arg1: None,
+            arg_base_range: Some((seq_slot, argc)),
+            dst_slot: Some(seq_slot),
+            branch_after: None,
+            return_pc,
+        });
+        let fallback_target = BranchTarget::Cold(cold_id);
+
+        // `start` must be a non-negative fixnum.
+        self.emit(enc::tst_imm7(rb));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::asr_imm(10, rb, 3));
+        self.emit(enc::cmp_imm12(10, 0));
+        self.emit_branch(BranchKind::Cond(Cond::Lt), fallback_target);
+
+        // Path A: ShortStr (<= 6 ASCII bytes)
+        self.emit(enc::and_imm_0xff(15, ra));
+        self.emit(enc::cmp_imm12(15, 0x23));
+        let br_not_short = self.here();
+        self.emit(0);
+        self.emit_mov_imm64(14, 0x8080_8080_8080_0000);
+        self.emit(enc::tst_reg(ra, 14));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_imm(11, ra, 8));
+        self.emit(enc::and_imm_0xff(11, 11));
+        self.emit(enc::cmp_imm12(11, 6));
+        self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+        self.emit(enc::lsr_imm(13, ra, 16));
+        self.emit(enc::movz(9, 1, 0));
+        let br_short_ready = self.here();
+        self.emit(0);
+
+        // Path B: Heap KIND_ASCII_STR
+        let chk_heap = self.here();
+        self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
+        self.emit_load_vec_desc(ra, fallback_target);
+        self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::movz(9, 0, 0));
+
+        // Clamp start/end against len (x11) and require sub_len <= 6.
+        let lbl_clamp = self.here();
+        self.code[br_short_ready] = enc::b_off((lbl_clamp as i32) - (br_short_ready as i32));
+        self.emit(enc::cmp_reg(10, 11));
+        self.emit(enc::csel(10, 10, 11, Cond::Ls));
+        if let Some(es) = end_slot {
+            let rc = self.load_slot(es, 15);
+            self.emit(enc::tst_imm7(rc));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::asr_imm(15, rc, 3));
+            self.emit(enc::cmp_imm12(15, 0));
+            self.emit_branch(BranchKind::Cond(Cond::Lt), fallback_target);
+            self.emit(enc::cmp_reg(15, 11));
+            self.emit(enc::csel(15, 15, 11, Cond::Ls));
+            self.emit(enc::cmp_reg(15, 10));
+            self.emit(enc::csel(15, 15, 10, Cond::Hs));
+        } else {
+            self.emit(enc::mov_reg(15, 11));
+        }
+        self.emit(enc::subs_reg(14, 15, 10));
+        self.emit(enc::cmp_imm12(14, 6));
+        self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+
+        self.emit(enc::cmp_imm12(9, 0));
+        let br_heap_pack = self.here();
+        self.emit(0);
+
+        // ShortStr slice: shift right by start*8, mask to sub_len*8 bits.
+        self.emit(enc::lsl_imm(10, 10, 3));
+        self.emit(enc::lsrv(13, 13, 10));
+        self.emit(enc::movz(12, 0, 0));
+        self.emit(enc::cmp_imm12(14, 0));
+        let br_short_empty = self.here();
+        self.emit(0);
+        self.emit(enc::movz(15, 64, 0));
+        self.emit(enc::lsl_imm(9, 14, 3));
+        self.emit(enc::subs_reg(15, 15, 9));
+        self.emit(enc::lslv(12, 13, 15));
+        self.emit(enc::lsrv(12, 12, 15));
+        let br_short_done = self.here();
+        self.emit(0);
+
+        // Heap KIND_ASCII_STR slice: pack 0..sub_len bytes from ptr + start.
+        let lbl_heap_pack = self.here();
+        self.code[br_heap_pack] = enc::b_cond_off(Cond::Eq, (lbl_heap_pack - br_heap_pack) as i32);
+        self.emit(enc::add_lsl(13, 13, 10, 0));
+        self.emit(enc::movz(12, 0, 0));
+        self.emit(enc::movz(10, 0, 0));
+        let lbl_loop = self.here();
+        self.emit(enc::cmp_reg(10, 14));
+        let br_loop_done = self.here();
+        self.emit(0);
+        self.emit(enc::ldrb_reg(15, 13, 10));
+        self.emit(enc::lsl_imm(9, 10, 3));
+        self.emit(enc::lslv(15, 15, 9));
+        self.emit(enc::orr_reg(12, 12, 15));
+        self.emit(enc::add_x_imm12(10, 10, 1));
+        let br_back = self.here();
+        self.emit(0);
+        self.code[br_back] = enc::b_off((lbl_loop as i32) - (br_back as i32));
+
+        // Assemble ShortStr Value: (packed << 16) | (sub_len << 8) | 0x23
+        let lbl_assemble = self.here();
+        self.code[br_short_empty] =
+            enc::b_cond_off(Cond::Eq, (lbl_assemble - br_short_empty) as i32);
+        self.code[br_short_done] = enc::b_off((lbl_assemble as i32) - (br_short_done as i32));
+        self.code[br_loop_done] = enc::b_cond_off(Cond::Hs, (lbl_assemble - br_loop_done) as i32);
+        let rd = Self::dst_reg(seq_slot, 11);
+        self.emit(enc::lsl_imm(12, 12, 16));
+        self.emit(enc::lsl_imm(14, 14, 8));
+        self.emit(enc::movz(rd, 0x23, 0));
+        self.emit(enc::orr_reg(rd, rd, 14));
+        self.emit(enc::orr_reg(rd, rd, 12));
+        self.finish_slot_write(seq_slot, rd);
+    }
+
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
     /// Clobbers `x11` (`desc.len`), `x12` (`desc.kind`), `x13` (`desc.ptr`), `x14`, `x15`.
     fn emit_load_vec_desc(&mut self, ra: u8, fallback_target: BranchTarget) {
@@ -2553,6 +2685,7 @@ pub(crate) fn compile_arm64(
             JitOp::CallIndirect(argc) => Some(u16::from(*argc) + 1),
             JitOp::CallGeneric1 { .. } => Some(1),
             JitOp::SetElem(_) => Some(3),
+            JitOp::Subseq { has_end } => Some(if *has_end { 3 } else { 2 }),
             _ => None,
         })
         .max()
@@ -3762,6 +3895,14 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Position2 => {
                 asm.emit_position2(d - 2, d - 1, d - 2, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::Subseq { has_end } => {
+                if has_end {
+                    asm.emit_subseq(d - 3, d - 2, Some(d - 1), next_pc);
+                } else {
+                    asm.emit_subseq(d - 2, d - 1, None, next_pc);
+                }
                 asm.clear_mv_if_needed();
             }
             JitOp::TrimLocals(keep) => {

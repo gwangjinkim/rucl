@@ -11325,12 +11325,7 @@ impl crate::Vm {
                         arg: 0,
                     });
                 }
-                Op::Subseq(has_end) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SUBSEQ as u16,
-                    argc: if has_end { 3 } else { 2 },
-                    pushes: 1,
-                    arg: 0,
-                }),
+                Op::Subseq(has_end) => out_ops.push(JitOp::Subseq { has_end }),
                 Op::SetSymbolValue => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_SYMBOL_VALUE as u16,
                     argc: 2,
