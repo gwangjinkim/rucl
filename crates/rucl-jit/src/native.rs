@@ -58,6 +58,7 @@ pub mod host_op {
     pub const VECTOR_PUSH_EXTEND: u32 = 48;
     pub const VALUES: u32 = 49;
     pub const CONCAT_STR: u32 = 50;
+    pub const SUBSEQ: u32 = 51;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -139,6 +140,7 @@ pub mod host_op {
                 | ASSERT_FAIL
                 | SIGNAL_CONDITION
                 | SET_SUBSEQ
+                | SUBSEQ
                 | VECTOR_PUSH2
                 | VECTOR_PUSH_EXTEND
                 | FALLBACK_ADD2

@@ -273,6 +273,8 @@ pub enum Op {
     Values(u8),
     /// Fast `(concatenate 'string s0 .. s{n-1})`: pops `n` sequence args, pushes concatenated string.
     ConcatStr(u8),
+    /// Fast `(subseq seq start [end])`: pops `[seq, start, (end)]`, pushes subsequence.
+    Subseq(bool),
     /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
     CharCase {
         up: bool,
@@ -723,6 +725,7 @@ enum CompileOp {
     Gethash,
     Values,
     ConcatStr,
+    Subseq,
     Ash,
     Logand,
     Logior,
@@ -835,6 +838,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "GETHASH" => CompileOp::Gethash,
         "VALUES" => CompileOp::Values,
         "CONCATENATE" => CompileOp::ConcatStr,
+        "SUBSEQ" => CompileOp::Subseq,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -3317,6 +3321,99 @@ impl Vm {
         Ok(())
     }
 
+    #[inline(never)]
+    fn try_compile_collection_op(
+        &mut self,
+        compile_op: CompileOp,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        match compile_op {
+            CompileOp::Position if items.len() == 3 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                self.compile_expr(items[2], chunk, scope, macro_env)?;
+                chunk.emit(Op::Position2);
+                scope.stack_depth -= 1;
+                Ok(true)
+            }
+            CompileOp::FillPointer if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                chunk.emit(Op::FillPointer);
+                Ok(true)
+            }
+            CompileOp::VectorPush if items.len() == 3 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                self.compile_expr(items[2], chunk, scope, macro_env)?;
+                chunk.emit(Op::VectorPush2);
+                scope.stack_depth -= 1;
+                Ok(true)
+            }
+            CompileOp::VectorPushExtend if matches!(items.len(), 3 | 4) => {
+                for &arg in &items[1..] {
+                    self.compile_expr(arg, chunk, scope, macro_env)?;
+                }
+                let has_ext = items.len() == 4;
+                chunk.emit(Op::VectorPushExtend(has_ext));
+                scope.stack_depth -= if has_ext { 2 } else { 1 };
+                Ok(true)
+            }
+            CompileOp::Gethash if matches!(items.len(), 3 | 4) => {
+                for &arg in &items[1..] {
+                    self.compile_expr(arg, chunk, scope, macro_env)?;
+                }
+                let has_default = items.len() == 4;
+                chunk.emit(Op::Gethash(has_default));
+                scope.stack_depth -= if has_default { 2 } else { 1 };
+                Ok(true)
+            }
+            CompileOp::Values if (2..=17).contains(&items.len()) => {
+                let argc = (items.len() - 1) as u8;
+                for &arg in &items[1..] {
+                    self.compile_expr(arg, chunk, scope, macro_env)?;
+                }
+                chunk.emit(Op::Values(argc));
+                scope.stack_depth -= u16::from(argc) - 1;
+                Ok(true)
+            }
+            CompileOp::ConcatStr
+                if items.len() >= 2
+                    && items.len() <= 18
+                    && self
+                        .quoted_const_arg(items[1])
+                        .is_some_and(|spec| self.is_string_type_spec(spec)) =>
+            {
+                self.compile_concat_str(&items[2..], chunk, scope, macro_env)?;
+                Ok(true)
+            }
+            CompileOp::Subseq if matches!(items.len(), 3 | 4) => {
+                self.compile_subseq(&items[1..], chunk, scope, macro_env)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[inline(never)]
+    fn compile_subseq(
+        &mut self,
+        args: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let has_end = args.len() == 3;
+        self.compile_expr(args[0], chunk, scope, macro_env)?;
+        self.compile_expr(args[1], chunk, scope, macro_env)?;
+        if has_end {
+            self.compile_expr(args[2], chunk, scope, macro_env)?;
+        }
+        chunk.emit(Op::Subseq(has_end));
+        scope.stack_depth -= if has_end { 2 } else { 1 };
+        Ok(())
+    }
+
     fn compile_expr(
         &mut self,
         raw_form: Value,
@@ -3527,6 +3624,7 @@ impl Vm {
                             | CompileOp::Gethash
                             | CompileOp::Values
                             | CompileOp::ConcatStr
+                            | CompileOp::Subseq
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -5206,55 +5304,17 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::CharCase { up });
                     }
-                    CompileOp::Position if items.len() == 3 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        self.compile_expr(items[2], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Position2);
-                        scope.stack_depth -= 1;
-                    }
-                    CompileOp::FillPointer if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::FillPointer);
-                    }
-                    CompileOp::VectorPush if items.len() == 3 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        self.compile_expr(items[2], chunk, scope, macro_env)?;
-                        chunk.emit(Op::VectorPush2);
-                        scope.stack_depth -= 1;
-                    }
-                    CompileOp::VectorPushExtend if matches!(items.len(), 3 | 4) => {
-                        for &arg in &items[1..] {
-                            self.compile_expr(arg, chunk, scope, macro_env)?;
-                        }
-                        let has_ext = items.len() == 4;
-                        chunk.emit(Op::VectorPushExtend(has_ext));
-                        scope.stack_depth -= if has_ext { 2 } else { 1 };
-                    }
-                    CompileOp::Gethash if matches!(items.len(), 3 | 4) => {
-                        for &arg in &items[1..] {
-                            self.compile_expr(arg, chunk, scope, macro_env)?;
-                        }
-                        let has_default = items.len() == 4;
-                        chunk.emit(Op::Gethash(has_default));
-                        scope.stack_depth -= if has_default { 2 } else { 1 };
-                    }
-                    CompileOp::Values if (2..=17).contains(&items.len()) => {
-                        let argc = (items.len() - 1) as u8;
-                        for &arg in &items[1..] {
-                            self.compile_expr(arg, chunk, scope, macro_env)?;
-                        }
-                        chunk.emit(Op::Values(argc));
-                        scope.stack_depth -= u16::from(argc) - 1;
-                    }
-                    CompileOp::ConcatStr
-                        if items.len() >= 2
-                            && items.len() <= 18
-                            && self
-                                .quoted_const_arg(items[1])
-                                .is_some_and(|spec| self.is_string_type_spec(spec)) =>
-                    {
-                        self.compile_concat_str(&items[2..], chunk, scope, macro_env)?;
-                    }
+                    CompileOp::Position
+                    | CompileOp::FillPointer
+                    | CompileOp::VectorPush
+                    | CompileOp::VectorPushExtend
+                    | CompileOp::Gethash
+                    | CompileOp::Values
+                    | CompileOp::ConcatStr
+                    | CompileOp::Subseq
+                        if self.try_compile_collection_op(
+                            compile_op, &items, chunk, scope, macro_env,
+                        )? => {}
                     CompileOp::Ash if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
@@ -5761,6 +5821,7 @@ impl Vm {
                 | CompileOp::Gethash
                 | CompileOp::Values
                 | CompileOp::ConcatStr
+                | CompileOp::Subseq
                 | CompileOp::Ash
                 | CompileOp::Logand
                 | CompileOp::Logior
@@ -7483,27 +7544,12 @@ impl Vm {
             }
             host_op::CONCAT_STR => {
                 let val = crate::concat_str_values(self, args)?;
-                if let Some((1, idx)) = val.as_vector() {
-                    if self.jit_vec_descs.len() == idx as usize
-                        && self.jit_vec_fps.len() == idx as usize
-                    {
-                        let (items, _) = self.heap.vectors.items_and_dirty_mut();
-                        self.jit_vec_descs
-                            .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
-                        self.jit_vec_fps.push(-1);
-                    } else {
-                        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
-                        sync_jit_vec_descs(
-                            &mut self.jit_vec_descs,
-                            &mut self.jit_vec_fps,
-                            items,
-                            dirty,
-                            &self.heap.vector_meta,
-                        );
-                    }
-                    ctx.set_vec_descs(&self.jit_vec_descs);
-                    ctx.set_vec_fps(&self.jit_vec_fps);
-                }
+                self.sync_new_jit_vec(ctx, val);
+                Ok(val)
+            }
+            host_op::SUBSEQ => {
+                let val = self.subseq_value(args[0], args[1], args.get(2).copied())?;
+                self.sync_new_jit_vec(ctx, val);
                 Ok(val)
             }
             host_op::RUCL_INSTANCE_OF_P => {
@@ -7520,6 +7566,28 @@ impl Vm {
                 &format!("Unsupported JIT host operation kind {other}"),
                 Value::NIL,
             )),
+        }
+    }
+
+    fn sync_new_jit_vec(&mut self, ctx: &mut JitRuntimeCtx, val: Value) {
+        if let Some((1, idx)) = val.as_vector() {
+            if self.jit_vec_descs.len() == idx as usize && self.jit_vec_fps.len() == idx as usize {
+                let (items, _) = self.heap.vectors.items_and_dirty_mut();
+                self.jit_vec_descs
+                    .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
+                self.jit_vec_fps.push(-1);
+            } else {
+                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                sync_jit_vec_descs(
+                    &mut self.jit_vec_descs,
+                    &mut self.jit_vec_fps,
+                    items,
+                    dirty,
+                    &self.heap.vector_meta,
+                );
+            }
+            ctx.set_vec_descs(&self.jit_vec_descs);
+            ctx.set_vec_fps(&self.jit_vec_fps);
         }
     }
 }
@@ -9085,6 +9153,14 @@ impl Vm {
                     stack.truncate(start);
                     stack.push(res);
                 }
+                Op::Subseq(has_end) => {
+                    self.clear_stale_mv();
+                    let end = if has_end { stack.pop() } else { None };
+                    let start = stack.pop().unwrap_or(Value::NIL);
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let res = bc_try_call!(self.subseq_value(seq, start, end));
+                    stack.push(res);
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -10026,6 +10102,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::VectorPush2
             | Op::VectorPushExtend(false)
             | Op::Gethash(false)
+            | Op::Subseq(false)
             | Op::NumEq2
             | Op::Lt2
             | Op::Gt2
@@ -10127,7 +10204,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::SetGethash
             | Op::SetSlotDynamic
             | Op::VectorPushExtend(true)
-            | Op::Gethash(true) => {
+            | Op::Gethash(true)
+            | Op::Subseq(true) => {
                 if d < 3 {
                     return None;
                 }
@@ -11247,6 +11325,12 @@ impl crate::Vm {
                         arg: 0,
                     });
                 }
+                Op::Subseq(has_end) => out_ops.push(JitOp::HostCall {
+                    kind: host_op::SUBSEQ as u16,
+                    argc: if has_end { 3 } else { 2 },
+                    pushes: 1,
+                    arg: 0,
+                }),
                 Op::SetSymbolValue => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_SYMBOL_VALUE as u16,
                     argc: 2,

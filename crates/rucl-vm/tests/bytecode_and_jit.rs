@@ -681,3 +681,65 @@ fn p24_compiles_loop_setf_places_specials_and_let_over_defun() {
     assert_eq!(vm.heap.prin1(nl_items[2]), "(:NEG 99)");
     assert_eq!(vm.heap.prin1(nl_items[3]), ":OUTER");
 }
+
+#[test]
+fn p25_subseq_jit_strings_lists_and_vectors() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun p25-subseq3 (s a b) (subseq s a b))
+               (defun p25-subseq2 (s a) (subseq s a))
+               (defun p25-subseq-loop (n)
+                 (let ((s \"abcdefghij\")
+                       (sh \"abcdef\")
+                       (acc 0))
+                   (dotimes (i n acc)
+                     (incf acc (length (subseq s 1 5)))
+                     (incf acc (length (subseq sh 2 5)))
+                     (incf acc (length (subseq s 3))))))
+               (list (disassemble #'p25-subseq3)
+                     (disassemble #'p25-subseq2)
+                     (compiled-function-p #'p25-subseq3)
+                     (compiled-function-p #'p25-subseq2)
+                     (compiled-function-p #'p25-subseq-loop)
+                     (p25-subseq3 \"abcdefghij\" 1 5)
+                     (p25-subseq3 \"abcdefghij\" 1 9)
+                     (p25-subseq3 \"abcdef\" 2 5)
+                     (p25-subseq3 \"abcdef\" 4 2)
+                     (p25-subseq3 \"abcdef\" 0 99)
+                     (p25-subseq3 \"héllo-world\" 1 5)
+                     (p25-subseq2 \"abcdefghij\" 6)
+                     (p25-subseq2 \"abcdef\" 2)
+                     (p25-subseq3 '(10 20 30 40 50) 1 4)
+                     (p25-subseq2 #(10 20 30 40) 2)
+                     (p25-subseq-loop 50)))",
+        )
+        .expect("p25 subseq test failed");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let dis3 = vm.heap.prin1(items[0]);
+    let dis2 = vm.heap.prin1(items[1]);
+    assert!(
+        dis3.contains("Subseq") && !dis3.contains("CallGlobal"),
+        "expected Op::Subseq in disassembly, got: {dis3}"
+    );
+    assert!(
+        dis2.contains("Subseq") && !dis2.contains("CallGlobal"),
+        "expected Op::Subseq in disassembly, got: {dis2}"
+    );
+    assert_eq!(vm.heap.prin1(items[2]), "T");
+    assert_eq!(vm.heap.prin1(items[3]), "T");
+    assert_eq!(vm.heap.prin1(items[4]), "T");
+    assert_eq!(vm.heap.prin1(items[5]), "\"bcde\"");
+    assert_eq!(vm.heap.prin1(items[6]), "\"bcdefghi\"");
+    assert_eq!(vm.heap.prin1(items[7]), "\"cde\"");
+    assert_eq!(vm.heap.prin1(items[8]), "\"\"");
+    assert_eq!(vm.heap.prin1(items[9]), "\"abcdef\"");
+    assert_eq!(vm.heap.prin1(items[10]), "\"éllo\"");
+    assert_eq!(vm.heap.prin1(items[11]), "\"ghij\"");
+    assert_eq!(vm.heap.prin1(items[12]), "\"cdef\"");
+    assert_eq!(vm.heap.prin1(items[13]), "(20 30 40)");
+    assert_eq!(vm.heap.prin1(items[14]), "#(30 40)");
+    assert_eq!(vm.heap.prin1(items[15]), "700");
+}

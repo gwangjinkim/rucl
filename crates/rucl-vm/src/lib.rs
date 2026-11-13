@@ -4068,6 +4068,34 @@ impl Vm {
         self.struct_predicates.remove(&sym);
     }
 
+    pub(crate) fn subseq_value(
+        &mut self,
+        seq: Value,
+        start_val: Value,
+        end_val: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        let start = start_val.as_fixnum().unwrap_or(0).max(0) as usize;
+        let end_opt = end_val
+            .and_then(Value::as_fixnum)
+            .map(|n| n.max(0) as usize);
+        if let Some(sub) = self.heap.alloc_subseq_str(seq, start, end_opt) {
+            Ok(sub)
+        } else if seq.is_list() {
+            let items = self
+                .heap
+                .list_to_vec(seq)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, seq))?;
+            let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+            Ok(self.heap.list(&items[start.min(items.len())..end]))
+        } else {
+            let items = self.sequence_elements(seq)?;
+            let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
+            Ok(self
+                .heap
+                .alloc_vector(items[start.min(items.len())..end].to_vec()))
+        }
+    }
+
     pub(crate) fn fast_gethash(
         &mut self,
         key: Value,
@@ -13266,28 +13294,7 @@ impl Vm {
         self.def_builtin("CHAR", read_char_at);
         self.def_builtin("SCHAR", read_char_at);
         self.def_builtin("SUBSEQ", |vm, args| {
-            let seq = args[0];
-            let start = args[1].as_fixnum().unwrap_or(0).max(0) as usize;
-            let end_opt = args
-                .get(2)
-                .and_then(|v| v.as_fixnum())
-                .map(|n| n.max(0) as usize);
-            if let Some(sub) = vm.heap.alloc_subseq_str(seq, start, end_opt) {
-                Ok(sub)
-            } else if seq.is_list() {
-                let items = vm
-                    .heap
-                    .list_to_vec(seq)
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
-                let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
-                Ok(vm.heap.list(&items[start.min(items.len())..end]))
-            } else {
-                let items = vm.sequence_elements(seq)?;
-                let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
-                Ok(vm
-                    .heap
-                    .alloc_vector(items[start.min(items.len())..end].to_vec()))
-            }
+            vm.subseq_value(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("CONCATENATE", |vm, args| {
             concat_str_values(vm, args.get(1..).unwrap_or(&[]))
