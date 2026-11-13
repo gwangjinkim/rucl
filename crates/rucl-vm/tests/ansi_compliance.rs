@@ -261,6 +261,16 @@ deftest_ansi!(
 );
 
 deftest_ansi!(
+    ansi_concat_constant_folding,
+    "(list
+       (concatenate 'string)
+       (concatenate 'string \"a\")
+       (concatenate 'string \"a\" \"b\" \"c\")
+       (concatenate 'string \"a\" \"b\" (if t \"c\" \"d\")))",
+    "(\"\" \"a\" \"abc\" \"abc\")"
+);
+
+deftest_ansi!(
     ansi_defstruct_constructor_predicate_and_accessors,
     "(progn
        (defstruct point x y)

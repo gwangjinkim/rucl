@@ -851,10 +851,23 @@ fn run_forward_masks(
                 st.truncate(base + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::HostCall { argc, pushes, .. } => {
+            JitOp::HostCall {
+                kind, argc, pushes, ..
+            } => {
                 let base = d - u16::from(argc);
                 if pushes > 0 {
                     st.clear_slot(base);
+                    let bit = TypeMasks::bit(base);
+                    match u32::from(kind) {
+                        host_op::VECTOR_PUSH_EXTEND | host_op::FILL_POINTER => {
+                            st.fixnum |= bit;
+                            st.non_nil |= bit;
+                        }
+                        host_op::CONCAT_STR => {
+                            st.non_nil |= bit;
+                        }
+                        _ => {}
+                    }
                 }
                 st.truncate(base + u16::from(pushes));
                 push_edge(pc + 1, st);
