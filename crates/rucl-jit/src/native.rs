@@ -58,6 +58,7 @@ pub mod host_op {
     pub const VECTOR_PUSH_EXTEND: u32 = 48;
     pub const VALUES: u32 = 49;
     pub const CONCAT_STR: u32 = 50;
+    pub const SUBSEQ: u32 = 51;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -139,6 +140,7 @@ pub mod host_op {
                 | ASSERT_FAIL
                 | SIGNAL_CONDITION
                 | SET_SUBSEQ
+                | SUBSEQ
                 | VECTOR_PUSH2
                 | VECTOR_PUSH_EXTEND
                 | FALLBACK_ADD2
@@ -253,6 +255,9 @@ pub enum JitOp {
     SubConstAssignLocal {
         dst: u16,
         imm: Value,
+    },
+    Subseq {
+        has_end: bool,
     },
     JumpIfNotCmpLocal {
         cmp: JitCmp,
@@ -496,6 +501,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Eql2
         | JitOp::Cons => d.saturating_sub(2),
         JitOp::SetElem(_) => d.saturating_sub(3),
+        JitOp::Subseq { has_end } => d.saturating_sub(if has_end { 3 } else { 2 }),
         JitOp::CallIndirect(argc) => d.saturating_sub(argc as u16 + 1),
         JitOp::CallSelf(argc)
         | JitOp::TailCallSelf(argc)
@@ -667,6 +673,12 @@ fn run_forward_masks(
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Subseq { has_end } => {
+                let argc = if has_end { 3 } else { 2 };
+                st.clear_slot(d - argc);
+                st.truncate(d - argc + 1);
                 push_edge(pc + 1, st);
             }
             JitOp::Schar => {
@@ -1138,6 +1150,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Nth
+            | JitOp::Subseq { has_end: false }
             | JitOp::Schar
             | JitOp::Aref
             | JitOp::InstanceSlotSet { .. }
@@ -1152,7 +1165,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 }
                 visit_edge(pc + 1, d - 1, &mut depths, &mut work)?;
             }
-            JitOp::SetElem(_) => {
+            JitOp::SetElem(_) | JitOp::Subseq { has_end: true } => {
                 if d < 3 {
                     return None;
                 }
