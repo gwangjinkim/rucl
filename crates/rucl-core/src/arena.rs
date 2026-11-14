@@ -2096,6 +2096,18 @@ impl Heap {
         out
     }
 
+    /// Append `PRINC` representation of `val` directly into `out`.
+    #[inline]
+    pub fn princ_into(&self, val: Value, out: &mut String) {
+        self.fmt_value(val, out, false, 0);
+    }
+
+    /// Append `PRIN1` representation of `val` directly into `out`.
+    #[inline]
+    pub fn prin1_into(&self, val: Value, out: &mut String) {
+        self.fmt_value(val, out, true, 0);
+    }
+
     fn fmt_value(&self, val: Value, out: &mut String, readably: bool, depth: usize) {
         if depth > 64 {
             out.push_str("...");
