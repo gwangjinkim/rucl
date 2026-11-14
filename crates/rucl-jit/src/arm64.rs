@@ -619,6 +619,42 @@ mod enc {
     }
 
     #[inline]
+    pub fn movi_v_zero(vd: u8) -> u32 {
+        0x6f00_e400 | u32::from(vd)
+    }
+
+    #[inline]
+    pub fn ldr_q_post(qt: u8, rn: u8, imm9: i16) -> u32 {
+        0x3cc0_0400
+            | ((u32::from(imm9 as u16) & 0x1ff) << 12)
+            | (u32::from(rn) << 5)
+            | u32::from(qt)
+    }
+
+    #[inline]
+    pub fn ldr_d_post(dt: u8, rn: u8, imm9: i16) -> u32 {
+        0xfc40_0400
+            | ((u32::from(imm9 as u16) & 0x1ff) << 12)
+            | (u32::from(rn) << 5)
+            | u32::from(dt)
+    }
+
+    #[inline]
+    pub fn fmla_2d(vd: u8, vn: u8, vm: u8) -> u32 {
+        0x4e60_cc00 | (u32::from(vm) << 16) | (u32::from(vn) << 5) | u32::from(vd)
+    }
+
+    #[inline]
+    pub fn fadd_2d(vd: u8, vn: u8, vm: u8) -> u32 {
+        0x4e60_d400 | (u32::from(vm) << 16) | (u32::from(vn) << 5) | u32::from(vd)
+    }
+
+    #[inline]
+    pub fn faddp_d(dd: u8, vn: u8) -> u32 {
+        0x7e70_d800 | (u32::from(vn) << 5) | u32::from(dd)
+    }
+
+    #[inline]
     pub fn fcmp_d(dn: u8, dm: u8) -> u32 {
         0x1e60_2000 | (u32::from(dm) << 16) | (u32::from(dn) << 5)
     }
@@ -2251,6 +2287,169 @@ impl Arm64Assembler {
 
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
     /// Clobbers `x11` (`desc.len`), `x12` (`desc.kind`), `x13` (`desc.ptr`), `x14`, `x15`.
+    fn emit_neon_f64_dot_loop(
+        &mut self,
+        acc: u16,
+        vec_a: u16,
+        vec_b: u16,
+        idx: u16,
+        limit: u16,
+        end_pc: u32,
+    ) {
+        let mut fb_branches = Vec::new();
+        let rb = self.load_slot(idx, 9);
+        let rc = self.load_slot(limit, 10);
+        self.emit(enc::tst_imm7(rb));
+        fb_branches.push(self.here());
+        self.emit(0); // b.ne fallback
+        self.emit(enc::tst_imm7(rc));
+        fb_branches.push(self.here());
+        self.emit(0); // b.ne fallback
+        self.emit(enc::asr_imm(16, rb, 3)); // x16 = idx_int
+        self.emit(enc::asr_imm(17, rc, 3)); // x17 = limit_int
+        self.emit(enc::cmp_imm12(16, 0));
+        let br_neg_idx = self.here();
+        self.emit(0); // b.lt fallback
+        self.emit(enc::cmp_reg(16, 17));
+        self.emit_branch(BranchKind::Cond(Cond::Ge), BranchTarget::Op(end_pc));
+
+        // x17 = rem = limit_int - idx_int (> 0), x10 = idx_int
+        self.emit(enc::subs_reg(17, 17, 16));
+        self.emit(enc::mov_reg(10, 16));
+
+        // Guard vec_a is KIND_F64 and limit <= vec_a.len; x16 = ptr_a
+        let ra = self.load_slot(vec_a, 9);
+        self.emit(enc::and_imm_0xf(15, ra));
+        self.emit(enc::cmp_imm12(15, 4));
+        fb_branches.push(self.here());
+        self.emit(0);
+        self.emit(enc::lsr_32(11, ra));
+        self.emit(enc::ldr_w_uimm(12, 28, 84));
+        self.emit(enc::cmp_reg(11, 12));
+        let br_a_len = self.here();
+        self.emit(0); // b.hs fallback
+        self.emit(enc::ldr_uimm(14, 28, 88));
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldr_w_uimm(11, 14, 8));
+        self.emit(enc::ldr_w_uimm(12, 14, 12));
+        self.emit(enc::ldr_uimm(13, 14, 0));
+        self.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
+        fb_branches.push(self.here());
+        self.emit(0);
+        self.emit(enc::add_lsl(14, 10, 17, 0)); // limit_int
+        self.emit(enc::cmp_reg(14, 11));
+        let br_a_oob = self.here();
+        self.emit(0); // b.hi fallback
+        self.emit(enc::add_lsl(16, 13, 10, 3)); // ptr_a = vec_a.ptr + idx * 8
+
+        // Guard vec_b is KIND_F64 and limit <= vec_b.len; x13 = ptr_b
+        let rv_b = self.load_slot(vec_b, 9);
+        self.emit(enc::and_imm_0xf(15, rv_b));
+        self.emit(enc::cmp_imm12(15, 4));
+        fb_branches.push(self.here());
+        self.emit(0);
+        self.emit(enc::lsr_32(11, rv_b));
+        self.emit(enc::ldr_w_uimm(12, 28, 84));
+        self.emit(enc::cmp_reg(11, 12));
+        let br_b_len = self.here();
+        self.emit(0); // b.hs fallback
+        self.emit(enc::ldr_uimm(14, 28, 88));
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldr_w_uimm(11, 14, 8));
+        self.emit(enc::ldr_w_uimm(12, 14, 12));
+        self.emit(enc::ldr_uimm(13, 14, 0));
+        self.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
+        fb_branches.push(self.here());
+        self.emit(0);
+        self.emit(enc::add_lsl(14, 10, 17, 0)); // limit_int
+        self.emit(enc::cmp_reg(14, 11));
+        let br_b_oob = self.here();
+        self.emit(0); // b.hi fallback
+        self.emit(enc::add_lsl(13, 13, 10, 3)); // ptr_b = vec_b.ptr + idx * 8
+
+        // Guard acc is DoubleFloat and floats_len < floats_cap
+        let r_acc = self.load_slot(acc, 9);
+        self.emit(enc::and_imm_0xffff(15, r_acc));
+        self.emit(enc::cmp_imm12(15, 0x0007));
+        fb_branches.push(self.here());
+        self.emit(0);
+        self.emit(enc::lsr_32(14, r_acc));
+        self.emit(enc::ldr_w_uimm(11, 28, 48)); // floats_len
+        self.emit(enc::cmp_w_reg(14, 11));
+        let br_acc_idx = self.here();
+        self.emit(0); // b.hs fallback
+        self.emit(enc::ldr_w_uimm(12, 28, 52)); // floats_cap
+        self.emit(enc::cmp_w_reg(11, 12));
+        let br_cap = self.here();
+        self.emit(0); // b.hs fallback
+        self.emit(enc::ldr_uimm(15, 28, 40)); // floats_ptr
+        self.emit(enc::add_lsl(15, 15, 14, 3));
+        self.emit(enc::ldr_d_uimm(0, 15, 0)); // d0 = acc, v0[1] = 0.0
+        self.emit(enc::movi_v_zero(5)); // v5 = [0.0, 0.0]
+
+        // NEON 2x-unrolled loop (4 double-floats per iteration)
+        self.emit(enc::cmp_imm12(17, 4));
+        let br_skip_neon = self.here();
+        self.emit(0); // b.lt tail_check
+        let neon_loop = self.here();
+        self.emit(enc::ldr_q_post(1, 16, 16));
+        self.emit(enc::ldr_q_post(2, 13, 16));
+        self.emit(enc::ldr_q_post(3, 16, 16));
+        self.emit(enc::ldr_q_post(4, 13, 16));
+        self.emit(enc::fmla_2d(0, 1, 2));
+        self.emit(enc::fmla_2d(5, 3, 4));
+        self.emit(enc::sub_x_imm12(17, 17, 4));
+        self.emit(enc::cmp_imm12(17, 4));
+        self.emit(enc::b_cond_off(Cond::Ge, (neon_loop - self.here()) as i32));
+        self.emit(enc::fadd_2d(0, 0, 5));
+        self.emit(enc::faddp_d(0, 0));
+
+        // Scalar tail
+        let tail_check = self.here();
+        self.code[br_skip_neon] =
+            enc::b_cond_off(Cond::Lt, (tail_check - br_skip_neon) as i32);
+        self.emit(enc::cmp_imm12(17, 0));
+        let br_skip_tail = self.here();
+        self.emit(0); // b.le done_loop
+        let tail_loop = self.here();
+        self.emit(enc::ldr_d_post(1, 16, 8));
+        self.emit(enc::ldr_d_post(2, 13, 8));
+        self.emit(enc::fmadd_d(0, 1, 2, 0));
+        self.emit(enc::sub_x_imm12(17, 17, 1));
+        self.emit(enc::cmp_imm12(17, 0));
+        self.emit(enc::b_cond_off(Cond::Gt, (tail_loop - self.here()) as i32));
+
+        // Box d0 once into acc, set idx = limit, and exit loop!
+        let done_loop = self.here();
+        self.code[br_skip_tail] =
+            enc::b_cond_off(Cond::Le, (done_loop - br_skip_tail) as i32);
+        self.emit(enc::ldr_w_uimm(11, 28, 48)); // floats_len
+        self.emit(enc::ldr_uimm(13, 28, 40)); // floats_ptr
+        self.emit(enc::add_lsl(15, 13, 11, 3));
+        self.emit(enc::str_d_uimm(0, 15, 0));
+        self.emit(enc::add_w_imm12(12, 11, 1));
+        self.emit(enc::str_w_uimm(12, 28, 48));
+        self.emit(enc::lsl_32(11, 11));
+        self.emit(enc::add_x_imm12(11, 11, 0x0007));
+        self.store_slot(acc, 11);
+        let lim_val = self.load_slot(limit, 10);
+        self.store_slot(idx, lim_val);
+        self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
+
+        // Fallback patches -> fall through to normal loop
+        let fb_target = self.here();
+        for br in fb_branches {
+            self.code[br] = enc::b_cond_off(Cond::Ne, (fb_target - br) as i32);
+        }
+        self.code[br_neg_idx] = enc::b_cond_off(Cond::Lt, (fb_target - br_neg_idx) as i32);
+        for br in [br_a_len, br_b_len, br_acc_idx, br_cap] {
+            self.code[br] = enc::b_cond_off(Cond::Hs, (fb_target - br) as i32);
+        }
+        for br in [br_a_oob, br_b_oob] {
+            self.code[br] = enc::b_cond_off(Cond::Hi, (fb_target - br) as i32);
+        }
+    }
+
     fn emit_load_vec_desc(&mut self, ra: u8, fallback_target: BranchTarget) {
         self.emit(enc::and_imm_0xf(15, ra));
         self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
@@ -4566,6 +4765,94 @@ pub(crate) fn compile_arm64(
                 rhs,
                 target,
             } => {
+                // Fast NEON 2x-unrolled dot-product loop for `dotimes` / `do` over `F64` vectors!
+                let neon_dot = if matches!(cmp, JitCmp::Ge)
+                    && target as usize == pc + 2
+                    && pc + 4 < program.ops.len()
+                    && !branch_targets[pc + 1]
+                    && !branch_targets[pc + 3]
+                    && !branch_targets[pc + 4]
+                    && let JitOp::Jump(end_pc) = program.ops[pc + 1]
+                    && let JitOp::FusedArefMulAddLocal {
+                        acc,
+                        vec_a,
+                        vec_b,
+                        idx,
+                    } = program.ops[pc + 2]
+                    && idx == lhs
+                    && acc != lhs
+                    && acc != rhs
+                    && vec_a != acc
+                    && vec_b != acc
+                    && matches!(
+                        program.ops[pc + 3],
+                        JitOp::AddConstAssignLocal { dst, imm }
+                            if dst == lhs && imm.as_fixnum() == Some(1)
+                    )
+                    && matches!(program.ops[pc + 4], JitOp::Jump(back) if back as usize == pc)
+                {
+                    Some((acc, vec_a, vec_b, end_pc))
+                } else if matches!(cmp, JitCmp::Ge)
+                    && target as usize == pc + 3
+                    && pc + 5 < program.ops.len()
+                    && !branch_targets[pc + 1]
+                    && !branch_targets[pc + 2]
+                    && !branch_targets[pc + 3]
+                    && !branch_targets[pc + 4]
+                    && !branch_targets[pc + 5]
+                    && matches!(program.ops[pc + 1], JitOp::Nil)
+                    && let JitOp::Jump(end_pc) = program.ops[pc + 2]
+                    && let JitOp::FusedArefMulAddLocal {
+                        acc,
+                        vec_a,
+                        vec_b,
+                        idx,
+                    } = program.ops[pc + 3]
+                    && idx == lhs
+                    && acc != lhs
+                    && acc != rhs
+                    && vec_a != acc
+                    && vec_b != acc
+                    && matches!(
+                        program.ops[pc + 4],
+                        JitOp::AddConstAssignLocal { dst, imm }
+                            if dst == lhs && imm.as_fixnum() == Some(1)
+                    )
+                    && matches!(program.ops[pc + 5], JitOp::Jump(back) if back as usize == pc)
+                {
+                    let _ = end_pc;
+                    Some((acc, vec_a, vec_b, (pc + 1) as u32))
+                } else if matches!(cmp, JitCmp::Lt)
+                    && pc + 3 < program.ops.len()
+                    && !branch_targets[pc + 1]
+                    && !branch_targets[pc + 2]
+                    && !branch_targets[pc + 3]
+                    && let JitOp::FusedArefMulAddLocal {
+                        acc,
+                        vec_a,
+                        vec_b,
+                        idx,
+                    } = program.ops[pc + 1]
+                    && idx == lhs
+                    && acc != lhs
+                    && acc != rhs
+                    && vec_a != acc
+                    && vec_b != acc
+                    && matches!(
+                        program.ops[pc + 2],
+                        JitOp::AddConstAssignLocal { dst, imm }
+                            if dst == lhs && imm.as_fixnum() == Some(1)
+                    )
+                    && matches!(program.ops[pc + 3], JitOp::Jump(back) if back as usize == pc)
+                {
+                    Some((acc, vec_a, vec_b, target))
+                } else {
+                    None
+                };
+                if let Some((acc, vec_a, vec_b, end_pc)) = neon_dot {
+                    asm.emit_neon_f64_dot_loop(acc, vec_a, vec_b, lhs, rhs, end_pc);
+                }
+
                 let fused_jump_end = if target as usize == pc + 2
                     && pc + 1 < program.ops.len()
                     && !branch_targets[pc + 1]
