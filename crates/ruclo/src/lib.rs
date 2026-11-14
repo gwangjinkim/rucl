@@ -5,6 +5,7 @@
 
 use rucl_core::{Heap, SymbolId, Value};
 use rucl_reader::Reader;
+pub use rucl_vm::quicklisp;
 use std::fmt::Write as _;
 
 /// Unified System Manifest parsed from either an ASDF `.asd` file (`(defsystem ...)`)

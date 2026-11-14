@@ -158,16 +158,46 @@ fn main() {
 
     if !rest.is_empty() && rest[0] == "ruclo" {
         if rest.len() < 2 {
-            eprintln!("error: 'ruclo' requires an .asd file path");
+            eprintln!("error: 'ruclo' requires a subcommand (install <sys>, update) or .asd file path");
             std::process::exit(1);
         }
-        match RucloManifest::from_asd_str(&rest[1]) {
-            Ok(manifest) => {
-                print!("{}", manifest.to_ruclo_toml());
+        match rest[1].as_str() {
+            "update" => match ruclo::quicklisp::update_quicklisp_dist() {
+                Ok(info) => println!("Updated Quicklisp dist '{}' (version {})", info.name, info.version),
+                Err(e) => {
+                    eprintln!("ruclo update error: {e}");
+                    std::process::exit(1);
+                }
+            },
+            "install" => {
+                if rest.len() < 3 {
+                    eprintln!("error: 'ruclo install' requires a system name");
+                    std::process::exit(1);
+                }
+                match ruclo::quicklisp::ensure_quicklisp_system(&rest[2]) {
+                    Ok(dirs) => println!(
+                        "Installed '{}' ({} registry dir(s))",
+                        rest[2],
+                        dirs.len()
+                    ),
+                    Err(e) => {
+                        eprintln!("ruclo install error: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
-            Err(e) => {
-                eprintln!("ruclo error: {e}");
-                std::process::exit(1);
+            path_or_asd => {
+                let src = std::fs::read_to_string(path_or_asd)
+                    .unwrap_or_else(|_| path_or_asd.to_string());
+                match RucloManifest::from_asd_str(&src) {
+                    Ok(manifest) => {
+                        print!("{}", manifest.to_ruclo_toml());
+                    }
+                    Err(e) => {
+                        eprintln!("ruclo error: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         return;

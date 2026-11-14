@@ -14,6 +14,7 @@ pub mod asdf;
 pub mod bytecode;
 pub mod ecosystem_intrinsics;
 pub mod loop_expander;
+pub mod quicklisp;
 pub use bytecode::{BytecodeChunk, Op};
 
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
@@ -650,6 +651,8 @@ pub struct Vm {
     pub next_method_stack: Vec<(Vec<Value>, Vec<NextMethodStep>)>,
     /// User-defined reader macro character table (`set-macro-character`).
     pub reader_macros: HashMap<char, Value>,
+    /// User-defined dispatch reader macro character table (`set-dispatch-macro-character`).
+    pub dispatch_reader_macros: HashMap<(char, char), Value>,
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
@@ -666,6 +669,9 @@ pub struct Vm {
     pub(crate) asdf_loading: std::collections::HashSet<String>,
     pub(crate) asdf_current_dir: Option<std::path::PathBuf>,
     pub(crate) asdf_central_registry_sym: Option<SymbolId>,
+    /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
+    pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
+    pub(crate) next_foreign_addr: u64,
     /// Deterministic instruction fuel limit (`None` = unlimited, `Some(n)` = agent sandbox!).
     pub fuel_remaining: Option<u64>,
     /// Standard output capture buffer (useful for `(format nil ...)` and agent eval).
@@ -755,6 +761,7 @@ impl Vm {
             star_package_sym: None,
             next_method_stack: Vec::new(),
             reader_macros: HashMap::new(),
+            dispatch_reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
             active_restarts: vec![
                 RestartOption {
@@ -776,6 +783,8 @@ impl Vm {
             asdf_loading: std::collections::HashSet::new(),
             asdf_current_dir: None,
             asdf_central_registry_sym: None,
+            foreign_buffers: Vec::new(),
+            next_foreign_addr: 0x1000_0000,
             fuel_remaining: None,
             stdout_capture: String::new(),
             snapshots: HashMap::new(),
@@ -918,9 +927,9 @@ impl Vm {
         Ok(target)
     }
 
-    /// Expand any user-registered `set-macro-character` reader macros in `src`.
+    /// Expand any user-registered `set-macro-character` / `set-dispatch-macro-character` reader macros in `src`.
     pub fn preprocess_reader_macros(&mut self, src: &str) -> Result<String, ControlSignal> {
-        if self.reader_macros.is_empty() {
+        if self.reader_macros.is_empty() && self.dispatch_reader_macros.is_empty() {
             return Ok(src.to_string());
         }
         let chars: Vec<char> = src.chars().collect();
@@ -956,6 +965,42 @@ impl Vm {
                     i += 1;
                 }
                 continue;
+            }
+            if !self.dispatch_reader_macros.is_empty() {
+                let mut j = i + 1;
+                let mut arg_val: Option<i64> = None;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    let d = i64::from(chars[j] as u8 - b'0');
+                    arg_val = Some(arg_val.unwrap_or(0) * 10 + d);
+                    j += 1;
+                }
+                if j < chars.len()
+                    && let Some(&macro_fn) = self
+                        .dispatch_reader_macros
+                        .get(&(c, chars[j].to_ascii_uppercase()))
+                {
+                    let sub_ch = chars[j];
+                    i = j + 1;
+                    let start = i;
+                    while i < chars.len()
+                        && !chars[i].is_whitespace()
+                        && chars[i] != ')'
+                        && chars[i] != '('
+                    {
+                        i += 1;
+                    }
+                    let token_str: String = chars[start..i].iter().collect();
+                    let s_idx = self.heap.vectors.len() as u32;
+                    self.heap.vectors.push(SpecializedVector::String(token_str));
+                    let stream_val = Value::from_vector(1, s_idx);
+                    let sub_val = Value::from_char(sub_ch);
+                    let arg_v = arg_val.map_or(Value::NIL, Value::from_fixnum);
+                    let mut env = LexicalEnv::new();
+                    let expanded =
+                        self.apply_function(macro_fn, &[stream_val, sub_val, arg_v], &mut env)?;
+                    out.push_str(&self.heap.prin1(expanded));
+                    continue;
+                }
             }
             if let Some(&macro_fn) = self.reader_macros.get(&c) {
                 i += 1;
@@ -1150,11 +1195,12 @@ impl Vm {
     ) -> Result<Option<(Value, usize)>, ControlSignal> {
         let cur_pkg = self.current_package_id();
         self.heap.symbols.current_pkg = cur_pkg;
-        let processed: std::borrow::Cow<'_, str> = if self.reader_macros.is_empty() {
-            std::borrow::Cow::Borrowed(src)
-        } else {
-            std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
-        };
+        let processed: std::borrow::Cow<'_, str> =
+            if self.reader_macros.is_empty() && self.dispatch_reader_macros.is_empty() {
+                std::borrow::Cow::Borrowed(src)
+            } else {
+                std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
+            };
         let mut reader = self.make_reader(&processed);
         let Some(val) = self.read_next_with_vm(&mut reader)? else {
             return Ok(None);
@@ -11770,6 +11816,53 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
             Ok(vm.reader_macros.get(&ch).copied().unwrap_or(Value::NIL))
         });
+        self.def_builtin("MAKE-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            let _ch = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            Ok(Value::T)
+        });
+        self.def_builtin("SET-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            let disp = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            let sub = args[1]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?;
+            let key = (disp, sub.to_ascii_uppercase());
+            if args[2].is_nil() {
+                vm.dispatch_reader_macros.remove(&key);
+            } else {
+                vm.dispatch_reader_macros.insert(key, args[2]);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("GET-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            let disp = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            let sub = args[1]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?;
+            let key = (disp, sub.to_ascii_uppercase());
+            Ok(vm
+                .dispatch_reader_macros
+                .get(&key)
+                .copied()
+                .unwrap_or(Value::NIL))
+        });
+        self.def_builtin("COPY-READTABLE", |vm, args| {
+            let rt_sym_val = vm.heap.symbols.intern_cl("*READTABLE*");
+            let rt_sym = SymbolId(rt_sym_val.as_symbol_raw().unwrap());
+            let fallback = vm.heap.symbols.get(rt_sym).value;
+            let src = args.first().copied().unwrap_or(fallback);
+            if src.is_nil() {
+                let rt_tag = vm.heap.symbols.intern(":RUCL-READTABLE");
+                let rt_upcase = vm.heap.symbols.intern(":UPCASE");
+                return Ok(vm.heap.alloc_vector(vec![rt_tag, rt_upcase, Value::NIL]));
+            }
+            Ok(src)
+        });
         let rt_tag = self.heap.symbols.intern(":RUCL-READTABLE");
         let rt_upcase = self.heap.symbols.intern(":UPCASE");
         let default_rt = self.heap.alloc_vector(vec![rt_tag, rt_upcase, Value::NIL]);
@@ -13890,6 +13983,512 @@ impl Vm {
                 Ok(Value::NIL)
             }
         });
+
+        // `CL:FIND-CLASS`, `CL:CLASS-NAME`, `CL:CLASS-OF` + `SB-MOP` / `CLOSER-MOP` introspection!
+        self.def_builtin("FIND-CLASS", |vm, args| {
+            let sym_val = args.first().copied().unwrap_or(Value::NIL);
+            let errorp = args.get(1).copied().unwrap_or(Value::T);
+            if let Some(s_raw) = sym_val.as_symbol_raw()
+                && vm.class_by_name.contains_key(&SymbolId(s_raw))
+            {
+                return Ok(sym_val);
+            }
+            if errorp.is_nil() {
+                Ok(Value::NIL)
+            } else {
+                Err(vm.make_error("ERROR", "Class not found", sym_val))
+            }
+        });
+        self.def_builtin("CLASS-NAME", |vm, args| {
+            let cls = args.first().copied().unwrap_or(Value::NIL);
+            if let Some(s_raw) = cls.as_symbol_raw()
+                && vm.class_by_name.contains_key(&SymbolId(s_raw))
+            {
+                return Ok(cls);
+            }
+            if let Some((cid, _)) = cls.as_instance()
+                && let Some(meta) = vm.classes.get(cid.0 as usize)
+            {
+                return Ok(Value::from_symbol_raw(meta.name.0));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("CLASS-OF", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((cid, _)) = val.as_instance()
+                && let Some(meta) = vm.classes.get(cid.0 as usize)
+            {
+                return Ok(Value::from_symbol_raw(meta.name.0));
+            }
+            if let Some(cid) = vm.builtin_class_id(val)
+                && let Some(meta) = vm.classes.get(cid.0 as usize)
+            {
+                return Ok(Value::from_symbol_raw(meta.name.0));
+            }
+            Ok(vm.heap.symbols.intern_cl("T"))
+        });
+
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-SLOTS", |vm, args| {
+            let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL)) else {
+                return Ok(Value::NIL);
+            };
+            let mut defs = Vec::with_capacity(meta.slots.len());
+            for (s_name, initarg, initform) in meta.slots {
+                defs.push(vm.make_slot_def(s_name, initarg, initform));
+            }
+            Ok(vm.heap.list(&defs))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-DIRECT-SLOTS", |vm, args| {
+            let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL)) else {
+                return Ok(Value::NIL);
+            };
+            let mut defs = Vec::with_capacity(meta.slots.len());
+            for (s_name, initarg, initform) in meta.slots {
+                defs.push(vm.make_slot_def(s_name, initarg, initform));
+            }
+            Ok(vm.heap.list(&defs))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-NAME", |vm, args| {
+            let sd = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = sd.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-INITARGS", |vm, args| {
+            let sd = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = sd.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+                && !vec[2].is_nil()
+            {
+                let ia = vec[2];
+                return Ok(vm.heap.list(&[ia]));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-INITFORM", |vm, args| {
+            let sd = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = sd.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 4
+            {
+                return Ok(vec[3]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-PRECEDENCE-LIST", |vm, args| {
+            let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL)) else {
+                return Ok(Value::NIL);
+            };
+            let cpl_vals: Vec<Value> = meta
+                .cpl
+                .iter()
+                .filter_map(|cid| vm.classes.get(cid.0 as usize))
+                .map(|m| Value::from_symbol_raw(m.name.0))
+                .collect();
+            Ok(vm.heap.list(&cpl_vals))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-DIRECT-SUPERCLASSES", |vm, args| {
+            let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL)) else {
+                return Ok(Value::NIL);
+            };
+            let supers: Vec<Value> = meta
+                .cpl
+                .iter()
+                .skip(1)
+                .take(1)
+                .filter_map(|cid| vm.classes.get(cid.0 as usize))
+                .map(|m| Value::from_symbol_raw(m.name.0))
+                .collect();
+            Ok(vm.heap.list(&supers))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "FINALIZE-INHERITANCE", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "ENSURE-FINALIZED", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-FINALIZED-P", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-MOP", "GENERIC-FUNCTION-METHODS", |vm, args| {
+            let gf_val = args.first().copied().unwrap_or(Value::NIL);
+            let gf_id = if let Some(s_raw) = gf_val.as_symbol_raw() {
+                vm.heap.symbols.get(SymbolId(s_raw)).function.as_function()
+            } else {
+                gf_val.as_function()
+            };
+            if let Some((3, idx)) = gf_id
+                && let Some(gf) = vm.generics.get(idx as usize)
+            {
+                let mut m_vals = Vec::with_capacity(gf.methods.len());
+                let m_tag = vm.heap.symbols.intern(":RUCL-METHOD");
+                for m in &gf.methods {
+                    let specs: Vec<Value> = m
+                        .specializers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, sp)| {
+                            if let Some(Some(eql_v)) = m.eql_specializers.get(i) {
+                                *eql_v
+                            } else if let Some(cid) = sp {
+                                vm.classes
+                                    .get(cid.0 as usize)
+                                    .map_or(Value::T, |c| Value::from_symbol_raw(c.name.0))
+                            } else {
+                                Value::T
+                            }
+                        })
+                        .collect();
+                    let specs_list = vm.heap.list(&specs);
+                    let qual = match m.qualifier {
+                        MethodQualifier::Primary => Value::NIL,
+                        MethodQualifier::Before => vm.heap.symbols.intern(":BEFORE"),
+                        MethodQualifier::After => vm.heap.symbols.intern(":AFTER"),
+                        MethodQualifier::Around => vm.heap.symbols.intern(":AROUND"),
+                    };
+                    let m_vec = vm.heap.alloc_vector(vec![m_tag, specs_list, qual]);
+                    m_vals.push(m_vec);
+                }
+                return Ok(vm.heap.list(&m_vals));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-MOP", "METHOD-SPECIALIZERS", |vm, args| {
+            let m = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = m.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-MOP", "METHOD-QUALIFIERS", |vm, args| {
+            let m = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = m.as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+                && !vec[2].is_nil()
+            {
+                let q = vec[2];
+                return Ok(vm.heap.list(&[q]));
+            }
+            Ok(Value::NIL)
+        });
+
+        // Additional `SB-EXT`, `SB-SYS`, `SB-ALIEN`, and `CFFI` compatibility!
+        self.def_builtin_in_pkg("SB-EXT", "RESTRICT-COMPILER-POLICY", |_, _| Ok(Value::NIL));
+        self.def_builtin_in_pkg("SB-EXT", "DEFINE-HASH-TABLE-TEST", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::T))
+        });
+        self.def_builtin_in_pkg("SB-EXT", "EXIT", |_, args| {
+            let code = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(0) as i32;
+            std::process::exit(code);
+        });
+        self.def_builtin_in_pkg("SB-EXT", "QUIT", |_, args| {
+            let code = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(0) as i32;
+            std::process::exit(code);
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP+", |_, args| {
+            let base = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0);
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0);
+            Ok(Value::from_fixnum(base.wrapping_add(off)))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP-REF-8", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 1)?;
+            Ok(Value::from_fixnum(i64::from(b[0])))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP-REF-16", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 2)?;
+            Ok(Value::from_fixnum(i64::from(u16::from_le_bytes([b[0], b[1]]))))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP-REF-32", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 4)?;
+            Ok(Value::from_fixnum(i64::from(u32::from_le_bytes([
+                b[0], b[1], b[2], b[3],
+            ]))))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SAP-REF-64", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 8)?;
+            let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            Ok(Value::from_fixnum(v as i64))
+        });
+        self.eval_str(
+            "(progn
+               (defmacro sb-sys:with-pinned-objects (objs &rest body)
+                 (declare (ignore objs))
+                 `(progn ,@body))
+               (defmacro sb-sys:without-gcing (&rest body)
+                 `(progn ,@body)))",
+        )
+        .expect("SB-SYS macros must compile cleanly");
+
+        let _ = self
+            .heap
+            .symbols
+            .make_package("SB-ALIEN", &[], &[cl_pkg]);
+        self.def_builtin_in_pkg("SB-ALIEN", "LOAD-SHARED-OBJECT", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::T))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "SAP-ALIEN", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "ALIEN-SAP", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+
+        // `CFFI` safe-Rust foreign-memory & type/enum/struct compatibility package!
+        let _ = self.heap.symbols.make_package(
+            "CFFI",
+            &["CFFI-SYS"],
+            &[cl_pkg],
+        );
+        self.def_builtin_in_pkg("CFFI", "NULL-POINTER", |_, _| Ok(Value::from_fixnum(0)));
+        self.def_builtin_in_pkg("CFFI", "NULL-POINTER-P", |_, args| {
+            let p = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0);
+            Ok(if p == 0 { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("CFFI", "POINTERP", |_, args| {
+            Ok(if args.first().and_then(|v| v.as_fixnum()).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin_in_pkg("CFFI", "POINTER-ADDRESS", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+        self.def_builtin_in_pkg("CFFI", "MAKE-POINTER", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        });
+        self.def_builtin_in_pkg("CFFI", "INC-POINTER", |_, args| {
+            let base = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0);
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0);
+            Ok(Value::from_fixnum(base.wrapping_add(off)))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-TYPE-SIZE", |vm, args| {
+            let ty = args.first().map(|&v| vm.designator_str(v)).unwrap_or_default();
+            Ok(Value::from_fixnum(Self::cffi_type_size(&ty) as i64))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-ALLOC", |vm, args| {
+            let ty_val = args.first().copied().unwrap_or(Value::NIL);
+            let ty_name = vm.designator_str(ty_val);
+            let elem_sz = Self::cffi_type_size(&ty_name);
+            let mut count = 1_usize;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "COUNT" {
+                    count = pair[1].as_fixnum().unwrap_or(1).max(1) as usize;
+                }
+            }
+            let addr = vm.foreign_alloc_bytes(elem_sz * count);
+            Ok(Value::from_fixnum(addr as i64))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-FREE", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            vm.foreign_free_addr(addr);
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("CFFI", "MEM-REF", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let ty = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            let off = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            vm.cffi_read_typed(addr.wrapping_add(off), &ty)
+        });
+        self.def_builtin_in_pkg("CFFI", "MEM-AREF", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let ty = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            let idx = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0).max(0) as u64;
+            let sz = Self::cffi_type_size(&ty) as u64;
+            vm.cffi_read_typed(addr.wrapping_add(idx * sz), &ty)
+        });
+        self.def_builtin_in_pkg("CFFI", "%MEM-SET", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let ty = vm.designator_str(args.get(2).copied().unwrap_or(Value::NIL));
+            let off = args.get(3).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            vm.cffi_write_typed(addr.wrapping_add(off), &ty, val)
+        });
+        self.eval_str(
+            "(progn
+               (defsetf cffi:mem-ref (ptr type &optional (offset 0)) (val)
+                 `(cffi::%mem-set ,val ,ptr ,type ,offset))
+               (defsetf cffi:mem-aref (ptr type &optional (index 0)) (val)
+                 `(cffi::%mem-set ,val ,ptr ,type (* ,index (cffi:foreign-type-size ,type))))
+               (defmacro cffi:with-foreign-object (binding &rest body)
+                 (let ((var (car binding))
+                       (type (cadr binding))
+                       (count (or (caddr binding) 1)))
+                   `(let ((,var (cffi:foreign-alloc ,type :count ,count)))
+                      (unwind-protect
+                           (progn ,@body)
+                        (cffi:foreign-free ,var)))))
+               (defmacro cffi:defctype (name base-type &optional doc)
+                 (declare (ignore name base-type doc))
+                 nil)
+               (defmacro cffi:define-foreign-library (name &rest clauses)
+                 (declare (ignore clauses))
+                 `',name)
+               (defmacro cffi:use-foreign-library (name)
+                 `',name))",
+        )
+        .expect("CFFI macros must compile cleanly");
+    }
+
+    fn foreign_alloc_bytes(&mut self, bytes: usize) -> u64 {
+        let len = bytes.max(1);
+        let addr = self.next_foreign_addr;
+        let stride = (len as u64).next_multiple_of(4096).max(4096);
+        self.next_foreign_addr = self.next_foreign_addr.saturating_add(stride);
+        self.foreign_buffers.push((addr, vec![0_u8; len]));
+        addr
+    }
+
+    fn foreign_free_addr(&mut self, addr: u64) {
+        self.foreign_buffers.retain(|(base, _)| *base != addr);
+    }
+
+    fn foreign_read_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, ControlSignal> {
+        for (base, buf) in &self.foreign_buffers {
+            let end = base.saturating_add(buf.len() as u64);
+            if addr >= *base && addr.saturating_add(len as u64) <= end {
+                let off = (addr - *base) as usize;
+                return Ok(buf[off..off + len].to_vec());
+            }
+        }
+        Err(self.make_error(
+            "ERROR",
+            "Invalid or out-of-bounds foreign memory read",
+            Value::from_fixnum(addr as i64),
+        ))
+    }
+
+    fn foreign_write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), ControlSignal> {
+        for (base, buf) in &mut self.foreign_buffers {
+            let end = base.saturating_add(buf.len() as u64);
+            if addr >= *base && addr.saturating_add(data.len() as u64) <= end {
+                let off = (addr - *base) as usize;
+                buf[off..off + data.len()].copy_from_slice(data);
+                return Ok(());
+            }
+        }
+        Err(self.make_error(
+            "ERROR",
+            "Invalid or out-of-bounds foreign memory write",
+            Value::from_fixnum(addr as i64),
+        ))
+    }
+
+    fn cffi_type_size(ty: &str) -> usize {
+        match ty.to_ascii_uppercase().as_str() {
+            "CHAR" | "UCHAR" | "UNSIGNED-CHAR" | "INT8" | "UINT8" => 1,
+            "SHORT" | "USHORT" | "UNSIGNED-SHORT" | "INT16" | "UINT16" => 2,
+            "INT" | "UINT" | "UNSIGNED-INT" | "INT32" | "UINT32" | "FLOAT" => 4,
+            _ => 8,
+        }
+    }
+
+    fn resolve_class_meta(&self, val: Value) -> Option<ClassMeta> {
+        if let Some(s_raw) = val.as_symbol_raw()
+            && let Some(&cid) = self.class_by_name.get(&SymbolId(s_raw))
+        {
+            return self.classes.get(cid.0 as usize).cloned();
+        }
+        if let Some((cid, _)) = val.as_instance() {
+            return self.classes.get(cid.0 as usize).cloned();
+        }
+        None
+    }
+
+    fn make_slot_def(
+        &mut self,
+        s_name: SymbolId,
+        initarg: Option<SymbolId>,
+        initform: Value,
+    ) -> Value {
+        let tag = self.heap.symbols.intern(":RUCL-SLOT-DEF");
+        let ia = initarg.map_or(Value::NIL, |id| Value::from_symbol_raw(id.0));
+        self.heap
+            .alloc_vector(vec![tag, Value::from_symbol_raw(s_name.0), ia, initform])
+    }
+
+    fn cffi_read_typed(&mut self, addr: u64, ty: &str) -> Result<Value, ControlSignal> {
+        let sz = Self::cffi_type_size(ty);
+        let b = self.foreign_read_bytes(addr, sz)?;
+        Ok(match ty.to_ascii_uppercase().as_str() {
+            "CHAR" | "INT8" => Value::from_fixnum(i64::from(b[0] as i8)),
+            "UCHAR" | "UNSIGNED-CHAR" | "UINT8" => Value::from_fixnum(i64::from(b[0])),
+            "SHORT" | "INT16" => Value::from_fixnum(i64::from(i16::from_le_bytes([b[0], b[1]]))),
+            "USHORT" | "UNSIGNED-SHORT" | "UINT16" => {
+                Value::from_fixnum(i64::from(u16::from_le_bytes([b[0], b[1]])))
+            }
+            "INT" | "INT32" => {
+                Value::from_fixnum(i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            }
+            "UINT" | "UNSIGNED-INT" | "UINT32" => {
+                Value::from_fixnum(i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            }
+            "FLOAT" => {
+                let f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Value::from_f32(f)
+            }
+            "DOUBLE" => {
+                let d = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                self.heap.alloc_f64(d)
+            }
+            _ => {
+                let v = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                Value::from_fixnum(v)
+            }
+        })
+    }
+
+    fn cffi_write_typed(
+        &mut self,
+        addr: u64,
+        ty: &str,
+        val: Value,
+    ) -> Result<Value, ControlSignal> {
+        let n = val.as_fixnum().unwrap_or(0);
+        match ty.to_ascii_uppercase().as_str() {
+            "CHAR" | "INT8" | "UCHAR" | "UNSIGNED-CHAR" | "UINT8" => {
+                self.foreign_write_bytes(addr, &[n as u8])?;
+            }
+            "SHORT" | "INT16" | "USHORT" | "UNSIGNED-SHORT" | "UINT16" => {
+                self.foreign_write_bytes(addr, &(n as i16).to_le_bytes())?;
+            }
+            "INT" | "INT32" | "UINT" | "UNSIGNED-INT" | "UINT32" => {
+                self.foreign_write_bytes(addr, &(n as i32).to_le_bytes())?;
+            }
+            "FLOAT" => {
+                let f = self.num_to_f64(val)? as f32;
+                self.foreign_write_bytes(addr, &f.to_le_bytes())?;
+            }
+            "DOUBLE" => {
+                let d = self.num_to_f64(val)?;
+                self.foreign_write_bytes(addr, &d.to_le_bytes())?;
+            }
+            _ => {
+                self.foreign_write_bytes(addr, &n.to_le_bytes())?;
+            }
+        }
+        Ok(val)
     }
 
     /// Bootstrap standard ANSI Common Lisp macros & list utilities in Common Lisp itself!

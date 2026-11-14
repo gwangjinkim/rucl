@@ -986,5 +986,70 @@ impl Vm {
                `(asdf::%register-system ',name ',options))",
         )
         .expect("ASDF:DEFSYSTEM macro must compile cleanly");
+
+        // Register `QL` (`QUICKLISP`, `QUICKLISP-CLIENT`) with automatic network fetch/extract!
+        let _ = self.heap.symbols.make_package(
+            "QL",
+            &["QUICKLISP", "QUICKLISP-CLIENT"],
+            &[cl_pkg],
+        );
+        self.def_builtin_in_pkg("QL", "QUICKLOAD", |vm, args| {
+            let sys_arg = args.first().copied().unwrap_or(Value::NIL);
+            let sys_vals = if sys_arg.is_nil() {
+                Vec::new()
+            } else if sys_arg.is_cons() {
+                vm.heap.list_to_vec(sys_arg).unwrap_or_else(|_| vec![sys_arg])
+            } else {
+                vec![sys_arg]
+            };
+
+            let mut loaded_names = Vec::new();
+            for sv in sys_vals {
+                let name = canon_name(vm, sv);
+                if !vm.asdf_find_system(&name, false)? {
+                    let dirs = crate::quicklisp::ensure_quicklisp_system(&name)
+                        .map_err(|e| vm.make_error("ERROR", &e, sv))?;
+                    if let Some(reg_sym) = vm.asdf_central_registry_sym {
+                        let mut cur = vm.heap.symbols.get(reg_sym).value;
+                        for dir in dirs {
+                            let dir_str = format!("{}/", dir.display());
+                            let dir_val = vm.heap.alloc_str(&dir_str);
+                            cur = vm.heap.cons(dir_val, cur);
+                        }
+                        vm.heap.symbols.get_mut(reg_sym).value = cur;
+                    }
+                }
+                vm.asdf_load_system(&name)?;
+                loaded_names.push(sv);
+            }
+            if sys_arg.is_cons() {
+                Ok(vm.heap.list(&loaded_names))
+            } else {
+                Ok(sys_arg)
+            }
+        });
+        self.def_builtin_in_pkg("QL", "UPDATE-ALL-DISTS", |vm, _| {
+            let info = crate::quicklisp::update_quicklisp_dist()
+                .map_err(|e| vm.make_error("ERROR", &e, Value::NIL))?;
+            Ok(vm.heap.alloc_str(&info.version))
+        });
+        self.def_builtin_in_pkg("QL", "SYSTEM-APROPOS", |vm, args| {
+            let term = args
+                .first()
+                .map(|&v| canon_name(vm, v))
+                .unwrap_or_default();
+            let home = crate::quicklisp::ruclo_home_dir();
+            let dist = crate::quicklisp::QuicklispDist::load_or_fetch(&home, false)
+                .map_err(|e| vm.make_error("ERROR", &e, Value::NIL))?;
+            let mut matches: Vec<String> = dist
+                .systems
+                .keys()
+                .filter(|k| k.contains(&term))
+                .cloned()
+                .collect();
+            matches.sort();
+            let vals: Vec<Value> = matches.iter().map(|m| vm.heap.alloc_str(m)).collect();
+            Ok(vm.heap.list(&vals))
+        });
     }
 }
