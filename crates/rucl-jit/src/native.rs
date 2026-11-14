@@ -97,6 +97,7 @@ pub mod host_op {
     pub const FALLBACK_LAST1: u32 = 0x8020;
     pub const FALLBACK_ASSOC: u32 = 0x8021;
     pub const FALLBACK_LOGBITP: u32 = 0x8022;
+    pub const FALLBACK_MEMBER2: u32 = 0x8023;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -304,6 +305,7 @@ pub enum JitOp {
     Nth,
     Last1,
     Assoc,
+    Member2,
     Consp,
     Listp,
     Aref,
@@ -330,6 +332,8 @@ pub enum JitOp {
     SetCellLocal(u16),
     GetUpval(u16),
     SetUpval(u16),
+    GetGlobal(u32),
+    SetGlobal(u32),
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -451,6 +455,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::GetLocal(_)
         | JitOp::GetCellLocal(_)
         | JitOp::GetUpval(_)
+        | JitOp::GetGlobal(_)
         | JitOp::AddLocalLocal { .. }
         | JitOp::SubLocalLocal { .. }
         | JitOp::AddLocalConst { .. }
@@ -489,6 +494,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::BindMV1
         | JitOp::SetCellLocal(_)
         | JitOp::SetUpval(_)
+        | JitOp::SetGlobal(_)
         | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
@@ -504,6 +510,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Position2
         | JitOp::Nth
         | JitOp::Assoc
+        | JitOp::Member2
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
@@ -620,7 +627,7 @@ fn run_forward_masks(
                 }
                 push_edge(pc + 1, st);
             }
-            JitOp::Nil | JitOp::GetCellLocal(_) | JitOp::GetUpval(_) => {
+            JitOp::Nil | JitOp::GetCellLocal(_) | JitOp::GetUpval(_) | JitOp::GetGlobal(_) => {
                 st.clear_slot(d);
                 push_edge(pc + 1, st);
             }
@@ -679,13 +686,14 @@ fn run_forward_masks(
             }
             JitOp::Cmp2(_)
             | JitOp::Eq2
-        | JitOp::Logbitp
+            | JitOp::Logbitp
             | JitOp::Eql2
             | JitOp::CharEq2
             | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Nth
-        | JitOp::Assoc
+            | JitOp::Assoc
+            | JitOp::Member2
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
@@ -713,7 +721,7 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::ClearMV | JitOp::SetCellLocal(_) | JitOp::SetUpval(_) => {
+            JitOp::ClearMV | JitOp::SetCellLocal(_) | JitOp::SetUpval(_) | JitOp::SetGlobal(_) => {
                 push_edge(pc + 1, st);
             }
             JitOp::Length | JitOp::FillPointer => {
@@ -1127,7 +1135,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Dup
             | JitOp::GetLocal(_)
             | JitOp::GetCellLocal(_)
-            | JitOp::GetUpval(_) => {
+            | JitOp::GetUpval(_)
+            | JitOp::GetGlobal(_) => {
                 if matches!(op, JitOp::Dup) && d == 0 {
                     return None;
                 }
@@ -1171,7 +1180,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Nth
-        | JitOp::Assoc
+            | JitOp::Assoc
+            | JitOp::Member2
             | JitOp::Subseq { has_end: false }
             | JitOp::Schar
             | JitOp::Aref
@@ -1180,7 +1190,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::SetCdr
             | JitOp::Cmp2(_)
             | JitOp::Eq2
-        | JitOp::Logbitp
+            | JitOp::Logbitp
             | JitOp::Eql2
             | JitOp::Cons => {
                 if d < 2 {
@@ -1213,6 +1223,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Plusp
             | JitOp::BindMV1
             | JitOp::SetUpval(_)
+            | JitOp::SetGlobal(_)
             | JitOp::CallGeneric1 { .. } => {
                 if d == 0 {
                     return None;
@@ -1536,6 +1547,8 @@ pub struct JitRuntimeCtx {
     pub closure_upvals_meta_ptr: *const u64,
     pub closure_upvals_data_ptr: *const u32,
     pub closure_upvals_data_len: u32,
+    pub symbols_len: u32,
+    pub symbols_ptr: *mut rucl_core::SymbolEntry,
 }
 
 impl JitRuntimeCtx {
@@ -1575,7 +1588,16 @@ impl JitRuntimeCtx {
             closure_upvals_meta_ptr: std::ptr::null(),
             closure_upvals_data_ptr: std::ptr::null(),
             closure_upvals_data_len: 0,
+            symbols_len: 0,
+            symbols_ptr: std::ptr::null_mut(),
         }
+    }
+
+    /// Expose `SymbolTable` entries (`sizeof == 64`, `offset_of(value) == 0`) for inline `GetGlobal`/`SetGlobal`.
+    #[inline]
+    pub fn set_symbols(&mut self, symbols: &mut [rucl_core::SymbolEntry]) {
+        self.symbols_len = symbols.len().min(u32::MAX as usize) as u32;
+        self.symbols_ptr = symbols.as_mut_ptr();
     }
 
     /// Expose `Vm::lexical_cells` for inline `GetCellLocal`/`SetCellLocal`/`GetUpval`/`SetUpval`.

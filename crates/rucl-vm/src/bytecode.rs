@@ -205,6 +205,8 @@ pub enum Op {
     Nth,
     /// Fast 2-arg ASSOC: pops `[key, alist]`, pushes matching cons pair or NIL.
     Assoc,
+    /// Fast 2-arg MEMBER: pops `[item, list]`, pushes matching cons tail or NIL.
+    Member2,
     /// Fast 1-arg LAST: pops `[list]`, pushes last cons cell or atom.
     Last1,
     /// Fast sequence length: pops `[seq]`, pushes fixnum length.
@@ -1116,6 +1118,44 @@ impl<'a> CaptureScan<'a> {
                         }
                         "LAMBDA" => {
                             self.scan_lambda(form);
+                            return;
+                        }
+                        "MAPCAR"
+                            if items.len() == 3
+                                && self.heap.symbols.get(head_sym).package
+                                    == self.heap.symbols.cl_pkg =>
+                        {
+                            let mut fn_expr = items[1];
+                            if let Ok(parts) = self.heap.list_to_vec(fn_expr)
+                                && parts.len() == 2
+                                && parts[0].as_symbol_raw().is_some_and(|s| {
+                                    self.heap.symbols.name(SymbolId(s)) == "FUNCTION"
+                                })
+                            {
+                                fn_expr = parts[1];
+                            }
+                            if let Ok(lparts) = self.heap.list_to_vec(fn_expr)
+                                && lparts.len() >= 2
+                                && lparts[0].as_symbol_raw().is_some_and(|s| {
+                                    self.heap.symbols.name(SymbolId(s)) == "LAMBDA"
+                                })
+                                && let Ok(params) = self.heap.list_to_vec(lparts[1])
+                                && params.len() == 1
+                                && let Some(p_raw) = params[0].as_symbol_raw()
+                                && !self.heap.symbols.name(SymbolId(p_raw)).starts_with('&')
+                            {
+                                self.scan(items[2], in_closure);
+                                let saved = self.shadowed_vars.len();
+                                self.shadowed_vars.push(SymbolId(p_raw));
+                                for &b in &lparts[2..] {
+                                    self.scan(b, in_closure);
+                                }
+                                self.shadowed_vars.truncate(saved);
+                                return;
+                            }
+                            for &arg in &items[1..] {
+                                self.scan(arg, in_closure);
+                            }
                             return;
                         }
                         "THE" | "BLOCK" | "RETURN-FROM" => {
@@ -5689,6 +5729,12 @@ impl Vm {
                             scope.stack_depth = saved_depth + 1;
                         }
                     }
+                    CompileOp::Member if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Member2);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::Funcall => {
                         if items.len() < 2 {
                             return Err(self.make_error(
@@ -6318,22 +6364,24 @@ impl Vm {
         let init_cur = self.heap.list(&[setq_sym, g_cur, g_seq]);
         let fast_branch = self.heap.list(&[progn_sym, init_cur, tb, tail_check]);
 
-        let fallback_fn = if matches!(fn_kind, ListHofFn::Dynamic) {
-            g_fn
+        let dispatch = if matches!(kind, ListHofKind::Mapcar) {
+            fast_branch
         } else {
-            fn_form
+            let fallback_fn = if matches!(fn_kind, ListHofFn::Dynamic) {
+                g_fn
+            } else {
+                fn_form
+            };
+            let hof_fn_ref = self
+                .heap
+                .list(&[function_sym, Value::from_symbol_raw(hof_sym.0)]);
+            let fallback_branch = self
+                .heap
+                .list(&[funcall_sym, hof_fn_ref, fallback_fn, g_seq]);
+            let listp_guard = self.heap.list(&[listp_sym, g_seq]);
+            self.heap
+                .list(&[if_sym, listp_guard, fast_branch, fallback_branch])
         };
-        let hof_fn_ref = self
-            .heap
-            .list(&[function_sym, Value::from_symbol_raw(hof_sym.0)]);
-        let fallback_branch = self
-            .heap
-            .list(&[funcall_sym, hof_fn_ref, fallback_fn, g_seq]);
-
-        let listp_guard = self.heap.list(&[listp_sym, g_seq]);
-        let dispatch = self
-            .heap
-            .list(&[if_sym, listp_guard, fast_branch, fallback_branch]);
         let let_form = self.heap.list(&[let_sym, bindings_list, dispatch]);
         let block_form = self.heap.list(&[block_sym, g_blk, let_form]);
         self.compile_expr(block_form, chunk, scope, macro_env)
@@ -7793,6 +7841,7 @@ impl Vm {
             host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
             host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
             host_op::FALLBACK_ASSOC => self.assoc_fast(args[0], args[1]),
+            host_op::FALLBACK_MEMBER2 => self.member2_fast(args[0], args[1]),
             host_op::FALLBACK_LOGBITP => self.logbitp_fast(args[0], args[1]),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
                 let c = args[0]
@@ -7978,6 +8027,24 @@ impl Vm {
             ctx.set_lexical_cells(&mut self.lexical_cells);
         } else {
             ctx.set_lexical_cells(&mut []);
+        }
+        ctx.set_symbols(self.heap.symbols.entries_slice_mut());
+    }
+
+    pub(crate) fn member2_fast(&self, item: Value, list: Value) -> Result<Value, ControlSignal> {
+        let mut curr = list;
+        loop {
+            if curr == Value::NIL {
+                return Ok(Value::NIL);
+            }
+            if !curr.is_cons() {
+                return Err(self.make_error("TYPE-ERROR", "Expected proper list in MEMBER", curr));
+            }
+            let elem = self.heap.car(curr).unwrap_or(Value::NIL);
+            if self.values_eql(item, elem) {
+                return Ok(curr);
+            }
+            curr = self.heap.cdr(curr).unwrap_or(Value::NIL);
         }
     }
 
@@ -9323,6 +9390,13 @@ impl Vm {
                     let val = self.assoc_fast(key, alist)?;
                     stack.push(val);
                 }
+                Op::Member2 => {
+                    self.clear_stale_mv();
+                    let list = stack.pop().unwrap_or(Value::NIL);
+                    let item = stack.pop().unwrap_or(Value::NIL);
+                    let val = self.member2_fast(item, list)?;
+                    stack.push(val);
+                }
                 Op::Length => {
                     self.clear_stale_mv();
                     let seq = stack.pop().unwrap_or(Value::NIL);
@@ -10026,6 +10100,16 @@ impl Vm {
         for (pc, op) in chunk.code.iter().enumerate() {
             let _ = writeln!(out, "  {pc:04}: {op:?}");
         }
+        for (idx, proto) in chunk.closure_protos.iter().enumerate() {
+            let sub = &self.bytecode_chunks[proto.bc_idx as usize];
+            let _ = writeln!(
+                out,
+                "\n--- closure proto #{idx} (bc #{}, jit={}) ---",
+                proto.bc_idx,
+                sub.jit_code.is_some()
+            );
+            out.push_str(&self.disassemble_chunk(sub));
+        }
         out
     }
 
@@ -10084,13 +10168,14 @@ impl BytecodeChunk {
     pub fn has_backward_jump(&self) -> bool {
         self.code.iter().enumerate().any(|(pc, op)| {
             op.branch_target().is_some_and(|t| (t as usize) <= pc)
-                || matches!(op, Op::TailCallSelf(_))
+                || matches!(op, Op::TailCallSelf(_) | Op::CallSelf(_))
+                || matches!(op, Op::CallGlobal { sym, .. } if self.allow_self_call && self.name == Some(*sym))
         })
     }
 }
 
-const fn is_inline_jit_const(v: Value) -> bool {
-    !v.is_cons()
+const fn is_inline_jit_const(_v: Value) -> bool {
+    true
 }
 
 #[derive(Copy, Clone)]
@@ -10218,6 +10303,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Nth => JitOp::Nth,
         Op::Last1 => JitOp::Last1,
         Op::Assoc => JitOp::Assoc,
+        Op::Member2 => JitOp::Member2,
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
@@ -10427,6 +10513,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Div2
             | Op::Nth
             | Op::Assoc
+            | Op::Member2
             | Op::Ash
             | Op::Logand2
             | Op::Logior2
@@ -11187,6 +11274,7 @@ impl crate::Vm {
                     {
                         merge_callees(&mut callees, &[(sym, fn_val)]);
 
+                        let callee_name = self.bytecode_chunks[callee_bc as usize].name;
                         let callee_len = self.bytecode_chunks[callee_bc as usize].code.len();
                         let callee_has_non_inlinable = self.bytecode_chunks[callee_bc as usize]
                             .code
@@ -11199,7 +11287,7 @@ impl crate::Vm {
                                         | Op::GetUpval(_)
                                         | Op::SetUpval(_)
                                         | Op::MakeClosure(_)
-                                )
+                                ) || matches!(co, Op::CallGlobal { sym: s, .. } if callee_name == Some(*s))
                             });
                         let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
                         let can_inline = inline_depth < max_inline_depth
@@ -11343,18 +11431,10 @@ impl crate::Vm {
                         arg: (u64::from(bc_idx) << 32) | u64::from(idx),
                     });
                 }
-                Op::GetGlobal(sym) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::GET_GLOBAL as u16,
-                    argc: 0,
-                    pushes: 1,
-                    arg: u64::from(sym.0),
-                }),
-                Op::SetGlobal(sym) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::SET_GLOBAL as u16,
-                    argc: 1,
-                    pushes: 1,
-                    arg: u64::from(sym.0),
-                }),
+                Op::GetGlobal(sym) => {
+                    out_ops.push(JitOp::GetGlobal(sym.0));
+                }
+                Op::SetGlobal(sym) => out_ops.push(JitOp::SetGlobal(sym.0)),
                 Op::GetGlobalFn(sym) => out_ops.push(JitOp::HostCall {
                     kind: host_op::GET_GLOBAL_FN as u16,
                     argc: 0,
@@ -11406,11 +11486,16 @@ impl crate::Vm {
                 Op::SetUpval(u) => out_ops.push(JitOp::SetUpval(u)),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
-                    let p_bc = proto.bc_idx;
-                    if !visiting.contains(&p_bc) {
-                        let _ = self.try_compile_chunk_jit_idx(p_bc, visiting);
-                    }
                     if proto.captures.is_empty() && proto.name.is_none() {
+                        let p_bc = proto.bc_idx;
+                        let _ = self.compile_and_merge_jit_callee(
+                            p_bc,
+                            visiting,
+                            &mut callees,
+                            &mut gfs,
+                            &mut uses_cons,
+                            &mut uses_floats,
+                        );
                         out_ops.push(JitOp::Const(Value::from_function(2, p_bc)));
                         continue;
                     }
@@ -11684,7 +11769,9 @@ impl crate::Vm {
                 }),
                 other => {
                     let jit_op = map_simple_jit_op(chunk, other)?;
-                    if matches!(jit_op, JitOp::Cons) {
+                    if matches!(jit_op, JitOp::Cons | JitOp::Member2 | JitOp::Assoc)
+                        || matches!(jit_op, JitOp::Const(v) if v.is_cons())
+                    {
                         uses_cons = true;
                     }
                     if matches!(

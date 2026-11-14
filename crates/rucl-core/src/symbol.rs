@@ -9,23 +9,27 @@ pub struct SymbolId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PackageId(pub u32);
 
+#[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SymbolEntry {
-    pub name: String,
-    pub package: PackageId,
-    /// Dynamic / global variable value (`UNBOUND` if not bound).
+    /// Dynamic / global variable value (`UNBOUND` if not bound) — offset 0 for direct JIT loads/stores.
     pub value: Value,
     /// Global function or macro binding (`UNBOUND` if not fbound).
     pub function: Value,
+    /// Property list (`symbol-plist`).
+    pub plist: Value,
+    pub name: String,
+    pub package: PackageId,
     /// True if `function` holds a macro transformer rather than a regular function.
     pub is_macro: bool,
     /// True if proclaimed `special` (`defvar` / `defparameter`).
     pub is_special: bool,
     /// True if constant (`NIL`, `T`, keywords).
     pub is_constant: bool,
-    /// Property list (`symbol-plist`).
-    pub plist: Value,
 }
+
+const _: () = assert!(std::mem::size_of::<SymbolEntry>() == 64);
+const _: () = assert!(std::mem::offset_of!(SymbolEntry, value) == 0);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SymbolStatus {
@@ -355,6 +359,11 @@ impl SymbolTable {
     #[inline]
     pub fn symbol_count(&self) -> usize {
         self.symbols.len()
+    }
+
+    #[inline]
+    pub fn entries_slice_mut(&mut self) -> &mut [SymbolEntry] {
+        &mut self.symbols
     }
 
     pub fn package_external_symbols(&self, pkg_id: PackageId) -> Vec<SymbolId> {

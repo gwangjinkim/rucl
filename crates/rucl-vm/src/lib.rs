@@ -6833,7 +6833,11 @@ impl Vm {
             let entry = self.heap.conses.car(cid);
             if !entry.is_nil() {
                 let Some(ecid) = entry.as_cons() else {
-                    return Err(self.make_error("TYPE-ERROR", "Expected CONS or NIL in alist", entry));
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Expected CONS or NIL in alist",
+                        entry,
+                    ));
                 };
                 let car = self.heap.conses.car(ecid);
                 if self.values_eql(car, key) {
@@ -6849,12 +6853,20 @@ impl Vm {
     }
 
     /// Zero-allocation fast `LOGBITP` with fixnum fast path and bigint fallback.
-    pub(crate) fn logbitp_fast(&self, idx_val: Value, int_val: Value) -> Result<Value, ControlSignal> {
+    pub(crate) fn logbitp_fast(
+        &self,
+        idx_val: Value,
+        int_val: Value,
+    ) -> Result<Value, ControlSignal> {
         if let (Some(idx), Some(n)) = (idx_val.as_fixnum(), int_val.as_fixnum()) {
             if idx < 0 {
                 return Err(self.make_error("TYPE-ERROR", "LOGBITP index must be >= 0", idx_val));
             }
-            let bit = if idx >= 64 { n < 0 } else { ((n >> idx) & 1) != 0 };
+            let bit = if idx >= 64 {
+                n < 0
+            } else {
+                ((n >> idx) & 1) != 0
+            };
             return Ok(if bit { Value::T } else { Value::NIL });
         }
         let idx = self.heap.get_int(idx_val).ok_or_else(|| {
@@ -11434,7 +11446,11 @@ impl Vm {
                 .heap
                 .with_str(args[1], |fmt_str| vm.format_control(fmt_str, &args[2..]))
             else {
-                return Err(vm.make_error("TYPE-ERROR", "FORMAT control must be a string", args[1]));
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "FORMAT control must be a string",
+                    args[1],
+                ));
             };
             if dest.is_nil() {
                 Ok(vm.heap.alloc_owned_str(out))
@@ -12737,7 +12753,11 @@ impl Vm {
                 let entry = vm.heap.conses.car(cid);
                 if !entry.is_nil() {
                     let Some(ecid) = entry.as_cons() else {
-                        return Err(vm.make_error("TYPE-ERROR", "Expected CONS or NIL in alist", entry));
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Expected CONS or NIL in alist",
+                            entry,
+                        ));
                     };
                     let raw_car = vm.heap.conses.car(ecid);
                     let target = if let Some(kf) = key_fn {
@@ -12746,9 +12766,7 @@ impl Vm {
                         raw_car
                     };
                     let matched = if let Some((tf, inv)) = test_fn {
-                        let r = vm
-                            .apply_function(tf, &[key, target], &mut env)?
-                            .is_truthy();
+                        let r = vm.apply_function(tf, &[key, target], &mut env)?.is_truthy();
                         if inv { !r } else { r }
                     } else {
                         vm.values_eql(key, target)
@@ -13566,6 +13584,9 @@ impl Vm {
         self.def_builtin_in_pkg("SB-EXT", "GC", |vm, _| {
             let mut roots = Vec::new();
             let promoted = vm.heap.conses.collect_nursery(&mut roots);
+            for chunk in &mut vm.bytecode_chunks {
+                chunk.jit_code = None;
+            }
             Ok(Value::from_fixnum(promoted as i64))
         });
 
