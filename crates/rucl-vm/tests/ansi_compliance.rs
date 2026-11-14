@@ -3728,3 +3728,76 @@ fn ansi_p34_concat_str_fast_path_and_edge_cases() {
         )
     );
 }
+
+#[test]
+fn ansi_dispatch_reader_macros_and_copy_readtable() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (set-dispatch-macro-character #\\# #\\$
+                 (lambda (stream subchar arg)
+                   (declare (ignore subchar arg))
+                   (list :custom-dollar (read stream))))
+               (let ((rt (copy-readtable))
+                     (fn (get-dispatch-macro-character #\\# #\\$)))
+                 (list (functionp fn)
+                       (not (null rt))
+                       (eval (read-from-string \"'#$42\")))))",
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(T T (:CUSTOM-DOLLAR 42))");
+}
+
+#[test]
+fn ansi_sb_mop_introspection() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defclass mop-point ()
+                 ((x :initarg :x :initform 0)
+                  (y :initarg :y :initform 1)))
+               (defclass mop-point-3d (mop-point)
+                 ((z :initarg :z :initform 2)))
+               (defgeneric mop-norm (p))
+               (defmethod mop-norm ((p mop-point)) 1)
+               (defmethod mop-norm ((p mop-point-3d)) 2)
+               (let* ((c (find-class 'mop-point-3d))
+                      (slots (sb-mop:class-slots c))
+                      (cpl (sb-mop:class-precedence-list c))
+                      (methods (sb-mop:generic-function-methods #'mop-norm)))
+                 (list (class-name c)
+                       (class-name (class-of (make-instance 'mop-point-3d :x 10)))
+                       (mapcar #'sb-mop:slot-definition-name slots)
+                       (mapcar #'sb-mop:slot-definition-initargs slots)
+                       (first cpl)
+                       (length methods)
+                       (mapcar #'sb-mop:method-specializers methods)
+                       (sb-mop:class-finalized-p c))))",
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(MOP-POINT-3D MOP-POINT-3D (X Y Z) ((:X) (:Y) (:Z)) MOP-POINT-3D 2 ((MOP-POINT) (MOP-POINT-3D)) T)"
+    );
+}
+
+#[test]
+fn ansi_cffi_and_sb_sys_foreign_memory() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(cffi:with-foreign-object (arr :int 4)
+               (setf (cffi:mem-aref arr :int 0) 10)
+               (setf (cffi:mem-aref arr :int 1) 25)
+               (setf (cffi:mem-ref (sb-sys:sap+ arr 8) :int) 99)
+               (list (cffi:mem-aref arr :int 0)
+                     (cffi:mem-aref arr :int 1)
+                     (sb-sys:sap-ref-32 arr 8)
+                     (cffi:foreign-type-size :double)
+                     (cffi:null-pointer-p (cffi:null-pointer))))",
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(10 25 99 8 T)");
+}
