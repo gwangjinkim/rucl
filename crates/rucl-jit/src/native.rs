@@ -98,6 +98,12 @@ pub mod host_op {
     pub const FALLBACK_ASSOC: u32 = 0x8021;
     pub const FALLBACK_LOGBITP: u32 = 0x8022;
     pub const FALLBACK_MEMBER2: u32 = 0x8023;
+    pub const FALLBACK_CADR: u32 = 0x8024;
+    pub const FALLBACK_CADDR: u32 = 0x8025;
+    pub const FALLBACK_RASSOC_EQ_P: u32 = 0x8026;
+    pub const FALLBACK_ADD_CONST_UPVAL: u32 = 0x8027;
+    pub const FALLBACK_MAX2: u32 = 0x8028;
+    pub const FALLBACK_MIN2: u32 = 0x8029;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -135,8 +141,6 @@ pub mod host_op {
                 | CALL_BC
                 | CALL_INDIRECT
                 | CALL_SETF_FN
-                | BOX_LOCAL
-                | MAKE_CLOSURE
                 | COLLECT_MV
                 | PUSH_MV
                 | APPLY_COLLECTED_MV
@@ -302,10 +306,15 @@ pub enum JitOp {
     Cons,
     Car,
     Cdr,
+    Cadr,
+    Caddr,
     Nth,
     Last1,
     Assoc,
+    RassocEqP,
     Member2,
+    Max2,
+    Min2,
     Consp,
     Listp,
     Aref,
@@ -332,6 +341,10 @@ pub enum JitOp {
     SetCellLocal(u16),
     GetUpval(u16),
     SetUpval(u16),
+    AddConstUpval {
+        up_idx: u16,
+        imm: Value,
+    },
     GetGlobal(u32),
     SetGlobal(u32),
     TrimLocals(u16),
@@ -455,6 +468,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::GetLocal(_)
         | JitOp::GetCellLocal(_)
         | JitOp::GetUpval(_)
+        | JitOp::AddConstUpval { .. }
         | JitOp::GetGlobal(_)
         | JitOp::AddLocalLocal { .. }
         | JitOp::SubLocalLocal { .. }
@@ -485,6 +499,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Plusp
         | JitOp::Car
         | JitOp::Cdr
+        | JitOp::Cadr
+        | JitOp::Caddr
         | JitOp::Consp
         | JitOp::Listp
         | JitOp::InstanceSlotGet(_)
@@ -510,7 +526,10 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Position2
         | JitOp::Nth
         | JitOp::Assoc
+        | JitOp::RassocEqP
         | JitOp::Member2
+        | JitOp::Max2
+        | JitOp::Min2
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
@@ -627,7 +646,11 @@ fn run_forward_masks(
                 }
                 push_edge(pc + 1, st);
             }
-            JitOp::Nil | JitOp::GetCellLocal(_) | JitOp::GetUpval(_) | JitOp::GetGlobal(_) => {
+            JitOp::Nil
+            | JitOp::GetCellLocal(_)
+            | JitOp::GetUpval(_)
+            | JitOp::AddConstUpval { .. }
+            | JitOp::GetGlobal(_) => {
                 st.clear_slot(d);
                 push_edge(pc + 1, st);
             }
@@ -693,7 +716,10 @@ fn run_forward_masks(
             | JitOp::Position2
             | JitOp::Nth
             | JitOp::Assoc
+            | JitOp::RassocEqP
             | JitOp::Member2
+            | JitOp::Max2
+            | JitOp::Min2
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
@@ -763,7 +789,7 @@ fn run_forward_masks(
                 st.non_nil |= b;
                 push_edge(pc + 1, st);
             }
-            JitOp::Car | JitOp::Cdr => {
+            JitOp::Car | JitOp::Cdr | JitOp::Cadr | JitOp::Caddr => {
                 let top_bit = TypeMasks::bit(d - 1);
                 let was_non_nil = (st.non_nil & top_bit) != 0;
                 if was_non_nil {
@@ -1136,6 +1162,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::GetLocal(_)
             | JitOp::GetCellLocal(_)
             | JitOp::GetUpval(_)
+            | JitOp::AddConstUpval { .. }
             | JitOp::GetGlobal(_) => {
                 if matches!(op, JitOp::Dup) && d == 0 {
                     return None;
@@ -1181,7 +1208,10 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Position2
             | JitOp::Nth
             | JitOp::Assoc
+            | JitOp::RassocEqP
             | JitOp::Member2
+            | JitOp::Max2
+            | JitOp::Min2
             | JitOp::Subseq { has_end: false }
             | JitOp::Schar
             | JitOp::Aref
@@ -1207,6 +1237,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             JitOp::Not
             | JitOp::Car
             | JitOp::Cdr
+            | JitOp::Cadr
+            | JitOp::Caddr
             | JitOp::Consp
             | JitOp::Listp
             | JitOp::CharCode
@@ -1549,6 +1581,9 @@ pub struct JitRuntimeCtx {
     pub closure_upvals_data_len: u32,
     pub symbols_len: u32,
     pub symbols_ptr: *mut rucl_core::SymbolEntry,
+    pub cur_upvals_ptr: *const u32,
+    pub cur_upvals_len: u32,
+    pub cur_upvals_pad: u32,
 }
 
 impl JitRuntimeCtx {
@@ -1590,7 +1625,30 @@ impl JitRuntimeCtx {
             closure_upvals_data_len: 0,
             symbols_len: 0,
             symbols_ptr: std::ptr::null_mut(),
+            cur_upvals_ptr: std::ptr::null(),
+            cur_upvals_len: 0,
+            cur_upvals_pad: 0,
         }
+    }
+
+    /// Synchronize `cur_upvals_ptr` (offset 192) and `cur_upvals_len` (offset 200) for `cur_closure_idx`.
+    #[inline]
+    pub fn sync_cur_closure_upvals(&mut self) {
+        let c_idx = self.cur_closure_idx as usize;
+        if c_idx < self.closure_upvals_meta_len as usize && !self.closure_upvals_meta_ptr.is_null() {
+            let meta = unsafe { *self.closure_upvals_meta_ptr.add(c_idx) };
+            let off = (meta >> 32) as usize;
+            let len = (meta & 0xFFFF_FFFF) as usize;
+            if off.saturating_add(len) <= self.closure_upvals_data_len as usize
+                && !self.closure_upvals_data_ptr.is_null()
+            {
+                self.cur_upvals_ptr = unsafe { self.closure_upvals_data_ptr.add(off) };
+                self.cur_upvals_len = len as u32;
+                return;
+            }
+        }
+        self.cur_upvals_ptr = std::ptr::null();
+        self.cur_upvals_len = 0;
     }
 
     /// Expose `SymbolTable` entries (`sizeof == 64`, `offset_of(value) == 0`) for inline `GetGlobal`/`SetGlobal`.
@@ -1615,6 +1673,7 @@ impl JitRuntimeCtx {
         self.closure_upvals_meta_ptr = meta.as_ptr();
         self.closure_upvals_data_len = data.len().min(u32::MAX as usize) as u32;
         self.closure_upvals_data_ptr = data.as_ptr();
+        self.sync_cur_closure_upvals();
     }
 
     /// Expose packed `(min_arity | (max_arity << 16))` array for direct native `CallIndirect`.

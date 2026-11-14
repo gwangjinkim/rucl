@@ -75,6 +75,8 @@ pub enum Op {
     Cons,
     Car,
     Cdr,
+    Cadr,
+    Caddr,
     Consp,
     Listp,
     Schar,
@@ -205,8 +207,14 @@ pub enum Op {
     Nth,
     /// Fast 2-arg ASSOC: pops `[key, alist]`, pushes matching cons pair or NIL.
     Assoc,
+    /// Fast 2-arg RASSOC-EQ predicate: pops `[key, alist]`, pushes `T` if any pair has `(eq (cdr pair) key)`, else `NIL`.
+    RassocEqP,
     /// Fast 2-arg MEMBER: pops `[item, list]`, pushes matching cons tail or NIL.
     Member2,
+    /// Fast 2-arg MAX: pops `[a, b]`, pushes max(a, b).
+    Max2,
+    /// Fast 2-arg MIN: pops `[a, b]`, pushes min(a, b).
+    Min2,
     /// Fast 1-arg LAST: pops `[list]`, pushes last cons cell or atom.
     Last1,
     /// Fast sequence length: pops `[seq]`, pushes fixnum length.
@@ -747,6 +755,8 @@ enum CompileOp {
     Eq,
     Eql,
     Member,
+    Max,
+    Min,
     Typep,
     Not,
     Cons,
@@ -865,6 +875,8 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "EQ" => CompileOp::Eq,
         "EQL" => CompileOp::Eql,
         "MEMBER" => CompileOp::Member,
+        "MAX" => CompileOp::Max,
+        "MIN" => CompileOp::Min,
         "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
@@ -5497,8 +5509,14 @@ impl Vm {
                     }
                     CompileOp::Cxr(steps) if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        for &is_car in steps {
-                            chunk.emit(if is_car { Op::Car } else { Op::Cdr });
+                        if steps == [false, true] {
+                            chunk.emit(Op::Cadr);
+                        } else if steps == [false, false, true] {
+                            chunk.emit(Op::Caddr);
+                        } else {
+                            for &is_car in steps {
+                                chunk.emit(if is_car { Op::Car } else { Op::Cdr });
+                            }
                         }
                     }
                     CompileOp::Car
@@ -5729,10 +5747,15 @@ impl Vm {
                             scope.stack_depth = saved_depth + 1;
                         }
                     }
-                    CompileOp::Member if items.len() == 3 => {
+                    CompileOp::Member | CompileOp::Max | CompileOp::Min if items.len() == 3 => {
+                        let op = match compile_op {
+                            CompileOp::Member => Op::Member2,
+                            CompileOp::Max => Op::Max2,
+                            _ => Op::Min2,
+                        };
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
-                        chunk.emit(Op::Member2);
+                        chunk.emit(op);
                         scope.stack_depth -= 1;
                     }
                     CompileOp::Funcall => {
@@ -6068,6 +6091,54 @@ impl Vm {
                 stmts.push(b);
             }
         }
+        // Fast-path `(dolist (pair list [nil|t]) (when (eq (cdr pair) key) (return [t|nil])))` -> `Op::RassocEqP`
+        if decls.is_empty()
+            && stmts.len() == 1
+            && (result_expr.is_nil() || result_expr == Value::T)
+            && !self.heap.symbols.get(var_sym).is_special
+            && !scope.var_shadows.contains(&(var_sym, true))
+            && !macro_env.has_funcs_or_symbol_macros()
+            && let Ok(stmt_items) = self.heap.list_to_vec(stmts[0])
+            && let when_sym = self.heap.symbols.intern_cl("WHEN")
+            && let eq_sym = self.heap.symbols.intern_cl("EQ")
+            && let return_sym = self.heap.symbols.intern_cl("RETURN")
+            && ((stmt_items.len() == 3 && stmt_items[0] == when_sym)
+                || (stmt_items.len() == 3 && stmt_items[0] == if_sym)
+                || (stmt_items.len() == 4
+                    && stmt_items[0] == if_sym
+                    && stmt_items[3].is_nil()))
+            && let Ok(test_items) = self.heap.list_to_vec(stmt_items[1])
+            && test_items.len() == 3
+            && test_items[0] == eq_sym
+            && let Ok(ret_items) = self.heap.list_to_vec(stmt_items[2])
+            && ret_items.len() == 2
+            && ret_items[0] == return_sym
+            && ((result_expr.is_nil() && ret_items[1] == Value::T)
+                || (result_expr == Value::T && ret_items[1].is_nil()))
+        {
+            let is_cdr_var = |v: Value| -> bool {
+                self.heap
+                    .list_to_vec(v)
+                    .is_ok_and(|xs| xs.len() == 2 && xs[0] == cdr_sym && xs[1] == spec[0])
+            };
+            let key_opt = if is_cdr_var(test_items[1]) {
+                Some(test_items[2])
+            } else if is_cdr_var(test_items[2]) {
+                Some(test_items[1])
+            } else {
+                None
+            };
+            if let Some(key_expr) = key_opt
+                && let Some(k_raw) = key_expr.as_symbol_raw()
+                && SymbolId(k_raw) != var_sym
+            {
+                self.compile_binary_op(key_expr, spec[1], Op::RassocEqP, chunk, scope, macro_env)?;
+                if result_expr == Value::T {
+                    chunk.emit(Op::Not);
+                }
+                return Ok(());
+            }
+        }
         // `(block nil (let ((cur list-form) (var nil)) <decls> (tagbody start (unless (consp cur) (go end)) (setq var (car cur)) ,@stmts (setq cur (cdr cur)) (go start) end (setq var nil)) result))`
         let test_cond = self.heap.list(&[consp_sym, g_cur]);
         let go_end = self.heap.list(&[go_sym, end_tag]);
@@ -6121,6 +6192,8 @@ impl Vm {
                 | CompileOp::Eq
                 | CompileOp::Eql
                 | CompileOp::Member
+                | CompileOp::Max
+                | CompileOp::Min
                 | CompileOp::Typep
                 | CompileOp::Not
                 | CompileOp::Cons
@@ -7392,6 +7465,7 @@ impl Vm {
                     };
                     upval_cells.push(cid);
                 }
+                let upval_len = upval_cells.len() as u64;
                 let new_closure = Closure {
                     name: proto.name,
                     params: proto.params,
@@ -7404,11 +7478,28 @@ impl Vm {
                 };
                 let c_idx = self.closures.len() as u32;
                 self.closures.push(new_closure);
+                if self.jit_closure_bcs.len() == c_idx as usize {
+                    self.jit_closure_bcs.push(proto.bc_idx);
+                    ctx.set_closure_bcs(&self.jit_closure_bcs);
+                }
+                if self.jit_closure_upval_meta.len() == c_idx as usize {
+                    let off = self.jit_closure_upval_data.len() as u64;
+                    self.jit_closure_upval_data
+                        .extend_from_slice(&self.closures[c_idx as usize].upval_cells);
+                    self.jit_closure_upval_meta.push((off << 32) | upval_len);
+                    ctx.set_closure_upvals(
+                        &self.jit_closure_upval_meta,
+                        &self.jit_closure_upval_data,
+                    );
+                }
                 Ok(Value::from_function(0, c_idx))
             }
             host_op::BOX_LOCAL => {
                 let cell_id = self.lexical_cells.len();
                 self.lexical_cells.push(args[0]);
+                if self.env_cell_bridges.is_empty() {
+                    ctx.set_lexical_cells(&mut self.lexical_cells);
+                }
                 Ok(Value::from_fixnum(cell_id as i64))
             }
             host_op::GET_CELL => {
@@ -7445,6 +7536,26 @@ impl Vm {
                     self.lexical_cells[cell_id as usize] = val;
                 }
                 Ok(val)
+            }
+            host_op::FALLBACK_ADD_CONST_UPVAL => {
+                let c_idx = ctx.cur_closure_idx as usize;
+                let cell_id = self.closures[c_idx].upval_cells[op_arg as usize];
+                let old_val = if !self.env_cell_bridges.is_empty()
+                    && let Some(rc) = self.env_cell_bridges.get(&cell_id)
+                {
+                    *rc.borrow()
+                } else {
+                    self.lexical_cells[cell_id as usize]
+                };
+                let new_val = self.bc_add(old_val, args[0])?;
+                if !self.env_cell_bridges.is_empty()
+                    && let Some(rc) = self.env_cell_bridges.get(&cell_id)
+                {
+                    *rc.borrow_mut() = new_val;
+                } else {
+                    self.lexical_cells[cell_id as usize] = new_val;
+                }
+                Ok(new_val)
             }
             host_op::CLEAR_MV => {
                 self.multiple_values.clear();
@@ -7675,6 +7786,16 @@ impl Vm {
             } else {
                 Value::NIL
             }),
+            host_op::FALLBACK_MAX2 => Ok(if self.bc_cmp(args[0], args[1], CmpKind::Gt)? {
+                args[0]
+            } else {
+                args[1]
+            }),
+            host_op::FALLBACK_MIN2 => Ok(if self.bc_cmp(args[0], args[1], CmpKind::Lt)? {
+                args[0]
+            } else {
+                args[1]
+            }),
             host_op::FALLBACK_CMP_EQ => {
                 let eq = if args[0] == args[1] && args[0].as_fixnum().is_some() {
                     true
@@ -7841,6 +7962,29 @@ impl Vm {
             host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
             host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
             host_op::FALLBACK_ASSOC => self.assoc_fast(args[0], args[1]),
+            host_op::FALLBACK_RASSOC_EQ_P => self.rassoc_eq_p_fast(args[0], args[1]),
+            host_op::FALLBACK_CADR => {
+                let d = self
+                    .heap
+                    .cdr(args[0])
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, args[0]))?;
+                self.heap
+                    .car(d)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, d))
+            }
+            host_op::FALLBACK_CADDR => {
+                let d1 = self
+                    .heap
+                    .cdr(args[0])
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, args[0]))?;
+                let d2 = self
+                    .heap
+                    .cdr(d1)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, d1))?;
+                self.heap
+                    .car(d2)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, d2))
+            }
             host_op::FALLBACK_MEMBER2 => self.member2_fast(args[0], args[1]),
             host_op::FALLBACK_LOGBITP => self.logbitp_fast(args[0], args[1]),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
@@ -8029,6 +8173,27 @@ impl Vm {
             ctx.set_lexical_cells(&mut []);
         }
         ctx.set_symbols(self.heap.symbols.entries_slice_mut());
+    }
+
+    pub(crate) fn rassoc_eq_p_fast(&self, key: Value, alist: Value) -> Result<Value, ControlSignal> {
+        let mut curr = alist;
+        loop {
+            if curr == Value::NIL {
+                return Ok(Value::NIL);
+            }
+            if !curr.is_cons() {
+                return Err(self.make_error("TYPE-ERROR", "Expected proper list in DOLIST", curr));
+            }
+            let pair = self.heap.car(curr).unwrap_or(Value::NIL);
+            let cdr_val = self
+                .heap
+                .cdr(pair)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, pair))?;
+            if cdr_val == key {
+                return Ok(Value::T);
+            }
+            curr = self.heap.cdr(curr).unwrap_or(Value::NIL);
+        }
     }
 
     pub(crate) fn member2_fast(&self, item: Value, list: Value) -> Result<Value, ControlSignal> {
@@ -8845,6 +9010,36 @@ impl Vm {
                         .map_err(|m| self.make_error("TYPE-ERROR", &m, a))?;
                     stack.push(v);
                 }
+                Op::Cadr => {
+                    self.clear_stale_mv();
+                    let a = stack.pop().unwrap();
+                    let d = self
+                        .heap
+                        .cdr(a)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, a))?;
+                    let v = self
+                        .heap
+                        .car(d)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, d))?;
+                    stack.push(v);
+                }
+                Op::Caddr => {
+                    self.clear_stale_mv();
+                    let a = stack.pop().unwrap();
+                    let d1 = self
+                        .heap
+                        .cdr(a)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, a))?;
+                    let d2 = self
+                        .heap
+                        .cdr(d1)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, d1))?;
+                    let v = self
+                        .heap
+                        .car(d2)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, d2))?;
+                    stack.push(v);
+                }
                 Op::Consp => {
                     self.clear_stale_mv();
                     let a = stack.pop().unwrap();
@@ -9390,12 +9585,30 @@ impl Vm {
                     let val = self.assoc_fast(key, alist)?;
                     stack.push(val);
                 }
+                Op::RassocEqP => {
+                    self.clear_stale_mv();
+                    let alist = stack.pop().unwrap_or(Value::NIL);
+                    let key = stack.pop().unwrap_or(Value::NIL);
+                    let val = self.rassoc_eq_p_fast(key, alist)?;
+                    stack.push(val);
+                }
                 Op::Member2 => {
                     self.clear_stale_mv();
                     let list = stack.pop().unwrap_or(Value::NIL);
                     let item = stack.pop().unwrap_or(Value::NIL);
                     let val = self.member2_fast(item, list)?;
                     stack.push(val);
+                }
+                Op::Max2 | Op::Min2 => {
+                    self.clear_stale_mv();
+                    let b = stack.pop().unwrap_or(Value::NIL);
+                    let a = stack.pop().unwrap_or(Value::NIL);
+                    let cmp = if matches!(op, Op::Max2) {
+                        CmpKind::Gt
+                    } else {
+                        CmpKind::Lt
+                    };
+                    stack.push(if self.bc_cmp(a, b, cmp)? { a } else { b });
                 }
                 Op::Length => {
                     self.clear_stale_mv();
@@ -10295,6 +10508,8 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Cons => JitOp::Cons,
         Op::Car => JitOp::Car,
         Op::Cdr => JitOp::Cdr,
+        Op::Cadr => JitOp::Cadr,
+        Op::Caddr => JitOp::Caddr,
         Op::Consp => JitOp::Consp,
         Op::Listp => JitOp::Listp,
         Op::Schar => JitOp::Schar,
@@ -10303,7 +10518,10 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Nth => JitOp::Nth,
         Op::Last1 => JitOp::Last1,
         Op::Assoc => JitOp::Assoc,
+        Op::RassocEqP => JitOp::RassocEqP,
         Op::Member2 => JitOp::Member2,
+        Op::Max2 => JitOp::Max2,
+        Op::Min2 => JitOp::Min2,
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
@@ -10478,6 +10696,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Not
             | Op::Car
             | Op::Cdr
+            | Op::Cadr
+            | Op::Caddr
             | Op::Consp
             | Op::Listp
             | Op::CharCode
@@ -10513,7 +10733,10 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Div2
             | Op::Nth
             | Op::Assoc
+            | Op::RassocEqP
             | Op::Member2
+            | Op::Max2
+            | Op::Min2
             | Op::Ash
             | Op::Logand2
             | Op::Logior2
@@ -10913,6 +11136,130 @@ fn merge_gfs(dst: &mut Vec<(u32, u64)>, items: &[(u32, u64)]) {
     }
 }
 
+/// Try to inline a pure single-block callee expression by substituting the caller's
+/// simple argument pushes (`GetLocal(s < base)` / `Const` / `Nil`) directly, avoiding
+/// parameter copies and `TrimLocals(base)` so predicate ops fuse with caller branches.
+fn try_splice_pure_expr_inline(
+    sub_ops: &[JitOp],
+    argc: u8,
+    base: u16,
+    pc: usize,
+    is_chunk_target: &[bool],
+    pc_to_out: &mut [u32],
+    out_ops: &mut Vec<JitOp>,
+) -> bool {
+    let argc_u = usize::from(argc);
+    let argc_u16 = u16::from(argc);
+    if sub_ops.is_empty()
+        || sub_ops.last() != Some(&JitOp::Return)
+        || pc < argc_u
+        || out_ops.len() < argc_u
+    {
+        return false;
+    }
+    for k in 1..=argc_u {
+        if is_chunk_target[pc - argc_u + k] {
+            return false;
+        }
+    }
+    let arg_start_out = out_ops.len() - argc_u;
+    for k in 0..argc_u {
+        if pc_to_out[pc - argc_u + k] as usize != arg_start_out + k {
+            return false;
+        }
+        let aop = out_ops[arg_start_out + k];
+        if !(matches!(aop, JitOp::GetLocal(s) if s < base)
+            || matches!(aop, JitOp::Const(_) | JitOp::Nil))
+        {
+            return false;
+        }
+    }
+    let body = &sub_ops[..sub_ops.len() - 1];
+    for &sop in body {
+        if let Some(t) = sop.branch_target()
+            && (!matches!(
+                sop,
+                JitOp::Jump(_) | JitOp::JumpIfNil(_) | JitOp::JumpIfTruthy(_)
+            ) || (t as usize) > body.len())
+        {
+            return false;
+        }
+        match sop {
+            JitOp::Return
+            | JitOp::TrimLocals(_)
+            | JitOp::SetLocal(_)
+            | JitOp::PopSetLocal(_)
+            | JitOp::AddAssignLocal { .. }
+            | JitOp::AddConstAssignLocal { .. }
+            | JitOp::SubConstAssignLocal { .. }
+            | JitOp::GetCellLocal(_)
+            | JitOp::SetCellLocal(_)
+            | JitOp::CallSelf(_)
+            | JitOp::TailCallSelf(_) => return false,
+            JitOp::GetLocal(p) => {
+                if p >= argc_u16 {
+                    return false;
+                }
+            }
+            JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
+                if lhs >= argc_u16
+                    || rhs >= argc_u16
+                    || !matches!(out_ops[arg_start_out + lhs as usize], JitOp::GetLocal(_))
+                    || !matches!(out_ops[arg_start_out + rhs as usize], JitOp::GetLocal(_))
+                {
+                    return false;
+                }
+            }
+            JitOp::AddLocalConst { slot, .. } | JitOp::SubLocalConst { slot, .. } => {
+                if slot >= argc_u16
+                    || !matches!(out_ops[arg_start_out + slot as usize], JitOp::GetLocal(_))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    let arg_ops: Vec<JitOp> = out_ops.drain(arg_start_out..).collect();
+    for k in 1..=argc_u {
+        pc_to_out[pc - argc_u + k] = arg_start_out as u32;
+    }
+    for &sop in body {
+        match sop {
+            JitOp::Jump(t) => out_ops.push(JitOp::Jump(arg_start_out as u32 + t)),
+            JitOp::JumpIfNil(t) => out_ops.push(JitOp::JumpIfNil(arg_start_out as u32 + t)),
+            JitOp::JumpIfTruthy(t) => out_ops.push(JitOp::JumpIfTruthy(arg_start_out as u32 + t)),
+            JitOp::GetLocal(p) => out_ops.push(arg_ops[p as usize]),
+            JitOp::AddLocalLocal { lhs, rhs } => {
+                if let (JitOp::GetLocal(l), JitOp::GetLocal(r)) =
+                    (arg_ops[lhs as usize], arg_ops[rhs as usize])
+                {
+                    out_ops.push(JitOp::AddLocalLocal { lhs: l, rhs: r });
+                }
+            }
+            JitOp::SubLocalLocal { lhs, rhs } => {
+                if let (JitOp::GetLocal(l), JitOp::GetLocal(r)) =
+                    (arg_ops[lhs as usize], arg_ops[rhs as usize])
+                {
+                    out_ops.push(JitOp::SubLocalLocal { lhs: l, rhs: r });
+                }
+            }
+            JitOp::AddLocalConst { slot, imm } => {
+                if let JitOp::GetLocal(l) = arg_ops[slot as usize] {
+                    out_ops.push(JitOp::AddLocalConst { slot: l, imm });
+                }
+            }
+            JitOp::SubLocalConst { slot, imm } => {
+                if let JitOp::GetLocal(l) = arg_ops[slot as usize] {
+                    out_ops.push(JitOp::SubLocalConst { slot: l, imm });
+                }
+            }
+            other => out_ops.push(other),
+        }
+    }
+    true
+}
+
 /// Splice lowered acyclic callee ops inline into `out_ops`, shifting locals by `base`,
 /// rewriting `Return` to `TrimLocals(base)` + exit branch, and relocating internal branches.
 fn splice_inlined_jit_ops(sub_ops: &[JitOp], base: u16, out_ops: &mut Vec<JitOp>) -> Option<()> {
@@ -11242,6 +11589,14 @@ impl crate::Vm {
             .iter()
             .any(|op| matches!(op, Op::CallGlobal { .. }));
         let const_states = has_call_global.then(|| compute_chunk_const_stack(chunk, &depths));
+        let mut is_chunk_target = vec![false; chunk.code.len() + 1];
+        for &cop in &chunk.code {
+            if let Some(t) = cop.branch_target()
+                && (t as usize) < is_chunk_target.len()
+            {
+                is_chunk_target[t as usize] = true;
+            }
+        }
         let mut out_ops = Vec::with_capacity(chunk.code.len());
         let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
         let mut caller_jumps = Vec::new();
@@ -11249,9 +11604,16 @@ impl crate::Vm {
         let mut gfs: Vec<(u32, u64)> = Vec::new();
         let mut uses_cons = false;
         let mut uses_floats = false;
+        let mut last_inlined_pure_not = false;
+        let mut skip_bc: usize = 0;
 
         for (pc, &op) in chunk.code.iter().enumerate() {
             pc_to_out[pc] = out_ops.len() as u32;
+            if skip_bc > 0 {
+                skip_bc -= 1;
+                continue;
+            }
+            let prev_inlined_pure_not = std::mem::replace(&mut last_inlined_pure_not, false);
             let Some(d) = depths[pc] else {
                 continue;
             };
@@ -11312,7 +11674,19 @@ impl crate::Vm {
                                 uses_cons |= sub.uses_cons;
                                 uses_floats |= sub.uses_floats;
                                 let base = d - u16::from(argc);
-                                splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
+                                if try_splice_pure_expr_inline(
+                                    &sub.ops,
+                                    argc,
+                                    base,
+                                    pc,
+                                    &is_chunk_target,
+                                    &mut pc_to_out,
+                                    &mut out_ops,
+                                ) {
+                                    last_inlined_pure_not = out_ops.last() == Some(&JitOp::Not);
+                                } else {
+                                    splice_inlined_jit_ops(&sub.ops, base, &mut out_ops)?;
+                                }
                                 continue;
                             }
                         }
@@ -11482,20 +11856,36 @@ impl crate::Vm {
                 }
                 Op::GetCellLocal(slot) => out_ops.push(JitOp::GetCellLocal(slot)),
                 Op::SetCellLocal(slot) => out_ops.push(JitOp::SetCellLocal(slot)),
-                Op::GetUpval(u) => out_ops.push(JitOp::GetUpval(u)),
+                Op::GetUpval(u) => {
+                    if pc + 3 < chunk.code.len()
+                        && !is_chunk_target[pc + 1]
+                        && !is_chunk_target[pc + 2]
+                        && !is_chunk_target[pc + 3]
+                        && let Op::Const(c_idx) = chunk.code[pc + 1]
+                        && matches!(chunk.code[pc + 2], Op::Add2)
+                        && chunk.code[pc + 3] == Op::SetUpval(u)
+                        && let Some(&imm) = chunk.consts.get(c_idx as usize)
+                        && imm.as_fixnum().is_some()
+                    {
+                        out_ops.push(JitOp::AddConstUpval { up_idx: u, imm });
+                        skip_bc = 3;
+                    } else {
+                        out_ops.push(JitOp::GetUpval(u));
+                    }
+                }
                 Op::SetUpval(u) => out_ops.push(JitOp::SetUpval(u)),
                 Op::MakeClosure(p_idx) => {
                     let proto = chunk.closure_protos.get(p_idx as usize)?;
+                    let p_bc = proto.bc_idx;
+                    let _ = self.compile_and_merge_jit_callee(
+                        p_bc,
+                        visiting,
+                        &mut callees,
+                        &mut gfs,
+                        &mut uses_cons,
+                        &mut uses_floats,
+                    );
                     if proto.captures.is_empty() && proto.name.is_none() {
-                        let p_bc = proto.bc_idx;
-                        let _ = self.compile_and_merge_jit_callee(
-                            p_bc,
-                            visiting,
-                            &mut callees,
-                            &mut gfs,
-                            &mut uses_cons,
-                            &mut uses_floats,
-                        );
                         out_ops.push(JitOp::Const(Value::from_function(2, p_bc)));
                         continue;
                     }
@@ -11769,8 +12159,15 @@ impl crate::Vm {
                 }),
                 other => {
                     let jit_op = map_simple_jit_op(chunk, other)?;
-                    if matches!(jit_op, JitOp::Cons | JitOp::Member2 | JitOp::Assoc)
-                        || matches!(jit_op, JitOp::Const(v) if v.is_cons())
+                    if matches!(
+                        jit_op,
+                        JitOp::Cons
+                            | JitOp::Member2
+                            | JitOp::Assoc
+                            | JitOp::RassocEqP
+                            | JitOp::Cadr
+                            | JitOp::Caddr
+                    ) || matches!(jit_op, JitOp::Const(v) if v.is_cons())
                     {
                         uses_cons = true;
                     }
@@ -11790,6 +12187,22 @@ impl crate::Vm {
                             | JitOp::Const(_)
                     ) {
                         uses_floats = true;
+                    }
+                    if prev_inlined_pure_not
+                        && !is_chunk_target[pc]
+                        && matches!(jit_op, JitOp::JumpIfNil(_) | JitOp::JumpIfTruthy(_))
+                        && out_ops.last() == Some(&JitOp::Not)
+                    {
+                        out_ops.pop();
+                        pc_to_out[pc] = out_ops.len() as u32;
+                        let inverted = match jit_op {
+                            JitOp::JumpIfNil(t) => JitOp::JumpIfTruthy(t),
+                            JitOp::JumpIfTruthy(t) => JitOp::JumpIfNil(t),
+                            _ => unreachable!(),
+                        };
+                        caller_jumps.push(out_ops.len());
+                        out_ops.push(inverted);
+                        continue;
                     }
                     if jit_op.branch_target().is_some() {
                         caller_jumps.push(out_ops.len());
