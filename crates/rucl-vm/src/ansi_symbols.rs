@@ -1319,15 +1319,7 @@ impl Vm {
             };
             Ok(vm.heap.alloc_bigint(res))
         });
-        self.def_builtin("LOGBITP", |vm, args| {
-            let idx = vm.heap.get_int(args[0]).unwrap_or(0);
-            if idx < 0 {
-                return Err(vm.make_error("TYPE-ERROR", "LOGBITP index must be >= 0", args[0]));
-            }
-            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
-            let bit = u32::try_from(idx).map_or_else(|_| n.is_negative(), |b| n.test_bit(b));
-            Ok(if bit { Value::T } else { Value::NIL })
-        });
+        self.def_builtin("LOGBITP", |vm, args| vm.logbitp_fast(args[0], args[1]));
         self.def_builtin("LOGCOUNT", |vm, args| {
             let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
             Ok(Value::from_fixnum(i64::from(n.logcount())))

@@ -344,6 +344,12 @@ mod enc {
     }
 
     #[inline]
+    pub fn tst_imm1(rn: u8) -> u32 {
+        // ANDS XZR, Rn, #0x1 (N=1, immr=0, imms=0)
+        0xf240_001f | (u32::from(rn) << 5)
+    }
+
+    #[inline]
     pub fn tst_imm7(rn: u8) -> u32 {
         // ANDS XZR, Rn, #0x7 (N=1, immr=0, imms=2)
         0xf240_081f | (u32::from(rn) << 5)
@@ -3242,6 +3248,44 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::lsl_imm(rd, 14, 3));
                 asm.finish_slot_write(d - 2, rd);
                 asm.clear_mv_if_needed();
+            }
+            JitOp::Logbitp => {
+                let ra = asm.load_slot(d - 2, 9);
+                let rb = asm.load_slot(d - 1, 10);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_LOGBITP,
+                    FallbackArg::Slot(d - 2),
+                    Some(FallbackArg::Slot(d - 1)),
+                    d - 2,
+                    next_pc,
+                );
+                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                asm.emit(enc::cmp_imm12(ra, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Lt), fallback_target);
+                asm.emit(enc::asr_imm(12, ra, 3));
+                asm.emit(enc::asr_imm(13, rb, 3));
+                asm.emit(enc::cmp_imm12(12, 64));
+                let br_ge64 = asm.here();
+                asm.emit(0);
+                asm.emit(enc::asrv(14, 13, 12));
+                let br_test = asm.here();
+                asm.emit(0);
+                let lbl_ge64 = asm.here();
+                asm.code[br_ge64] = enc::b_cond_off(Cond::Hs, (lbl_ge64 - br_ge64) as i32);
+                asm.emit(enc::asr_imm(14, 13, 63));
+                let lbl_test = asm.here();
+                asm.code[br_test] = enc::b_off((lbl_test - br_test) as i32);
+                asm.emit(enc::tst_imm1(14));
+                if let Some((_, br_cond, br_target)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Ne)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_next = true;
+                } else {
+                    asm.emit_select_bool(d - 2, Cond::Ne);
+                    asm.clear_mv_if_needed();
+                }
             }
             JitOp::CharCode => {
                 let ra = asm.load_slot(d - 1, 9);

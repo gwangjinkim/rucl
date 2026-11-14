@@ -86,6 +86,7 @@ pub enum Op {
     Logand2,
     Logior2,
     Logxor2,
+    Logbitp,
     Mod2,
     Zerop,
     Minusp,
@@ -742,6 +743,7 @@ enum CompileOp {
     Logand,
     Logior,
     Logxor,
+    Logbitp,
     Mod,
     Zerop,
     Minusp,
@@ -859,6 +861,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
         "LOGXOR" => CompileOp::Logxor,
+        "LOGBITP" => CompileOp::Logbitp,
         "MOD" => CompileOp::Mod,
         "ZEROP" => CompileOp::Zerop,
         "MINUSP" => CompileOp::Minusp,
@@ -3644,6 +3647,7 @@ impl Vm {
                             | CompileOp::Logand
                             | CompileOp::Logior
                             | CompileOp::Logxor
+                            | CompileOp::Logbitp
                             | CompileOp::Mod
                             | CompileOp::Zerop
                             | CompileOp::Minusp
@@ -5308,6 +5312,16 @@ impl Vm {
                             macro_env,
                         )?;
                     }
+                    CompileOp::Logbitp if items.len() == 3 => {
+                        self.compile_binary_op(
+                            items[1],
+                            items[2],
+                            Op::Logbitp,
+                            chunk,
+                            scope,
+                            macro_env,
+                        )?;
+                    }
                     CompileOp::Schar if items.len() == 3 => {
                         self.compile_binary_op(
                             items[1],
@@ -5859,6 +5873,7 @@ impl Vm {
                 | CompileOp::Logand
                 | CompileOp::Logior
                 | CompileOp::Logxor
+                | CompileOp::Logbitp
                 | CompileOp::Mod
                 | CompileOp::Zerop
                 | CompileOp::Minusp
@@ -7541,6 +7556,7 @@ impl Vm {
             host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
             host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
             host_op::FALLBACK_ASSOC => self.assoc_fast(args[0], args[1]),
+            host_op::FALLBACK_LOGBITP => self.logbitp_fast(args[0], args[1]),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
                 let c = args[0]
                     .as_char()
@@ -9313,6 +9329,13 @@ impl Vm {
                         stack.push(self.heap.alloc_bigint(a.bitxor(&b)));
                     }
                 }
+                Op::Logbitp => {
+                    self.clear_stale_mv();
+                    let int_val = stack.pop().unwrap_or(Value::NIL);
+                    let idx_val = stack.pop().unwrap_or(Value::NIL);
+                    let val = self.logbitp_fast(idx_val, int_val)?;
+                    stack.push(val);
+                }
                 Op::Mod2 => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -9969,6 +9992,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Logand2 => JitOp::Logand2,
         Op::Logior2 => JitOp::Logior2,
         Op::Logxor2 => JitOp::Logxor2,
+        Op::Logbitp => JitOp::Logbitp,
         Op::Mod2 => JitOp::Mod2,
         Op::Zerop => JitOp::Zerop,
         Op::Minusp => JitOp::Minusp,
@@ -10170,6 +10194,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logand2
             | Op::Logior2
             | Op::Logxor2
+            | Op::Logbitp
             | Op::Mod2
             | Op::CharEq2
             | Op::StrEq2

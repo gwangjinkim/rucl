@@ -6848,6 +6848,28 @@ impl Vm {
         Ok(Value::NIL)
     }
 
+    /// Zero-allocation fast `LOGBITP` with fixnum fast path and bigint fallback.
+    pub(crate) fn logbitp_fast(&self, idx_val: Value, int_val: Value) -> Result<Value, ControlSignal> {
+        if let (Some(idx), Some(n)) = (idx_val.as_fixnum(), int_val.as_fixnum()) {
+            if idx < 0 {
+                return Err(self.make_error("TYPE-ERROR", "LOGBITP index must be >= 0", idx_val));
+            }
+            let bit = if idx >= 64 { n < 0 } else { ((n >> idx) & 1) != 0 };
+            return Ok(if bit { Value::T } else { Value::NIL });
+        }
+        let idx = self.heap.get_int(idx_val).ok_or_else(|| {
+            self.make_error("TYPE-ERROR", "LOGBITP index must be an INTEGER", idx_val)
+        })?;
+        if idx < 0 {
+            return Err(self.make_error("TYPE-ERROR", "LOGBITP index must be >= 0", idx_val));
+        }
+        let n = self.heap.get_bigint(int_val).ok_or_else(|| {
+            self.make_error("TYPE-ERROR", "LOGBITP target must be an INTEGER", int_val)
+        })?;
+        let bit = u32::try_from(idx).map_or_else(|_| n.is_negative(), |b| n.test_bit(b));
+        Ok(if bit { Value::T } else { Value::NIL })
+    }
+
     fn eval_deftype(
         &mut self,
         tail: Value,
