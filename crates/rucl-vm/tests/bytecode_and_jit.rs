@@ -903,3 +903,41 @@ fn p29_setf_nth_and_format_fast_path() {
     assert_eq!(vm.heap.prin1(items[1]), "(10 99 30)");
     assert_eq!(vm.heap.get_str(items[2]).as_deref(), Some("P1-:K-7\n~"));
 }
+
+#[test]
+fn p30_first_second_third_and_labels_inline_jit() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun p30-cxr-step (triple)
+                   (+ (first triple) (second triple) (third triple)))
+                 (dotimes (i 20) (p30-cxr-step '(10 20 30)))
+                 (defun p30-labels-dfs (board jumps)
+                   (labels ((peg-p (b pos) (logbitp pos b))
+                            (walk (b rem)
+                              (if (= rem 0)
+                                  b
+                                  (let ((j (first jumps)))
+                                    (if (and (peg-p b (first j))
+                                             (peg-p b (second j))
+                                             (not (peg-p b (third j))))
+                                        (walk (logxor b (ash 1 (third j))) (1- rem))
+                                        b)))))
+                     (walk board 1)))
+                 (dotimes (i 20) (p30-labels-dfs #b0110 '((1 2 3))))
+                 (list (p30-cxr-step '(10 20 30))
+                       (p30-labels-dfs #b0110 '((1 2 3)))
+                       (with-output-to-string (*standard-output*)
+                         (disassemble 'p30-cxr-step))))"#,
+        )
+        .expect("cxr + labels inline test");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    assert_eq!(items[0].as_fixnum(), Some(60));
+    assert_eq!(items[1].as_fixnum(), Some(14));
+    let dis = vm.heap.get_str(items[2]).expect("disassembly string");
+    assert!(
+        !dis.contains("CallGlobal"),
+        "expected FIRST/SECOND/THIRD to compile to Car/Cdr without CallGlobal, got: {dis}"
+    );
+}
