@@ -838,3 +838,42 @@ fn p27_assoc_opcode_and_jit() {
     assert_eq!(vm.heap.prin1(items[5]), "(\"b\" . 2)");
     assert_eq!(vm.heap.prin1(items[6]), "((2 3) . :Y)");
 }
+
+#[test]
+fn p28_logbitp_opcode_and_jit() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (setf sb-ext:*evaluator-mode* :compile)
+                 (defun p28-bitp (pos n)
+                   (logbitp pos n))
+                 (defun p28-bit-branch (pos n)
+                   (if (logbitp pos n) :set :clear))
+                 (list
+                  (disassemble #'p28-bitp)
+                  (p28-bitp 0 5)
+                  (p28-bitp 1 5)
+                  (p28-bitp 2 5)
+                  (p28-bitp 100 -1)
+                  (p28-bitp 100 5)
+                  (p28-bit-branch 3 10)
+                  (p28-bit-branch 2 10)
+                  (p28-bitp 100 (ash 1 100))))"#,
+        )
+        .expect("logbitp test");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let dis = vm.heap.prin1(items[0]);
+    assert!(
+        dis.contains("Logbitp") && !dis.contains("CallGlobal"),
+        "expected Op::Logbitp in disassembly, got: {dis}"
+    );
+    assert_eq!(vm.heap.prin1(items[1]), "T");
+    assert_eq!(vm.heap.prin1(items[2]), "NIL");
+    assert_eq!(vm.heap.prin1(items[3]), "T");
+    assert_eq!(vm.heap.prin1(items[4]), "T");
+    assert_eq!(vm.heap.prin1(items[5]), "NIL");
+    assert_eq!(vm.heap.prin1(items[6]), ":SET");
+    assert_eq!(vm.heap.prin1(items[7]), ":CLEAR");
+    assert_eq!(vm.heap.prin1(items[8]), "T");
+}
