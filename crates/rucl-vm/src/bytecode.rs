@@ -6074,13 +6074,12 @@ impl Vm {
         let go_sym = self.heap.symbols.intern_cl("GO");
         let let_sym = self.heap.symbols.intern_cl("LET");
         let if_sym = self.heap.symbols.intern_cl("IF");
-        let unless_sym = self.heap.symbols.intern_cl("UNLESS");
+        let progn_sym = self.heap.symbols.intern_cl("PROGN");
         let consp_sym = self.heap.symbols.intern_cl("CONSP");
         let setq_sym = self.heap.symbols.intern_cl("SETQ");
         let car_sym = self.heap.symbols.intern_cl("CAR");
         let cdr_sym = self.heap.symbols.intern_cl("CDR");
         let start_tag = self.gensym_val("DL-START");
-        let end_tag = self.gensym_val("DL-END");
 
         let mut decls = Vec::new();
         let mut stmts = Vec::new();
@@ -6139,23 +6138,20 @@ impl Vm {
                 return Ok(());
             }
         }
-        // `(block nil (let ((cur list-form) (var nil)) <decls> (tagbody start (unless (consp cur) (go end)) (setq var (car cur)) ,@stmts (setq cur (cdr cur)) (go start) end (setq var nil)) result))`
+        // `(block nil (let ((cur list-form) (var nil)) <decls> (tagbody start (if (consp cur) (progn (setq var (car cur)) (setq cur (cdr cur)) ,@stmts (go start))) (setq var nil)) result))`
         let test_cond = self.heap.list(&[consp_sym, g_cur]);
-        let go_end = self.heap.list(&[go_sym, end_tag]);
-        let exit_chk = self.heap.list(&[unless_sym, test_cond, go_end]);
         let car_cur = self.heap.list(&[car_sym, g_cur]);
         let set_var = self.heap.list(&[setq_sym, spec[0], car_cur]);
         let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
         let step_cur = self.heap.list(&[setq_sym, g_cur, cdr_cur]);
         let go_start = self.heap.list(&[go_sym, start_tag]);
         let clear_var = self.heap.list(&[setq_sym, spec[0], Value::NIL]);
-        let mut tb = vec![tagbody_sym, start_tag, exit_chk, set_var];
-        tb.extend(stmts);
-        tb.push(step_cur);
-        tb.push(go_start);
-        tb.push(end_tag);
-        tb.push(clear_var);
-        let tb_form = self.heap.list(&tb);
+        let mut then_parts = vec![progn_sym, set_var, step_cur];
+        then_parts.extend(stmts);
+        then_parts.push(go_start);
+        let then_form = self.heap.list(&then_parts);
+        let loop_if = self.heap.list(&[if_sym, test_cond, then_form]);
+        let tb_form = self.heap.list(&[tagbody_sym, start_tag, loop_if, clear_var]);
 
         let b_cur = self.heap.list(&[g_cur, spec[1]]);
         let b_var = self.heap.list(&[spec[0], Value::NIL]);
@@ -6335,18 +6331,33 @@ impl Vm {
         let g_blk = self.gensym_val("HOF-BLK");
         let g_seq = self.gensym_val("HOF-SEQ");
         let g_cur = self.gensym_val("HOF-CUR");
+        let direct_param = !matches!(kind, ListHofKind::RemoveIf { .. })
+            && matches!(&fn_kind, ListHofFn::InlineLambda { .. });
+        let g_elem = match &fn_kind {
+            ListHofFn::InlineLambda { param_val, .. } if direct_param => *param_val,
+            _ => self.gensym_val("HOF-ELEM"),
+        };
         let g_start = self.gensym_val("HOF-START");
-        let g_done = self.gensym_val("HOF-DONE");
         let g_fn = self.gensym_val("HOF-FN");
 
         let make_call = |heap: &mut Heap, elem: Value| -> Value {
             match &fn_kind {
                 ListHofFn::InlineLambda { param_val, body } => {
-                    let binding = heap.list(&[*param_val, elem]);
-                    let bindings = heap.list(&[binding]);
-                    let mut parts = vec![let_sym, bindings];
-                    parts.extend_from_slice(body);
-                    heap.list(&parts)
+                    if direct_param {
+                        if body.len() == 1 {
+                            body[0]
+                        } else {
+                            let mut parts = vec![progn_sym];
+                            parts.extend_from_slice(body);
+                            heap.list(&parts)
+                        }
+                    } else {
+                        let binding = heap.list(&[*param_val, elem]);
+                        let bindings = heap.list(&[binding]);
+                        let mut parts = vec![let_sym, bindings];
+                        parts.extend_from_slice(body);
+                        heap.list(&parts)
+                    }
                 }
                 ListHofFn::ClDirectSym(target_sym) => {
                     heap.list(&[Value::from_symbol_raw(target_sym.0), elem])
@@ -6361,6 +6372,7 @@ impl Vm {
         }
         bindings.push(self.heap.list(&[g_seq, seq_form]));
         bindings.push(self.heap.list(&[g_cur, Value::NIL]));
+        bindings.push(self.heap.list(&[g_elem, Value::NIL]));
         let uses_acc = matches!(kind, ListHofKind::Mapcar | ListHofKind::RemoveIf { .. });
         let g_acc = if uses_acc {
             let acc = self.gensym_val("HOF-ACC");
@@ -6372,41 +6384,36 @@ impl Vm {
         let bindings_list = self.heap.list(&bindings);
 
         let go_start = self.heap.list(&[go_sym, g_start]);
-        let go_done = self.heap.list(&[go_sym, g_done]);
         let consp_cur = self.heap.list(&[consp_sym, g_cur]);
-        let exit_chk = self.heap.list(&[unless_sym, consp_cur, go_done]);
         let car_cur = self.heap.list(&[car_sym, g_cur]);
         let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
+        let set_elem = self.heap.list(&[setq_sym, g_elem, car_cur]);
         let step_cur = self.heap.list(&[setq_sym, g_cur, cdr_cur]);
 
         let body_step = match kind {
             ListHofKind::Mapcar => {
-                let mapped = make_call(&mut self.heap, car_cur);
+                let mapped = make_call(&mut self.heap, g_elem);
                 let pushed = self.heap.list(&[cons_sym, mapped, g_acc]);
                 self.heap.list(&[setq_sym, g_acc, pushed])
             }
             ListHofKind::RemoveIf { keep } => {
-                let g_elem = self.gensym_val("HOF-ELEM");
                 let pred_call = make_call(&mut self.heap, g_elem);
                 let pushed = self.heap.list(&[cons_sym, g_elem, g_acc]);
                 let push_acc = self.heap.list(&[setq_sym, g_acc, pushed]);
-                let guard = self.heap.list(&[
+                self.heap.list(&[
                     if keep { when_sym } else { unless_sym },
                     pred_call,
                     push_acc,
-                ]);
-                let elem_bind = self.heap.list(&[g_elem, car_cur]);
-                let eb = self.heap.list(&[elem_bind]);
-                self.heap.list(&[let_sym, eb, guard])
+                ])
             }
             ListHofKind::Every => {
-                let pred_call = make_call(&mut self.heap, car_cur);
+                let pred_call = make_call(&mut self.heap, g_elem);
                 let ret_nil = self.heap.list(&[ret_from_sym, g_blk, Value::NIL]);
                 self.heap.list(&[unless_sym, pred_call, ret_nil])
             }
             ListHofKind::Some => {
                 let g_res = self.gensym_val("HOF-RES");
-                let pred_call = make_call(&mut self.heap, car_cur);
+                let pred_call = make_call(&mut self.heap, g_elem);
                 let ret_res = self.heap.list(&[ret_from_sym, g_blk, g_res]);
                 let when_res = self.heap.list(&[when_sym, g_res, ret_res]);
                 let res_bind = self.heap.list(&[g_res, pred_call]);
@@ -6415,15 +6422,11 @@ impl Vm {
             }
         };
 
-        let tb = self.heap.list(&[
-            tagbody_sym,
-            g_start,
-            exit_chk,
-            body_step,
-            step_cur,
-            go_start,
-            g_done,
-        ]);
+        let loop_body = self
+            .heap
+            .list(&[progn_sym, set_elem, step_cur, body_step, go_start]);
+        let loop_if = self.heap.list(&[if_sym, consp_cur, loop_body]);
+        let tb = self.heap.list(&[tagbody_sym, g_start, loop_if]);
 
         let done_val = match kind {
             ListHofKind::Mapcar | ListHofKind::RemoveIf { .. } => {
@@ -7962,6 +7965,16 @@ impl Vm {
             host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
             host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
             host_op::FALLBACK_ASSOC => self.assoc_fast(args[0], args[1]),
+            host_op::FALLBACK_ASSOC_CDR => {
+                let entry = self.assoc_fast(args[0], args[1])?;
+                Ok(if entry.is_nil() {
+                    Value::NIL
+                } else {
+                    self.heap
+                        .cdr(entry)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, entry))?
+                })
+            }
             host_op::FALLBACK_RASSOC_EQ_P => self.rassoc_eq_p_fast(args[0], args[1]),
             host_op::FALLBACK_CADR => {
                 let d = self
@@ -10945,7 +10958,8 @@ fn remap_jit_branch_target(op: &mut JitOp, new_target: u32) {
     | JitOp::JumpIfTruthy(t)
     | JitOp::JumpIfBound { target: t, .. }
     | JitOp::JumpIfNotCmpLocal { target: t, .. }
-    | JitOp::JumpIfNotCmpLocalConst { target: t, .. }) = op
+    | JitOp::JumpIfNotCmpLocalConst { target: t, .. }
+    | JitOp::ConsStep { target: t, .. }) = op
     else {
         return;
     };
@@ -11175,6 +11189,14 @@ fn try_splice_pure_expr_inline(
         }
     }
     let body = &sub_ops[..sub_ops.len() - 1];
+    let can_map_slot = |s: u16| -> bool {
+        if s < argc_u16 {
+            matches!(out_ops[arg_start_out + s as usize], JitOp::GetLocal(_))
+        } else {
+            true
+        }
+    };
+    let mut has_sub_locals = false;
     for &sop in body {
         if let Some(t) = sop.branch_target()
             && (!matches!(
@@ -11186,41 +11208,77 @@ fn try_splice_pure_expr_inline(
         }
         match sop {
             JitOp::Return
-            | JitOp::TrimLocals(_)
-            | JitOp::SetLocal(_)
-            | JitOp::PopSetLocal(_)
-            | JitOp::AddAssignLocal { .. }
-            | JitOp::AddConstAssignLocal { .. }
-            | JitOp::SubConstAssignLocal { .. }
             | JitOp::GetCellLocal(_)
             | JitOp::SetCellLocal(_)
+            | JitOp::GetUpval(_)
+            | JitOp::SetUpval(_)
+            | JitOp::AddConstUpval { .. }
+            | JitOp::JumpIfBound { .. }
             | JitOp::CallSelf(_)
             | JitOp::TailCallSelf(_) => return false,
+            JitOp::TrimLocals(keep) => {
+                if keep < argc_u16 {
+                    return false;
+                }
+                has_sub_locals = true;
+            }
+            JitOp::SetLocal(s)
+            | JitOp::PopSetLocal(s)
+            | JitOp::AddConstAssignLocal { dst: s, .. }
+            | JitOp::SubConstAssignLocal { dst: s, .. } => {
+                if s < argc_u16 {
+                    return false;
+                }
+                has_sub_locals = true;
+            }
+            JitOp::AddAssignLocal { dst, rhs } => {
+                if dst < argc_u16 || !can_map_slot(rhs) {
+                    return false;
+                }
+                has_sub_locals = true;
+            }
             JitOp::GetLocal(p) => {
                 if p >= argc_u16 {
-                    return false;
+                    has_sub_locals = true;
                 }
             }
             JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
-                if lhs >= argc_u16
-                    || rhs >= argc_u16
-                    || !matches!(out_ops[arg_start_out + lhs as usize], JitOp::GetLocal(_))
-                    || !matches!(out_ops[arg_start_out + rhs as usize], JitOp::GetLocal(_))
-                {
+                if !can_map_slot(lhs) || !can_map_slot(rhs) {
                     return false;
+                }
+                if lhs >= argc_u16 || rhs >= argc_u16 {
+                    has_sub_locals = true;
                 }
             }
             JitOp::AddLocalConst { slot, .. } | JitOp::SubLocalConst { slot, .. } => {
-                if slot >= argc_u16
-                    || !matches!(out_ops[arg_start_out + slot as usize], JitOp::GetLocal(_))
-                {
+                if !can_map_slot(slot) {
                     return false;
+                }
+                if slot >= argc_u16 {
+                    has_sub_locals = true;
                 }
             }
             _ => {}
         }
     }
+    if has_sub_locals
+        && body
+            .iter()
+            .any(|sop| sop.branch_target().is_some_and(|t| t as usize == body.len()))
+    {
+        return false;
+    }
     let arg_ops: Vec<JitOp> = out_ops.drain(arg_start_out..).collect();
+    let map_slot = |s: u16| -> u16 {
+        if s < argc_u16 {
+            match arg_ops[s as usize] {
+                JitOp::GetLocal(l) => l,
+                _ => unreachable!(),
+            }
+        } else {
+            base + (s - argc_u16)
+        }
+    };
     for k in 1..=argc_u {
         pc_to_out[pc - argc_u + k] = arg_start_out as u32;
     }
@@ -11229,31 +11287,44 @@ fn try_splice_pure_expr_inline(
             JitOp::Jump(t) => out_ops.push(JitOp::Jump(arg_start_out as u32 + t)),
             JitOp::JumpIfNil(t) => out_ops.push(JitOp::JumpIfNil(arg_start_out as u32 + t)),
             JitOp::JumpIfTruthy(t) => out_ops.push(JitOp::JumpIfTruthy(arg_start_out as u32 + t)),
-            JitOp::GetLocal(p) => out_ops.push(arg_ops[p as usize]),
-            JitOp::AddLocalLocal { lhs, rhs } => {
-                if let (JitOp::GetLocal(l), JitOp::GetLocal(r)) =
-                    (arg_ops[lhs as usize], arg_ops[rhs as usize])
-                {
-                    out_ops.push(JitOp::AddLocalLocal { lhs: l, rhs: r });
+            JitOp::GetLocal(p) => {
+                if p < argc_u16 {
+                    out_ops.push(arg_ops[p as usize]);
+                } else {
+                    out_ops.push(JitOp::GetLocal(base + (p - argc_u16)));
                 }
             }
-            JitOp::SubLocalLocal { lhs, rhs } => {
-                if let (JitOp::GetLocal(l), JitOp::GetLocal(r)) =
-                    (arg_ops[lhs as usize], arg_ops[rhs as usize])
-                {
-                    out_ops.push(JitOp::SubLocalLocal { lhs: l, rhs: r });
-                }
-            }
-            JitOp::AddLocalConst { slot, imm } => {
-                if let JitOp::GetLocal(l) = arg_ops[slot as usize] {
-                    out_ops.push(JitOp::AddLocalConst { slot: l, imm });
-                }
-            }
-            JitOp::SubLocalConst { slot, imm } => {
-                if let JitOp::GetLocal(l) = arg_ops[slot as usize] {
-                    out_ops.push(JitOp::SubLocalConst { slot: l, imm });
-                }
-            }
+            JitOp::SetLocal(s) => out_ops.push(JitOp::SetLocal(base + (s - argc_u16))),
+            JitOp::PopSetLocal(s) => out_ops.push(JitOp::PopSetLocal(base + (s - argc_u16))),
+            JitOp::TrimLocals(keep) => out_ops.push(JitOp::TrimLocals(base + (keep - argc_u16))),
+            JitOp::AddAssignLocal { dst, rhs } => out_ops.push(JitOp::AddAssignLocal {
+                dst: base + (dst - argc_u16),
+                rhs: map_slot(rhs),
+            }),
+            JitOp::AddConstAssignLocal { dst, imm } => out_ops.push(JitOp::AddConstAssignLocal {
+                dst: base + (dst - argc_u16),
+                imm,
+            }),
+            JitOp::SubConstAssignLocal { dst, imm } => out_ops.push(JitOp::SubConstAssignLocal {
+                dst: base + (dst - argc_u16),
+                imm,
+            }),
+            JitOp::AddLocalLocal { lhs, rhs } => out_ops.push(JitOp::AddLocalLocal {
+                lhs: map_slot(lhs),
+                rhs: map_slot(rhs),
+            }),
+            JitOp::SubLocalLocal { lhs, rhs } => out_ops.push(JitOp::SubLocalLocal {
+                lhs: map_slot(lhs),
+                rhs: map_slot(rhs),
+            }),
+            JitOp::AddLocalConst { slot, imm } => out_ops.push(JitOp::AddLocalConst {
+                slot: map_slot(slot),
+                imm,
+            }),
+            JitOp::SubLocalConst { slot, imm } => out_ops.push(JitOp::SubLocalConst {
+                slot: map_slot(slot),
+                imm,
+            }),
             other => out_ops.push(other),
         }
     }
@@ -11652,10 +11723,11 @@ impl crate::Vm {
                                 ) || matches!(co, Op::CallGlobal { sym: s, .. } if callee_name == Some(*s))
                             });
                         let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
+                        let max_callee_len = if inline_depth == 0 { 64 } else { 32 };
                         let can_inline = inline_depth < max_inline_depth
                             && u16::from(argc) == c_abi.frame_param_slots
                             && !visiting.contains(&callee_bc)
-                            && callee_len <= 32
+                            && callee_len <= max_callee_len
                             && !callee_has_non_inlinable
                             && !self.bytecode_chunks[callee_bc as usize].has_backward_jump();
                         if can_inline {
@@ -11797,6 +11869,29 @@ impl crate::Vm {
             }
 
             match op {
+                Op::GetLocal(cur_slot)
+                    if pc + 8 < chunk.code.len()
+                        && (1..=8).all(|k| !is_chunk_target[pc + k])
+                        && matches!(chunk.code[pc + 1], Op::Consp)
+                        && matches!(chunk.code[pc + 3], Op::GetLocal(c2) if c2 == cur_slot)
+                        && matches!(chunk.code[pc + 4], Op::Car)
+                        && matches!(chunk.code[pc + 6], Op::GetLocal(c3) if c3 == cur_slot)
+                        && matches!(chunk.code[pc + 7], Op::Cdr)
+                        && matches!(chunk.code[pc + 8], Op::PopSetLocal(c4) if c4 == cur_slot)
+                        && let Op::JumpIfNil(end_pc) = chunk.code[pc + 2]
+                        && let Op::PopSetLocal(var_slot) = chunk.code[pc + 5]
+                        && var_slot != cur_slot =>
+                {
+                    let out_idx = out_ops.len();
+                    out_ops.push(JitOp::ConsStep {
+                        cur_slot,
+                        var_slot,
+                        target: end_pc,
+                    });
+                    caller_jumps.push(out_idx);
+                    uses_cons = true;
+                    skip_bc = 8;
+                }
                 Op::Const(idx) if !is_inline_jit_const(*chunk.consts.get(idx as usize)?) => {
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::GET_CONST as u16,
