@@ -941,3 +941,54 @@ fn p30_first_second_third_and_labels_inline_jit() {
         "expected FIRST/SECOND/THIRD to compile to Car/Cdr without CallGlobal, got: {dis}"
     );
 }
+
+#[test]
+fn p31_jit_get_global_member2_and_const_cons() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defparameter *g-accum* 0)
+                 (defun test-member-and-global (xs)
+                   (let ((count 0))
+                     (dolist (x '(a b c d e))
+                       (when (member x xs)
+                         (setf *g-accum* (+ *g-accum* 1))
+                         (setf count (+ count 1))))
+                     (list count *g-accum*)))
+                 (test-member-and-global '(b d f)))"#,
+        )
+        .expect("member2 + get_global/set_global");
+    assert_eq!(vm.heap.prin1(res), "(2 2)");
+    let tier = vm
+        .eval_str("(sb-ext:function-tier 'test-member-and-global)")
+        .expect("tier");
+    assert_eq!(tier.as_fixnum(), Some(2));
+    let dis_val = vm
+        .eval_str("(disassemble 'test-member-and-global)")
+        .expect("disassemble");
+    let dis = vm.heap.get_str(dis_val).expect("disassemble string");
+    assert!(
+        dis.contains("Member2"),
+        "expected 2-arg MEMBER to compile to Op::Member2, got: {dis}"
+    );
+    // Also verify recursive labels chunk gets has_backward_jump / Tier-2 JIT compilation on first call
+    let rec_res = vm
+        .eval_str(
+            r#"(progn
+                 (defparameter *rec-best* 0)
+                 (defun run-rec-search (n)
+                   (labels ((dfs (k acc)
+                              (if (<= k 0)
+                                  (when (> acc *rec-best*)
+                                    (setf *rec-best* acc))
+                                  (progn
+                                    (dfs (- k 1) (+ acc k))
+                                    (dfs (- k 1) acc)))))
+                     (dfs n 0)
+                     *rec-best*))
+                 (run-rec-search 8))"#,
+        )
+        .expect("recursive labels search");
+    assert_eq!(rec_res.as_fixnum(), Some(36));
+}

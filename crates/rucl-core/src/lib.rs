@@ -11,5 +11,5 @@ pub use arena::{
     VectorSlab,
 };
 pub use bigint::{BigInt, ratio_to_f64};
-pub use symbol::{PackageId, SymbolId, SymbolStatus, SymbolTable};
+pub use symbol::{PackageId, SymbolEntry, SymbolId, SymbolStatus, SymbolTable};
 pub use value::{ClassId, ConsId, Tag, Value};
