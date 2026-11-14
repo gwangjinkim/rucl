@@ -104,6 +104,7 @@ pub mod host_op {
     pub const FALLBACK_ADD_CONST_UPVAL: u32 = 0x8027;
     pub const FALLBACK_MAX2: u32 = 0x8028;
     pub const FALLBACK_MIN2: u32 = 0x8029;
+    pub const FALLBACK_ASSOC_CDR: u32 = 0x802A;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -286,6 +287,11 @@ pub enum JitOp {
         imm: Value,
         target: u32,
     },
+    ConsStep {
+        cur_slot: u16,
+        var_slot: u16,
+        target: u32,
+    },
     CallSelf(u8),
     TailCallSelf(u8),
     CallExtern {
@@ -361,7 +367,8 @@ impl JitOp {
             | Self::JumpIfTruthy(t)
             | Self::JumpIfBound { target: t, .. }
             | Self::JumpIfNotCmpLocal { target: t, .. }
-            | Self::JumpIfNotCmpLocalConst { target: t, .. } => Some(t),
+            | Self::JumpIfNotCmpLocalConst { target: t, .. }
+            | Self::ConsStep { target: t, .. } => Some(t),
             _ => None,
         }
     }
@@ -478,6 +485,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::JumpIfBound { .. }
         | JitOp::JumpIfNotCmpLocal { .. }
         | JitOp::JumpIfNotCmpLocalConst { .. }
+        | JitOp::ConsStep { .. }
         | JitOp::SetLocal(_)
         | JitOp::AddAssignLocal { .. }
         | JitOp::AddConstAssignLocal { .. }
@@ -904,6 +912,16 @@ fn run_forward_masks(
                 push_edge(pc + 1, st);
                 push_edge(target as usize, st);
             }
+            JitOp::ConsStep {
+                cur_slot,
+                var_slot,
+                target,
+            } => {
+                push_edge(target as usize, st);
+                st.clear_slot(cur_slot);
+                st.clear_slot(var_slot);
+                push_edge(pc + 1, st);
+            }
             JitOp::CallSelf(argc)
             | JitOp::CallExtern { argc, .. }
             | JitOp::CallExternPadded { argc, .. } => {
@@ -1322,6 +1340,17 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             }
             JitOp::JumpIfNotCmpLocalConst { lhs, target, .. } => {
                 if lhs >= d {
+                    return None;
+                }
+                visit_edge(pc + 1, d, &mut depths, &mut work)?;
+                visit_edge(target as usize, d, &mut depths, &mut work)?;
+            }
+            JitOp::ConsStep {
+                cur_slot,
+                var_slot,
+                target,
+            } => {
+                if cur_slot >= d || var_slot >= d {
                     return None;
                 }
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
