@@ -877,3 +877,29 @@ fn p28_logbitp_opcode_and_jit() {
     assert_eq!(vm.heap.prin1(items[7]), ":CLEAR");
     assert_eq!(vm.heap.prin1(items[8]), "T");
 }
+
+#[test]
+fn p29_setf_nth_and_format_fast_path() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (setf sb-ext:*evaluator-mode* :compile)
+                 (defun p29-set-nth (idx lst val)
+                   (setf (nth idx lst) val)
+                   lst)
+                 (defun p29-fmt-key (a b c)
+                   (format nil "~A-~S-~D~%~~" a b c))
+                 (let* ((lst (list 10 20 30))
+                        (out (p29-set-nth 1 lst 99)))
+                   (list
+                    (sb-ext:function-tier #'p29-set-nth)
+                    out
+                    (p29-fmt-key 'p1 :k 7))))"#,
+        )
+        .expect("setf nth + format test");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    assert!(items[0].as_fixnum().unwrap_or(0) >= 1);
+    assert_eq!(vm.heap.prin1(items[1]), "(10 99 30)");
+    assert_eq!(vm.heap.get_str(items[2]).as_deref(), Some("P1-:K-7\n~"));
+}

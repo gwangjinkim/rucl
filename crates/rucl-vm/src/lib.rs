@@ -9701,20 +9701,67 @@ impl Vm {
 
     pub fn format_control(&self, fmt_str: &str, args: &[Value]) -> (String, usize, bool) {
         use std::fmt::Write as _;
-        let mut out = String::new();
+        let mut out = String::with_capacity(fmt_str.len() + args.len() * 8);
         let bytes = fmt_str.as_bytes();
         let mut pos = 0;
         let mut arg_idx = 0;
 
         while pos < bytes.len() {
-            let ch = fmt_str[pos..].chars().next().unwrap_or('\0');
-            pos += ch.len_utf8();
-            if ch != '~' {
-                out.push(ch);
-                continue;
+            if let Some(rel_tilde) = fmt_str[pos..].find('~') {
+                if rel_tilde > 0 {
+                    out.push_str(&fmt_str[pos..pos + rel_tilde]);
+                }
+                pos += rel_tilde + 1;
+            } else {
+                out.push_str(&fmt_str[pos..]);
+                break;
             }
             if pos >= bytes.len() {
                 break;
+            }
+            // Zero-allocation fast path for unparameterized common directives (~A, ~S, ~D, ~%, ~~).
+            match bytes[pos] {
+                b'a' | b'A' => {
+                    pos += 1;
+                    if let Some(&v) = args.get(arg_idx) {
+                        arg_idx += 1;
+                        self.heap.princ_into(v, &mut out);
+                    }
+                    continue;
+                }
+                b's' | b'S' => {
+                    pos += 1;
+                    if let Some(&v) = args.get(arg_idx) {
+                        arg_idx += 1;
+                        self.heap.prin1_into(v, &mut out);
+                    }
+                    continue;
+                }
+                b'd' | b'D' => {
+                    pos += 1;
+                    if let Some(&v) = args.get(arg_idx) {
+                        arg_idx += 1;
+                        if let Some(n) = v.as_fixnum() {
+                            let _ = write!(out, "{n}");
+                        } else if let Some(n) = self.heap.get_bigint(v) {
+                            let _ = write!(out, "{n}");
+                        } else {
+                            self.heap.princ_into(v, &mut out);
+                        }
+                    }
+                    continue;
+                }
+                b'%' => {
+                    pos += 1;
+                    out.push('\n');
+                    continue;
+                }
+                b'~' => {
+                    pos += 1;
+                    out.push('~');
+                    continue;
+                }
+                _ => {}
             }
             let (int_params, char_params, colon_mod, at_mod) =
                 self.parse_format_prefix(fmt_str, &mut pos, args, &mut arg_idx);
@@ -11383,12 +11430,14 @@ impl Vm {
                 ));
             }
             let dest = args[0];
-            let fmt_str = vm.heap.get_str(args[1]).ok_or_else(|| {
-                vm.make_error("TYPE-ERROR", "FORMAT control must be a string", args[1])
-            })?;
-            let (out, _, _) = vm.format_control(&fmt_str, &args[2..]);
+            let Some((out, _, _)) = vm
+                .heap
+                .with_str(args[1], |fmt_str| vm.format_control(fmt_str, &args[2..]))
+            else {
+                return Err(vm.make_error("TYPE-ERROR", "FORMAT control must be a string", args[1]));
+            };
             if dest.is_nil() {
-                Ok(vm.heap.alloc_str(&out))
+                Ok(vm.heap.alloc_owned_str(out))
             } else if let Some((1, s_idx)) = dest.as_vector() {
                 if let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx as usize] {
                     buf.push_str(&out);

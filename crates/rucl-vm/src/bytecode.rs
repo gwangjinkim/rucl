@@ -2677,6 +2677,14 @@ impl Vm {
                         reader_sym: op_sym,
                     });
                 }
+                "NTH" if p_items.len() == 3 => {
+                    return Ok(PlacePlan::Elem {
+                        seq_expr: p_items[2],
+                        idx_expr: p_items[1],
+                        kind: 2,
+                        reader_sym: op_sym,
+                    });
+                }
                 "GETHASH" if p_items.len() == 3 || p_items.len() == 4 => {
                     return Ok(PlacePlan::Gethash {
                         key_expr: p_items[1],
