@@ -95,6 +95,7 @@ pub mod host_op {
     pub const FALLBACK_STR_EQ2: u32 = 0x801E;
     pub const FALLBACK_NTH: u32 = 0x801F;
     pub const FALLBACK_LAST1: u32 = 0x8020;
+    pub const FALLBACK_ASSOC: u32 = 0x8021;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -300,6 +301,7 @@ pub enum JitOp {
     Cdr,
     Nth,
     Last1,
+    Assoc,
     Consp,
     Listp,
     Aref,
@@ -499,6 +501,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::StrEq2
         | JitOp::Position2
         | JitOp::Nth
+        | JitOp::Assoc
         | JitOp::Schar
         | JitOp::Aref
         | JitOp::InstanceSlotSet { .. }
@@ -678,6 +681,7 @@ fn run_forward_masks(
             | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Nth
+        | JitOp::Assoc
             | JitOp::Aref => {
                 st.clear_slot(d - 2);
                 st.truncate(d - 1);
@@ -1163,6 +1167,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::StrEq2
             | JitOp::Position2
             | JitOp::Nth
+        | JitOp::Assoc
             | JitOp::Subseq { has_end: false }
             | JitOp::Schar
             | JitOp::Aref

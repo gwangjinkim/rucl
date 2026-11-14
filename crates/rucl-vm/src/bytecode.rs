@@ -202,6 +202,8 @@ pub enum Op {
     Aref,
     /// Fast list NTH: pops `[n, list]`, pushes element.
     Nth,
+    /// Fast 2-arg ASSOC: pops `[key, alist]`, pushes matching cons pair or NIL.
+    Assoc,
     /// Fast 1-arg LAST: pops `[list]`, pushes last cons cell or atom.
     Last1,
     /// Fast sequence length: pops `[seq]`, pushes fixnum length.
@@ -717,6 +719,7 @@ enum CompileOp {
     Aref,
     Nth,
     Last,
+    Assoc,
     Length,
     Schar,
     CharCode,
@@ -832,6 +835,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "AREF" | "SVREF" => CompileOp::Aref,
         "NTH" => CompileOp::Nth,
         "LAST" => CompileOp::Last,
+        "ASSOC" => CompileOp::Assoc,
         "LENGTH" => CompileOp::Length,
         "SCHAR" | "CHAR" => CompileOp::Schar,
         "CHAR-CODE" => CompileOp::CharCode,
@@ -3617,6 +3621,7 @@ impl Vm {
                             | CompileOp::Aref
                             | CompileOp::Nth
                             | CompileOp::Last
+                            | CompileOp::Assoc
                             | CompileOp::Length
                             | CompileOp::Schar
                             | CompileOp::CharCode
@@ -5293,6 +5298,16 @@ impl Vm {
                             macro_env,
                         )?;
                     }
+                    CompileOp::Assoc if items.len() == 3 => {
+                        self.compile_binary_op(
+                            items[1],
+                            items[2],
+                            Op::Assoc,
+                            chunk,
+                            scope,
+                            macro_env,
+                        )?;
+                    }
                     CompileOp::Schar if items.len() == 3 => {
                         self.compile_binary_op(
                             items[1],
@@ -5821,6 +5836,7 @@ impl Vm {
                 | CompileOp::Aref
                 | CompileOp::Nth
                 | CompileOp::Last
+                | CompileOp::Assoc
                 | CompileOp::Length
                 | CompileOp::Schar
                 | CompileOp::CharCode
@@ -7524,6 +7540,7 @@ impl Vm {
             host_op::FALLBACK_LENGTH => self.seq_length(args[0]),
             host_op::FALLBACK_NTH => self.list_nth(args[0], args[1]),
             host_op::FALLBACK_LAST1 => Ok(self.list_last1(args[0])),
+            host_op::FALLBACK_ASSOC => self.assoc_fast(args[0], args[1]),
             host_op::FALLBACK_CHAR_DOWNCASE | host_op::FALLBACK_CHAR_UPCASE => {
                 let c = args[0]
                     .as_char()
@@ -9046,6 +9063,13 @@ impl Vm {
                     let list = stack.pop().unwrap_or(Value::NIL);
                     stack.push(self.list_last1(list));
                 }
+                Op::Assoc => {
+                    self.clear_stale_mv();
+                    let alist = stack.pop().unwrap_or(Value::NIL);
+                    let key = stack.pop().unwrap_or(Value::NIL);
+                    let val = self.assoc_fast(key, alist)?;
+                    stack.push(val);
+                }
                 Op::Length => {
                     self.clear_stale_mv();
                     let seq = stack.pop().unwrap_or(Value::NIL);
@@ -9933,6 +9957,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::SetElem(k) => JitOp::SetElem(k),
         Op::Nth => JitOp::Nth,
         Op::Last1 => JitOp::Last1,
+        Op::Assoc => JitOp::Assoc,
         Op::Length => JitOp::Length,
         Op::CharCode => JitOp::CharCode,
         Op::CodeChar => JitOp::CodeChar,
@@ -10140,6 +10165,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Mul2
             | Op::Div2
             | Op::Nth
+            | Op::Assoc
             | Op::Ash
             | Op::Logand2
             | Op::Logior2

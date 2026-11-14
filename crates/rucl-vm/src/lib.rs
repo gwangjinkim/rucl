@@ -6826,6 +6826,28 @@ impl Vm {
         false
     }
 
+    /// Zero-allocation fast 2-argument `ASSOC` using `EQL` comparison.
+    pub(crate) fn assoc_fast(&self, key: Value, alist: Value) -> Result<Value, ControlSignal> {
+        let mut cur = alist;
+        while let Some(cid) = cur.as_cons() {
+            let entry = self.heap.conses.car(cid);
+            if !entry.is_nil() {
+                let Some(ecid) = entry.as_cons() else {
+                    return Err(self.make_error("TYPE-ERROR", "Expected CONS or NIL in alist", entry));
+                };
+                let car = self.heap.conses.car(ecid);
+                if self.values_eql(car, key) {
+                    return Ok(entry);
+                }
+            }
+            cur = self.heap.conses.cdr(cid);
+        }
+        if !cur.is_nil() {
+            return Err(self.make_error("TYPE-ERROR", "Expected proper list in ASSOC", cur));
+        }
+        Ok(Value::NIL)
+    }
+
     fn eval_deftype(
         &mut self,
         tail: Value,
@@ -12621,16 +12643,53 @@ impl Vm {
         // Sequence & Alist Primitives (`ASSOC`, `MEMBER`, `FIND`, `POSITION`, `COUNT`, `EVERY`, `SOME`, `SORT`)
         self.def_builtin("ASSOC", |vm, args| {
             let key = args[0];
-            let alist = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            for pair in alist {
-                if let Ok(car) = vm.heap.car(pair)
-                    && vm.heap.prin1(car) == vm.heap.prin1(key)
-                {
-                    return Ok(pair);
+            if args.len() == 2 {
+                return vm.assoc_fast(key, args[1]);
+            }
+            let mut key_fn: Option<Value> = None;
+            let mut test_fn: Option<(Value, bool)> = None;
+            for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "KEY" if !pair[1].is_nil() => key_fn = Some(vm.resolve_callable(pair[1])?),
+                    "TEST" if !pair[1].is_nil() => {
+                        test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                    }
+                    "TEST-NOT" if !pair[1].is_nil() => {
+                        test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                    }
+                    _ => {}
                 }
+            }
+            let mut env = LexicalEnv::new();
+            let mut cur = args[1];
+            while let Some(cid) = cur.as_cons() {
+                let entry = vm.heap.conses.car(cid);
+                if !entry.is_nil() {
+                    let Some(ecid) = entry.as_cons() else {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected CONS or NIL in alist", entry));
+                    };
+                    let raw_car = vm.heap.conses.car(ecid);
+                    let target = if let Some(kf) = key_fn {
+                        vm.apply_function(kf, &[raw_car], &mut env)?
+                    } else {
+                        raw_car
+                    };
+                    let matched = if let Some((tf, inv)) = test_fn {
+                        let r = vm
+                            .apply_function(tf, &[key, target], &mut env)?
+                            .is_truthy();
+                        if inv { !r } else { r }
+                    } else {
+                        vm.values_eql(key, target)
+                    };
+                    if matched {
+                        return Ok(entry);
+                    }
+                }
+                cur = vm.heap.conses.cdr(cid);
+            }
+            if !cur.is_nil() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected proper list in ASSOC", cur));
             }
             Ok(Value::NIL)
         });
