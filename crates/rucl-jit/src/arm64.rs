@@ -246,6 +246,13 @@ enum ColdStub {
         branch_after: Option<FallbackBranch>,
         return_pc: u32,
     },
+    FusedArefMulAdd {
+        acc: u16,
+        vec_a: u16,
+        vec_b: u16,
+        idx: u16,
+        return_pc: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -600,6 +607,15 @@ mod enc {
     #[inline]
     pub fn fdiv_d(dd: u8, dn: u8, dm: u8) -> u32 {
         0x1e60_1800 | (u32::from(dm) << 16) | (u32::from(dn) << 5) | u32::from(dd)
+    }
+
+    #[inline]
+    pub fn fmadd_d(dd: u8, dn: u8, dm: u8, da: u8) -> u32 {
+        0x1f40_0000
+            | (u32::from(dm) << 16)
+            | (u32::from(da) << 10)
+            | (u32::from(dn) << 5)
+            | u32::from(dd)
     }
 
     #[inline]
@@ -2365,11 +2381,35 @@ impl Arm64Assembler {
             let chk_i32 = self.here();
             self.code[br_not_u8] = enc::b_cond_off(Cond::Ne, (chk_i32 - br_not_u8) as i32);
             self.emit(enc::cmp_w_imm12(12, 4));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            let br_not_i32 = self.here();
+            self.emit(0);
             self.emit(enc::ldrsw_reg_lsl2(14, 13, 10));
             let rd_i32 = self.dst_reg(dst_slot, 14);
             self.emit(enc::lsl_imm(rd_i32, 14, 3));
             self.finish_slot_write(dst_slot, rd_i32);
+            done_branches.push(self.here());
+            self.emit(0);
+
+            // Check KIND_F64 (5)
+            let chk_f64 = self.here();
+            self.code[br_not_i32] = enc::b_cond_off(Cond::Ne, (chk_f64 - br_not_i32) as i32);
+            self.emit(enc::cmp_w_imm12(12, 5));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::ldr_w_uimm(11, 28, 48)); // floats_len
+            self.emit(enc::ldr_w_uimm(12, 28, 52)); // floats_cap
+            self.emit(enc::cmp_w_reg(11, 12));
+            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+            self.emit(enc::add_lsl(14, 13, 10, 3));
+            self.emit(enc::ldr_d_uimm(0, 14, 0));
+            self.emit(enc::ldr_uimm(13, 28, 40)); // floats_ptr
+            self.emit(enc::add_lsl(13, 13, 11, 3));
+            self.emit(enc::str_d_uimm(0, 13, 0));
+            self.emit(enc::add_w_imm12(12, 11, 1));
+            self.emit(enc::str_w_uimm(12, 28, 48));
+            let rd_df = self.dst_reg(dst_slot, 11);
+            self.emit(enc::lsl_32(11, 11));
+            self.emit(enc::add_x_imm12(rd_df, 11, 0x0007));
+            self.finish_slot_write(dst_slot, rd_df);
         }
 
         let done = self.here();
@@ -2466,7 +2506,8 @@ impl Arm64Assembler {
             let chk_i32 = self.here();
             self.code[br_not_u8] = enc::b_cond_off(Cond::Ne, (chk_i32 - br_not_u8) as i32);
             self.emit(enc::cmp_w_imm12(12, 4));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            let br_not_i32 = self.here();
+            self.emit(0);
             self.emit(enc::tst_imm7(rc));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
             self.emit(enc::asr_imm(14, rc, 3));
@@ -2474,6 +2515,17 @@ impl Arm64Assembler {
             self.emit(enc::cmp_reg(14, 15));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
             self.emit(enc::str_w_reg_lsl2(14, 13, 10));
+            success_branches.push(self.here());
+            self.emit(0);
+
+            // KIND_F64 (5)
+            let chk_f64 = self.here();
+            self.code[br_not_i32] = enc::b_cond_off(Cond::Ne, (chk_f64 - br_not_i32) as i32);
+            self.emit(enc::cmp_w_imm12(12, 5));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit_load_reg_as_f64(rc, 0, 2, fallback_target);
+            self.emit(enc::add_lsl(14, 13, 10, 3));
+            self.emit(enc::str_d_uimm(0, 14, 0));
         }
 
         let success = self.here();
@@ -3082,6 +3134,34 @@ impl Arm64Assembler {
                 }
                 self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
             }
+            ColdStub::FusedArefMulAdd {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+                return_pc,
+            } => {
+                self.emit(enc::ldr_uimm(15, 28, 64)); // ctx.host_fn
+                self.emit(enc::cmp_imm12(15, 0));
+                self.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Deopt);
+                for (i, slot) in [acc, vec_a, idx, vec_b].into_iter().enumerate() {
+                    let r = self.load_slot(slot, 9);
+                    self.emit(enc::str_uimm(r, 31, self.host_args_base + (i as u16) * 8));
+                }
+                self.emit(enc::mov_reg(0, 28));
+                self.emit_mov_imm64(1, u64::from(host_op::FALLBACK_FUSED_AREF_MUL_ADD));
+                self.emit_mov_imm64(2, 0);
+                self.emit(enc::add_x_imm12(3, 31, self.host_args_base));
+                self.emit(enc::movz(4, 4, 0));
+                self.emit(enc::add_x_imm12(5, 31, self.host_out_off));
+                self.emit(enc::ldr_uimm(15, 28, 64));
+                self.emit(enc::blr_reg(15));
+                self.emit(enc::cmp_w_imm12(0, 0));
+                self.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Deopt);
+                self.emit(enc::ldr_uimm(0, 31, self.host_out_off));
+                self.store_slot(acc, 0);
+                self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
+            }
         }
     }
 }
@@ -3151,6 +3231,17 @@ fn compute_slot_allocation(
             JitOp::AddAssignLocal { dst, rhs } => {
                 add_w(dst, w);
                 add_w(rhs, w);
+            }
+            JitOp::FusedArefMulAddLocal {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+            } => {
+                add_w(acc, w);
+                add_w(vec_a, w);
+                add_w(vec_b, w);
+                add_w(idx, w);
             }
             JitOp::AddConstAssignLocal { dst, .. } | JitOp::SubConstAssignLocal { dst, .. } => {
                 add_w(dst, w);
@@ -3307,6 +3398,18 @@ fn compute_slot_allocation(
                 set_bit(&mut uses, pc, dst);
                 set_bit(&mut uses, pc, rhs);
                 set_bit(&mut defs, pc, dst);
+            }
+            JitOp::FusedArefMulAddLocal {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+            } => {
+                set_bit(&mut uses, pc, acc);
+                set_bit(&mut uses, pc, vec_a);
+                set_bit(&mut uses, pc, vec_b);
+                set_bit(&mut uses, pc, idx);
+                set_bit(&mut defs, pc, acc);
             }
             JitOp::AddConstAssignLocal { dst, .. } | JitOp::SubConstAssignLocal { dst, .. } => {
                 set_bit(&mut uses, pc, dst);
@@ -4391,6 +4494,65 @@ pub(crate) fn compile_arm64(
             }
             JitOp::AddAssignLocal { dst, rhs } => {
                 asm.emit_arith_regs(FloatArithOp::Add, dst, dst, rhs, fixnum_mask, next_pc);
+            }
+            JitOp::FusedArefMulAddLocal {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+            } => {
+                let fb_id = asm.push_cold(ColdStub::FusedArefMulAdd {
+                    acc,
+                    vec_a,
+                    vec_b,
+                    idx,
+                    return_pc: next_pc,
+                });
+                let fb = BranchTarget::Cold(fb_id);
+                let ra = asm.load_slot(vec_a, 9);
+                let rb = asm.load_slot(idx, 10);
+                asm.emit_load_vec_desc(ra, fb);
+                asm.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fb);
+                asm.emit(enc::tst_imm7(rb));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fb);
+                asm.emit(enc::asr_imm(10, rb, 3));
+                asm.emit(enc::cmp_reg(10, 11));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), fb);
+                asm.emit(enc::add_lsl(14, 13, 10, 3));
+                asm.emit(enc::ldr_d_uimm(0, 14, 0));
+
+                let rc = asm.load_slot(vec_b, 9);
+                asm.emit_load_vec_desc(rc, fb);
+                asm.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fb);
+                asm.emit(enc::cmp_reg(10, 11));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), fb);
+                asm.emit(enc::add_lsl(14, 13, 10, 3));
+                asm.emit(enc::ldr_d_uimm(1, 14, 0));
+
+                let r_acc = asm.load_slot(acc, 9);
+                asm.emit(enc::and_imm_0xffff(15, r_acc));
+                asm.emit(enc::cmp_imm12(15, 0x0007));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fb);
+                asm.emit(enc::lsr_32(14, r_acc));
+                asm.emit(enc::ldr_w_uimm(11, 28, 48)); // floats_len
+                asm.emit(enc::cmp_w_reg(14, 11));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), fb);
+                asm.emit(enc::ldr_w_uimm(12, 28, 52)); // floats_cap
+                asm.emit(enc::cmp_w_reg(11, 12));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), fb);
+                asm.emit(enc::ldr_uimm(13, 28, 40)); // floats_ptr
+                asm.emit(enc::add_lsl(15, 13, 14, 3));
+                asm.emit(enc::ldr_d_uimm(2, 15, 0));
+                asm.emit(enc::fmadd_d(2, 0, 1, 2));
+                asm.emit(enc::add_lsl(15, 13, 11, 3));
+                asm.emit(enc::str_d_uimm(2, 15, 0));
+                asm.emit(enc::add_w_imm12(12, 11, 1));
+                asm.emit(enc::str_w_uimm(12, 28, 48));
+                asm.emit(enc::lsl_32(11, 11));
+                asm.emit(enc::add_x_imm12(11, 11, 0x0007));
+                asm.store_slot(acc, 11);
             }
             JitOp::AddConstAssignLocal { dst, imm } => {
                 asm.emit_add_imm(dst, dst, imm, false, fixnum_mask, next_pc);

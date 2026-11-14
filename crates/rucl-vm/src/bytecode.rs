@@ -7560,6 +7560,12 @@ impl Vm {
                 }
                 Ok(new_val)
             }
+            host_op::FALLBACK_FUSED_AREF_MUL_ADD => {
+                let va = self.read_array_elem(args[1], args[2], args[2])?;
+                let vb = self.read_array_elem(args[3], args[2], args[2])?;
+                let prod = self.num_mul(va, vb)?;
+                self.bc_add(args[0], prod)
+            }
             host_op::CLEAR_MV => {
                 self.multiple_values.clear();
                 Ok(Value::NIL)
@@ -11891,6 +11897,27 @@ impl crate::Vm {
                     caller_jumps.push(out_idx);
                     uses_cons = true;
                     skip_bc = 8;
+                }
+                Op::GetLocal(acc)
+                    if pc + 9 < chunk.code.len()
+                        && (1..=9).all(|k| !is_chunk_target[pc + k])
+                        && let Op::GetLocal(vec_a) = chunk.code[pc + 1]
+                        && let Op::GetLocal(idx) = chunk.code[pc + 2]
+                        && matches!(chunk.code[pc + 3], Op::Aref)
+                        && let Op::GetLocal(vec_b) = chunk.code[pc + 4]
+                        && matches!(chunk.code[pc + 5], Op::GetLocal(i2) if i2 == idx)
+                        && matches!(chunk.code[pc + 6], Op::Aref)
+                        && matches!(chunk.code[pc + 7], Op::Mul2)
+                        && matches!(chunk.code[pc + 8], Op::Add2)
+                        && matches!(chunk.code[pc + 9], Op::PopSetLocal(a2) if a2 == acc) =>
+                {
+                    out_ops.push(JitOp::FusedArefMulAddLocal {
+                        acc,
+                        vec_a,
+                        vec_b,
+                        idx,
+                    });
+                    skip_bc = 9;
                 }
                 Op::Const(idx) if !is_inline_jit_const(*chunk.consts.get(idx as usize)?) => {
                     out_ops.push(JitOp::HostCall {

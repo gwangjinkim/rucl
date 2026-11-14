@@ -105,6 +105,7 @@ pub mod host_op {
     pub const FALLBACK_MAX2: u32 = 0x8028;
     pub const FALLBACK_MIN2: u32 = 0x8029;
     pub const FALLBACK_ASSOC_CDR: u32 = 0x802A;
+    pub const FALLBACK_FUSED_AREF_MUL_ADD: u32 = 0x802B;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -163,6 +164,7 @@ pub mod host_op {
                 | FALLBACK_DIV2
                 | FALLBACK_MOD2
                 | FALLBACK_CONS
+                | FALLBACK_FUSED_AREF_MUL_ADD
         )
     }
 }
@@ -270,6 +272,12 @@ pub enum JitOp {
     SubConstAssignLocal {
         dst: u16,
         imm: Value,
+    },
+    FusedArefMulAddLocal {
+        acc: u16,
+        vec_a: u16,
+        vec_b: u16,
+        idx: u16,
     },
     Subseq {
         has_end: bool,
@@ -490,6 +498,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::AddAssignLocal { .. }
         | JitOp::AddConstAssignLocal { .. }
         | JitOp::SubConstAssignLocal { .. }
+        | JitOp::FusedArefMulAddLocal { .. }
         | JitOp::ClearMV
         | JitOp::Return => d,
         JitOp::Pop
@@ -566,7 +575,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::PopSetLocal(dst)
         | JitOp::AddAssignLocal { dst, .. }
         | JitOp::AddConstAssignLocal { dst, .. }
-        | JitOp::SubConstAssignLocal { dst, .. } => dst == slot,
+        | JitOp::SubConstAssignLocal { dst, .. }
+        | JitOp::FusedArefMulAddLocal { acc: dst, .. } => dst == slot,
         _ => false,
     }
 }
@@ -848,6 +858,14 @@ fn run_forward_masks(
                 if known_fix {
                     st.fixnum |= TypeMasks::bit(dst);
                 }
+                push_edge(pc + 1, st);
+            }
+            JitOp::FusedArefMulAddLocal { acc, vec_a, vec_b, idx } => {
+                st.clear_slot(acc);
+                st.non_nil |= TypeMasks::bit(acc)
+                    | TypeMasks::bit(vec_a)
+                    | TypeMasks::bit(vec_b)
+                    | TypeMasks::bit(idx);
                 push_edge(pc + 1, st);
             }
             JitOp::AddConstAssignLocal { dst, imm } | JitOp::SubConstAssignLocal { dst, imm } => {
@@ -1313,6 +1331,17 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
                 }
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
             }
+            JitOp::FusedArefMulAddLocal {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+            } => {
+                if acc >= d || vec_a >= d || vec_b >= d || idx >= d {
+                    return None;
+                }
+                visit_edge(pc + 1, d, &mut depths, &mut work)?;
+            }
             JitOp::AddConstAssignLocal { dst, .. } | JitOp::SubConstAssignLocal { dst, .. } => {
                 if dst >= d {
                     return None;
@@ -1452,6 +1481,7 @@ impl JitVecDesc {
     pub const KIND_ASCII_STR: u32 = 2;
     pub const KIND_U8: u32 = 3;
     pub const KIND_I32: u32 = 4;
+    pub const KIND_F64: u32 = 5;
 
     #[inline]
     pub fn from_sv(sv: &mut SpecializedVector) -> Self {
@@ -1484,7 +1514,11 @@ impl JitVecDesc {
                 len: vec.len().min(u32::MAX as usize) as u32,
                 kind: Self::KIND_I32,
             },
-            SpecializedVector::F64(_) => Self::default(),
+            SpecializedVector::F64(vec) => Self {
+                ptr: vec.as_mut_ptr().cast::<u8>(),
+                len: vec.len().min(u32::MAX as usize) as u32,
+                kind: Self::KIND_F64,
+            },
         }
     }
 }

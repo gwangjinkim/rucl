@@ -12112,6 +12112,41 @@ impl Vm {
                 }
                 return Ok(res);
             }
+            if elem_type.as_deref() == Some("DOUBLE-FLOAT")
+                && fill_pointer.is_none()
+                && !adjustable
+                && displaced_to.is_none()
+            {
+                let elems = if let Some(contents) = init_contents {
+                    if contents.is_list() {
+                        let list = vm
+                            .heap
+                            .list_to_vec(contents)
+                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?;
+                        let mut out = Vec::with_capacity(list.len());
+                        for v in list {
+                            out.push(vm.num_to_f64(v).unwrap_or(0.0));
+                        }
+                        out
+                    } else if let Some((_, v_idx)) = contents.as_vector() {
+                        match &vm.heap.vectors[v_idx as usize] {
+                            SpecializedVector::F64(v) => v.clone(),
+                            SpecializedVector::General(v) => v
+                                .iter()
+                                .map(|&v| vm.num_to_f64(v).unwrap_or(0.0))
+                                .collect(),
+                            _ => vec![0.0; total_len],
+                        }
+                    } else {
+                        vec![0.0; total_len]
+                    }
+                } else {
+                    let f = init_elem
+                        .map_or(0.0, |v| vm.num_to_f64(v).unwrap_or(0.0));
+                    vec![f; total_len]
+                };
+                return Ok(vm.heap.alloc_f64_vector(elems));
+            }
             let elems = if let Some(target) = displaced_to {
                 (0..total_len)
                     .map(|i| {
