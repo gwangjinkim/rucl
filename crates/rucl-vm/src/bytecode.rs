@@ -454,6 +454,7 @@ struct LocalInlineFn {
     env_local_fns: Vec<(SymbolId, LocalFnBinding)>,
     def_blocks_len: usize,
     def_tags_len: usize,
+    self_contained: bool,
 }
 
 #[derive(Clone)]
@@ -558,6 +559,41 @@ impl CompilerScope {
             .rev()
             .find(|(s, _)| *s == sym)
             .map(|(_, b)| b)
+    }
+
+    fn resolve_parent_inline_fn(&self, sym: SymbolId) -> Option<Box<LocalInlineFn>> {
+        let mut cur = self.parent.as_deref();
+        while let Some(p) = cur {
+            if let Some(binding) = p.resolve_local_fn(sym) {
+                return match binding {
+                    LocalFnBinding::Inline(f) if f.self_contained => Some(f.clone()),
+                    _ => None,
+                };
+            }
+            if p.self_fn_sym == Some(sym) {
+                return None;
+            }
+            cur = p.parent.as_deref();
+        }
+        None
+    }
+
+    fn has_any_lexical_var(&self, sym: SymbolId) -> bool {
+        if self.resolve_local(sym).is_some()
+            || self.var_shadows.iter().any(|&(s, _)| s == sym)
+            || self.captured_env_vars.contains(&sym)
+        {
+            return true;
+        }
+        self.parent
+            .as_deref()
+            .is_some_and(|p| p.has_any_lexical_var(sym))
+    }
+
+    fn has_any_lexical_fn(&self, sym: SymbolId) -> bool {
+        self.resolve_local_fn(sym).is_some()
+            || self.self_fn_sym == Some(sym)
+            || self.has_outer_local_fn(sym)
     }
 
     fn has_outer_local_fn(&self, sym: SymbolId) -> bool {
@@ -715,6 +751,7 @@ enum CompileOp {
     List,
     Car,
     Cdr,
+    Cxr(&'static [bool]),
     Consp,
     Listp,
     Aref,
@@ -830,8 +867,16 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
         "LIST" => CompileOp::List,
-        "CAR" => CompileOp::Car,
-        "CDR" => CompileOp::Cdr,
+        "CAR" | "FIRST" => CompileOp::Car,
+        "CDR" | "REST" => CompileOp::Cdr,
+        "CAAR" => CompileOp::Cxr(&[true, true]),
+        "CADR" | "SECOND" => CompileOp::Cxr(&[false, true]),
+        "CDAR" => CompileOp::Cxr(&[true, false]),
+        "CDDR" => CompileOp::Cxr(&[false, false]),
+        "CADDR" | "THIRD" => CompileOp::Cxr(&[false, false, true]),
+        "CDADR" => CompileOp::Cxr(&[false, true, false]),
+        "CDDDR" => CompileOp::Cxr(&[false, false, false]),
+        "CADDDR" | "FOURTH" => CompileOp::Cxr(&[false, false, false, true]),
         "CONSP" => CompileOp::Consp,
         "LISTP" => CompileOp::Listp,
         "AREF" | "SVREF" => CompileOp::Aref,
@@ -1329,6 +1374,93 @@ fn can_inline_local_def(params: &LambdaList, body: &[Value], heap: &Heap) -> boo
     !ast_has_special_or_closure(&all_forms, heap, 256)
 }
 
+fn ast_has_nonlocal_exit(forms: &[Value], heap: &Heap) -> bool {
+    let mut stack: Vec<Value> = forms.to_vec();
+    while let Some(v) = stack.pop() {
+        let Some(cid) = v.as_cons() else {
+            continue;
+        };
+        let head = heap.conses.car(cid);
+        if let Some(sr) = head.as_symbol_raw() {
+            match heap.symbols.name(SymbolId(sr)) {
+                "QUOTE" | "DECLARE" => continue,
+                "RETURN-FROM" | "RETURN" | "GO" => return true,
+                _ => {}
+            }
+        }
+        let mut cur = v;
+        while let Some(c) = cur.as_cons() {
+            stack.push(heap.conses.car(c));
+            cur = heap.conses.cdr(c);
+        }
+    }
+    false
+}
+
+fn is_self_contained_local_def(
+    vm: &Vm,
+    scope: &CompilerScope,
+    macro_env: &LexicalEnv,
+    sibling_syms: &[SymbolId],
+    params: &LambdaList,
+    body: &[Value],
+) -> bool {
+    if !can_inline_local_def(params, body, &vm.heap)
+        || !macro_env.funcs.is_empty()
+        || !macro_env.symbol_macros.is_empty()
+        || !macro_env.local_specials.is_empty()
+    {
+        return false;
+    }
+    let mut all_forms = body.to_vec();
+    for opt in &params.optional {
+        all_forms.push(opt.default);
+    }
+    if ast_has_nonlocal_exit(&all_forms, &vm.heap) {
+        return false;
+    }
+    let mut scan = CaptureScan::new(&vm.heap);
+    for pat in &params.required {
+        if let ParamPattern::Symbol(p_sym) = *pat {
+            if scope.is_special(vm, p_sym) {
+                return false;
+            }
+            scan.shadowed_vars.push(p_sym);
+        }
+    }
+    for opt in &params.optional {
+        if !opt.default.is_nil() {
+            scan.scan(opt.default, true);
+        }
+        if let ParamPattern::Symbol(p_sym) = opt.pattern {
+            if scope.is_special(vm, p_sym) {
+                return false;
+            }
+            scan.shadowed_vars.push(p_sym);
+        }
+        if let Some(sp_sym) = opt.supplied_p {
+            if scope.is_special(vm, sp_sym) {
+                return false;
+            }
+            scan.shadowed_vars.push(sp_sym);
+        }
+    }
+    for &f in body {
+        scan.scan(f, true);
+    }
+    if scan.vars.iter().any(|&v| scope.has_any_lexical_var(v)) {
+        return false;
+    }
+    if scan
+        .fns
+        .iter()
+        .any(|&f| sibling_syms.contains(&f) || scope.has_any_lexical_fn(f))
+    {
+        return false;
+    }
+    true
+}
+
 struct LocalDefSpec<'a> {
     sym: SymbolId,
     min_arity: usize,
@@ -1336,6 +1468,7 @@ struct LocalDefSpec<'a> {
     defaults: Vec<Value>,
     body: &'a [Value],
     eligible: bool,
+    self_contained: bool,
 }
 
 fn scan_local_uses_form(
@@ -1435,7 +1568,10 @@ fn scan_local_uses_form(
                 }
                 for (i, d) in defs.iter().enumerate() {
                     if d.sym == head_sym {
-                        if in_nested_closure || !proper || argc < d.min_arity || argc > d.max_arity
+                        if (in_nested_closure && !d.self_contained)
+                            || !proper
+                            || argc < d.min_arity
+                            || argc > d.max_arity
                         {
                             escapes[i] = true;
                         }
@@ -1528,7 +1664,7 @@ fn plan_local_fn_inlining(
             for i in 0..n {
                 if must_close[i] {
                     for j in 0..n {
-                        if edges[i][j] && !must_close[j] {
+                        if edges[i][j] && !must_close[j] && !defs[j].self_contained {
                             must_close[j] = true;
                             changed = true;
                         }
@@ -1682,11 +1818,31 @@ fn is_obviously_single_value(form: Value, heap: &Heap) -> bool {
                         | "CONS"
                         | "CAR"
                         | "CDR"
+                        | "FIRST"
+                        | "REST"
+                        | "SECOND"
+                        | "THIRD"
+                        | "FOURTH"
+                        | "CAAR"
+                        | "CADR"
+                        | "CDAR"
+                        | "CDDR"
+                        | "CADDR"
+                        | "CDADR"
+                        | "CDDDR"
+                        | "CADDDR"
                         | "CONSP"
                         | "LISTP"
                         | "AREF"
                         | "SVREF"
                         | "LENGTH"
+                        | "LOGAND"
+                        | "LOGIOR"
+                        | "LOGXOR"
+                        | "ASH"
+                        | "LOGBITP"
+                        | "ASSOC"
+                        | "EQL"
                 )
             })
         }),
@@ -4928,15 +5084,31 @@ impl Vm {
                         let saved_depth = scope.stack_depth;
                         let cap_env = scope.captured_env_vars.clone();
 
+                        let sibling_syms: Vec<SymbolId> = defs.iter().map(|(s, _, _)| *s).collect();
+                        let self_contained_flags: Vec<bool> = defs
+                            .iter()
+                            .map(|(_, params, body)| {
+                                is_self_contained_local_def(
+                                    self,
+                                    scope,
+                                    macro_env,
+                                    &sibling_syms,
+                                    params,
+                                    body,
+                                )
+                            })
+                            .collect();
                         let specs: Vec<LocalDefSpec<'_>> = defs
                             .iter()
-                            .map(|(sym, params, body)| LocalDefSpec {
+                            .enumerate()
+                            .map(|(idx, (sym, params, body))| LocalDefSpec {
                                 sym: *sym,
                                 min_arity: params.required.len(),
                                 max_arity: params.required.len() + params.optional.len(),
                                 defaults: params.optional.iter().map(|o| o.default).collect(),
                                 body: body.as_slice(),
                                 eligible: can_inline_local_def(params, body, &self.heap),
+                                self_contained: self_contained_flags[idx],
                             })
                             .collect();
                         let (must_close, inline_order) =
@@ -4958,6 +5130,32 @@ impl Vm {
                                     .push((fn_sym, LocalFnBinding::Closure { slot, boxed: true }));
                                 slots.push((i, slot));
                             }
+                            for idx in inline_order {
+                                let (fn_sym, ref params, ref fn_body) = defs[idx];
+                                let sc = self_contained_flags[idx];
+                                let inline_entry = LocalInlineFn {
+                                    sym: fn_sym,
+                                    params: params.clone(),
+                                    body: fn_body.clone(),
+                                    env_locals: if sc { Vec::new() } else { scope.locals.clone() },
+                                    env_var_shadows: if sc {
+                                        Vec::new()
+                                    } else {
+                                        scope.var_shadows.clone()
+                                    },
+                                    env_local_fns: if sc {
+                                        Vec::new()
+                                    } else {
+                                        scope.local_fns.clone()
+                                    },
+                                    def_blocks_len: if sc { 0 } else { scope.blocks.len() },
+                                    def_tags_len: if sc { 0 } else { scope.tagbody_tags.len() },
+                                    self_contained: sc,
+                                };
+                                scope
+                                    .local_fns
+                                    .push((fn_sym, LocalFnBinding::Inline(Box::new(inline_entry))));
+                            }
                             for (i, slot) in slots {
                                 let (fn_sym, ref params, ref fn_body) = defs[i];
                                 let compiled = self.compile_lambda_chunk(
@@ -4975,22 +5173,6 @@ impl Vm {
                                 chunk.emit(Op::Pop);
                                 scope.stack_depth -= 1;
                             }
-                            for idx in inline_order {
-                                let (fn_sym, ref params, ref fn_body) = defs[idx];
-                                let inline_entry = LocalInlineFn {
-                                    sym: fn_sym,
-                                    params: params.clone(),
-                                    body: fn_body.clone(),
-                                    env_locals: scope.locals.clone(),
-                                    env_var_shadows: scope.var_shadows.clone(),
-                                    env_local_fns: scope.local_fns.clone(),
-                                    def_blocks_len: scope.blocks.len(),
-                                    def_tags_len: scope.tagbody_tags.len(),
-                                };
-                                scope
-                                    .local_fns
-                                    .push((fn_sym, LocalFnBinding::Inline(Box::new(inline_entry))));
-                            }
                         } else {
                             let (_, cap_fns) = collect_free_captures(&items[2..], &self.heap);
                             let mut pending_fns: Vec<(SymbolId, LocalFnBinding)> =
@@ -5003,15 +5185,29 @@ impl Vm {
 
                             for (i, (fn_sym, params, fn_body)) in defs.into_iter().enumerate() {
                                 if !must_close[i] {
+                                    let sc = self_contained_flags[i];
                                     let inline_entry = LocalInlineFn {
                                         sym: fn_sym,
                                         params,
                                         body: fn_body,
-                                        env_locals: def_locals.clone(),
-                                        env_var_shadows: def_var_shadows.clone(),
-                                        env_local_fns: def_local_fns.clone(),
-                                        def_blocks_len,
-                                        def_tags_len,
+                                        env_locals: if sc {
+                                            Vec::new()
+                                        } else {
+                                            def_locals.clone()
+                                        },
+                                        env_var_shadows: if sc {
+                                            Vec::new()
+                                        } else {
+                                            def_var_shadows.clone()
+                                        },
+                                        env_local_fns: if sc {
+                                            Vec::new()
+                                        } else {
+                                            def_local_fns.clone()
+                                        },
+                                        def_blocks_len: if sc { 0 } else { def_blocks_len },
+                                        def_tags_len: if sc { 0 } else { def_tags_len },
+                                        self_contained: sc,
                                     };
                                     pending_fns.push((
                                         fn_sym,
@@ -5257,6 +5453,12 @@ impl Vm {
                         for _ in 1..items.len() {
                             chunk.emit(Op::Cons);
                             scope.stack_depth -= 1;
+                        }
+                    }
+                    CompileOp::Cxr(steps) if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        for &is_car in steps {
+                            chunk.emit(if is_car { Op::Car } else { Op::Cdr });
                         }
                     }
                     CompileOp::Car
@@ -5560,6 +5762,32 @@ impl Vm {
                                 self.compile_expr(arg, chunk, scope, macro_env)?;
                             }
                             chunk.emit(Op::CallSelf(argc));
+                        } else if let Some(inline_fn) = scope.resolve_parent_inline_fn(sym) {
+                            let min_a = inline_fn.params.required.len();
+                            let max_a = min_a + inline_fn.params.optional.len();
+                            let n_args = items.len() - 1;
+                            if n_args < min_a || n_args > max_a {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Invalid argument count for local FLET/LABELS function",
+                                    form,
+                                ));
+                            }
+                            if scope.inline_call_depth >= 8 {
+                                return Err(self.make_error(
+                                    "COMPILE-BAILOUT",
+                                    "Deeply nested local inline call stays in Tier-0",
+                                    form,
+                                ));
+                            }
+                            self.compile_inline_local_call(
+                                *inline_fn,
+                                &items[1..],
+                                chunk,
+                                scope,
+                                macro_env,
+                            )?;
+                            return Ok(());
                         } else {
                             match scope.resolve_or_capture(sym, true) {
                                 Ok(Some(VarLoc::Upval(up_idx))) => {
@@ -5853,6 +6081,7 @@ impl Vm {
                 | CompileOp::List
                 | CompileOp::Car
                 | CompileOp::Cdr
+                | CompileOp::Cxr(_)
                 | CompileOp::Consp
                 | CompileOp::Listp
                 | CompileOp::Aref
