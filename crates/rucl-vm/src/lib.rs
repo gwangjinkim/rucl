@@ -4068,6 +4068,93 @@ impl Vm {
         self.struct_predicates.remove(&sym);
     }
 
+    pub(crate) fn nreverse_value(&mut self, seq: Value) -> Result<Value, ControlSignal> {
+        if seq.is_nil() {
+            return Ok(Value::NIL);
+        }
+        if seq.is_cons() {
+            let mut prev = Value::NIL;
+            let mut cur = seq;
+            while let Some(cid) = cur.as_cons() {
+                let next = self.heap.conses.cdr(cid);
+                self.heap.conses.set_cdr(cid, prev);
+                prev = cur;
+                cur = next;
+            }
+            if !cur.is_nil() {
+                let mut tail = cur;
+                while let Some(cid) = prev.as_cons() {
+                    let back = self.heap.conses.cdr(cid);
+                    self.heap.conses.set_cdr(cid, tail);
+                    tail = prev;
+                    prev = back;
+                }
+                return Err(self.make_error("TYPE-ERROR", "Expected proper list", seq));
+            }
+            return Ok(prev);
+        }
+        if seq.as_short_str_bytes().is_some()
+            && let Some(rev) = self
+                .heap
+                .with_str(seq, |s| s.chars().rev().collect::<String>())
+        {
+            return Ok(self.heap.alloc_owned_str(rev));
+        }
+        if let Some(v) = self.heap.reverse_vector_in_place(seq) {
+            return Ok(v);
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
+    }
+
+    pub(crate) fn reverse_value(&mut self, seq: Value) -> Result<Value, ControlSignal> {
+        if seq.is_nil() {
+            return Ok(Value::NIL);
+        }
+        if seq.is_cons() {
+            let mut cur = seq;
+            let mut acc = Value::NIL;
+            while let Some(cid) = cur.as_cons() {
+                let car = self.heap.conses.car(cid);
+                cur = self.heap.conses.cdr(cid);
+                acc = self.heap.cons(car, acc);
+            }
+            if !cur.is_nil() {
+                return Err(self.make_error("TYPE-ERROR", "Expected proper list", seq));
+            }
+            return Ok(acc);
+        }
+        if let Some(rev) = self
+            .heap
+            .with_str(seq, |s| s.chars().rev().collect::<String>())
+        {
+            return Ok(self.heap.alloc_str(&rev));
+        }
+        let mut items = self.sequence_elements(seq)?;
+        items.reverse();
+        Ok(self.heap.alloc_vector(items))
+    }
+
+    pub(crate) fn copy_list_value(&mut self, mut cur: Value) -> Value {
+        let Some(first_cid) = cur.as_cons() else {
+            return cur;
+        };
+        let head = self.heap.cons(self.heap.conses.car(first_cid), Value::NIL);
+        let mut tail_cid = head.as_cons().expect("fresh cons");
+        cur = self.heap.conses.cdr(first_cid);
+        while let Some(cid) = cur.as_cons() {
+            let next_car = self.heap.conses.car(cid);
+            let next_cdr = self.heap.conses.cdr(cid);
+            let cell = self.heap.cons(next_car, Value::NIL);
+            self.heap.conses.set_cdr(tail_cid, cell);
+            tail_cid = cell.as_cons().expect("fresh cons");
+            cur = next_cdr;
+        }
+        if !cur.is_nil() {
+            self.heap.conses.set_cdr(tail_cid, cur);
+        }
+        head
+    }
+
     pub(crate) fn subseq_value(
         &mut self,
         seq: Value,
@@ -10389,34 +10476,7 @@ impl Vm {
             }
             Ok(acc)
         });
-        self.def_builtin("REVERSE", |vm, args| {
-            let seq = args[0];
-            if seq.is_nil() {
-                return Ok(Value::NIL);
-            }
-            if seq.is_cons() {
-                let mut cur = seq;
-                let mut acc = Value::NIL;
-                while let Some(cid) = cur.as_cons() {
-                    let car = vm.heap.conses.car(cid);
-                    cur = vm.heap.conses.cdr(cid);
-                    acc = vm.heap.cons(car, acc);
-                }
-                if !cur.is_nil() {
-                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
-                }
-                return Ok(acc);
-            }
-            if let Some(rev) = vm
-                .heap
-                .with_str(seq, |s| s.chars().rev().collect::<String>())
-            {
-                return Ok(vm.heap.alloc_str(&rev));
-            }
-            let mut items = vm.sequence_elements(seq)?;
-            items.reverse();
-            Ok(vm.heap.alloc_vector(items))
-        });
+        self.def_builtin("REVERSE", |vm, args| vm.reverse_value(args[0]));
         self.def_builtin("LENGTH", |vm, args| vm.seq_length(args[0]));
         self.def_builtin("NTH", |vm, args| vm.list_nth(args[0], args[1]));
 

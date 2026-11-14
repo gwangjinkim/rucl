@@ -743,3 +743,63 @@ fn p25_subseq_jit_strings_lists_and_vectors() {
     assert_eq!(vm.heap.prin1(items[14]), "#(30 40)");
     assert_eq!(vm.heap.prin1(items[15]), "700");
 }
+
+#[test]
+fn p26_nreverse_reverse_copy_list_jit() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (setf sb-ext:*evaluator-mode* :compile)
+               (defun p26-nrev (x) (nreverse x))
+               (defun p26-rev (x) (reverse x))
+               (defun p26-copy (x) (copy-list x))
+               (let* ((orig (list 1 2 3 4))
+                      (cp (p26-copy orig))
+                      (rev (p26-rev orig))
+                      (nrev (p26-nrev cp))
+                      (dot (cons 10 (cons 20 30)))
+                      (dot-cp (p26-copy dot)))
+                 (rplaca dot-cp 99)
+                 (list (disassemble #'p26-nrev)
+                       (disassemble #'p26-rev)
+                       (disassemble #'p26-copy)
+                       (compiled-function-p #'p26-nrev)
+                       (compiled-function-p #'p26-rev)
+                       (compiled-function-p #'p26-copy)
+                       orig
+                       rev
+                       nrev
+                       (p26-nrev nil)
+                       (p26-nrev (list 42))
+                       (p26-rev \"abcd\")
+                       (p26-nrev #(1 2 3))
+                       dot
+                       dot-cp
+                       (p26-copy nil)
+                       (p26-copy 123))))",
+        )
+        .expect("p26 list ops failed");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    for (idx, op_name) in [(0, "Nreverse"), (1, "Reverse"), (2, "CopyList")] {
+        let dis = vm.heap.prin1(items[idx]);
+        assert!(
+            dis.contains(op_name) && !dis.contains("CallGlobal"),
+            "expected {op_name} in disassembly, got: {dis}"
+        );
+    }
+    assert_eq!(vm.heap.prin1(items[3]), "T");
+    assert_eq!(vm.heap.prin1(items[4]), "T");
+    assert_eq!(vm.heap.prin1(items[5]), "T");
+    assert_eq!(vm.heap.prin1(items[6]), "(1 2 3 4)");
+    assert_eq!(vm.heap.prin1(items[7]), "(4 3 2 1)");
+    assert_eq!(vm.heap.prin1(items[8]), "(4 3 2 1)");
+    assert_eq!(vm.heap.prin1(items[9]), "NIL");
+    assert_eq!(vm.heap.prin1(items[10]), "(42)");
+    assert_eq!(vm.heap.prin1(items[11]), "\"dcba\"");
+    assert_eq!(vm.heap.prin1(items[12]), "#(3 2 1)");
+    assert_eq!(vm.heap.prin1(items[13]), "(10 20 . 30)");
+    assert_eq!(vm.heap.prin1(items[14]), "(99 20 . 30)");
+    assert_eq!(vm.heap.prin1(items[15]), "NIL");
+    assert_eq!(vm.heap.prin1(items[16]), "123");
+}

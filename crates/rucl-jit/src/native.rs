@@ -59,6 +59,9 @@ pub mod host_op {
     pub const VALUES: u32 = 49;
     pub const CONCAT_STR: u32 = 50;
     pub const SUBSEQ: u32 = 51;
+    pub const NREVERSE: u32 = 52;
+    pub const REVERSE: u32 = 53;
+    pub const COPY_LIST: u32 = 54;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -141,6 +144,9 @@ pub mod host_op {
                 | SIGNAL_CONDITION
                 | SET_SUBSEQ
                 | SUBSEQ
+                | NREVERSE
+                | REVERSE
+                | COPY_LIST
                 | VECTOR_PUSH2
                 | VECTOR_PUSH_EXTEND
                 | FALLBACK_ADD2
@@ -259,6 +265,7 @@ pub enum JitOp {
     Subseq {
         has_end: bool,
     },
+    Nreverse,
     JumpIfNotCmpLocal {
         cmp: JitCmp,
         lhs: u16,
@@ -463,6 +470,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Length
         | JitOp::Last1
         | JitOp::FillPointer
+        | JitOp::Nreverse
         | JitOp::Zerop
         | JitOp::Minusp
         | JitOp::Plusp
@@ -704,6 +712,11 @@ fn run_forward_masks(
                 st.clear_slot(d - 1);
                 st.fixnum |= TypeMasks::bit(d - 1);
                 st.non_nil |= TypeMasks::bit(d - 1);
+                st.truncate(d);
+                push_edge(pc + 1, st);
+            }
+            JitOp::Nreverse => {
+                st.clear_slot(d - 1);
                 st.truncate(d);
                 push_edge(pc + 1, st);
             }
@@ -1182,6 +1195,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Length
             | JitOp::Last1
             | JitOp::FillPointer
+            | JitOp::Nreverse
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
             | JitOp::Zerop

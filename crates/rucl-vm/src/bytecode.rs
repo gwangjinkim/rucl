@@ -275,6 +275,12 @@ pub enum Op {
     ConcatStr(u8),
     /// Fast `(subseq seq start [end])`: pops `[seq, start, (end)]`, pushes subsequence.
     Subseq(bool),
+    /// Fast `(nreverse seq)`: pops `seq`, reverses in place, pushes result.
+    Nreverse,
+    /// Fast `(reverse seq)`: pops `seq`, pushes reversed copy.
+    Reverse,
+    /// Fast `(copy-list list)`: pops `list`, pushes shallow copy.
+    CopyList,
     /// Fast `(char-downcase/char-upcase c)`: pops `c`, pushes cased character.
     CharCase {
         up: bool,
@@ -726,6 +732,9 @@ enum CompileOp {
     Values,
     ConcatStr,
     Subseq,
+    Nreverse,
+    Reverse,
+    CopyList,
     Ash,
     Logand,
     Logior,
@@ -839,6 +848,9 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "VALUES" => CompileOp::Values,
         "CONCATENATE" => CompileOp::ConcatStr,
         "SUBSEQ" => CompileOp::Subseq,
+        "NREVERSE" => CompileOp::Nreverse,
+        "REVERSE" => CompileOp::Reverse,
+        "COPY-LIST" => CompileOp::CopyList,
         "ASH" => CompileOp::Ash,
         "LOGAND" => CompileOp::Logand,
         "LOGIOR" => CompileOp::Logior,
@@ -3338,11 +3350,6 @@ impl Vm {
                 scope.stack_depth -= 1;
                 Ok(true)
             }
-            CompileOp::FillPointer if items.len() == 2 => {
-                self.compile_expr(items[1], chunk, scope, macro_env)?;
-                chunk.emit(Op::FillPointer);
-                Ok(true)
-            }
             CompileOp::VectorPush if items.len() == 3 => {
                 self.compile_expr(items[1], chunk, scope, macro_env)?;
                 self.compile_expr(items[2], chunk, scope, macro_env)?;
@@ -3625,6 +3632,9 @@ impl Vm {
                             | CompileOp::Values
                             | CompileOp::ConcatStr
                             | CompileOp::Subseq
+                            | CompileOp::Nreverse
+                            | CompileOp::Reverse
+                            | CompileOp::CopyList
                             | CompileOp::Ash
                             | CompileOp::Logand
                             | CompileOp::Logior
@@ -5232,17 +5242,36 @@ impl Vm {
                             scope.stack_depth -= 1;
                         }
                     }
-                    CompileOp::Car if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Car, chunk, scope, macro_env)?;
-                    }
-                    CompileOp::Cdr if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Cdr, chunk, scope, macro_env)?;
-                    }
-                    CompileOp::Consp if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Consp, chunk, scope, macro_env)?;
-                    }
-                    CompileOp::Listp if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Listp, chunk, scope, macro_env)?;
+                    CompileOp::Car
+                    | CompileOp::Cdr
+                    | CompileOp::Consp
+                    | CompileOp::Listp
+                    | CompileOp::Last
+                    | CompileOp::Length
+                    | CompileOp::CharCode
+                    | CompileOp::CodeChar
+                    | CompileOp::FillPointer
+                    | CompileOp::Nreverse
+                    | CompileOp::Reverse
+                    | CompileOp::CopyList
+                        if items.len() == 2 =>
+                    {
+                        let op = match compile_op {
+                            CompileOp::Car => Op::Car,
+                            CompileOp::Cdr => Op::Cdr,
+                            CompileOp::Consp => Op::Consp,
+                            CompileOp::Listp => Op::Listp,
+                            CompileOp::Last => Op::Last1,
+                            CompileOp::Length => Op::Length,
+                            CompileOp::CharCode => Op::CharCode,
+                            CompileOp::CodeChar => Op::CodeChar,
+                            CompileOp::FillPointer => Op::FillPointer,
+                            CompileOp::Nreverse => Op::Nreverse,
+                            CompileOp::Reverse => Op::Reverse,
+                            CompileOp::CopyList => Op::CopyList,
+                            _ => unreachable!(),
+                        };
+                        self.compile_unary_op(items[1], op, chunk, scope, macro_env)?;
                     }
                     CompileOp::Aref if items.len() == 3 => {
                         self.compile_binary_op(
@@ -5264,12 +5293,6 @@ impl Vm {
                             macro_env,
                         )?;
                     }
-                    CompileOp::Last if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Last1, chunk, scope, macro_env)?;
-                    }
-                    CompileOp::Length if items.len() == 2 => {
-                        self.compile_unary_op(items[1], Op::Length, chunk, scope, macro_env)?;
-                    }
                     CompileOp::Schar if items.len() == 3 => {
                         self.compile_binary_op(
                             items[1],
@@ -5279,14 +5302,6 @@ impl Vm {
                             scope,
                             macro_env,
                         )?;
-                    }
-                    CompileOp::CharCode if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::CharCode);
-                    }
-                    CompileOp::CodeChar if items.len() == 2 => {
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        chunk.emit(Op::CodeChar);
                     }
                     CompileOp::CharEq if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -5305,7 +5320,6 @@ impl Vm {
                         chunk.emit(Op::CharCase { up });
                     }
                     CompileOp::Position
-                    | CompileOp::FillPointer
                     | CompileOp::VectorPush
                     | CompileOp::VectorPushExtend
                     | CompileOp::Gethash
@@ -5822,6 +5836,9 @@ impl Vm {
                 | CompileOp::Values
                 | CompileOp::ConcatStr
                 | CompileOp::Subseq
+                | CompileOp::Nreverse
+                | CompileOp::Reverse
+                | CompileOp::CopyList
                 | CompileOp::Ash
                 | CompileOp::Logand
                 | CompileOp::Logior
@@ -7552,6 +7569,17 @@ impl Vm {
                 self.sync_new_jit_vec(ctx, val);
                 Ok(val)
             }
+            host_op::NREVERSE => {
+                let val = self.nreverse_value(args[0])?;
+                self.sync_new_jit_vec(ctx, val);
+                Ok(val)
+            }
+            host_op::REVERSE => {
+                let val = self.reverse_value(args[0])?;
+                self.sync_new_jit_vec(ctx, val);
+                Ok(val)
+            }
+            host_op::COPY_LIST => Ok(self.copy_list_value(args[0])),
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
                 let matched = args[0].as_instance().is_some_and(|(cid, _)| {
@@ -9161,6 +9189,24 @@ impl Vm {
                     let res = bc_try_call!(self.subseq_value(seq, start, end));
                     stack.push(res);
                 }
+                Op::Nreverse => {
+                    self.clear_stale_mv();
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let res = bc_try_call!(self.nreverse_value(seq));
+                    stack.push(res);
+                }
+                Op::Reverse => {
+                    self.clear_stale_mv();
+                    let seq = stack.pop().unwrap_or(Value::NIL);
+                    let res = bc_try_call!(self.reverse_value(seq));
+                    stack.push(res);
+                }
+                Op::CopyList => {
+                    self.clear_stale_mv();
+                    let list = stack.pop().unwrap_or(Value::NIL);
+                    let res = self.copy_list_value(list);
+                    stack.push(res);
+                }
                 Op::Ash => {
                     self.clear_stale_mv();
                     let vb = stack.pop().unwrap_or(Value::NIL);
@@ -10077,6 +10123,9 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Last1
             | Op::Length
             | Op::FillPointer
+            | Op::Nreverse
+            | Op::Reverse
+            | Op::CopyList
             | Op::InstanceSlotGet(_)
             | Op::InstanceOfP(_)
             | Op::CollectMV
@@ -11326,6 +11375,19 @@ impl crate::Vm {
                     });
                 }
                 Op::Subseq(has_end) => out_ops.push(JitOp::Subseq { has_end }),
+                Op::Nreverse => out_ops.push(JitOp::Nreverse),
+                Op::Reverse => out_ops.push(JitOp::HostCall {
+                    kind: host_op::REVERSE as u16,
+                    argc: 1,
+                    pushes: 1,
+                    arg: 0,
+                }),
+                Op::CopyList => out_ops.push(JitOp::HostCall {
+                    kind: host_op::COPY_LIST as u16,
+                    argc: 1,
+                    pushes: 1,
+                    arg: 0,
+                }),
                 Op::SetSymbolValue => out_ops.push(JitOp::HostCall {
                     kind: host_op::SET_SYMBOL_VALUE as u16,
                     argc: 2,
@@ -11924,8 +11986,8 @@ mod tests {
         let mut vm = Vm::new();
         vm.eval_str(
             "(progn
-               (defun call-rev-jit (xs) (reverse xs))
-               (call-rev-jit '(1 2 3)))",
+               (defun call-rev-jit (s) (string-upcase s))
+               (call-rev-jit \"abc\"))",
         )
         .unwrap();
         let sym = vm
@@ -11954,12 +12016,12 @@ mod tests {
         let rev_sym = vm
             .heap
             .symbols
-            .find_in(vm.heap.symbols.cl_pkg, "REVERSE")
+            .find_in(vm.heap.symbols.cl_pkg, "STRING-UPCASE")
             .unwrap();
         let rev_fn = vm.heap.symbols.get(rev_sym).function;
         assert!(
             lowered.callees.contains(&(rev_sym, rev_fn)),
-            "Expected REVERSE recorded in jit_callees for invalidation"
+            "Expected STRING-UPCASE recorded in jit_callees for invalidation"
         );
     }
 

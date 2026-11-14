@@ -2553,63 +2553,10 @@ impl Vm {
             Ok(if n == 0 { ahead } else { cur })
         });
         self.def_builtin("NREVERSE", |vm, args| {
-            let seq = args.first().copied().unwrap_or(Value::NIL);
-            if seq.is_nil() {
-                return Ok(Value::NIL);
-            }
-            if seq.is_cons() {
-                let mut prev = Value::NIL;
-                let mut cur = seq;
-                while let Some(cid) = cur.as_cons() {
-                    let next = vm.heap.conses.cdr(cid);
-                    vm.heap.conses.set_cdr(cid, prev);
-                    prev = cur;
-                    cur = next;
-                }
-                if !cur.is_nil() {
-                    let mut tail = cur;
-                    while let Some(cid) = prev.as_cons() {
-                        let back = vm.heap.conses.cdr(cid);
-                        vm.heap.conses.set_cdr(cid, tail);
-                        tail = prev;
-                        prev = back;
-                    }
-                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
-                }
-                return Ok(prev);
-            }
-            if seq.as_short_str_bytes().is_some()
-                && let Some(rev) = vm
-                    .heap
-                    .with_str(seq, |s| s.chars().rev().collect::<String>())
-            {
-                return Ok(vm.heap.alloc_owned_str(rev));
-            }
-            if let Some(v) = vm.heap.reverse_vector_in_place(seq) {
-                return Ok(v);
-            }
-            Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
+            vm.nreverse_value(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("COPY-LIST", |vm, args| {
-            let mut cur = args.first().copied().unwrap_or(Value::NIL);
-            let Some(first_cid) = cur.as_cons() else {
-                return Ok(cur);
-            };
-            let head = vm.heap.cons(vm.heap.conses.car(first_cid), Value::NIL);
-            let mut tail_cid = head.as_cons().expect("fresh cons");
-            cur = vm.heap.conses.cdr(first_cid);
-            while let Some(cid) = cur.as_cons() {
-                let next_car = vm.heap.conses.car(cid);
-                let next_cdr = vm.heap.conses.cdr(cid);
-                let cell = vm.heap.cons(next_car, Value::NIL);
-                vm.heap.conses.set_cdr(tail_cid, cell);
-                tail_cid = cell.as_cons().expect("fresh cons");
-                cur = next_cdr;
-            }
-            if !cur.is_nil() {
-                vm.heap.conses.set_cdr(tail_cid, cur);
-            }
-            Ok(head)
+            Ok(vm.copy_list_value(args.first().copied().unwrap_or(Value::NIL)))
         });
 
         // 5. Bootstrap Lisp implementations for CxR, Lists, Trees, Sets, Combinators & Macros

@@ -1573,6 +1573,73 @@ impl Arm64Assembler {
         self.finish_slot_write(cons_slot, rd);
     }
 
+    /// Emit inline `(nreverse seq)` for nursery proper lists and `NIL`, restoring and falling
+    /// back to `host_op::NREVERSE` if an old-gen cons, improper tail, string, or vector is hit.
+    fn emit_nreverse(&mut self, slot: u16, return_pc: u32) {
+        let fallback_target = self.push_fallback(
+            host_op::NREVERSE,
+            FallbackArg::Slot(slot),
+            None,
+            slot,
+            return_pc,
+        );
+        let r_init = self.load_slot(slot, 9);
+        if r_init != 9 {
+            self.emit(enc::mov_reg(9, r_init));
+        }
+        self.emit(enc::movz(13, Value::NIL.0 as u16, 0)); // prev = NIL
+        self.emit(enc::ldr_w_uimm(11, 28, 8)); // nursery_len
+        self.emit(enc::ldr_uimm(12, 28, 0)); // nursery_ptr
+
+        let lbl_loop = self.here();
+        self.emit(enc::cmp_imm12(9, 2)); // cur == NIL?
+        let br_done = self.here();
+        self.emit(0);
+        self.emit(enc::and_imm_0x1f(15, 9));
+        self.emit(enc::cmp_imm12(15, 0x11)); // nursery cons?
+        let br_not_nursery1 = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit(enc::cmp_w_reg(10, 11));
+        let br_not_nursery2 = self.here();
+        self.emit(0);
+        self.emit(enc::add_lsl(14, 12, 10, 4));
+        self.emit(enc::ldr_uimm(15, 14, 8)); // next = cur.cdr
+        self.emit(enc::str_uimm(13, 14, 8)); // cur.cdr = prev
+        self.emit(enc::mov_reg(13, 9)); // prev = cur
+        self.emit(enc::mov_reg(9, 15)); // cur = next
+        let br_back = self.here();
+        self.emit(0);
+        self.code[br_back] = enc::b_off((lbl_loop as i32) - (br_back as i32));
+
+        // Restore any reversed nursery cells before delegating to host_op::NREVERSE.
+        let lbl_not_nursery = self.here();
+        self.code[br_not_nursery1] =
+            enc::b_cond_off(Cond::Ne, (lbl_not_nursery - br_not_nursery1) as i32);
+        self.code[br_not_nursery2] =
+            enc::b_cond_off(Cond::Hs, (lbl_not_nursery - br_not_nursery2) as i32);
+        let lbl_restore = self.here();
+        self.emit(enc::cmp_imm12(13, 2));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::lsr_32(10, 13));
+        self.emit(enc::add_lsl(14, 12, 10, 4));
+        self.emit(enc::ldr_uimm(15, 14, 8));
+        self.emit(enc::str_uimm(9, 14, 8));
+        self.emit(enc::mov_reg(9, 13));
+        self.emit(enc::mov_reg(13, 15));
+        let br_restore = self.here();
+        self.emit(0);
+        self.code[br_restore] = enc::b_off((lbl_restore as i32) - (br_restore as i32));
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_cond_off(Cond::Eq, (lbl_done - br_done) as i32);
+        let rd = Self::dst_reg(slot, 13);
+        if rd != 13 {
+            self.emit(enc::mov_reg(rd, 13));
+        }
+        self.finish_slot_write(slot, rd);
+    }
+
     fn emit_eql2(&mut self, slot_a: u16, slot_b: u16, dst_slot: u16, return_pc: u32) {
         let ra = self.load_slot(slot_a, 9);
         let rb = self.load_slot(slot_b, 10);
@@ -3903,6 +3970,10 @@ pub(crate) fn compile_arm64(
                 } else {
                     asm.emit_subseq(d - 2, d - 1, None, next_pc);
                 }
+                asm.clear_mv_if_needed();
+            }
+            JitOp::Nreverse => {
+                asm.emit_nreverse(d - 1, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::TrimLocals(keep) => {
