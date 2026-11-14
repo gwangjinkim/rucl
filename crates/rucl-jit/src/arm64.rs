@@ -2560,6 +2560,105 @@ impl Arm64Assembler {
         self.code[br_done] = enc::b_off((done - br_done) as i32);
     }
 
+    fn emit_assoc(&mut self, key_slot: u16, alist_slot: u16, dst_slot: u16, return_pc: u32) {
+        let fallback_target = self.push_fallback(
+            host_op::FALLBACK_ASSOC,
+            FallbackArg::Slot(key_slot),
+            Some(FallbackArg::Slot(alist_slot)),
+            dst_slot,
+            return_pc,
+        );
+        // x13 = key; bail to host if HeapNumber ((key & 7) == 7) or SingleFloat ((key & 0xff) == 0x13).
+        let rk = self.load_slot(key_slot, 13);
+        if rk != 13 {
+            self.emit(enc::mov_reg(13, rk));
+        }
+        self.emit(enc::and_imm_0x7(15, 13));
+        self.emit(enc::cmp_imm12(15, 7));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::and_imm_0xff(15, 13));
+        self.emit(enc::cmp_imm12(15, 0x13));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+
+        let rl = self.load_slot(alist_slot, 9);
+        if rl != 9 {
+            self.emit(enc::mov_reg(9, rl));
+        }
+
+        let loop_start = self.here();
+        self.emit(enc::cmp_imm12(9, 2)); // NIL?
+        let br_ret_nil = self.here();
+        self.emit(0);
+
+        // Load entry (x14) and next (x9) from alist cons cell.
+        self.emit(enc::and_imm_0x1f(15, 9));
+        self.emit(enc::cmp_imm12(15, 0x11)); // nursery cons
+        let br_alist_not_nursery = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(14, 8, 0, 0, fallback_target);
+        self.emit_arena_field_load(9, 8, 0, 8, fallback_target);
+        let br_check_entry = self.here();
+        self.emit(0);
+
+        let alist_old = self.here();
+        self.code[br_alist_not_nursery] =
+            enc::b_cond_off(Cond::Ne, (alist_old - br_alist_not_nursery) as i32);
+        self.emit(enc::and_imm_0xf(15, 9));
+        self.emit(enc::cmp_imm12(15, 1)); // old-gen cons
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit_arena_field_load(14, 24, 16, 0, fallback_target);
+        self.emit_arena_field_load(9, 24, 16, 8, fallback_target);
+
+        let check_entry = self.here();
+        self.code[br_check_entry] = enc::b_off((check_entry - br_check_entry) as i32);
+        self.emit(enc::cmp_imm12(14, 2)); // NIL entry? skip
+        self.emit(enc::b_cond_off(Cond::Eq, -((self.here() - loop_start) as i32)));
+
+        // Load car(entry) into x15.
+        self.emit(enc::and_imm_0x1f(15, 14));
+        self.emit(enc::cmp_imm12(15, 0x11)); // nursery cons
+        let br_entry_not_nursery = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(10, 14));
+        self.emit_arena_field_load(15, 8, 0, 0, fallback_target);
+        let br_cmp_key = self.here();
+        self.emit(0);
+
+        let entry_old = self.here();
+        self.code[br_entry_not_nursery] =
+            enc::b_cond_off(Cond::Ne, (entry_old - br_entry_not_nursery) as i32);
+        self.emit(enc::and_imm_0xf(15, 14));
+        self.emit(enc::cmp_imm12(15, 1)); // old-gen cons
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_32(10, 14));
+        self.emit_arena_field_load(15, 24, 16, 0, fallback_target);
+
+        let cmp_key = self.here();
+        self.code[br_cmp_key] = enc::b_off((cmp_key - br_cmp_key) as i32);
+        self.emit(enc::cmp_reg(15, 13));
+        self.emit(enc::b_cond_off(Cond::Ne, -((self.here() - loop_start) as i32)));
+
+        // Match! Store x14 (entry) to dst_slot.
+        let rd = Self::dst_reg(dst_slot, 14);
+        if rd != 14 {
+            self.emit(enc::mov_reg(rd, 14));
+        }
+        self.finish_slot_write(dst_slot, rd);
+        let br_done = self.here();
+        self.emit(0);
+
+        let ret_nil = self.here();
+        self.code[br_ret_nil] = enc::b_cond_off(Cond::Eq, (ret_nil - br_ret_nil) as i32);
+        let rd_nil = Self::dst_reg(dst_slot, 14);
+        self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+        self.finish_slot_write(dst_slot, rd_nil);
+
+        let done = self.here();
+        self.code[br_done] = enc::b_off((done - br_done) as i32);
+    }
+
     fn emit_last1(&mut self, list_slot: u16, return_pc: u32) {
         let fallback_target = self.push_fallback(
             host_op::FALLBACK_LAST1,
@@ -3946,6 +4045,10 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Last1 => {
                 asm.emit_last1(d - 1, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::Assoc => {
+                asm.emit_assoc(d - 2, d - 1, d - 2, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::Length => {

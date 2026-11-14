@@ -803,3 +803,38 @@ fn p26_nreverse_reverse_copy_list_jit() {
     assert_eq!(vm.heap.prin1(items[15]), "NIL");
     assert_eq!(vm.heap.prin1(items[16]), "123");
 }
+
+#[test]
+fn p27_assoc_opcode_and_jit() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (setf sb-ext:*evaluator-mode* :compile)
+                 (defun p27-assoc-lookup (k al)
+                   (assoc k al))
+                 (let ((dis (disassemble #'p27-assoc-lookup))
+                       (al (list nil '(a . 1) '(42 . :forty-two) (cons 1.5d0 :flt) '(b . 2))))
+                   (list
+                    dis
+                    (p27-assoc-lookup 'b al)
+                    (p27-assoc-lookup 42 al)
+                    (p27-assoc-lookup 1.5d0 al)
+                    (p27-assoc-lookup 'missing al)
+                    (assoc "b" '(("a" . 1) ("b" . 2)) :test #'equal)
+                    (assoc 2 '(((1 2) . :x) ((2 3) . :y)) :key #'car))))"#,
+        )
+        .expect("assoc test");
+    let items = vm.heap.list_to_vec(res).expect("list");
+    let dis = vm.heap.prin1(items[0]);
+    assert!(
+        dis.contains("Assoc") && !dis.contains("CallGlobal"),
+        "expected Op::Assoc in disassembly, got: {dis}"
+    );
+    assert_eq!(vm.heap.prin1(items[1]), "(B . 2)");
+    assert_eq!(vm.heap.prin1(items[2]), "(42 . :FORTY-TWO)");
+    assert_eq!(vm.heap.prin1(items[3]), "(1.5 . :FLT)");
+    assert_eq!(vm.heap.prin1(items[4]), "NIL");
+    assert_eq!(vm.heap.prin1(items[5]), "(\"b\" . 2)");
+    assert_eq!(vm.heap.prin1(items[6]), "((2 3) . :Y)");
+}
