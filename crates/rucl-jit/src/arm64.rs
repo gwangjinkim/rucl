@@ -2707,103 +2707,43 @@ impl Arm64Assembler {
             self.emit(enc::mov_reg(9, rl));
         }
         self.emit(enc::ldp_base(11, 12, 28, 0));
+        self.emit(enc::ldp_base(13, 14, 28, 16));
         self.emit(enc::cmp_imm12(9, 2)); // NIL?
         let br_ret_nil_init = self.here();
         self.emit(0);
 
-        // Nursery-first fast loop: check (r & 0x1f) == 0x11 directly without tst/csel.
-        let nursery_loop = self.here();
-        self.emit(enc::and_imm_0x1f(15, 9));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_slow_node = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit(enc::cmp_w_reg(10, 12));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::ldp_base(6, 9, 7, 0)); // x6 = entry, x9 = next
-
-        self.emit(enc::and_imm_0x1f(15, 6));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_slow_entry = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 6));
-        self.emit(enc::cmp_w_reg(10, 12));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::ldr_uimm(15, 7, 0)); // x15 = car(entry)
-
-        self.emit(enc::cmp_reg(15, 8));
-        let br_match_fast = self.here();
-        self.emit(0);
-        self.emit(enc::cmp_imm12(9, 2));
-        self.emit(enc::b_cond_off(
-            Cond::Ne,
-            -((self.here() - nursery_loop) as i32),
-        ));
-        let br_ret_nil_loop = self.here();
-        self.emit(0);
-
-        // Out-of-loop Old-Gen / non-Nursery handler
-        let slow_node = self.here();
-        self.code[br_slow_node] = enc::b_cond_off(Cond::Ne, (slow_node - br_slow_node) as i32);
+        // Branchless mixed-generation (Nursery + Old-Gen) fast loop.
+        let loop_lbl = self.here();
         self.emit(enc::and_imm_0xf(15, 9));
         self.emit(enc::cmp_imm12(15, 1));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::ldp_base(13, 14, 28, 16));
         self.emit_preloaded_cons_pair(6, 9, 9, fallback_target);
-        let br_slow_entry_loaded = self.here();
-        self.emit(0);
 
-        let slow_entry = self.here();
-        self.code[br_slow_entry] = enc::b_cond_off(Cond::Ne, (slow_entry - br_slow_entry) as i32);
         self.emit(enc::cmp_imm12(6, 2)); // NIL entry? skip
         let br_skip_entry = self.here();
         self.emit(0);
         self.emit(enc::and_imm_0xf(15, 6));
         self.emit(enc::cmp_imm12(15, 1));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::ldp_base(13, 14, 28, 16));
-        self.emit(enc::lsr_32(10, 6));
-        self.emit(enc::cmp_w_reg(10, 14));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 13, 10, 4));
-        self.emit(enc::ldr_uimm(15, 7, 0));
-        let br_cmp_slow = self.here();
-        self.emit(0);
+        self.emit_preloaded_cons_field(15, 6, 0, fallback_target); // x15 = car(entry)
 
-        let slow_entry_loaded = self.here();
-        self.code[br_slow_entry_loaded] =
-            enc::b_off((slow_entry_loaded - br_slow_entry_loaded) as i32);
-        self.emit(enc::cmp_imm12(6, 2)); // NIL entry? skip
-        let br_skip_entry_2 = self.here();
-        self.emit(0);
-        self.emit(enc::and_imm_0xf(15, 6));
-        self.emit(enc::cmp_imm12(15, 1));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit_preloaded_cons_field(15, 6, 0, fallback_target);
-
-        let cmp_slow = self.here();
-        self.code[br_cmp_slow] = enc::b_off((cmp_slow - br_cmp_slow) as i32);
         self.emit(enc::cmp_reg(15, 8));
-        let br_match_slow = self.here();
+        let br_match = self.here();
         self.emit(0);
+
         let skip_entry = self.here();
         self.code[br_skip_entry] = enc::b_cond_off(Cond::Eq, (skip_entry - br_skip_entry) as i32);
-        self.code[br_skip_entry_2] =
-            enc::b_cond_off(Cond::Eq, (skip_entry - br_skip_entry_2) as i32);
         self.emit(enc::cmp_imm12(9, 2));
         self.emit(enc::b_cond_off(
             Cond::Ne,
-            -((self.here() - nursery_loop) as i32),
+            -((self.here() - loop_lbl) as i32),
         ));
-        let br_ret_nil_slow = self.here();
+        let br_ret_nil_loop = self.here();
         self.emit(0);
 
         // Match! Store x6 (entry) or cdr(entry) = [x7, #8] to dst_slot.
         let match_found = self.here();
-        self.code[br_match_fast] = enc::b_cond_off(Cond::Eq, (match_found - br_match_fast) as i32);
-        self.code[br_match_slow] = enc::b_cond_off(Cond::Eq, (match_found - br_match_slow) as i32);
+        self.code[br_match] = enc::b_cond_off(Cond::Eq, (match_found - br_match) as i32);
         let rd = self.dst_reg(dst_slot, 6);
         if cdr_only {
             self.emit(enc::ldr_uimm(rd, 7, 8));
@@ -2817,7 +2757,6 @@ impl Arm64Assembler {
         let ret_nil = self.here();
         self.code[br_ret_nil_init] = enc::b_cond_off(Cond::Eq, (ret_nil - br_ret_nil_init) as i32);
         self.code[br_ret_nil_loop] = enc::b_off((ret_nil - br_ret_nil_loop) as i32);
-        self.code[br_ret_nil_slow] = enc::b_off((ret_nil - br_ret_nil_slow) as i32);
         let rd_nil = self.dst_reg(dst_slot, 6);
         self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
         self.finish_slot_write(dst_slot, rd_nil);
@@ -2841,74 +2780,19 @@ impl Arm64Assembler {
             self.emit(enc::mov_reg(9, rl));
         }
         self.emit(enc::ldp_base(11, 12, 28, 0));
+        self.emit(enc::ldp_base(13, 14, 28, 16));
         self.emit(enc::cmp_imm12(9, 2)); // NIL?
         let br_not_found_init = self.here();
         self.emit(0);
 
-        let nursery_loop = self.here();
-        self.emit(enc::and_imm_0x1f(15, 9));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_slow_node = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit(enc::cmp_w_reg(10, 12));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::ldp_base(6, 9, 7, 0)); // x6 = pair, x9 = next
-
-        self.emit(enc::and_imm_0x1f(15, 6));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_slow_entry = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 6));
-        self.emit(enc::cmp_w_reg(10, 12));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::ldr_uimm(6, 7, 8)); // x6 = cdr(pair)
-
-        self.emit(enc::cmp_reg(6, 8));
-        let br_done_fast = self.here();
-        self.emit(0);
-        self.emit(enc::cmp_imm12(9, 2));
-        self.emit(enc::b_cond_off(
-            Cond::Ne,
-            -((self.here() - nursery_loop) as i32),
-        ));
-        let br_not_found_loop = self.here();
-        self.emit(0);
-
-        let slow_node = self.here();
-        self.code[br_slow_node] = enc::b_cond_off(Cond::Ne, (slow_node - br_slow_node) as i32);
+        let loop_lbl = self.here();
         self.emit(enc::and_imm_0xf(15, 9));
         self.emit(enc::cmp_imm12(15, 1));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::ldp_base(13, 14, 28, 16));
-        self.emit_preloaded_cons_pair(6, 9, 9, fallback_target);
-        let br_slow_entry_loaded = self.here();
-        self.emit(0);
+        self.emit_preloaded_cons_pair(6, 9, 9, fallback_target); // x6 = pair, x9 = next
 
-        let slow_entry = self.here();
-        self.code[br_slow_entry] = enc::b_cond_off(Cond::Ne, (slow_entry - br_slow_entry) as i32);
         self.emit(enc::cmp_imm12(6, 2)); // pair == NIL -> cdr(nil) == NIL (already 2 in x6)
         let br_pair_nil = self.here();
-        self.emit(0);
-        self.emit(enc::and_imm_0xf(15, 6));
-        self.emit(enc::cmp_imm12(15, 1));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::ldp_base(13, 14, 28, 16));
-        self.emit(enc::lsr_32(10, 6));
-        self.emit(enc::cmp_w_reg(10, 14));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::add_lsl(7, 13, 10, 4));
-        self.emit(enc::ldr_uimm(6, 7, 8)); // x6 = cdr(pair)
-        let br_cmp_cdr_fast = self.here();
-        self.emit(0);
-
-        let slow_entry_loaded = self.here();
-        self.code[br_slow_entry_loaded] =
-            enc::b_off((slow_entry_loaded - br_slow_entry_loaded) as i32);
-        self.emit(enc::cmp_imm12(6, 2)); // pair == NIL -> cdr(nil) == NIL (already 2 in x6)
-        let br_pair_nil_2 = self.here();
         self.emit(0);
         self.emit(enc::and_imm_0xf(15, 6));
         self.emit(enc::cmp_imm12(15, 1));
@@ -2916,28 +2800,24 @@ impl Arm64Assembler {
         self.emit_preloaded_cons_field(6, 6, 8, fallback_target); // x6 = cdr(pair)
 
         let cmp_cdr = self.here();
-        self.code[br_cmp_cdr_fast] = enc::b_off((cmp_cdr - br_cmp_cdr_fast) as i32);
         self.code[br_pair_nil] = enc::b_cond_off(Cond::Eq, (cmp_cdr - br_pair_nil) as i32);
-        self.code[br_pair_nil_2] = enc::b_cond_off(Cond::Eq, (cmp_cdr - br_pair_nil_2) as i32);
         self.emit(enc::cmp_reg(6, 8));
-        let br_done_slow = self.here();
+        let br_done = self.here();
         self.emit(0);
         self.emit(enc::cmp_imm12(9, 2));
         self.emit(enc::b_cond_off(
             Cond::Ne,
-            -((self.here() - nursery_loop) as i32),
+            -((self.here() - loop_lbl) as i32),
         ));
 
         let not_found = self.here();
         self.code[br_not_found_init] =
             enc::b_cond_off(Cond::Eq, (not_found - br_not_found_init) as i32);
-        self.code[br_not_found_loop] = enc::b_off((not_found - br_not_found_loop) as i32);
         // x9 == 2 (Value::NIL), so comparing with 0 clears Z (Cond::Ne).
         self.emit(enc::cmp_imm12(9, 0));
 
         let done = self.here();
-        self.code[br_done_fast] = enc::b_cond_off(Cond::Eq, (done - br_done_fast) as i32);
-        self.code[br_done_slow] = enc::b_cond_off(Cond::Eq, (done - br_done_slow) as i32);
+        self.code[br_done] = enc::b_cond_off(Cond::Eq, (done - br_done) as i32);
     }
 
     fn emit_member2(&mut self, item_slot: u16, list_slot: u16, dst_slot: u16, next_pc: u32) {
@@ -3381,15 +3261,367 @@ fn compute_slot_allocation(
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
 
+    // Backward liveness analysis + greedy graph coloring into x19..x27 (9 regs) and spill slots.
+    let ops_len = program.ops.len();
+    let words = n.div_ceil(64).max(1);
+    let mut uses = vec![0_u64; ops_len * words];
+    let mut defs = vec![0_u64; ops_len * words];
+    let mut extra_defs = vec![0_u64; ops_len * words];
+
+    let set_bit = |buf: &mut [u64], pc: usize, slot: u16| {
+        let s = usize::from(slot);
+        if s < n {
+            buf[pc * words + (s >> 6)] |= 1_u64 << (s & 63);
+        }
+    };
+
+    for (pc, &op) in program.ops.iter().enumerate() {
+        let Some(d) = layout.depths[pc] else {
+            continue;
+        };
+        match op {
+            JitOp::GetLocal(s) => {
+                set_bit(&mut uses, pc, s);
+                set_bit(&mut defs, pc, d);
+            }
+            JitOp::SetLocal(s) | JitOp::PopSetLocal(s) => {
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, s);
+            }
+            JitOp::TrimLocals(keep) => {
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, keep);
+            }
+            JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
+                set_bit(&mut uses, pc, lhs);
+                set_bit(&mut uses, pc, rhs);
+                set_bit(&mut defs, pc, d);
+            }
+            JitOp::AddLocalConst { slot, .. }
+            | JitOp::SubLocalConst { slot, .. }
+            | JitOp::GetCellLocal(slot) => {
+                set_bit(&mut uses, pc, slot);
+                set_bit(&mut defs, pc, d);
+            }
+            JitOp::AddAssignLocal { dst, rhs } => {
+                set_bit(&mut uses, pc, dst);
+                set_bit(&mut uses, pc, rhs);
+                set_bit(&mut defs, pc, dst);
+            }
+            JitOp::AddConstAssignLocal { dst, .. } | JitOp::SubConstAssignLocal { dst, .. } => {
+                set_bit(&mut uses, pc, dst);
+                set_bit(&mut defs, pc, dst);
+            }
+            JitOp::JumpIfNotCmpLocal { lhs, rhs, .. } => {
+                set_bit(&mut uses, pc, lhs);
+                set_bit(&mut uses, pc, rhs);
+            }
+            JitOp::ConsStep {
+                cur_slot, var_slot, ..
+            } => {
+                set_bit(&mut uses, pc, cur_slot);
+                set_bit(&mut extra_defs, pc, cur_slot);
+                set_bit(&mut extra_defs, pc, var_slot);
+            }
+            JitOp::JumpIfNotCmpLocalConst { lhs: slot, .. } | JitOp::JumpIfBound { slot, .. } => {
+                set_bit(&mut uses, pc, slot);
+            }
+            JitOp::Nil
+            | JitOp::True
+            | JitOp::Const(_)
+            | JitOp::GetUpval(_)
+            | JitOp::GetGlobal(_)
+            | JitOp::AddConstUpval { .. } => {
+                set_bit(&mut defs, pc, d);
+            }
+            JitOp::Dup => {
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, d);
+            }
+            JitOp::SetCellLocal(slot) => {
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut uses, pc, slot);
+            }
+            JitOp::Pop
+            | JitOp::JumpIfNil(_)
+            | JitOp::JumpIfTruthy(_)
+            | JitOp::Return
+            | JitOp::SetUpval(_)
+            | JitOp::SetGlobal(_) => {
+                set_bit(&mut uses, pc, d - 1);
+            }
+            JitOp::Not
+            | JitOp::Car
+            | JitOp::Cdr
+            | JitOp::Cadr
+            | JitOp::Caddr
+            | JitOp::Consp
+            | JitOp::Listp
+            | JitOp::Length
+            | JitOp::Last1
+            | JitOp::Nreverse
+            | JitOp::FillPointer
+            | JitOp::CharCode
+            | JitOp::CodeChar
+            | JitOp::CharCase { .. }
+            | JitOp::Zerop
+            | JitOp::Minusp
+            | JitOp::Plusp
+            | JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
+            | JitOp::BindMV1
+            | JitOp::CallGeneric1 { .. } => {
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, d - 1);
+            }
+            JitOp::Cons
+            | JitOp::Add2
+            | JitOp::Sub2
+            | JitOp::Mul2
+            | JitOp::Div2
+            | JitOp::Mod2
+            | JitOp::Ash
+            | JitOp::Logand2
+            | JitOp::Logior2
+            | JitOp::Logxor2
+            | JitOp::Logbitp
+            | JitOp::Cmp2(_)
+            | JitOp::Max2
+            | JitOp::Min2
+            | JitOp::Eq2
+            | JitOp::Eql2
+            | JitOp::CharEq2
+            | JitOp::StrEq2
+            | JitOp::Position2
+            | JitOp::Nth
+            | JitOp::Assoc
+            | JitOp::RassocEqP
+            | JitOp::Member2
+            | JitOp::Schar
+            | JitOp::Aref
+            | JitOp::SetCar
+            | JitOp::SetCdr
+            | JitOp::InstanceSlotSet { .. } => {
+                set_bit(&mut uses, pc, d - 2);
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, d - 2);
+            }
+            JitOp::SetElem(_) => {
+                set_bit(&mut uses, pc, d - 3);
+                set_bit(&mut uses, pc, d - 2);
+                set_bit(&mut uses, pc, d - 1);
+                set_bit(&mut defs, pc, d - 3);
+            }
+            JitOp::Subseq { has_end } => {
+                let argc = if has_end { 3 } else { 2 };
+                for k in 1..=argc {
+                    set_bit(&mut uses, pc, d - k);
+                }
+                set_bit(&mut defs, pc, d - argc);
+            }
+            JitOp::CallSelf(argc)
+            | JitOp::CallExtern { argc, .. }
+            | JitOp::CallExternPadded { argc, .. } => {
+                let a = u16::from(argc);
+                for k in 1..=a {
+                    set_bit(&mut uses, pc, d - k);
+                }
+                set_bit(&mut defs, pc, d - a);
+            }
+            JitOp::TailCallSelf(argc) => {
+                let a = u16::from(argc);
+                for k in 1..=a {
+                    set_bit(&mut uses, pc, d - k);
+                }
+            }
+            JitOp::CallIndirect(argc) => {
+                let a = u16::from(argc) + 1;
+                for k in 1..=a {
+                    set_bit(&mut uses, pc, d - k);
+                }
+                set_bit(&mut defs, pc, d - a);
+            }
+            JitOp::HostCall { argc, pushes, .. } => {
+                let a = u16::from(argc);
+                for k in 1..=a {
+                    set_bit(&mut uses, pc, d - k);
+                }
+                if pushes > 0 {
+                    set_bit(&mut defs, pc, d - a);
+                }
+            }
+            JitOp::Jump(_) | JitOp::Truncate(_) | JitOp::ClearMV => {}
+        }
+    }
+
+    let mut live_in = vec![0_u64; ops_len * words];
+    let mut live_out = vec![0_u64; ops_len * words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pc in (0..ops_len).rev() {
+            if layout.depths[pc].is_none() {
+                continue;
+            }
+            let op = program.ops[pc];
+            let base = pc * words;
+            let mut out_changed = false;
+            let falls_through = !matches!(
+                op,
+                JitOp::Jump(_) | JitOp::Return | JitOp::TailCallSelf(_)
+            ) && pc + 1 < ops_len;
+            if falls_through {
+                let s_base = (pc + 1) * words;
+                for w in 0..words {
+                    let v = live_out[base + w] | live_in[s_base + w];
+                    if v != live_out[base + w] {
+                        live_out[base + w] = v;
+                        out_changed = true;
+                    }
+                }
+            }
+            if let Some(t) = op.branch_target() {
+                let tu = t as usize;
+                if tu < ops_len {
+                    let t_base = tu * words;
+                    for w in 0..words {
+                        let v = live_out[base + w] | live_in[t_base + w];
+                        if v != live_out[base + w] {
+                            live_out[base + w] = v;
+                            out_changed = true;
+                        }
+                    }
+                }
+            }
+            let mut in_changed = out_changed;
+            for w in 0..words {
+                let v = uses[base + w] | (live_out[base + w] & !defs[base + w]);
+                if v != live_in[base + w] {
+                    live_in[base + w] = v;
+                    in_changed = true;
+                }
+            }
+            if in_changed {
+                changed = true;
+            }
+        }
+    }
+
+    // Build interference graph: interf[s * words .. (s + 1) * words].
+    let mut interf = vec![0_u64; n * words];
+    let add_clique = |interf: &mut [u64], slice: &[u64]| {
+        for w_a in 0..words {
+            let mut m = slice[w_a];
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let a = (w_a << 6) + b;
+                if a < n {
+                    let row = &mut interf[a * words..(a + 1) * words];
+                    for w in 0..words {
+                        row[w] |= slice[w];
+                    }
+                }
+            }
+        }
+    };
+    let add_bipartite = |interf: &mut [u64], lhs: &[u64], rhs: &[u64]| {
+        for (w_a, &word) in lhs.iter().enumerate().take(words) {
+            let mut m = word;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let a = (w_a << 6) + b;
+                if a < n {
+                    let row = &mut interf[a * words..(a + 1) * words];
+                    for w in 0..words {
+                        row[w] |= rhs[w];
+                    }
+                }
+            }
+        }
+    };
+
+    // Function parameters (0..arity) are simultaneously live at entry.
+    let mut entry_mask = vec![0_u64; words];
+    for s in 0..usize::from(program.arity).min(n) {
+        entry_mask[s >> 6] |= 1_u64 << (s & 63);
+    }
+    if ops_len > 0 {
+        for w in 0..words {
+            entry_mask[w] |= live_in[w];
+        }
+    }
+    add_clique(&mut interf, &entry_mask);
+
+    for pc in 0..ops_len {
+        let base = pc * words;
+        add_clique(&mut interf, &live_in[base..base + words]);
+        add_bipartite(
+            &mut interf,
+            &defs[base..base + words],
+            &live_out[base..base + words],
+        );
+        add_bipartite(
+            &mut interf,
+            &live_out[base..base + words],
+            &defs[base..base + words],
+        );
+        add_bipartite(
+            &mut interf,
+            &extra_defs[base..base + words],
+            &live_out[base..base + words],
+        );
+        add_bipartite(
+            &mut interf,
+            &live_out[base..base + words],
+            &extra_defs[base..base + words],
+        );
+        add_clique(&mut interf, &extra_defs[base..base + words]);
+    }
+
+    // Clear self-interference.
+    for s in 0..n {
+        interf[s * words + (s >> 6)] &= !(1_u64 << (s & 63));
+    }
+
     let mut slot_to_reg = vec![None; n];
     let mut slot_to_spill = vec![0_u16; n];
-    let mut spill_idx = 0_u16;
-    for (rank, &slot) in order.iter().enumerate() {
-        if rank < 9 {
-            slot_to_reg[slot] = Some(19 + rank as u8);
+    let mut reg_members = vec![0_u64; 9 * words];
+    let mut spill_members: Vec<u64> = Vec::new();
+
+    for &slot in &order {
+        let s_row = &interf[slot * words..(slot + 1) * words];
+        let mut assigned_reg = None;
+        for r in 0..9 {
+            let r_row = &reg_members[r * words..(r + 1) * words];
+            if (0..words).all(|w| (s_row[w] & r_row[w]) == 0) {
+                assigned_reg = Some(r);
+                break;
+            }
+        }
+        if let Some(r) = assigned_reg {
+            slot_to_reg[slot] = Some(19 + r as u8);
+            reg_members[r * words + (slot >> 6)] |= 1_u64 << (slot & 63);
         } else {
-            slot_to_spill[slot] = spill_idx;
-            spill_idx += 1;
+            let num_spills = spill_members.len() / words;
+            let mut found_sp = None;
+            for sp in 0..num_spills {
+                let sp_row = &spill_members[sp * words..(sp + 1) * words];
+                if (0..words).all(|w| (s_row[w] & sp_row[w]) == 0) {
+                    found_sp = Some(sp);
+                    break;
+                }
+            }
+            let sp = if let Some(sp) = found_sp {
+                sp
+            } else {
+                let sp = num_spills;
+                spill_members.resize((sp + 1) * words, 0);
+                sp
+            };
+            slot_to_spill[slot] = sp as u16;
+            spill_members[sp * words + (slot >> 6)] |= 1_u64 << (slot & 63);
         }
     }
     (slot_to_reg, slot_to_spill)
