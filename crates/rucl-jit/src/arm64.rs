@@ -1,4 +1,6 @@
-use crate::native::{JitCmp, JitCode, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout, host_op};
+use crate::native::{
+    FastBuiltinIds, JitCmp, JitCode, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout, host_op,
+};
 use rucl_core::Value;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -387,6 +389,12 @@ mod enc {
     pub fn tst_imm7(rn: u8) -> u32 {
         // ANDS XZR, Rn, #0x7 (N=1, immr=0, imms=2)
         0xf240_081f | (u32::from(rn) << 5)
+    }
+
+    #[inline]
+    pub fn tst_imm8(rn: u8) -> u32 {
+        // ANDS XZR, Rn, #0x8 (N=1, immr=61, imms=0)
+        0xf27d_001f | (u32::from(rn) << 5)
     }
 
     #[inline]
@@ -3934,6 +3942,7 @@ pub(crate) fn compile_arm64(
     layout: &VerifiedLayout,
     min_arity: u16,
     safety_zero: bool,
+    builtins: &FastBuiltinIds,
 ) -> Option<Arc<JitCode>> {
     // Frame capacity bound keeps `sub sp, sp, #frame_bytes` within imm12 (`<= 4080` bytes).
     if layout.max_slots > 450
@@ -5153,12 +5162,34 @@ pub(crate) fn compile_arm64(
                 let br_kind2_done = asm.here();
                 asm.emit(0);
 
+                let has_fast_builtins = argc == 1
+                    && [
+                        builtins.evenp,
+                        builtins.oddp,
+                        builtins.plusp,
+                        builtins.minusp,
+                        builtins.zerop,
+                        builtins.null_id,
+                        builtins.not_id,
+                        builtins.inc1,
+                        builtins.dec1,
+                    ]
+                    .iter()
+                    .any(|&id| id != u32::MAX);
+
                 // Kind 0: capturing closure (`closure_bcs[c_idx]` + save/restore `ctx.cur_closure_idx`).
                 let try_closure = asm.here();
                 asm.code[br_not_kind2] =
                     enc::b_cond_off(Cond::Ne, (try_closure - br_not_kind2) as i32);
                 asm.emit(enc::cmp_imm12(10, 0x005));
-                asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                let br_not_closure = if has_fast_builtins {
+                    let pos = asm.here();
+                    asm.emit(0);
+                    Some(pos)
+                } else {
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    None
+                };
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
                 asm.emit(enc::ldr_w_uimm(10, 28, 132)); // closure_bcs_len
@@ -5212,6 +5243,146 @@ pub(crate) fn compile_arm64(
                 let check_ret = asm.here();
                 asm.code[br_kind2_done] = enc::b_off((check_ret - br_kind2_done) as i32);
                 asm.emit_call_return_check(fn_slot, Some(BranchTarget::Cold(miss_cold)));
+
+                let mut fast_done_branches: Vec<usize> = Vec::new();
+                if let Some(br_not_closure) = br_not_closure {
+                    let br_call_done = asm.here();
+                    asm.emit(0);
+
+                    // Kind 1: 1-arg BuiltinFn (`0x105` + `sym_id` in upper 32 bits).
+                    let try_builtin = asm.here();
+                    asm.code[br_not_closure] =
+                        enc::b_cond_off(Cond::Ne, (try_builtin - br_not_closure) as i32);
+                    asm.emit(enc::cmp_imm12(10, 0x105));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+
+                    // Reload fn_reg in case `x9` was clobbered? Wait: `fn_reg` was `x9` or a cached reg,
+                    // and nothing before `br_not_closure` modified `x9` or `fn_reg`!
+                    asm.emit(enc::lsr_32(9, fn_reg)); // w9 = sym_id
+                    let arg_reg = asm.load_slot(arg_base, 10);
+
+                    let emit_cmp_sym = |asm: &mut Arm64Assembler, id: u32| {
+                        if let Ok(imm12) = u16::try_from(id)
+                            && imm12 < 4096
+                        {
+                            asm.emit(enc::cmp_w_imm12(9, imm12));
+                        } else {
+                            asm.emit_mov_imm64(11, u64::from(id));
+                            asm.emit(enc::cmp_w_reg(9, 11));
+                        }
+                    };
+
+                    // Group 1: evenp / oddp
+                    if builtins.evenp != u32::MAX || builtins.oddp != u32::MAX {
+                        for (id, cond) in [
+                            (builtins.evenp, Cond::Eq),
+                            (builtins.oddp, Cond::Ne),
+                        ] {
+                            if id == u32::MAX {
+                                continue;
+                            }
+                            emit_cmp_sym(&mut asm, id);
+                            let br_next = asm.here();
+                            asm.emit(0);
+                            asm.emit(enc::tst_imm7(arg_reg));
+                            asm.emit_branch(
+                                BranchKind::Cond(Cond::Ne),
+                                BranchTarget::Cold(miss_cold),
+                            );
+                            asm.emit(enc::tst_imm8(arg_reg));
+                            asm.emit_select_bool(fn_slot, cond);
+                            asm.clear_mv_if_needed();
+                            fast_done_branches.push(asm.here());
+                            asm.emit(0);
+                            let next_chk = asm.here();
+                            asm.code[br_next] =
+                                enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+                        }
+                    }
+
+                    // Group 2: plusp / minusp / zerop
+                    for (id, cond) in [
+                        (builtins.plusp, Cond::Gt),
+                        (builtins.minusp, Cond::Lt),
+                        (builtins.zerop, Cond::Eq),
+                    ] {
+                        if id == u32::MAX {
+                            continue;
+                        }
+                        emit_cmp_sym(&mut asm, id);
+                        let br_next = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::tst_imm7(arg_reg));
+                        asm.emit_branch(
+                            BranchKind::Cond(Cond::Ne),
+                            BranchTarget::Cold(miss_cold),
+                        );
+                        asm.emit(enc::cmp_imm12(arg_reg, 0));
+                        asm.emit_select_bool(fn_slot, cond);
+                        asm.clear_mv_if_needed();
+                        fast_done_branches.push(asm.here());
+                        asm.emit(0);
+                        let next_chk = asm.here();
+                        asm.code[br_next] =
+                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+                    }
+
+                    // Group 3: null / not
+                    for id in [builtins.null_id, builtins.not_id] {
+                        if id == u32::MAX {
+                            continue;
+                        }
+                        emit_cmp_sym(&mut asm, id);
+                        let br_next = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::cmp_imm12(arg_reg, 2)); // Value::NIL == 0x2
+                        asm.emit_select_bool(fn_slot, Cond::Eq);
+                        asm.clear_mv_if_needed();
+                        fast_done_branches.push(asm.here());
+                        asm.emit(0);
+                        let next_chk = asm.here();
+                        asm.code[br_next] =
+                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+                    }
+
+                    // Group 4: 1+ / 1-
+                    for (id, is_inc) in [(builtins.inc1, true), (builtins.dec1, false)] {
+                        if id == u32::MAX {
+                            continue;
+                        }
+                        emit_cmp_sym(&mut asm, id);
+                        let br_next = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::tst_imm7(arg_reg));
+                        asm.emit_branch(
+                            BranchKind::Cond(Cond::Ne),
+                            BranchTarget::Cold(miss_cold),
+                        );
+                        asm.emit(if is_inc {
+                            enc::adds_imm12(11, arg_reg, 8)
+                        } else {
+                            enc::subs_imm12(11, arg_reg, 8)
+                        });
+                        asm.emit_branch(
+                            BranchKind::Cond(Cond::Vs),
+                            BranchTarget::Cold(miss_cold),
+                        );
+                        asm.store_slot(fn_slot, 11);
+                        asm.clear_mv_if_needed();
+                        fast_done_branches.push(asm.here());
+                        asm.emit(0);
+                        let next_chk = asm.here();
+                        asm.code[br_next] =
+                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+                    }
+
+                    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+                    let after_fast = asm.here();
+                    asm.code[br_call_done] = enc::b_off((after_fast - br_call_done) as i32);
+                    for br in fast_done_branches {
+                        asm.code[br] = enc::b_off((after_fast - br) as i32);
+                    }
+                }
             }
             JitOp::CallGeneric1 {
                 expected_cid,

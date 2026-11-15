@@ -8,7 +8,8 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    compile_jit_with_opts, host_op, sync_jit_inst_descs, sync_jit_vec_descs,
+    FastBuiltinIds, compile_jit_with_opts, compile_jit_with_opts_and_builtins, host_op,
+    sync_jit_inst_descs, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -11403,13 +11404,31 @@ impl crate::Vm {
         let Some(lowered) = lowered else {
             return false;
         };
-        let Some(jit) = compile_jit_with_opts(
+        let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
+        let cl_sym_id = |name: &str| -> u32 {
+            cl_pkg
+                .and_then(|pkg| self.heap.symbols.find_in(pkg, name))
+                .map_or(u32::MAX, |s| s.0)
+        };
+        let fast_builtins = FastBuiltinIds {
+            evenp: cl_sym_id("EVENP"),
+            oddp: cl_sym_id("ODDP"),
+            plusp: cl_sym_id("PLUSP"),
+            minusp: cl_sym_id("MINUSP"),
+            zerop: cl_sym_id("ZEROP"),
+            null_id: cl_sym_id("NULL"),
+            not_id: cl_sym_id("NOT"),
+            inc1: cl_sym_id("1+"),
+            dec1: cl_sym_id("1-"),
+        };
+        let Some(jit) = compile_jit_with_opts_and_builtins(
             &JitProgram {
                 arity: abi.frame_param_slots,
                 ops: lowered.ops,
             },
             abi.min_arity,
             chunk.safety_zero,
+            &fast_builtins,
         ) else {
             return false;
         };
