@@ -555,6 +555,7 @@ impl Heap {
 
     /// Build a proper Common Lisp list from a slice of `Value`s.
     pub fn list(&mut self, items: &[Value]) -> Value {
+        self.conses.nursery.reserve(items.len());
         let mut acc = Value::NIL;
         for &item in items.iter().rev() {
             acc = self.cons(item, acc);
