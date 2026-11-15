@@ -12,6 +12,125 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+/// Small-buffer stack container for `Value`s that avoids heap allocation up to `N` items.
+enum StackVals<const N: usize> {
+    Inline { buf: [Value; N], len: usize },
+    Heap(Vec<Value>),
+}
+
+impl<const N: usize> StackVals<N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [Value::NIL; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: Value) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < N {
+                    buf[*len] = v;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(N * 2);
+                    vec.extend_from_slice(&buf[..*len]);
+                    vec.push(v);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Value> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    Some(buf[*len])
+                }
+            }
+            Self::Heap(vec) => vec.pop(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(vec) => vec.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(vec) => vec.clear(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Small-buffer stack string builder that avoids heap allocation up to `N` bytes.
+enum StackBytes<const N: usize> {
+    Inline { buf: [u8; N], len: usize },
+    Heap(String),
+}
+
+impl<const N: usize> StackBytes<N> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Inline { buf, len } => {
+                let bytes = s.as_bytes();
+                if *len + bytes.len() <= N {
+                    buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+                    *len += bytes.len();
+                } else {
+                    let mut out = String::with_capacity((*len + bytes.len()).max(N * 2));
+                    // Safe because we only ever pushed valid UTF-8 slices.
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..*len]) {
+                        out.push_str(prefix);
+                    }
+                    out.push_str(s);
+                    *self = Self::Heap(out);
+                }
+            }
+            Self::Heap(out) => out.push_str(s),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            Self::Heap(out) => out.as_str(),
+        }
+    }
+}
+
 impl Vm {
     /// Register native safe-Rust implementations for high-volume Common Lisp ecosystem packages
     /// and mark those packages so Lisp `DEFUN` forms preserve native `kind == 1` intrinsics.
@@ -129,8 +248,9 @@ impl Vm {
 
         self.def_builtin_in_pkg("ALEXANDRIA", "FLATTEN", |vm, args| {
             let tree = args.first().copied().unwrap_or(Value::NIL);
-            let mut out = Vec::new();
-            let mut stack = vec![tree];
+            let mut out = StackVals::<16>::new();
+            let mut stack = StackVals::<16>::new();
+            stack.push(tree);
             while let Some(cur) = stack.pop() {
                 if cur.is_nil() {
                     continue;
@@ -146,7 +266,7 @@ impl Vm {
                     out.push(cur);
                 }
             }
-            Ok(vm.heap.list(&out))
+            Ok(vm.heap.list(out.as_slice()))
         });
 
         self.def_builtin_in_pkg("ALEXANDRIA", "IOTA", |vm, args| {
@@ -212,15 +332,14 @@ impl Vm {
                 ));
             }
             let fn_val = vm.resolve_callable(args[0])?;
-            let mut env = LexicalEnv::new();
-            let mut out = Vec::new();
+            let mut out = StackVals::<16>::new();
 
             if args.len() == 2 {
                 let mut cur = args[1];
                 while let Some(cid) = cur.as_cons() {
                     let elem = vm.heap.conses.car(cid);
                     let next = vm.heap.conses.cdr(cid);
-                    let mut piece = vm.apply_function(fn_val, &[elem], &mut env)?;
+                    let mut piece = vm.call_function_fast(fn_val, &[elem])?;
                     while let Some(pcid) = piece.as_cons() {
                         out.push(vm.heap.conses.car(pcid));
                         piece = vm.heap.conses.cdr(pcid);
@@ -237,20 +356,19 @@ impl Vm {
                     call_args.clear();
                     for cur in &mut cursors {
                         let Some(cid) = cur.as_cons() else {
-                            return Ok(vm.heap.list(&out));
+                            return Ok(vm.heap.list(out.as_slice()));
                         };
                         call_args.push(vm.heap.conses.car(cid));
                         *cur = vm.heap.conses.cdr(cid);
                     }
-                    let piece = vm.apply_function(fn_val, &call_args, &mut env)?;
-                    let mut p = piece;
-                    while let Some(cid) = p.as_cons() {
+                    let mut piece = vm.call_function_fast(fn_val, &call_args)?;
+                    while let Some(cid) = piece.as_cons() {
                         out.push(vm.heap.conses.car(cid));
-                        p = vm.heap.conses.cdr(cid);
+                        piece = vm.heap.conses.cdr(cid);
                     }
                 }
             }
-            Ok(vm.heap.list(&out))
+            Ok(vm.heap.list(out.as_slice()))
         });
 
         self.def_builtin_in_pkg("ALEXANDRIA", "ALIST-HASH-TABLE", |vm, args| {
@@ -287,12 +405,12 @@ impl Vm {
             let Some(ht_id) = vm.heap.hash_table_id(ht) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
             };
-            let pairs: Vec<(Value, Value)> = vm.heap.hash_tables[ht_id].iter().collect();
-            let mut cons_list = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                cons_list.push(vm.heap.cons(k, v));
+            let mut acc = Value::NIL;
+            for (k, v) in vm.heap.hash_tables[ht_id].iter() {
+                let pair = vm.heap.conses.cons(k, v);
+                acc = vm.heap.conses.cons(pair, acc);
             }
-            Ok(vm.heap.list(&cons_list))
+            Ok(acc)
         });
 
         self.def_builtin_in_pkg("ALEXANDRIA", "CLAMP", |vm, args| {
@@ -363,34 +481,58 @@ impl Vm {
 
         self.def_builtin_in_pkg("ALEXANDRIA", "MEAN", |vm, args| {
             let seq = args.first().copied().unwrap_or(Value::NIL);
+            if seq.is_cons() || seq.is_nil() {
+                let mut cur = seq;
+                let mut fix_sum: i64 = 0;
+                let mut count: i64 = 0;
+                let mut all_fix = true;
+                let mut sum_val = Value::from_fixnum(0);
+                while let Some(cid) = cur.as_cons() {
+                    let v = vm.heap.conses.car(cid);
+                    cur = vm.heap.conses.cdr(cid);
+                    count += 1;
+                    if all_fix {
+                        if let Some(f) = v.as_fixnum()
+                            && let Some(next) = fix_sum.checked_add(f)
+                            && (-(1_i64 << 59)..(1_i64 << 59)).contains(&next)
+                        {
+                            fix_sum = next;
+                        } else {
+                            all_fix = false;
+                            sum_val = if count == 1 {
+                                v
+                            } else {
+                                vm.num_add(Value::from_fixnum(fix_sum), v)?
+                            };
+                        }
+                    } else {
+                        sum_val = vm.num_add(sum_val, v)?;
+                    }
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                if count == 0 {
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "MEAN of empty sequence", seq));
+                }
+                if all_fix {
+                    if fix_sum % count == 0 {
+                        return Ok(Value::from_fixnum(fix_sum / count));
+                    }
+                    sum_val = Value::from_fixnum(fix_sum);
+                }
+                return vm.num_div(sum_val, Value::from_fixnum(count));
+            }
             let mut elems = Vec::new();
             collect_seq_values(vm, seq, &mut elems)?;
             if elems.is_empty() {
                 return Err(vm.make_error("DIVISION-BY-ZERO", "MEAN of empty sequence", seq));
             }
-            let mut fix_sum: i64 = 0;
-            let mut all_fix = true;
-            for &v in &elems {
-                if let Some(f) = v.as_fixnum()
-                    && let Some(next) = fix_sum.checked_add(f)
-                    && (-(1_i64 << 59)..(1_i64 << 59)).contains(&next)
-                {
-                    fix_sum = next;
-                } else {
-                    all_fix = false;
-                    break;
-                }
+            let mut total = elems[0];
+            for &v in &elems[1..] {
+                total = vm.num_add(total, v)?;
             }
-            let sum_val = if all_fix {
-                Value::from_fixnum(fix_sum)
-            } else {
-                let mut total = elems[0];
-                for &v in &elems[1..] {
-                    total = vm.num_add(total, v)?;
-                }
-                total
-            };
-            vm.num_div(sum_val, Value::from_fixnum(elems.len() as i64))
+            vm.num_div(total, Value::from_fixnum(elems.len() as i64))
         });
     }
 
@@ -1372,6 +1514,69 @@ impl Vm {
             let target = args[0];
             let seq = args[1];
             let kw = &args[2..];
+            if kind == 0 && seq.is_cons() && kw.is_empty() {
+                let mut subseqs = StackVals::<32>::new();
+                let mut chunk_buf = StackVals::<32>::new();
+                let mut cur = seq;
+                let mut idx: i64 = 0;
+                while let Some(cid) = cur.as_cons() {
+                    let v = vm.heap.conses.car(cid);
+                    if v == target || vm.values_eql(v, target) {
+                        subseqs.push(vm.heap.list(chunk_buf.as_slice()));
+                        chunk_buf.clear();
+                    } else {
+                        chunk_buf.push(v);
+                    }
+                    idx += 1;
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                subseqs.push(vm.heap.list(chunk_buf.as_slice()));
+                let list = vm.heap.list(subseqs.as_slice());
+                let stop_idx = Value::from_fixnum(idx);
+                vm.multiple_values.clear();
+                vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                return Ok(list);
+            }
+            if kind == 0
+                && seq.is_cons()
+                && kw.len() == 2
+                && kw[0]
+                    .as_symbol_raw()
+                    .is_some_and(|s| vm.heap.symbols.name(SymbolId(s)) == "REMOVE-EMPTY-SUBSEQS")
+            {
+                let remove_empty = kw[1].is_truthy();
+                let mut subseqs = StackVals::<32>::new();
+                let mut chunk_buf = StackVals::<32>::new();
+                let mut cur = seq;
+                let mut idx: i64 = 0;
+                while let Some(cid) = cur.as_cons() {
+                    let v = vm.heap.conses.car(cid);
+                    if v == target || vm.values_eql(v, target) {
+                        if !remove_empty || !chunk_buf.is_empty() {
+                            subseqs.push(vm.heap.list(chunk_buf.as_slice()));
+                        }
+                        chunk_buf.clear();
+                    } else {
+                        chunk_buf.push(v);
+                    }
+                    idx += 1;
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                if !remove_empty || !chunk_buf.is_empty() {
+                    subseqs.push(vm.heap.list(chunk_buf.as_slice()));
+                }
+                let list = vm.heap.list(subseqs.as_slice());
+                let stop_idx = Value::from_fixnum(idx);
+                vm.multiple_values.clear();
+                vm.multiple_values.extend_from_slice(&[list, stop_idx]);
+                return Ok(list);
+            }
             let remove_empty =
                 lookup_kw(vm, kw, "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
             let from_end = lookup_kw(vm, kw, "FROM-END").is_some_and(Value::is_truthy);
@@ -1455,15 +1660,15 @@ impl Vm {
                     && lookup_kw(vm, kw, "START").is_none()
                     && lookup_kw(vm, kw, "END").is_none()
                 {
-                    let mut subseqs = Vec::new();
-                    let mut chunk_buf: Vec<Value> = Vec::with_capacity(8);
+                    let mut subseqs = StackVals::<32>::new();
+                    let mut chunk_buf = StackVals::<32>::new();
                     let mut cur = seq;
                     let mut idx: i64 = 0;
                     while let Some(cid) = cur.as_cons() {
                         let v = vm.heap.conses.car(cid);
-                        if vm.values_eql(v, target) {
+                        if v == target || vm.values_eql(v, target) {
                             if !remove_empty || !chunk_buf.is_empty() {
-                                subseqs.push(vm.heap.list(&chunk_buf));
+                                subseqs.push(vm.heap.list(chunk_buf.as_slice()));
                             }
                             chunk_buf.clear();
                         } else {
@@ -1476,9 +1681,9 @@ impl Vm {
                         return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
                     }
                     if !remove_empty || !chunk_buf.is_empty() {
-                        subseqs.push(vm.heap.list(&chunk_buf));
+                        subseqs.push(vm.heap.list(chunk_buf.as_slice()));
                     }
-                    let list = vm.heap.list(&subseqs);
+                    let list = vm.heap.list(subseqs.as_slice());
                     let stop_idx = Value::from_fixnum(idx);
                     vm.multiple_values.clear();
                     vm.multiple_values.extend_from_slice(&[list, stop_idx]);
@@ -1680,6 +1885,27 @@ impl Vm {
                 };
             }
 
+            if seq.is_cons() || seq.is_nil() {
+                let mut chunks = StackVals::<32>::new();
+                let mut batch = StackVals::<16>::new();
+                let mut cur = seq;
+                while let Some(cid) = cur.as_cons() {
+                    batch.push(vm.heap.conses.car(cid));
+                    cur = vm.heap.conses.cdr(cid);
+                    if batch.as_slice().len() == step {
+                        chunks.push(vm.heap.list(batch.as_slice()));
+                        batch.clear();
+                    }
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
+                }
+                if !even_only && !batch.is_empty() {
+                    chunks.push(vm.heap.list(batch.as_slice()));
+                }
+                return Ok(vm.heap.list(chunks.as_slice()));
+            }
+
             let mut elems = Vec::new();
             collect_seq_values(vm, seq, &mut elems)?;
             let is_vec = seq.as_vector().is_some();
@@ -1711,16 +1937,15 @@ impl Vm {
 
             // Fast predicate identification (`evenp` / `oddp` / `plusp` / `minusp`) for fixnum loops
             let fast_pred = classify_fast_predicate(vm, pred);
-            let mut kept = Vec::new();
-            let mut dropped = Vec::new();
-            let mut env = LexicalEnv::new();
+            let mut kept = StackVals::<16>::new();
+            let mut dropped = StackVals::<16>::new();
 
             if seq.is_cons() || seq.is_nil() {
                 let mut cur = seq;
                 while let Some(cid) = cur.as_cons() {
                     let el = vm.heap.conses.car(cid);
                     let next = vm.heap.conses.cdr(cid);
-                    let is_match = eval_partition_pred(vm, pred, fast_pred, el, &mut env)?;
+                    let is_match = eval_partition_pred(vm, pred, fast_pred, el)?;
                     if is_match {
                         kept.push(el);
                     } else {
@@ -1734,10 +1959,8 @@ impl Vm {
             } else {
                 let mut elems = Vec::new();
                 collect_seq_values(vm, seq, &mut elems)?;
-                kept.reserve(elems.len());
-                dropped.reserve(elems.len());
                 for el in elems {
-                    let is_match = eval_partition_pred(vm, pred, fast_pred, el, &mut env)?;
+                    let is_match = eval_partition_pred(vm, pred, fast_pred, el)?;
                     if is_match {
                         kept.push(el);
                     } else {
@@ -1746,8 +1969,8 @@ impl Vm {
                 }
             }
 
-            let kept_list = vm.heap.list(&kept);
-            let dropped_list = vm.heap.list(&dropped);
+            let kept_list = vm.heap.list(kept.as_slice());
+            let dropped_list = vm.heap.list(dropped.as_slice());
             vm.multiple_values.clear();
             vm.multiple_values
                 .extend_from_slice(&[kept_list, dropped_list]);
@@ -1757,20 +1980,23 @@ impl Vm {
         self.def_builtin_in_pkg("SERAPEUM", "STRING-JOIN", |vm, args| {
             let seq = args.first().copied().unwrap_or(Value::NIL);
             let sep_val = args.get(1).copied().unwrap_or(Value::NIL);
-            if !sep_val.is_nil() && vm.heap.with_str(sep_val, |_| ()).is_none() {
+            let has_sep = !sep_val.is_nil();
+            if has_sep && vm.heap.with_str(sep_val, |_| ()).is_none() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected STRING", sep_val));
             }
-            let push_elem = |vm: &Vm, el: Value, out: &mut String| {
+            let mut out = StackBytes::<64>::new();
+            let push_elem = |vm: &Vm, el: Value, out: &mut StackBytes<64>| {
                 if vm.heap.with_str(el, |s| out.push_str(s)).is_none() {
-                    vm.heap.push_prin1(el, out);
+                    let mut tmp = String::new();
+                    vm.heap.push_prin1(el, &mut tmp);
+                    out.push_str(&tmp);
                 }
             };
-            let mut out = String::new();
             if seq.is_cons() || seq.is_nil() {
                 let mut cur = seq;
                 let mut first = true;
                 while let Some(cid) = cur.as_cons() {
-                    if !first && !sep_val.is_nil() {
+                    if !first && has_sep {
                         let _ = vm.heap.with_str(sep_val, |s| out.push_str(s));
                     }
                     first = false;
@@ -1781,18 +2007,18 @@ impl Vm {
                 if !cur.is_nil() {
                     return Err(vm.make_error("TYPE-ERROR", "Expected proper list", seq));
                 }
-                return Ok(vm.heap.alloc_str(&out));
+                return Ok(vm.heap.alloc_str(out.as_str()));
             }
 
             let mut elems = Vec::new();
             collect_seq_values(vm, seq, &mut elems)?;
             for (i, &el) in elems.iter().enumerate() {
-                if i > 0 && !sep_val.is_nil() {
+                if i > 0 && has_sep {
                     let _ = vm.heap.with_str(sep_val, |s| out.push_str(s));
                 }
                 push_elem(vm, el, &mut out);
             }
-            Ok(vm.heap.alloc_str(&out))
+            Ok(vm.heap.alloc_str(out.as_str()))
         });
 
         self.def_builtin_in_pkg("SERAPEUM", "FREQUENCIES", |vm, args| {
@@ -1894,7 +2120,6 @@ fn eval_partition_pred(
     pred: Value,
     fast_pred: Option<FastPred>,
     el: Value,
-    env: &mut LexicalEnv,
 ) -> Result<bool, ControlSignal> {
     Ok(match (fast_pred, el.as_fixnum()) {
         (Some(FastPred::Evenp), Some(n)) => (n & 1) == 0,
@@ -1902,7 +2127,7 @@ fn eval_partition_pred(
         (Some(FastPred::Plusp), Some(n)) => n > 0,
         (Some(FastPred::Minusp), Some(n)) => n < 0,
         (Some(FastPred::Zerop), Some(n)) => n == 0,
-        _ => vm.apply_function(pred, &[el], env)?.is_truthy(),
+        _ => vm.call_function_fast(pred, &[el])?.is_truthy(),
     })
 }
 

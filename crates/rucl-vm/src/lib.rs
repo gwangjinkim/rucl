@@ -8583,7 +8583,6 @@ impl Vm {
         idx: u32,
         args: &[Value],
     ) -> Result<Value, ControlSignal> {
-        let mut combined_buf = [Value::NIL; 16];
         match &self.native_closures[idx as usize] {
             &NativeClosure::Curry1 { func, arg } => {
                 if args.len() == 1 {
@@ -8591,6 +8590,7 @@ impl Vm {
                     return self.call_function_fast(func, &pair);
                 }
                 if args.len() <= 15 {
+                    let mut combined_buf = [Value::NIL; 16];
                     combined_buf[0] = arg;
                     combined_buf[1..=args.len()].copy_from_slice(args);
                     return self.call_function_fast(func, &combined_buf[..=args.len()]);
@@ -8606,6 +8606,7 @@ impl Vm {
                     return self.call_function_fast(func, &pair);
                 }
                 if args.len() <= 15 {
+                    let mut combined_buf = [Value::NIL; 16];
                     combined_buf[..args.len()].copy_from_slice(args);
                     combined_buf[args.len()] = arg;
                     return self.call_function_fast(func, &combined_buf[..=args.len()]);
@@ -8641,6 +8642,7 @@ impl Vm {
                 let fixed = Rc::clone(fixed);
                 let total = fixed.len() + args.len();
                 if total <= 16 {
+                    let mut combined_buf = [Value::NIL; 16];
                     combined_buf[..fixed.len()].copy_from_slice(&fixed);
                     combined_buf[fixed.len()..total].copy_from_slice(args);
                     self.call_function_fast(func, &combined_buf[..total])
@@ -8656,6 +8658,7 @@ impl Vm {
                 let fixed = Rc::clone(fixed);
                 let total = args.len() + fixed.len();
                 if total <= 16 {
+                    let mut combined_buf = [Value::NIL; 16];
                     combined_buf[..args.len()].copy_from_slice(args);
                     combined_buf[args.len()..total].copy_from_slice(&fixed);
                     self.call_function_fast(func, &combined_buf[..total])
