@@ -248,25 +248,27 @@ impl Vm {
 
         self.def_builtin_in_pkg("ALEXANDRIA", "FLATTEN", |vm, args| {
             let tree = args.first().copied().unwrap_or(Value::NIL);
-            let mut out = StackVals::<16>::new();
+            if tree.is_nil() {
+                return Ok(Value::NIL);
+            }
+            let mut acc = Value::NIL;
             let mut stack = StackVals::<16>::new();
             stack.push(tree);
             while let Some(cur) = stack.pop() {
-                if cur.is_nil() {
-                    continue;
-                }
                 if let Some(cid) = cur.as_cons() {
                     let car = vm.heap.conses.car(cid);
                     let cdr = vm.heap.conses.cdr(cid);
+                    if !car.is_nil() {
+                        stack.push(car);
+                    }
                     if !cdr.is_nil() {
                         stack.push(cdr);
                     }
-                    stack.push(car);
                 } else {
-                    out.push(cur);
+                    acc = vm.heap.conses.cons(cur, acc);
                 }
             }
-            Ok(vm.heap.list(out.as_slice()))
+            Ok(acc)
         });
 
         self.def_builtin_in_pkg("ALEXANDRIA", "IOTA", |vm, args| {
@@ -1515,8 +1517,8 @@ impl Vm {
             let seq = args[1];
             let kw = &args[2..];
             if kind == 0 && seq.is_cons() && kw.is_empty() {
-                let mut subseqs = StackVals::<32>::new();
-                let mut chunk_buf = StackVals::<32>::new();
+                let mut subseqs = StackVals::<8>::new();
+                let mut chunk_buf = StackVals::<8>::new();
                 let mut cur = seq;
                 let mut idx: i64 = 0;
                 while let Some(cid) = cur.as_cons() {
@@ -1548,8 +1550,8 @@ impl Vm {
                     .is_some_and(|s| vm.heap.symbols.name(SymbolId(s)) == "REMOVE-EMPTY-SUBSEQS")
             {
                 let remove_empty = kw[1].is_truthy();
-                let mut subseqs = StackVals::<32>::new();
-                let mut chunk_buf = StackVals::<32>::new();
+                let mut subseqs = StackVals::<8>::new();
+                let mut chunk_buf = StackVals::<8>::new();
                 let mut cur = seq;
                 let mut idx: i64 = 0;
                 while let Some(cid) = cur.as_cons() {
@@ -1886,8 +1888,8 @@ impl Vm {
             }
 
             if seq.is_cons() || seq.is_nil() {
-                let mut chunks = StackVals::<32>::new();
-                let mut batch = StackVals::<16>::new();
+                let mut chunks = StackVals::<8>::new();
+                let mut batch = StackVals::<8>::new();
                 let mut cur = seq;
                 while let Some(cid) = cur.as_cons() {
                     batch.push(vm.heap.conses.car(cid));
@@ -1937,8 +1939,8 @@ impl Vm {
 
             // Fast predicate identification (`evenp` / `oddp` / `plusp` / `minusp`) for fixnum loops
             let fast_pred = classify_fast_predicate(vm, pred);
-            let mut kept = StackVals::<16>::new();
-            let mut dropped = StackVals::<16>::new();
+            let mut kept = StackVals::<8>::new();
+            let mut dropped = StackVals::<8>::new();
 
             if seq.is_cons() || seq.is_nil() {
                 let mut cur = seq;
