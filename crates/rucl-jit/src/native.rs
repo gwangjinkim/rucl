@@ -2126,6 +2126,36 @@ pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Optio
     compile_jit_with_opts(program, min_arity, false)
 }
 
+/// Well-known 1-argument `COMMON-LISP` builtin symbol IDs for inline `CallIndirect(1)` fast paths.
+#[derive(Debug, Clone, Copy)]
+pub struct FastBuiltinIds {
+    pub evenp: u32,
+    pub oddp: u32,
+    pub plusp: u32,
+    pub minusp: u32,
+    pub zerop: u32,
+    pub null_id: u32,
+    pub not_id: u32,
+    pub inc1: u32,
+    pub dec1: u32,
+}
+
+impl Default for FastBuiltinIds {
+    fn default() -> Self {
+        Self {
+            evenp: u32::MAX,
+            oddp: u32::MAX,
+            plusp: u32::MAX,
+            minusp: u32::MAX,
+            zerop: u32::MAX,
+            null_id: u32::MAX,
+            not_id: u32::MAX,
+            inc1: u32::MAX,
+            dec1: u32::MAX,
+        }
+    }
+}
+
 /// Compile a `JitProgram` with optional `(optimize (safety 0))` check elision.
 #[must_use]
 pub fn compile_jit_with_opts(
@@ -2133,14 +2163,25 @@ pub fn compile_jit_with_opts(
     min_arity: u16,
     safety_zero: bool,
 ) -> Option<Arc<JitCode>> {
+    compile_jit_with_opts_and_builtins(program, min_arity, safety_zero, &FastBuiltinIds::default())
+}
+
+/// Compile a `JitProgram` with `(optimize (safety 0))` elision and well-known builtin IDs.
+#[must_use]
+pub fn compile_jit_with_opts_and_builtins(
+    program: &JitProgram,
+    min_arity: u16,
+    safety_zero: bool,
+    builtins: &FastBuiltinIds,
+) -> Option<Arc<JitCode>> {
     let layout = verify_layout_with_min(program, min_arity)?;
     #[cfg(target_arch = "aarch64")]
     {
-        crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero)
+        crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero, builtins)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = (layout, safety_zero);
+        let _ = (layout, safety_zero, builtins);
         None
     }
 }
