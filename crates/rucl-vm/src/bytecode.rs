@@ -7299,7 +7299,11 @@ impl Vm {
         if self.jit_entries.len() < self.bytecode_chunks.len() {
             self.jit_entries.resize(self.bytecode_chunks.len(), 0);
         }
-        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() && !self.is_jit_valid(bc_idx) {
+        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some()
+            && !(self.bytecode_chunks[bc_idx as usize].jit_callees.is_empty()
+                && self.bytecode_chunks[bc_idx as usize].jit_gfs.is_empty())
+            && !self.is_jit_valid(bc_idx)
+        {
             self.invalidate_jit_idx(bc_idx);
         }
         let is_compile_mode = matches!(self.evaluator_mode(), crate::EvaluatorMode::Compile);
@@ -8088,7 +8092,9 @@ impl Vm {
                     .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
                 self.jit_vec_fps.push(-1);
             } else {
-                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                ctx.native_closures_ptr = self.jit_native_closures.as_ptr();
+        ctx.native_closures_len = self.jit_native_closures.len() as u32;
+        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
                 sync_jit_vec_descs(
                     &mut self.jit_vec_descs,
                     &mut self.jit_vec_fps,
@@ -8147,6 +8153,8 @@ impl Vm {
             let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare);
             ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
         }
+        ctx.native_closures_ptr = self.jit_native_closures.as_ptr();
+        ctx.native_closures_len = self.jit_native_closures.len() as u32;
         let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
         if self.jit_vec_descs.len() != items.len()
             || self.jit_vec_fps.len() != items.len()
@@ -11405,21 +11413,26 @@ impl crate::Vm {
             return false;
         };
         let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
-        let cl_sym_id = |name: &str| -> u32 {
+        let cl_builtin_idx = |name: &str| -> u32 {
             cl_pkg
                 .and_then(|pkg| self.heap.symbols.find_in(pkg, name))
-                .map_or(u32::MAX, |s| s.0)
+                .and_then(|s| self.heap.symbols.get(s).function.as_function())
+                .and_then(|(kind, idx)| if kind == 1 { Some(idx) } else { None })
+                .unwrap_or(u32::MAX)
         };
         let fast_builtins = FastBuiltinIds {
-            evenp: cl_sym_id("EVENP"),
-            oddp: cl_sym_id("ODDP"),
-            plusp: cl_sym_id("PLUSP"),
-            minusp: cl_sym_id("MINUSP"),
-            zerop: cl_sym_id("ZEROP"),
-            null_id: cl_sym_id("NULL"),
-            not_id: cl_sym_id("NOT"),
-            inc1: cl_sym_id("1+"),
-            dec1: cl_sym_id("1-"),
+            evenp: cl_builtin_idx("EVENP"),
+            oddp: cl_builtin_idx("ODDP"),
+            plusp: cl_builtin_idx("PLUSP"),
+            minusp: cl_builtin_idx("MINUSP"),
+            zerop: cl_builtin_idx("ZEROP"),
+            null_id: cl_builtin_idx("NULL"),
+            not_id: cl_builtin_idx("NOT"),
+            inc1: cl_builtin_idx("1+"),
+            dec1: cl_builtin_idx("1-"),
+            add_id: cl_builtin_idx("+"),
+            sub_id: cl_builtin_idx("-"),
+            mul_id: cl_builtin_idx("*"),
         };
         let Some(jit) = compile_jit_with_opts_and_builtins(
             &JitProgram {

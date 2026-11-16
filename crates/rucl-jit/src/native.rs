@@ -1647,6 +1647,29 @@ pub struct JitRuntimeCtx {
     pub cur_upvals_ptr: *const u32,
     pub cur_upvals_len: u32,
     pub cur_upvals_pad: u32,
+    pub native_closures_ptr: *const JitNativeClosure,
+    pub native_closures_len: u32,
+    pub native_closures_pad: u32,
+}
+
+/// Flat 32-byte mirror of simple `NativeClosure` variants for inline ARM64 JIT dispatch.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitNativeClosure {
+    pub kind: u64,
+    pub a: u64,
+    pub b: u64,
+    pub pad: u64,
+}
+
+impl JitNativeClosure {
+    pub const KIND_FALLBACK: u64 = 0;
+    pub const KIND_CONJOIN2: u64 = 1;
+    pub const KIND_DISJOIN2: u64 = 2;
+    pub const KIND_COMPOSE2: u64 = 3;
+    pub const KIND_CURRY1: u64 = 4;
+    pub const KIND_RCURRY1: u64 = 5;
+    pub const KIND_CONSTANTLY: u64 = 6;
 }
 
 impl JitRuntimeCtx {
@@ -1691,6 +1714,9 @@ impl JitRuntimeCtx {
             cur_upvals_ptr: std::ptr::null(),
             cur_upvals_len: 0,
             cur_upvals_pad: 0,
+            native_closures_ptr: std::ptr::null(),
+            native_closures_len: 0,
+            native_closures_pad: 0,
         }
     }
 
@@ -2126,7 +2152,7 @@ pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Optio
     compile_jit_with_opts(program, min_arity, false)
 }
 
-/// Well-known 1-argument `COMMON-LISP` builtin symbol IDs for inline `CallIndirect(1)` fast paths.
+/// Well-known 1-argument and 2-argument `COMMON-LISP` builtin symbol IDs for inline `CallIndirect` fast paths.
 #[derive(Debug, Clone, Copy)]
 pub struct FastBuiltinIds {
     pub evenp: u32,
@@ -2138,6 +2164,9 @@ pub struct FastBuiltinIds {
     pub not_id: u32,
     pub inc1: u32,
     pub dec1: u32,
+    pub add_id: u32,
+    pub sub_id: u32,
+    pub mul_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -2152,6 +2181,9 @@ impl Default for FastBuiltinIds {
             not_id: u32::MAX,
             inc1: u32::MAX,
             dec1: u32::MAX,
+            add_id: u32::MAX,
+            sub_id: u32::MAX,
+            mul_id: u32::MAX,
         }
     }
 }

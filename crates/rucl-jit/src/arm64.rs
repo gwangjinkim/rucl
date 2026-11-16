@@ -16,6 +16,8 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, symbols_ptr) == 184);
     assert!(std::mem::offset_of!(JitRuntimeCtx, cur_upvals_ptr) == 192);
     assert!(std::mem::offset_of!(JitRuntimeCtx, cur_upvals_len) == 200);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, native_closures_ptr) == 208);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, native_closures_len) == 216);
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1245,13 +1247,17 @@ impl Arm64Assembler {
         self.store_slot(dst_slot, 11);
     }
 
-    fn emit_select_bool(&mut self, dst_slot: u16, cond: Cond) {
+    fn emit_select_bool_reg(&mut self, dst_reg: u8, cond: Cond) {
         // Condition flags are already set; MOVZ/MOVK do not alter NZCV flags on ARM64.
         self.emit(enc::movz(11, 2, 0));
         self.emit(enc::movk(11, 1, 2)); // x11 = Value::T (0x1_0000_0002)
         self.emit(enc::movz(12, 2, 0)); // x12 = Value::NIL (0x2)
+        self.emit(enc::csel(dst_reg, 11, 12, cond));
+    }
+
+    fn emit_select_bool(&mut self, dst_slot: u16, cond: Cond) {
         let rd = self.dst_reg(dst_slot, 9);
-        self.emit(enc::csel(rd, 11, 12, cond));
+        self.emit_select_bool_reg(rd, cond);
         self.finish_slot_write(dst_slot, rd);
     }
 
@@ -3937,6 +3943,225 @@ fn compute_slot_allocation(
     (slot_to_reg, slot_to_spill)
 }
 
+fn emit_cmp_w9_u32(asm: &mut Arm64Assembler, id: u32) {
+    if let Ok(imm12) = u16::try_from(id)
+        && imm12 < 4096
+    {
+        asm.emit(enc::cmp_w_imm12(9, imm12));
+    } else {
+        asm.emit_mov_imm64(11, u64::from(id));
+        asm.emit(enc::cmp_w_reg(9, 11));
+    }
+}
+
+/// Evaluate a 1-arg `0x105` BuiltinFn (with `w9 = sym_id`) on `arg_reg` into `dst_reg`.
+/// Clobbers `x9`, `x11`, `x12`; branches to `miss_cold` on unsupported ID, non-fixnum, or overflow.
+fn emit_inline_builtin1_sym_to_reg(
+    asm: &mut Arm64Assembler,
+    arg_reg: u8,
+    dst_reg: u8,
+    builtins: &FastBuiltinIds,
+    miss_cold: usize,
+) {
+    let mut done_branches: Vec<usize> = Vec::new();
+
+    for (id, cond) in [(builtins.evenp, Cond::Eq), (builtins.oddp, Cond::Ne)] {
+        if id == u32::MAX {
+            continue;
+        }
+        emit_cmp_w9_u32(asm, id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::tst_imm7(arg_reg));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::tst_imm8(arg_reg));
+        asm.emit_select_bool_reg(dst_reg, cond);
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    for (id, cond) in [
+        (builtins.plusp, Cond::Gt),
+        (builtins.minusp, Cond::Lt),
+        (builtins.zerop, Cond::Eq),
+    ] {
+        if id == u32::MAX {
+            continue;
+        }
+        emit_cmp_w9_u32(asm, id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::tst_imm7(arg_reg));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::cmp_imm12(arg_reg, 0));
+        asm.emit_select_bool_reg(dst_reg, cond);
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    for id in [builtins.null_id, builtins.not_id] {
+        if id == u32::MAX {
+            continue;
+        }
+        emit_cmp_w9_u32(asm, id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(arg_reg, 2)); // Value::NIL == 0x2
+        asm.emit_select_bool_reg(dst_reg, Cond::Eq);
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    for (id, is_inc) in [(builtins.inc1, true), (builtins.dec1, false)] {
+        if id == u32::MAX {
+            continue;
+        }
+        emit_cmp_w9_u32(asm, id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::tst_imm7(arg_reg));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(if is_inc {
+            enc::adds_imm12(11, arg_reg, 8)
+        } else {
+            enc::subs_imm12(11, arg_reg, 8)
+        });
+        asm.emit_branch(BranchKind::Cond(Cond::Vs), BranchTarget::Cold(miss_cold));
+        if dst_reg != 11 {
+            asm.emit(enc::mov_reg(dst_reg, 11));
+        }
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+    let after = asm.here();
+    for br in done_branches {
+        asm.code[br] = enc::b_off((after - br) as i32);
+    }
+}
+
+/// Evaluate `Curry1` (`nc_regs.0 == 4`) or `RCurry1` (`nc_regs.0 == 5`) on `+` / `-` into `dst_reg`.
+/// `nc_regs` is `(kind_reg, func_reg, fixed_reg)`.
+/// Clobbers `x9`, `x11`, `x12`; branches to `miss_cold` on unsupported func, non-fixnum, or overflow.
+fn emit_inline_curry_to_reg(
+    asm: &mut Arm64Assembler,
+    nc_regs: (u8, u8, u8),
+    arg_reg: u8,
+    dst_reg: u8,
+    builtins: &FastBuiltinIds,
+    miss_cold: usize,
+) {
+    let (kind_reg, func_reg, fixed_reg) = nc_regs;
+    asm.emit_mov_imm64(11, 0xFFF);
+    asm.emit(enc::and_reg(11, func_reg, 11));
+    asm.emit(enc::cmp_imm12(11, 0x105));
+    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+
+    asm.emit(enc::tst_imm7(arg_reg));
+    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+    asm.emit(enc::tst_imm7(fixed_reg));
+    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+
+    asm.emit(enc::lsr_32(9, func_reg)); // w9 = sym_id
+    let mut done_branches: Vec<usize> = Vec::new();
+
+    if builtins.add_id != u32::MAX {
+        emit_cmp_w9_u32(asm, builtins.add_id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::adds_reg(11, arg_reg, fixed_reg));
+        asm.emit_branch(BranchKind::Cond(Cond::Vs), BranchTarget::Cold(miss_cold));
+        if dst_reg != 11 {
+            asm.emit(enc::mov_reg(dst_reg, 11));
+        }
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    if builtins.sub_id != u32::MAX {
+        emit_cmp_w9_u32(asm, builtins.sub_id);
+        let br_next = asm.here();
+        asm.emit(0);
+        // kind == 4 (Curry1): fixed - arg; kind == 5 (RCurry1): arg - fixed
+        asm.emit(enc::cmp_imm12(kind_reg, 4));
+        asm.emit(enc::csel(11, fixed_reg, arg_reg, Cond::Eq)); // lhs
+        asm.emit(enc::csel(12, arg_reg, fixed_reg, Cond::Eq)); // rhs
+        asm.emit(enc::subs_reg(11, 11, 12));
+        asm.emit_branch(BranchKind::Cond(Cond::Vs), BranchTarget::Cold(miss_cold));
+        if dst_reg != 11 {
+            asm.emit(enc::mov_reg(dst_reg, 11));
+        }
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+    let after = asm.here();
+    for br in done_branches {
+        asm.code[br] = enc::b_off((after - br) as i32);
+    }
+}
+
+/// Evaluate a 1-arg `0x105` BuiltinFn OR `0x405` `Curry1`/`RCurry1` in `fn_val_reg` on `arg_reg` into `dst_reg`.
+/// Clobbers `x9`, `x11`, `x12`, and (for `0x405`) `x13`, `x14`, `x17`.
+fn emit_inline_callable1_to_reg(
+    asm: &mut Arm64Assembler,
+    fn_val_reg: u8,
+    arg_reg: u8,
+    dst_reg: u8,
+    builtins: &FastBuiltinIds,
+    miss_cold: usize,
+) {
+    asm.emit_mov_imm64(11, 0xFFF);
+    asm.emit(enc::and_reg(11, fn_val_reg, 11));
+    asm.emit(enc::cmp_imm12(11, 0x105));
+    let br_not_builtin = asm.here();
+    asm.emit(0);
+
+    asm.emit(enc::lsr_32(9, fn_val_reg));
+    emit_inline_builtin1_sym_to_reg(asm, arg_reg, dst_reg, builtins, miss_cold);
+    let br_done = asm.here();
+    asm.emit(0);
+
+    let try_nc = asm.here();
+    asm.code[br_not_builtin] = enc::b_cond_off(Cond::Ne, (try_nc - br_not_builtin) as i32);
+    asm.emit(enc::cmp_imm12(11, 0x405));
+    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+    asm.emit(enc::lsr_32(9, fn_val_reg)); // w9 = nc_idx
+    asm.emit(enc::ldr_w_uimm(11, 28, 216)); // native_closures_len
+    asm.emit(enc::cmp_w_reg(9, 11));
+    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+    asm.emit(enc::ldr_uimm(11, 28, 208)); // native_closures_ptr
+    asm.emit(enc::add_lsl(11, 11, 9, 5)); // &native_closures[nc_idx] (32 bytes each)
+    asm.emit(enc::ldr_uimm(17, 11, 0)); // kind
+    asm.emit(enc::cmp_imm12(17, 4));
+    let br_is_curry = asm.here();
+    asm.emit(0);
+    asm.emit(enc::cmp_imm12(17, 5));
+    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+    let is_curry = asm.here();
+    asm.code[br_is_curry] = enc::b_cond_off(Cond::Eq, (is_curry - br_is_curry) as i32);
+    asm.emit(enc::ldr_uimm(13, 11, 8)); // func
+    asm.emit(enc::ldr_uimm(14, 11, 16)); // fixed_arg
+    emit_inline_curry_to_reg(asm, (17, 13, 14), arg_reg, dst_reg, builtins, miss_cold);
+
+    let done = asm.here();
+    asm.code[br_done] = enc::b_off((done - br_done) as i32);
+}
+
 pub(crate) fn compile_arm64(
     program: &JitProgram,
     layout: &VerifiedLayout,
@@ -5254,129 +5479,118 @@ pub(crate) fn compile_arm64(
                     asm.code[br_not_closure] =
                         enc::b_cond_off(Cond::Ne, (try_builtin - br_not_closure) as i32);
                     asm.emit(enc::cmp_imm12(10, 0x105));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    let br_not_builtin = asm.here();
+                    asm.emit(0);
 
-                    // Reload fn_reg in case `x9` was clobbered? Wait: `fn_reg` was `x9` or a cached reg,
-                    // and nothing before `br_not_closure` modified `x9` or `fn_reg`!
                     asm.emit(enc::lsr_32(9, fn_reg)); // w9 = sym_id
                     let arg_reg = asm.load_slot(arg_base, 10);
+                    emit_inline_builtin1_sym_to_reg(&mut asm, arg_reg, 15, builtins, miss_cold);
+                    asm.store_slot(fn_slot, 15);
+                    asm.clear_mv_if_needed();
+                    fast_done_branches.push(asm.here());
+                    asm.emit(0);
 
-                    let emit_cmp_sym = |asm: &mut Arm64Assembler, id: u32| {
-                        if let Ok(imm12) = u16::try_from(id)
-                            && imm12 < 4096
-                        {
-                            asm.emit(enc::cmp_w_imm12(9, imm12));
-                        } else {
-                            asm.emit_mov_imm64(11, u64::from(id));
-                            asm.emit(enc::cmp_w_reg(9, 11));
-                        }
-                    };
+                    // Kind 4: NativeClosure (`0x405` + `nc_idx` in upper 32 bits).
+                    let try_nc = asm.here();
+                    asm.code[br_not_builtin] =
+                        enc::b_cond_off(Cond::Ne, (try_nc - br_not_builtin) as i32);
+                    asm.emit(enc::cmp_imm12(10, 0x405));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
 
-                    // Group 1: evenp / oddp
-                    if builtins.evenp != u32::MAX || builtins.oddp != u32::MAX {
-                        for (id, cond) in [
-                            (builtins.evenp, Cond::Eq),
-                            (builtins.oddp, Cond::Ne),
-                        ] {
-                            if id == u32::MAX {
-                                continue;
-                            }
-                            emit_cmp_sym(&mut asm, id);
-                            let br_next = asm.here();
-                            asm.emit(0);
-                            asm.emit(enc::tst_imm7(arg_reg));
-                            asm.emit_branch(
-                                BranchKind::Cond(Cond::Ne),
-                                BranchTarget::Cold(miss_cold),
-                            );
-                            asm.emit(enc::tst_imm8(arg_reg));
-                            asm.emit_select_bool(fn_slot, cond);
-                            asm.clear_mv_if_needed();
-                            fast_done_branches.push(asm.here());
-                            asm.emit(0);
-                            let next_chk = asm.here();
-                            asm.code[br_next] =
-                                enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-                        }
+                    asm.emit(enc::lsr_32(9, fn_reg)); // w9 = nc_idx
+                    asm.emit(enc::ldr_w_uimm(11, 28, 216)); // native_closures_len
+                    asm.emit(enc::cmp_w_reg(9, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+                    asm.emit(enc::ldr_uimm(11, 28, 208)); // native_closures_ptr
+                    asm.emit(enc::add_lsl(11, 11, 9, 5)); // &jit_native_closures[nc_idx]
+                    asm.emit(enc::ldr_uimm(12, 11, 0)); // kind
+                    asm.emit(enc::ldr_uimm(13, 11, 8)); // a
+                    asm.emit(enc::ldr_uimm(14, 11, 16)); // b
+
+                    // Constantly (kind == 6): return `a` (`x13`).
+                    asm.emit(enc::cmp_imm12(12, 6));
+                    let br_not_constantly = asm.here();
+                    asm.emit(0);
+                    asm.store_slot(fn_slot, 13);
+                    asm.clear_mv_if_needed();
+                    fast_done_branches.push(asm.here());
+                    asm.emit(0);
+
+                    let check_arg_nc = asm.here();
+                    asm.code[br_not_constantly] =
+                        enc::b_cond_off(Cond::Ne, (check_arg_nc - br_not_constantly) as i32);
+                    let arg_r = asm.load_slot(arg_base, 10);
+                    if arg_r != 10 {
+                        asm.emit(enc::mov_reg(10, arg_r));
                     }
 
-                    // Group 2: plusp / minusp / zerop
-                    for (id, cond) in [
-                        (builtins.plusp, Cond::Gt),
-                        (builtins.minusp, Cond::Lt),
-                        (builtins.zerop, Cond::Eq),
-                    ] {
-                        if id == u32::MAX {
-                            continue;
-                        }
-                        emit_cmp_sym(&mut asm, id);
-                        let br_next = asm.here();
-                        asm.emit(0);
-                        asm.emit(enc::tst_imm7(arg_reg));
-                        asm.emit_branch(
-                            BranchKind::Cond(Cond::Ne),
-                            BranchTarget::Cold(miss_cold),
-                        );
-                        asm.emit(enc::cmp_imm12(arg_reg, 0));
-                        asm.emit_select_bool(fn_slot, cond);
-                        asm.clear_mv_if_needed();
-                        fast_done_branches.push(asm.here());
-                        asm.emit(0);
-                        let next_chk = asm.here();
-                        asm.code[br_next] =
-                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-                    }
+                    // Conjoin2 (kind == 1): `a` = p1, `b` = p2.
+                    asm.emit(enc::cmp_imm12(12, 1));
+                    let br_not_conjoin = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(16, 14)); // save p2
+                    emit_inline_callable1_to_reg(&mut asm, 13, 10, 15, builtins, miss_cold);
+                    asm.emit(enc::cmp_imm12(15, 2)); // NIL?
+                    let br_conjoin_nil = asm.here();
+                    asm.emit(0);
+                    emit_inline_callable1_to_reg(&mut asm, 16, 10, 15, builtins, miss_cold);
+                    let br_conjoin_store = asm.here();
+                    asm.emit(0);
 
-                    // Group 3: null / not
-                    for id in [builtins.null_id, builtins.not_id] {
-                        if id == u32::MAX {
-                            continue;
-                        }
-                        emit_cmp_sym(&mut asm, id);
-                        let br_next = asm.here();
-                        asm.emit(0);
-                        asm.emit(enc::cmp_imm12(arg_reg, 2)); // Value::NIL == 0x2
-                        asm.emit_select_bool(fn_slot, Cond::Eq);
-                        asm.clear_mv_if_needed();
-                        fast_done_branches.push(asm.here());
-                        asm.emit(0);
-                        let next_chk = asm.here();
-                        asm.code[br_next] =
-                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-                    }
+                    // Disjoin2 (kind == 2): `a` = p1, `b` = p2.
+                    let try_disjoin = asm.here();
+                    asm.code[br_not_conjoin] =
+                        enc::b_cond_off(Cond::Ne, (try_disjoin - br_not_conjoin) as i32);
+                    asm.emit(enc::cmp_imm12(12, 2));
+                    let br_not_disjoin = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(16, 14)); // save p2
+                    emit_inline_callable1_to_reg(&mut asm, 13, 10, 15, builtins, miss_cold);
+                    asm.emit(enc::cmp_imm12(15, 2)); // NIL?
+                    let br_disjoin_truthy = asm.here();
+                    asm.emit(0);
+                    emit_inline_callable1_to_reg(&mut asm, 16, 10, 15, builtins, miss_cold);
+                    let br_disjoin_store = asm.here();
+                    asm.emit(0);
 
-                    // Group 4: 1+ / 1-
-                    for (id, is_inc) in [(builtins.inc1, true), (builtins.dec1, false)] {
-                        if id == u32::MAX {
-                            continue;
-                        }
-                        emit_cmp_sym(&mut asm, id);
-                        let br_next = asm.here();
-                        asm.emit(0);
-                        asm.emit(enc::tst_imm7(arg_reg));
-                        asm.emit_branch(
-                            BranchKind::Cond(Cond::Ne),
-                            BranchTarget::Cold(miss_cold),
-                        );
-                        asm.emit(if is_inc {
-                            enc::adds_imm12(11, arg_reg, 8)
-                        } else {
-                            enc::subs_imm12(11, arg_reg, 8)
-                        });
-                        asm.emit_branch(
-                            BranchKind::Cond(Cond::Vs),
-                            BranchTarget::Cold(miss_cold),
-                        );
-                        asm.store_slot(fn_slot, 11);
-                        asm.clear_mv_if_needed();
-                        fast_done_branches.push(asm.here());
-                        asm.emit(0);
-                        let next_chk = asm.here();
-                        asm.code[br_next] =
-                            enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-                    }
+                    // Compose2 (kind == 3): `a` = outer, `b` = inner.
+                    let try_compose = asm.here();
+                    asm.code[br_not_disjoin] =
+                        enc::b_cond_off(Cond::Ne, (try_compose - br_not_disjoin) as i32);
+                    asm.emit(enc::cmp_imm12(12, 3));
+                    let br_not_compose = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(16, 13)); // save outer
+                    emit_inline_callable1_to_reg(&mut asm, 14, 10, 10, builtins, miss_cold);
+                    emit_inline_callable1_to_reg(&mut asm, 16, 10, 15, builtins, miss_cold);
+                    let br_compose_store = asm.here();
+                    asm.emit(0);
 
-                    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+                    // Curry1 / RCurry1 (kind == 4 or 5): `a` = func, `b` = fixed_arg.
+                    let try_curry = asm.here();
+                    asm.code[br_not_compose] =
+                        enc::b_cond_off(Cond::Ne, (try_curry - br_not_compose) as i32);
+                    asm.emit(enc::cmp_imm12(12, 4));
+                    let br_is_curry = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::cmp_imm12(12, 5));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    let is_curry = asm.here();
+                    asm.code[br_is_curry] =
+                        enc::b_cond_off(Cond::Eq, (is_curry - br_is_curry) as i32);
+                    emit_inline_curry_to_reg(&mut asm, (12, 13, 14), 10, 15, builtins, miss_cold);
+
+                    let store_x15 = asm.here();
+                    asm.code[br_conjoin_nil] =
+                        enc::b_cond_off(Cond::Eq, (store_x15 - br_conjoin_nil) as i32);
+                    asm.code[br_conjoin_store] = enc::b_off((store_x15 - br_conjoin_store) as i32);
+                    asm.code[br_disjoin_truthy] =
+                        enc::b_cond_off(Cond::Ne, (store_x15 - br_disjoin_truthy) as i32);
+                    asm.code[br_disjoin_store] = enc::b_off((store_x15 - br_disjoin_store) as i32);
+                    asm.code[br_compose_store] = enc::b_off((store_x15 - br_compose_store) as i32);
+                    asm.store_slot(fn_slot, 15);
+                    asm.clear_mv_if_needed();
+
                     let after_fast = asm.here();
                     asm.code[br_call_done] = enc::b_off((after_fast - br_call_done) as i32);
                     for br in fast_done_branches {
