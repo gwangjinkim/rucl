@@ -798,6 +798,9 @@ enum CompileOp {
     Zerop,
     Minusp,
     Plusp,
+    Evenp,
+    Oddp,
+    Reduce,
     ListHof(ListHofKind),
     Bailout,
     Call,
@@ -809,6 +812,9 @@ enum ListHofKind {
     RemoveIf { keep: bool },
     Every,
     Some,
+    FindIf { invert: bool },
+    CountIf { invert: bool },
+    Mapcan,
 }
 
 enum ListHofFn {
@@ -926,11 +932,19 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "ZEROP" => CompileOp::Zerop,
         "MINUSP" => CompileOp::Minusp,
         "PLUSP" => CompileOp::Plusp,
+        "EVENP" => CompileOp::Evenp,
+        "ODDP" => CompileOp::Oddp,
+        "REDUCE" => CompileOp::Reduce,
         "MAPCAR" => CompileOp::ListHof(ListHofKind::Mapcar),
         "REMOVE-IF" => CompileOp::ListHof(ListHofKind::RemoveIf { keep: false }),
         "REMOVE-IF-NOT" => CompileOp::ListHof(ListHofKind::RemoveIf { keep: true }),
         "EVERY" => CompileOp::ListHof(ListHofKind::Every),
         "SOME" => CompileOp::ListHof(ListHofKind::Some),
+        "FIND-IF" => CompileOp::ListHof(ListHofKind::FindIf { invert: false }),
+        "FIND-IF-NOT" => CompileOp::ListHof(ListHofKind::FindIf { invert: true }),
+        "COUNT-IF" => CompileOp::ListHof(ListHofKind::CountIf { invert: false }),
+        "COUNT-IF-NOT" => CompileOp::ListHof(ListHofKind::CountIf { invert: true }),
+        "MAPCAN" => CompileOp::ListHof(ListHofKind::Mapcan),
         "DESTRUCTURING-BIND" => CompileOp::DestructuringBind,
         "MULTIPLE-VALUE-SETQ" => CompileOp::MultipleValueSetq,
         "MULTIPLE-VALUE-CALL" => CompileOp::MultipleValueCall,
@@ -3869,6 +3883,9 @@ impl Vm {
                             | CompileOp::Zerop
                             | CompileOp::Minusp
                             | CompileOp::Plusp
+                            | CompileOp::Evenp
+                            | CompileOp::Oddp
+                            | CompileOp::Reduce
                             | CompileOp::ListHof(_)
                     )
                 {
@@ -3883,6 +3900,16 @@ impl Vm {
                 if matches!(compile_op, CompileOp::ListHof(_))
                     && (items.len() != 3
                         || self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg)
+                {
+                    compile_op = CompileOp::Call;
+                }
+                if matches!(compile_op, CompileOp::Reduce)
+                    && (self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg
+                        || !(items.len() == 3
+                            || (items.len() == 5
+                                && items[3].as_symbol_raw().is_some_and(|s| {
+                                    self.heap.symbols.name(SymbolId(s)) == "INITIAL-VALUE"
+                                }))))
                 {
                     compile_op = CompileOp::Call;
                 }
@@ -3937,83 +3964,7 @@ impl Vm {
                         }
                     }
                     CompileOp::Case { exhaustive } => {
-                        if items.len() < 2 {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "CASE requires keyform",
-                                form,
-                            ));
-                        }
-                        let saved_depth = scope.stack_depth;
-                        self.compile_expr(items[1], chunk, scope, macro_env)?;
-                        let key_slot = saved_depth;
-                        let mut end_jumps = Vec::new();
-                        let mut matched_unconditional = false;
-                        for &clause in &items[2..] {
-                            let parts = self
-                                .heap
-                                .list_to_vec(clause)
-                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
-                            if parts.is_empty() {
-                                continue;
-                            }
-                            let keys = parts[0];
-                            let is_otherwise = !exhaustive
-                                && keys.as_symbol_raw().is_some_and(|s| {
-                                    matches!(self.heap.symbols.name(SymbolId(s)), "OTHERWISE" | "T")
-                                });
-                            if is_otherwise {
-                                chunk.emit(Op::Pop);
-                                scope.stack_depth = saved_depth;
-                                self.compile_sequence(&parts[1..], chunk, scope, macro_env)?;
-                                end_jumps.push(chunk.emit(Op::Jump(0)));
-                                matched_unconditional = true;
-                                break;
-                            }
-                            let key_list = if keys.is_cons() {
-                                self.heap.list_to_vec(keys).unwrap_or_default()
-                            } else if keys.is_nil() {
-                                Vec::new()
-                            } else {
-                                vec![keys]
-                            };
-                            if key_list.is_empty() {
-                                continue;
-                            }
-                            let mut body_jumps = Vec::with_capacity(key_list.len());
-                            for &k in &key_list {
-                                chunk.emit(Op::GetLocal(key_slot));
-                                let kc = chunk.add_const(k);
-                                chunk.emit(Op::Const(kc));
-                                chunk.emit(if needs_eql(k) { Op::Eql2 } else { Op::Eq2 });
-                                body_jumps.push(chunk.emit(Op::JumpIfTruthy(0)));
-                            }
-                            let j_next = chunk.emit(Op::Jump(0));
-                            let body_pc = chunk.code.len() as u32;
-                            for j in body_jumps {
-                                chunk.code[j] = Op::JumpIfTruthy(body_pc);
-                            }
-                            chunk.emit(Op::Pop);
-                            scope.stack_depth = saved_depth;
-                            self.compile_sequence(&parts[1..], chunk, scope, macro_env)?;
-                            end_jumps.push(chunk.emit(Op::Jump(0)));
-                            let next_pc = chunk.code.len() as u32;
-                            chunk.code[j_next] = Op::Jump(next_pc);
-                            scope.stack_depth = saved_depth + 1;
-                        }
-                        if !matched_unconditional {
-                            if exhaustive {
-                                chunk.emit(Op::RaiseTypeError);
-                            } else {
-                                chunk.emit(Op::Pop);
-                                chunk.emit(Op::Nil);
-                            }
-                        }
-                        let end_pc = chunk.code.len() as u32;
-                        for j in end_jumps {
-                            chunk.code[j] = Op::Jump(end_pc);
-                        }
-                        scope.stack_depth = saved_depth + 1;
+                        self.compile_case(&items, exhaustive, chunk, scope, macro_env, form)?;
                     }
                     CompileOp::If => {
                         let base_depth = scope.stack_depth;
@@ -5697,6 +5648,31 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Zerop);
                     }
+                    CompileOp::Evenp if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        let one = chunk.add_const(Value::from_fixnum(1));
+                        chunk.emit(Op::Const(one));
+                        scope.stack_depth += 1;
+                        chunk.emit(Op::Logand2);
+                        scope.stack_depth -= 1;
+                        chunk.emit(Op::Zerop);
+                    }
+                    CompileOp::Oddp if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        let one = chunk.add_const(Value::from_fixnum(1));
+                        chunk.emit(Op::Const(one));
+                        scope.stack_depth += 1;
+                        chunk.emit(Op::Logand2);
+                        scope.stack_depth -= 1;
+                        chunk.emit(Op::Zerop);
+                        chunk.emit(Op::Not);
+                    }
+                    CompileOp::Reduce => {
+                        let init_pair = (items.len() == 5).then_some((items[3], items[4]));
+                        self.compile_reduce_hof(
+                            sym, items[1], items[2], init_pair, chunk, scope, macro_env,
+                        )?;
+                    }
                     CompileOp::Minusp if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Minusp);
@@ -6231,6 +6207,8 @@ impl Vm {
                 | CompileOp::Zerop
                 | CompileOp::Minusp
                 | CompileOp::Plusp
+                | CompileOp::Evenp
+                | CompileOp::Oddp
                 | CompileOp::ListHof(_)
                 | CompileOp::Call
         )
@@ -6298,6 +6276,7 @@ impl Vm {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn compile_list_hof(
         &mut self,
         kind: ListHofKind,
@@ -6329,6 +6308,7 @@ impl Vm {
         let funcall_sym = self.heap.symbols.intern_cl("FUNCALL");
         let function_sym = self.heap.symbols.intern_cl("FUNCTION");
 
+        let one_plus_sym = self.heap.symbols.intern_cl("1+");
         let g_blk = self.gensym_val("HOF-BLK");
         let g_seq = self.gensym_val("HOF-SEQ");
         let g_cur = self.gensym_val("HOF-CUR");
@@ -6374,11 +6354,26 @@ impl Vm {
         bindings.push(self.heap.list(&[g_seq, seq_form]));
         bindings.push(self.heap.list(&[g_cur, Value::NIL]));
         bindings.push(self.heap.list(&[g_elem, Value::NIL]));
-        let uses_acc = matches!(kind, ListHofKind::Mapcar | ListHofKind::RemoveIf { .. });
-        let g_acc = if uses_acc {
+        let uses_list_acc = matches!(
+            kind,
+            ListHofKind::Mapcar | ListHofKind::RemoveIf { .. } | ListHofKind::Mapcan
+        );
+        let uses_int_acc = matches!(kind, ListHofKind::CountIf { .. });
+        let g_acc = if uses_list_acc {
             let acc = self.gensym_val("HOF-ACC");
             bindings.push(self.heap.list(&[acc, Value::NIL]));
             acc
+        } else if uses_int_acc {
+            let acc = self.gensym_val("HOF-ACC");
+            bindings.push(self.heap.list(&[acc, Value::from_fixnum(0)]));
+            acc
+        } else {
+            Value::NIL
+        };
+        let g_sub = if matches!(kind, ListHofKind::Mapcan) {
+            let sub = self.gensym_val("HOF-SUB");
+            bindings.push(self.heap.list(&[sub, Value::NIL]));
+            sub
         } else {
             Value::NIL
         };
@@ -6421,6 +6416,41 @@ impl Vm {
                 let rb = self.heap.list(&[res_bind]);
                 self.heap.list(&[let_sym, rb, when_res])
             }
+            ListHofKind::FindIf { invert } => {
+                let pred_call = make_call(&mut self.heap, g_elem);
+                let ret_elem = self.heap.list(&[ret_from_sym, g_blk, g_elem]);
+                self.heap
+                    .list(&[if invert { unless_sym } else { when_sym }, pred_call, ret_elem])
+            }
+            ListHofKind::CountIf { invert } => {
+                let pred_call = make_call(&mut self.heap, g_elem);
+                let inc = self.heap.list(&[one_plus_sym, g_acc]);
+                let step = self.heap.list(&[setq_sym, g_acc, inc]);
+                self.heap.list(&[
+                    if invert { unless_sym } else { when_sym },
+                    pred_call,
+                    step,
+                ])
+            }
+            ListHofKind::Mapcan => {
+                let g_sub_lp = self.gensym_val("HOF-SUB-LP");
+                let sub_expr = make_call(&mut self.heap, g_elem);
+                let set_sub = self.heap.list(&[setq_sym, g_sub, sub_expr]);
+                let consp_sub = self.heap.list(&[consp_sym, g_sub]);
+                let car_sub = self.heap.list(&[car_sym, g_sub]);
+                let cdr_sub = self.heap.list(&[cdr_sym, g_sub]);
+                let pushed = self.heap.list(&[cons_sym, car_sub, g_acc]);
+                let set_acc = self.heap.list(&[setq_sym, g_acc, pushed]);
+                let step_sub = self.heap.list(&[setq_sym, g_sub, cdr_sub]);
+                let go_sub = self.heap.list(&[go_sym, g_sub_lp]);
+                let sub_body = self
+                    .heap
+                    .list(&[progn_sym, set_acc, step_sub, go_sub]);
+                let sub_if = self.heap.list(&[if_sym, consp_sub, sub_body]);
+                let sub_tb = self.heap.list(&[tagbody_sym, g_sub_lp, sub_if]);
+                let sub_tail = self.heap.list(&[when_sym, g_sub, car_sub]);
+                self.heap.list(&[progn_sym, set_sub, sub_tb, sub_tail])
+            }
         };
 
         let loop_body = self
@@ -6430,18 +6460,19 @@ impl Vm {
         let tb = self.heap.list(&[tagbody_sym, g_start, loop_if]);
 
         let done_val = match kind {
-            ListHofKind::Mapcar | ListHofKind::RemoveIf { .. } => {
+            ListHofKind::Mapcar | ListHofKind::RemoveIf { .. } | ListHofKind::Mapcan => {
                 self.heap.list(&[nreverse_sym, g_acc])
             }
             ListHofKind::Every => Value::T,
-            ListHofKind::Some => Value::NIL,
+            ListHofKind::Some | ListHofKind::FindIf { .. } => Value::NIL,
+            ListHofKind::CountIf { .. } => g_acc,
         };
         // Dotted tail preserves ANSI TYPE-ERROR via `(car g_cur)` without extra loops.
         let tail_check = self.heap.list(&[if_sym, g_cur, car_cur, done_val]);
         let init_cur = self.heap.list(&[setq_sym, g_cur, g_seq]);
         let fast_branch = self.heap.list(&[progn_sym, init_cur, tb, tail_check]);
 
-        let dispatch = if matches!(kind, ListHofKind::Mapcar) {
+        let dispatch = if matches!(kind, ListHofKind::Mapcar | ListHofKind::Mapcan) {
             fast_branch
         } else {
             let fallback_fn = if matches!(fn_kind, ListHofFn::Dynamic) {
@@ -6462,6 +6493,208 @@ impl Vm {
         let let_form = self.heap.list(&[let_sym, bindings_list, dispatch]);
         let block_form = self.heap.list(&[block_sym, g_blk, let_form]);
         self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_reduce_hof(
+        &mut self,
+        hof_sym: SymbolId,
+        fn_form: Value,
+        seq_form: Value,
+        init_pair: Option<(Value, Value)>,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let fn_kind = self.parse_list_hof_fn(fn_form, scope);
+
+        let block_sym = self.heap.symbols.intern_cl("BLOCK");
+        let ret_from_sym = self.heap.symbols.intern_cl("RETURN-FROM");
+        let let_sym = self.heap.symbols.intern_cl("LET");
+        let if_sym = self.heap.symbols.intern_cl("IF");
+        let progn_sym = self.heap.symbols.intern_cl("PROGN");
+        let setq_sym = self.heap.symbols.intern_cl("SETQ");
+        let tagbody_sym = self.heap.symbols.intern_cl("TAGBODY");
+        let go_sym = self.heap.symbols.intern_cl("GO");
+        let listp_sym = self.heap.symbols.intern_cl("LISTP");
+        let consp_sym = self.heap.symbols.intern_cl("CONSP");
+        let car_sym = self.heap.symbols.intern_cl("CAR");
+        let cdr_sym = self.heap.symbols.intern_cl("CDR");
+        let funcall_sym = self.heap.symbols.intern_cl("FUNCALL");
+        let function_sym = self.heap.symbols.intern_cl("FUNCTION");
+
+        let g_blk = self.gensym_val("RED-BLK");
+        let g_seq = self.gensym_val("RED-SEQ");
+        let g_cur = self.gensym_val("RED-CUR");
+        let g_elem = self.gensym_val("RED-ELEM");
+        let g_acc = self.gensym_val("RED-ACC");
+        let g_start = self.gensym_val("RED-START");
+        let g_fn = self.gensym_val("RED-FN");
+
+        let mut bindings = Vec::new();
+        if !matches!(fn_kind, ListHofFn::ClDirectSym(_)) {
+            bindings.push(self.heap.list(&[g_fn, fn_form]));
+        }
+        bindings.push(self.heap.list(&[g_seq, seq_form]));
+        bindings.push(self.heap.list(&[g_cur, Value::NIL]));
+        bindings.push(self.heap.list(&[g_elem, Value::NIL]));
+        bindings.push(self.heap.list(&[g_acc, Value::NIL]));
+        let bindings_list = self.heap.list(&bindings);
+
+        let go_start = self.heap.list(&[go_sym, g_start]);
+        let consp_cur = self.heap.list(&[consp_sym, g_cur]);
+        let car_cur = self.heap.list(&[car_sym, g_cur]);
+        let cdr_cur = self.heap.list(&[cdr_sym, g_cur]);
+        let set_elem = self.heap.list(&[setq_sym, g_elem, car_cur]);
+        let step_cur = self.heap.list(&[setq_sym, g_cur, cdr_cur]);
+
+        let combine_expr = match &fn_kind {
+            ListHofFn::ClDirectSym(target_sym) => {
+                self.heap
+                    .list(&[Value::from_symbol_raw(target_sym.0), g_acc, g_elem])
+            }
+            _ => self.heap.list(&[funcall_sym, g_fn, g_acc, g_elem]),
+        };
+        let set_acc_step = self.heap.list(&[setq_sym, g_acc, combine_expr]);
+        let loop_body = self
+            .heap
+            .list(&[progn_sym, set_elem, step_cur, set_acc_step, go_start]);
+        let loop_if = self.heap.list(&[if_sym, consp_cur, loop_body]);
+        let tb = self.heap.list(&[tagbody_sym, g_start, loop_if]);
+
+        let init_fast = if let Some((_, init_expr)) = init_pair {
+            let set_acc_init = self.heap.list(&[setq_sym, g_acc, init_expr]);
+            let set_cur_seq = self.heap.list(&[setq_sym, g_cur, g_seq]);
+            self.heap.list(&[progn_sym, set_acc_init, set_cur_seq])
+        } else {
+            let consp_seq = self.heap.list(&[consp_sym, g_seq]);
+            let car_seq = self.heap.list(&[car_sym, g_seq]);
+            let cdr_seq = self.heap.list(&[cdr_sym, g_seq]);
+            let set_acc_first = self.heap.list(&[setq_sym, g_acc, car_seq]);
+            let set_cur_rest = self.heap.list(&[setq_sym, g_cur, cdr_seq]);
+            let non_empty = self.heap.list(&[progn_sym, set_acc_first, set_cur_rest]);
+            let empty_call = match &fn_kind {
+                ListHofFn::ClDirectSym(target_sym) => {
+                    self.heap.list(&[Value::from_symbol_raw(target_sym.0)])
+                }
+                _ => self.heap.list(&[funcall_sym, g_fn]),
+            };
+            let ret_empty = self.heap.list(&[ret_from_sym, g_blk, empty_call]);
+            self.heap.list(&[if_sym, consp_seq, non_empty, ret_empty])
+        };
+
+        let tail_check = self.heap.list(&[if_sym, g_cur, car_cur, g_acc]);
+        let fast_branch = self.heap.list(&[progn_sym, init_fast, tb, tail_check]);
+
+        let fallback_fn = if matches!(fn_kind, ListHofFn::ClDirectSym(_)) {
+            fn_form
+        } else {
+            g_fn
+        };
+        let hof_fn_ref = self
+            .heap
+            .list(&[function_sym, Value::from_symbol_raw(hof_sym.0)]);
+        let fallback_branch = if let Some((iv_kw, init_expr)) = init_pair {
+            self.heap
+                .list(&[funcall_sym, hof_fn_ref, fallback_fn, g_seq, iv_kw, init_expr])
+        } else {
+            self.heap
+                .list(&[funcall_sym, hof_fn_ref, fallback_fn, g_seq])
+        };
+        let listp_guard = self.heap.list(&[listp_sym, g_seq]);
+        let dispatch = self
+            .heap
+            .list(&[if_sym, listp_guard, fast_branch, fallback_branch]);
+        let let_form = self.heap.list(&[let_sym, bindings_list, dispatch]);
+        let block_form = self.heap.list(&[block_sym, g_blk, let_form]);
+        self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    #[inline(never)]
+    fn compile_case(
+        &mut self,
+        items: &[Value],
+        exhaustive: bool,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        if items.len() < 2 {
+            return Err(self.make_error("PROGRAM-ERROR", "CASE requires keyform", form));
+        }
+        let saved_depth = scope.stack_depth;
+        self.compile_expr(items[1], chunk, scope, macro_env)?;
+        let key_slot = saved_depth;
+        let mut end_jumps = Vec::new();
+        let mut matched_unconditional = false;
+        for &clause in &items[2..] {
+            let parts = self
+                .heap
+                .list_to_vec(clause)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
+            if parts.is_empty() {
+                continue;
+            }
+            let keys = parts[0];
+            let is_otherwise = !exhaustive
+                && keys.as_symbol_raw().is_some_and(|s| {
+                    matches!(self.heap.symbols.name(SymbolId(s)), "OTHERWISE" | "T")
+                });
+            if is_otherwise {
+                chunk.emit(Op::Pop);
+                scope.stack_depth = saved_depth;
+                self.compile_sequence(&parts[1..], chunk, scope, macro_env)?;
+                end_jumps.push(chunk.emit(Op::Jump(0)));
+                matched_unconditional = true;
+                break;
+            }
+            let key_list = if keys.is_cons() {
+                self.heap.list_to_vec(keys).unwrap_or_default()
+            } else if keys.is_nil() {
+                Vec::new()
+            } else {
+                vec![keys]
+            };
+            if key_list.is_empty() {
+                continue;
+            }
+            let mut body_jumps = Vec::with_capacity(key_list.len());
+            for &k in &key_list {
+                chunk.emit(Op::GetLocal(key_slot));
+                let kc = chunk.add_const(k);
+                chunk.emit(Op::Const(kc));
+                chunk.emit(if needs_eql(k) { Op::Eql2 } else { Op::Eq2 });
+                body_jumps.push(chunk.emit(Op::JumpIfTruthy(0)));
+            }
+            let j_next = chunk.emit(Op::Jump(0));
+            let body_pc = chunk.code.len() as u32;
+            for j in body_jumps {
+                chunk.code[j] = Op::JumpIfTruthy(body_pc);
+            }
+            chunk.emit(Op::Pop);
+            scope.stack_depth = saved_depth;
+            self.compile_sequence(&parts[1..], chunk, scope, macro_env)?;
+            end_jumps.push(chunk.emit(Op::Jump(0)));
+            let next_pc = chunk.code.len() as u32;
+            chunk.code[j_next] = Op::Jump(next_pc);
+            scope.stack_depth = saved_depth + 1;
+        }
+        if !matched_unconditional {
+            if exhaustive {
+                chunk.emit(Op::RaiseTypeError);
+            } else {
+                chunk.emit(Op::Pop);
+                chunk.emit(Op::Nil);
+            }
+        }
+        let end_pc = chunk.code.len() as u32;
+        for j in end_jumps {
+            chunk.code[j] = Op::Jump(end_pc);
+        }
+        scope.stack_depth = saved_depth + 1;
+        Ok(())
     }
 
     fn compile_dotimes(
