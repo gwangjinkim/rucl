@@ -2741,10 +2741,8 @@ impl Vm {
                     entry.value = Value::NIL;
                     entry.is_special = true;
                 } else {
-                    let n_idx = self.native_closures.len() as u32;
-                    self.native_closures
-                        .push(crate::NativeClosure::UnimplementedAnsi(sym_id));
-                    self.heap.symbols.get_mut(sym_id).function = Value::from_function(4, n_idx);
+                    let fn_val = self.alloc_native_closure(crate::NativeClosure::UnimplementedAnsi(sym_id));
+                    self.heap.symbols.get_mut(sym_id).function = fn_val;
                 }
             }
         }

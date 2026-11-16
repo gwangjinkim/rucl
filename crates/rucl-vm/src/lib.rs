@@ -691,6 +691,7 @@ pub struct Vm {
     pub accelerated_pkgs: Vec<rucl_core::PackageId>,
     /// Native combinator closures (`CURRY`, `RCURRY`, `COMPOSE`), indexed by `Function` kind `4`.
     pub native_closures: Vec<NativeClosure>,
+    pub(crate) jit_native_closures: Vec<rucl_jit::JitNativeClosure>,
     /// Cached `:SB-THREAD` keyword and `"anonymous-thread"` string for zero-alloc thread creation.
     cached_anon_thread_name: Option<Value>,
     cached_thread_tag: Option<Value>,
@@ -796,6 +797,7 @@ impl Vm {
             kw_allow_other_keys: Value::NIL,
             accelerated_pkgs: Vec::new(),
             native_closures: Vec::new(),
+            jit_native_closures: Vec::new(),
             cached_anon_thread_name: None,
             cached_thread_tag: None,
             bc_stack_pool: Vec::new(),
@@ -8554,8 +8556,49 @@ impl Vm {
 
     /// Allocate a native combinator closure (`Function` kind `4`).
     pub(crate) fn alloc_native_closure(&mut self, nc: NativeClosure) -> Value {
+        use rucl_jit::JitNativeClosure;
         let idx = self.native_closures.len() as u32;
+        let jit_entry = match &nc {
+            NativeClosure::Conjoin2 { p1, p2 } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_CONJOIN2,
+                a: p1.0,
+                b: p2.0,
+                pad: 0,
+            },
+            NativeClosure::Disjoin2 { p1, p2 } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_DISJOIN2,
+                a: p1.0,
+                b: p2.0,
+                pad: 0,
+            },
+            NativeClosure::Compose2 { outer, inner } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_COMPOSE2,
+                a: outer.0,
+                b: inner.0,
+                pad: 0,
+            },
+            NativeClosure::Curry1 { func, arg } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_CURRY1,
+                a: func.0,
+                b: arg.0,
+                pad: 0,
+            },
+            NativeClosure::RCurry1 { func, arg } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_RCURRY1,
+                a: func.0,
+                b: arg.0,
+                pad: 0,
+            },
+            NativeClosure::Constantly { val } => JitNativeClosure {
+                kind: JitNativeClosure::KIND_CONSTANTLY,
+                a: val.0,
+                b: 0,
+                pad: 0,
+            },
+            _ => JitNativeClosure::default(),
+        };
         self.native_closures.push(nc);
+        self.jit_native_closures.push(jit_entry);
         Value::from_function(4, idx)
     }
 
