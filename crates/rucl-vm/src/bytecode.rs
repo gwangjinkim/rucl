@@ -11433,6 +11433,16 @@ impl crate::Vm {
             add_id: cl_builtin_idx("+"),
             sub_id: cl_builtin_idx("-"),
             mul_id: cl_builtin_idx("*"),
+            identity_id: cl_builtin_idx("IDENTITY"),
+            consp_id: cl_builtin_idx("CONSP"),
+            atom_id: cl_builtin_idx("ATOM"),
+            listp_id: cl_builtin_idx("LISTP"),
+            symbolp_id: cl_builtin_idx("SYMBOLP"),
+            abs_id: cl_builtin_idx("ABS"),
+            car_id: cl_builtin_idx("CAR"),
+            cdr_id: cl_builtin_idx("CDR"),
+            eq_id: cl_builtin_idx("EQ"),
+            eql_id: cl_builtin_idx("EQL"),
         };
         let Some(jit) = compile_jit_with_opts_and_builtins(
             &JitProgram {
