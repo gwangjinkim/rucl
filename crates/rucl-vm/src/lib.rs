@@ -13021,19 +13021,40 @@ impl Vm {
                 ));
             }
             let pred = vm.resolve_callable(args[0])?;
+            if args.len() == 2 && (args[1].is_cons() || args[1].is_nil()) {
+                let mut cur = args[1];
+                while let Some(cid) = cur.as_cons() {
+                    let elem = vm.heap.conses.car(cid);
+                    let next = vm.heap.conses.cdr(cid);
+                    let res = vm.call_function_fast(pred, &[elem])?;
+                    if STOP_ON_TRUTHY && res.is_truthy() {
+                        return Ok(if INVERT { Value::NIL } else { res });
+                    }
+                    if !STOP_ON_TRUTHY && res.is_nil() {
+                        return Ok(if INVERT { Value::T } else { Value::NIL });
+                    }
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Proper list expected", args[1]));
+                }
+                return Ok(match (STOP_ON_TRUTHY, INVERT) {
+                    (false, false) | (true, true) => Value::T,
+                    (false, true) | (true, false) => Value::NIL,
+                });
+            }
             let seqs = args[1..]
                 .iter()
                 .map(|&s| vm.sequence_elements(s))
                 .collect::<Result<Vec<_>, _>>()?;
             let min_len = seqs.iter().map(Vec::len).min().unwrap_or(0);
-            let mut env = LexicalEnv::new();
             let mut call_args = Vec::with_capacity(seqs.len());
             for i in 0..min_len {
                 call_args.clear();
                 for seq in &seqs {
                     call_args.push(seq[i]);
                 }
-                let res = vm.apply_function(pred, &call_args, &mut env)?;
+                let res = vm.call_function_fast(pred, &call_args)?;
                 if STOP_ON_TRUTHY && res.is_truthy() {
                     return Ok(if INVERT { Value::NIL } else { res });
                 }
@@ -13065,7 +13086,6 @@ impl Vm {
                 .map(|&s| vm.sequence_elements(s))
                 .collect::<Result<Vec<_>, _>>()?;
             let min_len = seqs.iter().map(Vec::len).min().unwrap_or(0);
-            let mut env = LexicalEnv::new();
             let mut call_args = Vec::with_capacity(seqs.len());
             let mut out = if result_type.is_nil() {
                 Vec::new()
@@ -13077,7 +13097,7 @@ impl Vm {
                 for seq in &seqs {
                     call_args.push(seq[i]);
                 }
-                let res = vm.apply_function(fn_val, &call_args, &mut env)?;
+                let res = vm.call_function_fast(fn_val, &call_args)?;
                 if !result_type.is_nil() {
                     out.push(res);
                 }
@@ -13425,6 +13445,34 @@ impl Vm {
                 }
             }
 
+            if !from_end
+                && start_opt.is_none()
+                && end_opt.is_none()
+                && key_fn.is_none()
+                && (seq.is_cons() || seq.is_nil())
+            {
+                let mut cur = seq;
+                let mut acc = if let Some(iv) = initial_value {
+                    iv
+                } else if let Some(cid) = cur.as_cons() {
+                    let first = vm.heap.conses.car(cid);
+                    cur = vm.heap.conses.cdr(cid);
+                    first
+                } else {
+                    return vm.call_function_fast(fn_val, &[]);
+                };
+                while let Some(cid) = cur.as_cons() {
+                    let el = vm.heap.conses.car(cid);
+                    let next = vm.heap.conses.cdr(cid);
+                    acc = vm.call_function_fast(fn_val, &[acc, el])?;
+                    cur = next;
+                }
+                if !cur.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Proper list expected", seq));
+                }
+                return Ok(acc);
+            }
+
             let mut elems = if seq.is_cons() || seq.is_nil() {
                 vm.heap
                     .list_to_vec(seq)
@@ -13443,10 +13491,9 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "START exceeds END", seq));
             }
             let slice = &mut elems[start..end];
-            let mut env = LexicalEnv::new();
-            let key_apply = |vm: &mut Vm, x: Value, kf: Option<Value>, env: &mut LexicalEnv| {
+            let key_apply = |vm: &mut Vm, x: Value, kf: Option<Value>| {
                 if let Some(k) = kf {
-                    vm.apply_function(k, &[x], env)
+                    vm.call_function_fast(k, &[x])
                 } else {
                     Ok(x)
                 }
@@ -13456,7 +13503,7 @@ impl Vm {
                 return if let Some(iv) = initial_value {
                     Ok(iv)
                 } else {
-                    vm.apply_function(fn_val, &[], &mut env)
+                    vm.call_function_fast(fn_val, &[])
                 };
             }
 
@@ -13464,24 +13511,24 @@ impl Vm {
                 let (mut acc, rest_end) = if let Some(iv) = initial_value {
                     (iv, slice.len())
                 } else {
-                    let last = key_apply(vm, slice[slice.len() - 1], key_fn, &mut env)?;
+                    let last = key_apply(vm, slice[slice.len() - 1], key_fn)?;
                     (last, slice.len() - 1)
                 };
                 for &x in slice[..rest_end].iter().rev() {
-                    let kx = key_apply(vm, x, key_fn, &mut env)?;
-                    acc = vm.apply_function(fn_val, &[kx, acc], &mut env)?;
+                    let kx = key_apply(vm, x, key_fn)?;
+                    acc = vm.call_function_fast(fn_val, &[kx, acc])?;
                 }
                 Ok(acc)
             } else {
                 let (mut acc, rest_start) = if let Some(iv) = initial_value {
                     (iv, 0)
                 } else {
-                    let first = key_apply(vm, slice[0], key_fn, &mut env)?;
+                    let first = key_apply(vm, slice[0], key_fn)?;
                     (first, 1)
                 };
                 for &x in &slice[rest_start..] {
-                    let kx = key_apply(vm, x, key_fn, &mut env)?;
-                    acc = vm.apply_function(fn_val, &[acc, kx], &mut env)?;
+                    let kx = key_apply(vm, x, key_fn)?;
+                    acc = vm.call_function_fast(fn_val, &[acc, kx])?;
                 }
                 Ok(acc)
             }
@@ -13522,20 +13569,24 @@ impl Vm {
         });
 
         self.def_builtin("MAPCAN", |vm, args| {
-            let fn_val = args[0];
-            let items = vm
-                .heap
-                .list_to_vec(args[1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
-            let mut env = LexicalEnv::new();
+            let fn_val = vm.resolve_callable(args[0])?;
             let mut out = Vec::new();
-            for item in items {
-                let sub_list = vm.apply_function(fn_val, &[item], &mut env)?;
-                let sub_items = vm
-                    .heap
-                    .list_to_vec(sub_list)
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, sub_list))?;
-                out.extend(sub_items);
+            let mut cur = args[1];
+            while let Some(cid) = cur.as_cons() {
+                let item = vm.heap.conses.car(cid);
+                let next = vm.heap.conses.cdr(cid);
+                let mut sub = vm.call_function_fast(fn_val, &[item])?;
+                while let Some(scid) = sub.as_cons() {
+                    out.push(vm.heap.conses.car(scid));
+                    sub = vm.heap.conses.cdr(scid);
+                }
+                if !sub.is_nil() {
+                    return Err(vm.make_error("TYPE-ERROR", "Proper list expected", sub));
+                }
+                cur = next;
+            }
+            if !cur.is_nil() {
+                return Err(vm.make_error("TYPE-ERROR", "Proper list expected", args[1]));
             }
             Ok(vm.heap.list(&out))
         });
