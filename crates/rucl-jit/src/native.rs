@@ -2152,7 +2152,7 @@ pub fn compile_jit_with_min_arity(program: &JitProgram, min_arity: u16) -> Optio
     compile_jit_with_opts(program, min_arity, false)
 }
 
-/// Well-known 1-argument and 2-argument `COMMON-LISP` builtin symbol IDs for inline `CallIndirect` fast paths.
+/// Well-known 1-argument and 2-argument `COMMON-LISP` builtin table indices for inline `CallIndirect` fast paths.
 #[derive(Debug, Clone, Copy)]
 pub struct FastBuiltinIds {
     pub evenp: u32,
@@ -2167,6 +2167,16 @@ pub struct FastBuiltinIds {
     pub add_id: u32,
     pub sub_id: u32,
     pub mul_id: u32,
+    pub identity_id: u32,
+    pub consp_id: u32,
+    pub atom_id: u32,
+    pub listp_id: u32,
+    pub symbolp_id: u32,
+    pub abs_id: u32,
+    pub car_id: u32,
+    pub cdr_id: u32,
+    pub eq_id: u32,
+    pub eql_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -2184,6 +2194,16 @@ impl Default for FastBuiltinIds {
             add_id: u32::MAX,
             sub_id: u32::MAX,
             mul_id: u32::MAX,
+            identity_id: u32::MAX,
+            consp_id: u32::MAX,
+            atom_id: u32::MAX,
+            listp_id: u32::MAX,
+            symbolp_id: u32::MAX,
+            abs_id: u32::MAX,
+            car_id: u32::MAX,
+            cdr_id: u32::MAX,
+            eq_id: u32::MAX,
+            eql_id: u32::MAX,
         }
     }
 }

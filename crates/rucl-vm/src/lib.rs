@@ -10338,18 +10338,19 @@ impl Vm {
         env: &mut LexicalEnv,
     ) -> Result<bool, ControlSignal> {
         let target = if let Some(kf) = key_fn {
-            self.apply_function(kf, &[item], env)?
+            self.call_function_fast(kf, &[item])?
         } else {
             item
         };
         let matched = if let Some(p) = pred {
-            self.apply_function(p, &[target], env)?.is_truthy()
+            self.call_function_fast(p, &[target])?.is_truthy()
         } else if let Some((tf, inv)) = test_fn {
-            let raw = self.apply_function(tf, &[query, target], env)?.is_truthy();
+            let raw = self.call_function_fast(tf, &[query, target])?.is_truthy();
             if inv { !raw } else { raw }
         } else {
             self.values_eql(query, target)
         };
+        let _ = env;
         Ok(if NEGATE { !matched } else { matched })
     }
 
