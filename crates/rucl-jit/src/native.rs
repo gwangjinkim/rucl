@@ -106,6 +106,7 @@ pub mod host_op {
     pub const FALLBACK_MIN2: u32 = 0x8029;
     pub const FALLBACK_ASSOC_CDR: u32 = 0x802A;
     pub const FALLBACK_FUSED_AREF_MUL_ADD: u32 = 0x802B;
+    pub const FALLBACK_REM2: u32 = 0x802C;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -163,6 +164,7 @@ pub mod host_op {
                 | FALLBACK_MUL2
                 | FALLBACK_DIV2
                 | FALLBACK_MOD2
+                | FALLBACK_REM2
                 | FALLBACK_CONS
                 | FALLBACK_FUSED_AREF_MUL_ADD
         )
@@ -232,6 +234,7 @@ pub enum JitOp {
     Logxor2,
     Logbitp,
     Mod2,
+    Rem2,
     CharCode,
     CodeChar,
     CharEq2,
@@ -538,6 +541,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logior2
         | JitOp::Logxor2
         | JitOp::Mod2
+        | JitOp::Rem2
         | JitOp::CharEq2
         | JitOp::StrEq2
         | JitOp::Position2
@@ -717,7 +721,7 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Ash | JitOp::Logand2 | JitOp::Logior2 | JitOp::Logxor2 | JitOp::Mod2 => {
+            JitOp::Ash | JitOp::Logand2 | JitOp::Logior2 | JitOp::Logxor2 | JitOp::Mod2 | JitOp::Rem2 => {
                 let b_res = TypeMasks::bit(d - 2);
                 st.clear_slot(d - 2);
                 st.fixnum |= b_res;
@@ -1239,6 +1243,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logior2
             | JitOp::Logxor2
             | JitOp::Mod2
+            | JitOp::Rem2
             | JitOp::CharEq2
             | JitOp::StrEq2
             | JitOp::Position2

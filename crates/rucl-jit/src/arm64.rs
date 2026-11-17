@@ -3512,6 +3512,7 @@ fn compute_slot_allocation(
             | JitOp::Mul2
             | JitOp::Div2
             | JitOp::Mod2
+            | JitOp::Rem2
             | JitOp::Ash
             | JitOp::Logand2
             | JitOp::Logior2
@@ -3696,6 +3697,7 @@ fn compute_slot_allocation(
             | JitOp::Mul2
             | JitOp::Div2
             | JitOp::Mod2
+            | JitOp::Rem2
             | JitOp::Ash
             | JitOp::Logand2
             | JitOp::Logior2
@@ -4801,6 +4803,28 @@ pub(crate) fn compile_arm64(
                 let lbl_done = asm.here();
                 asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
                 asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
+                let rd = asm.dst_reg(d - 2, 11);
+                asm.emit(enc::lsl_imm(rd, 14, 3));
+                asm.finish_slot_write(d - 2, rd);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::Rem2 => {
+                let ra = asm.load_slot(d - 2, 9);
+                let rb = asm.load_slot(d - 1, 10);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_REM2,
+                    FallbackArg::Slot(d - 2),
+                    Some(FallbackArg::Slot(d - 1)),
+                    d - 2,
+                    next_pc,
+                );
+                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                asm.emit(enc::asr_imm(11, ra, 3));
+                asm.emit(enc::asr_imm(12, rb, 3));
+                asm.emit(enc::cmp_imm12(12, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                asm.emit(enc::sdiv(13, 11, 12));
+                asm.emit(enc::msub(14, 13, 12, 11));
                 let rd = asm.dst_reg(d - 2, 11);
                 asm.emit(enc::lsl_imm(rd, 14, 3));
                 asm.finish_slot_write(d - 2, rd);
