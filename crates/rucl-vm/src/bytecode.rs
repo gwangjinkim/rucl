@@ -13287,6 +13287,18 @@ fn fold_const_binop(consts: &mut Vec<Value>, a_idx: u32, b_idx: u32, op: Op) -> 
             Op::Add2 => x.checked_add(y).and_then(|v| push_fix(consts, v)),
             Op::Sub2 => x.checked_sub(y).and_then(|v| push_fix(consts, v)),
             Op::Mul2 => x.checked_mul(y).and_then(|v| push_fix(consts, v)),
+            Op::Mod2 if y != 0 => push_fix(consts, x.rem_euclid(y)),
+            Op::Rem2 if y != 0 => push_fix(consts, x % y),
+            Op::Logand2 => push_fix(consts, x & y),
+            Op::Logior2 => push_fix(consts, x | y),
+            Op::Logxor2 => push_fix(consts, x ^ y),
+            Op::Ash if (-59..=59).contains(&y) => {
+                if y >= 0 {
+                    x.checked_shl(y as u32).and_then(|v| push_fix(consts, v))
+                } else {
+                    push_fix(consts, x >> ((-y) as u32))
+                }
+            }
             Op::Lt2 => Some(push_bool(x < y)),
             Op::Le2 => Some(push_bool(x <= y)),
             Op::Gt2 => Some(push_bool(x > y)),
@@ -13296,6 +13308,32 @@ fn fold_const_binop(consts: &mut Vec<Value>, a_idx: u32, b_idx: u32, op: Op) -> 
         };
     }
     None
+}
+
+fn fold_const_unop(consts: &mut Vec<Value>, val: Value, op: Op) -> Option<Op> {
+    let push_bool = |cond: bool| if cond { Op::True } else { Op::Nil };
+    match op {
+        Op::Not => Some(push_bool(val.is_nil())),
+        Op::Zerop => val.as_fixnum().map(|n| push_bool(n == 0)),
+        Op::Minusp => val.as_fixnum().map(|n| push_bool(n < 0)),
+        Op::Plusp => val.as_fixnum().map(|n| push_bool(n > 0)),
+        Op::Abs => val.as_fixnum().and_then(|n| {
+            let abs = n.checked_abs()?;
+            if (-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(&abs) {
+                let idx = consts.len() as u32;
+                consts.push(Value::from_fixnum(abs));
+                Some(Op::Const(idx))
+            } else {
+                None
+            }
+        }),
+        Op::Integerp => Some(push_bool(val.is_fixnum())),
+        Op::Symbolp => Some(push_bool(val.is_symbol())),
+        Op::Consp => Some(push_bool(val.is_cons())),
+        Op::Listp => Some(push_bool(val.is_nil() || val.is_cons())),
+        Op::Atom => Some(push_bool(!val.is_cons())),
+        _ => None,
+    }
 }
 
 pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
@@ -13603,16 +13641,20 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                                 Some(PeepholeAction::Delete(2))
                             }
                         }
-                        [Op::Nil, Op::Not] => Some(PeepholeAction::Emit(Op::True, 2)),
-                        [Op::True, Op::Not] => Some(PeepholeAction::Emit(Op::Nil, 2)),
-                        [Op::Const(c), Op::Not] => {
-                            let res = if chunk.consts.get(*c as usize).is_some_and(|v| v.is_nil()) {
-                                Op::True
-                            } else {
-                                Op::Nil
-                            };
-                            Some(PeepholeAction::Emit(res, 2))
+                        [Op::Nil, op] => {
+                            fold_const_unop(&mut chunk.consts, Value::NIL, *op)
+                                .map(|folded| PeepholeAction::Emit(folded, 2))
                         }
+                        [Op::True, op] => {
+                            fold_const_unop(&mut chunk.consts, Value::T, *op)
+                                .map(|folded| PeepholeAction::Emit(folded, 2))
+                        }
+                        [Op::Const(c), op] => chunk
+                            .consts
+                            .get(*c as usize)
+                            .copied()
+                            .and_then(|v| fold_const_unop(&mut chunk.consts, v, *op))
+                            .map(|folded| PeepholeAction::Emit(folded, 2)),
                         _ => None,
                     }
                 } else {
