@@ -441,6 +441,9 @@ pub struct BytecodeChunk {
     pub jit_uses_floats: bool,
     /// True if chunk or any child closure directly references `CALL-NEXT-METHOD` / `NEXT-METHOD-P`.
     pub uses_cnm: bool,
+    /// Compile-time static type errors detected in `(the ...)` or `(declare (type ...))`.
+    #[allow(clippy::box_collection)]
+    pub static_type_errors: Option<Box<Vec<String>>>,
 }
 
 impl BytecodeChunk {
@@ -511,8 +514,77 @@ struct CompilerScope {
     /// Variable declaration/binding stack: `(sym, is_special)` in innermost-last order so
     /// inner lexical bindings shadow outer free `(declare (special ...))` and vice versa.
     var_shadows: Vec<(SymbolId, bool)>,
+    /// Declared variable types from `(declare (type ...))` in innermost-last order.
+    #[allow(clippy::box_collection)]
+    var_types: Option<Box<Vec<(SymbolId, StaticType)>>>,
     /// When `false` (top-level expression thunk compilation), `DEFUN` bails out cleanly to Tier-0.
     allow_defun: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StaticType {
+    Fixnum,
+    Integer,
+    Float,
+    Number,
+    String,
+    Character,
+    Symbol,
+    Boolean,
+    Cons,
+    List,
+    Null,
+}
+
+impl StaticType {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "FIXNUM" => Some(Self::Fixnum),
+            "INTEGER" => Some(Self::Integer),
+            "FLOAT" | "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT" => {
+                Some(Self::Float)
+            }
+            "NUMBER" | "REAL" | "RATIONAL" => Some(Self::Number),
+            "STRING" | "SIMPLE-STRING" | "BASE-STRING" => Some(Self::String),
+            "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => Some(Self::Character),
+            "SYMBOL" | "KEYWORD" => Some(Self::Symbol),
+            "BOOLEAN" => Some(Self::Boolean),
+            "CONS" => Some(Self::Cons),
+            "LIST" => Some(Self::List),
+            "NULL" => Some(Self::Null),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Fixnum => "FIXNUM",
+            Self::Integer => "INTEGER",
+            Self::Float => "FLOAT",
+            Self::Number => "NUMBER",
+            Self::String => "STRING",
+            Self::Character => "CHARACTER",
+            Self::Symbol => "SYMBOL",
+            Self::Boolean => "BOOLEAN",
+            Self::Cons => "CONS",
+            Self::List => "LIST",
+            Self::Null => "NULL",
+        }
+    }
+
+    fn is_compatible_with(self, expected: Self) -> bool {
+        if self == expected {
+            return true;
+        }
+        matches!(
+            (self, expected),
+            (Self::Fixnum, Self::Integer | Self::Number)
+                | (Self::Integer | Self::Float, Self::Number)
+                | (Self::Null, Self::Symbol | Self::Boolean | Self::List)
+                | (Self::Boolean, Self::Symbol)
+                | (Self::Cons, Self::List)
+        )
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -538,8 +610,20 @@ impl CompilerScope {
             tagbody_tags: Vec::new(),
             blocks: Vec::new(),
             var_shadows: Vec::new(),
+            var_types: None,
             allow_defun: true,
         }
+    }
+
+    fn lookup_var_type(&self, sym: SymbolId) -> Option<StaticType> {
+        if let Some(vt) = self.var_types.as_ref()
+            && let Some(&(_, ty)) = vt.iter().rev().find(|&&(s, _)| s == sym)
+        {
+            return Some(ty);
+        }
+        self.parent
+            .as_ref()
+            .and_then(|parent| parent.lookup_var_type(sym))
     }
 
     fn bind_local(&mut self, sym: SymbolId, slot: u16, boxed: bool) {
@@ -1955,6 +2039,157 @@ struct CompiledLambda {
 impl Vm {
     /// Check if `form` is a `(DECLARE ...)` or `(DECLAIM ...)`, applying global `DECLAIM SPECIAL`
     /// declarations and eliding local declarations (which binding/sequence compilers apply separately).
+    #[inline(never)]
+    fn check_static_the_type(
+        &self,
+        type_form: Value,
+        chunk: &mut BytecodeChunk,
+        start_pc: usize,
+    ) {
+        if let Some(ty_raw) = type_form.as_symbol_raw()
+            && let Some(expected) = StaticType::from_name(self.heap.symbols.name(SymbolId(ty_raw)))
+            && let Some(inferred) = self.infer_slice_static_type(chunk, start_pc)
+            && !inferred.is_compatible_with(expected)
+        {
+            chunk
+                .static_type_errors
+                .get_or_insert_with(Box::default)
+                .push(format!(
+                    "Static type error in (THE {} ...): inferred {} is incompatible with {}",
+                    expected.name(),
+                    inferred.name(),
+                    expected.name()
+                ));
+        }
+    }
+
+    #[inline(never)]
+    fn check_static_assign_type(
+        &self,
+        target_sym: SymbolId,
+        scope: &CompilerScope,
+        chunk: &mut BytecodeChunk,
+        start_pc: usize,
+    ) {
+        if let Some(expected) = scope.lookup_var_type(target_sym)
+            && let Some(inferred) = self.infer_slice_static_type(chunk, start_pc)
+            && !inferred.is_compatible_with(expected)
+        {
+            let var_name = self.heap.symbols.name(target_sym);
+            chunk
+                .static_type_errors
+                .get_or_insert_with(Box::default)
+                .push(format!(
+                    "Static type error assigning {var_name}: inferred {} is incompatible with declared {}",
+                    inferred.name(),
+                    expected.name()
+                ));
+        }
+    }
+
+    #[inline(never)]
+    fn collect_declared_types(&self, forms: &[Value]) -> Vec<(SymbolId, StaticType)> {
+        let mut out = Vec::new();
+        for &form in forms {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let Some(head_raw) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(head_raw)) != "DECLARE" {
+                break;
+            }
+            let Ok(items) = self.heap.list_to_vec(form) else {
+                continue;
+            };
+            for &clause in &items[1..] {
+                let Ok(parts) = self.heap.list_to_vec(clause) else {
+                    continue;
+                };
+                let Some(first_raw) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+                    continue;
+                };
+                let first_name = self.heap.symbols.name(SymbolId(first_raw));
+                if first_name == "TYPE" && parts.len() >= 3 {
+                    if let Some(ty_raw) = parts[1].as_symbol_raw()
+                        && let Some(ty) = StaticType::from_name(self.heap.symbols.name(SymbolId(ty_raw)))
+                    {
+                        for &sym_val in &parts[2..] {
+                            if let Some(sr) = sym_val.as_symbol_raw() {
+                                out.push((SymbolId(sr), ty));
+                            }
+                        }
+                    }
+                } else if let Some(ty) = StaticType::from_name(first_name) {
+                    for &sym_val in &parts[1..] {
+                        if let Some(sr) = sym_val.as_symbol_raw() {
+                            out.push((SymbolId(sr), ty));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn infer_value_static_type(&self, val: Value) -> Option<StaticType> {
+        if val.is_nil() {
+            Some(StaticType::Null)
+        } else if val.is_fixnum() {
+            Some(StaticType::Fixnum)
+        } else if val.as_char().is_some() {
+            Some(StaticType::Character)
+        } else if val.as_f32().is_some() || self.heap.get_f64(val).is_some() {
+            Some(StaticType::Float)
+        } else if self.heap.get_str(val).is_some() {
+            Some(StaticType::String)
+        } else if val.is_symbol() {
+            if val == Value::T {
+                Some(StaticType::Boolean)
+            } else {
+                Some(StaticType::Symbol)
+            }
+        } else if val.is_cons() {
+            Some(StaticType::Cons)
+        } else if self.heap.get_bigint(val).is_some() {
+            Some(StaticType::Integer)
+        } else {
+            None
+        }
+    }
+
+    fn infer_slice_static_type(&self, chunk: &BytecodeChunk, start_pc: usize) -> Option<StaticType> {
+        let slice = chunk.code.get(start_pc..)?;
+        match slice {
+            [Op::Nil] => Some(StaticType::Null),
+            [Op::True] => Some(StaticType::Boolean),
+            [Op::Const(idx)] => chunk
+                .consts
+                .get(*idx as usize)
+                .and_then(|&v| self.infer_value_static_type(v)),
+            _ => match slice.last()? {
+                Op::Cons => Some(StaticType::Cons),
+                Op::Not
+                | Op::Lt2
+                | Op::Le2
+                | Op::Gt2
+                | Op::Ge2
+                | Op::NumEq2
+                | Op::Eq2
+                | Op::Eql2
+                | Op::Consp
+                | Op::Listp
+                | Op::Symbolp
+                | Op::Integerp
+                | Op::Zerop
+                | Op::Minusp
+                | Op::Plusp => Some(StaticType::Boolean),
+                _ => None,
+            },
+        }
+    }
+
     fn check_elidable_declare(&mut self, form: Value) -> Result<bool, ControlSignal> {
         let Some(cid) = form.as_cons() else {
             return Ok(false);
@@ -3311,7 +3546,9 @@ impl Vm {
         if let PlacePlan::Var(target_sym) = plan {
             match op {
                 RmwOp::Set(val_expr) => {
+                    let start_pc = chunk.code.len();
                     self.compile_expr(val_expr, chunk, scope, macro_env)?;
+                    self.check_static_assign_type(target_sym, scope, chunk, start_pc);
                     self.emit_store_var(target_sym, chunk, scope)?;
                 }
                 RmwOp::Add(delta_opt) => {
@@ -3991,7 +4228,9 @@ impl Vm {
                             chunk.emit(Op::Nil);
                             scope.stack_depth += 1;
                         } else {
+                            let start_pc = chunk.code.len();
                             self.compile_expr(items[2], chunk, scope, macro_env)?;
+                            self.check_static_the_type(items[1], chunk, start_pc);
                         }
                     }
                     CompileOp::Case { exhaustive } => {
@@ -7353,9 +7592,17 @@ impl Vm {
         macro_env: &mut LexicalEnv,
     ) -> Result<(), ControlSignal> {
         let saved_sp = scope.var_shadows.len();
+        let saved_ty = scope.var_types.as_ref().map_or(0, |v| v.len());
         let body_specials = self.collect_declared_specials(forms);
         for sp in body_specials {
             scope.mark_special(sp);
+        }
+        let body_types = self.collect_declared_types(forms);
+        if !body_types.is_empty() {
+            scope
+                .var_types
+                .get_or_insert_with(Box::default)
+                .extend(body_types);
         }
         let mut active = Vec::with_capacity(forms.len());
         for &f in forms {
@@ -7367,6 +7614,9 @@ impl Vm {
             chunk.emit(Op::Nil);
             scope.stack_depth += 1;
             scope.var_shadows.truncate(saved_sp);
+            if let Some(vt) = scope.var_types.as_mut() {
+                vt.truncate(saved_ty);
+            }
             return Ok(());
         }
         for (i, &f) in active.iter().enumerate() {
@@ -7377,6 +7627,9 @@ impl Vm {
             }
         }
         scope.var_shadows.truncate(saved_sp);
+        if let Some(vt) = scope.var_types.as_mut() {
+            vt.truncate(saved_ty);
+        }
         Ok(())
     }
 

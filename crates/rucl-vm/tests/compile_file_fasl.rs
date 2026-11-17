@@ -305,3 +305,75 @@ fn with_compilation_unit_resolves_cross_file_forward_refs() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compile_file_detects_static_type_mismatch() {
+    let dir = std::env::temp_dir().join("rucl_fasl_test_type_err");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lisp_path = dir.join("bad_types.lisp");
+
+    std::fs::write(
+        &lisp_path,
+        r#"
+(defun bad-the ()
+  (the fixnum "not-a-fixnum"))
+
+(defun bad-setq (x)
+  (declare (type fixnum x))
+  (setq x "still-not-a-fixnum")
+  x)
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
+    let res = vm
+        .eval_str(&format!(
+            "(multiple-value-list (compile-file \"{lisp_str}\"))"
+        ))
+        .unwrap();
+    let mvs = vm.heap.list_to_vec(res).unwrap();
+    assert_eq!(mvs.len(), 3);
+    assert_eq!(mvs[1], rucl_core::Value::T, "Expected warnings-p = T");
+    assert_eq!(mvs[2], rucl_core::Value::T, "Expected failure-p = T");
+    let warns = vm.eval_str("(rucl::last-compile-warnings)").unwrap();
+    let printed = vm.heap.prin1(warns);
+    assert!(
+        printed.contains("FIXNUM") && printed.contains("STRING"),
+        "Expected static type error mentioning FIXNUM and STRING, got {printed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compile_file_accepts_valid_type_declarations() {
+    let dir = std::env::temp_dir().join("rucl_fasl_test_type_ok");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lisp_path = dir.join("good_types.lisp");
+
+    std::fs::write(
+        &lisp_path,
+        r#"
+(defun good-typed (x)
+  (declare (type fixnum x))
+  (the fixnum (+ x 1)))
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
+    let res = vm
+        .eval_str(&format!(
+            "(multiple-value-list (compile-file \"{lisp_str}\"))"
+        ))
+        .unwrap();
+    let mvs = vm.heap.list_to_vec(res).unwrap();
+    assert_eq!(mvs[1], rucl_core::Value::NIL, "Expected warnings-p = NIL");
+    assert_eq!(mvs[2], rucl_core::Value::NIL, "Expected failure-p = NIL");
+    assert_eq!(vm.eval_str("(good-typed 41)").unwrap().as_fixnum(), Some(42));
+    let _ = std::fs::remove_dir_all(&dir);
+}
