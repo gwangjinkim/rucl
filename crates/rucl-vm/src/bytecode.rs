@@ -91,6 +91,7 @@ pub enum Op {
     Logxor2,
     Logbitp,
     Mod2,
+    Rem2,
     Zerop,
     Minusp,
     Plusp,
@@ -795,6 +796,7 @@ enum CompileOp {
     Logxor,
     Logbitp,
     Mod,
+    Rem,
     Zerop,
     Minusp,
     Plusp,
@@ -929,6 +931,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "LOGXOR" => CompileOp::Logxor,
         "LOGBITP" => CompileOp::Logbitp,
         "MOD" => CompileOp::Mod,
+        "REM" => CompileOp::Rem,
         "ZEROP" => CompileOp::Zerop,
         "MINUSP" => CompileOp::Minusp,
         "PLUSP" => CompileOp::Plusp,
@@ -3880,6 +3883,7 @@ impl Vm {
                             | CompileOp::Logxor
                             | CompileOp::Logbitp
                             | CompileOp::Mod
+                            | CompileOp::Rem
                             | CompileOp::Zerop
                             | CompileOp::Minusp
                             | CompileOp::Plusp
@@ -5644,6 +5648,12 @@ impl Vm {
                         chunk.emit(Op::Mod2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::Rem if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Rem2);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::Zerop if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Zerop);
@@ -6204,6 +6214,7 @@ impl Vm {
                 | CompileOp::Logxor
                 | CompileOp::Logbitp
                 | CompileOp::Mod
+                | CompileOp::Rem
                 | CompileOp::Zerop
                 | CompileOp::Minusp
                 | CompileOp::Plusp
@@ -8129,6 +8140,10 @@ impl Vm {
             }
             host_op::FALLBACK_MOD2 => {
                 let (_, rv) = crate::real_div_rem::<0>(self, args[0], args[1])?;
+                Ok(rv)
+            }
+            host_op::FALLBACK_REM2 => {
+                let (_, rv) = crate::real_div_rem::<1>(self, args[0], args[1])?;
                 Ok(rv)
             }
             host_op::FALLBACK_CHAR_CODE => {
@@ -10141,6 +10156,20 @@ impl Vm {
                         stack.push(rv);
                     }
                 }
+                Op::Rem2 => {
+                    self.clear_stale_mv();
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum())
+                        && b != 0
+                        && !(a == i64::MIN && b == -1)
+                    {
+                        stack.push(Value::from_fixnum(a % b));
+                    } else {
+                        let (_, rv) = crate::real_div_rem::<1>(self, va, vb)?;
+                        stack.push(rv);
+                    }
+                }
                 Op::Zerop => {
                     self.clear_stale_mv();
                     let v = stack.pop().unwrap_or(Value::NIL);
@@ -10796,6 +10825,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Logxor2 => JitOp::Logxor2,
         Op::Logbitp => JitOp::Logbitp,
         Op::Mod2 => JitOp::Mod2,
+        Op::Rem2 => JitOp::Rem2,
         Op::Zerop => JitOp::Zerop,
         Op::Minusp => JitOp::Minusp,
         Op::Plusp => JitOp::Plusp,
@@ -11004,6 +11034,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logxor2
             | Op::Logbitp
             | Op::Mod2
+            | Op::Rem2
             | Op::CharEq2
             | Op::StrEq2
             | Op::Position2
