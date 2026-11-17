@@ -13,6 +13,7 @@ pub mod ansi_symbols;
 pub mod asdf;
 pub mod bytecode;
 pub mod ecosystem_intrinsics;
+pub mod fasl;
 pub mod loop_expander;
 pub mod quicklisp;
 pub use bytecode::{BytecodeChunk, Op};
@@ -12528,23 +12529,47 @@ impl Vm {
             vm.load_file_with_context(std::path::Path::new(&p), None)?;
             Ok(Value::T)
         });
+        self.def_builtin("COMPILE-FILE-PATHNAME", |vm, args| {
+            let p = vm
+                .heap
+                .get_str(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let mut out = crate::fasl::default_fasl_pathname(std::path::Path::new(&p));
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2
+                    && let Some(sr) = pair[0].as_symbol_raw()
+                    && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
+                    && let Some(op) = vm.heap.get_str(pair[1])
+                {
+                    out = std::path::PathBuf::from(op);
+                }
+            }
+            Ok(vm.heap.alloc_str(&out.to_string_lossy()))
+        });
         self.def_builtin("COMPILE-FILE", |vm, args| {
             let p = vm
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
-            let src = std::fs::read_to_string(&p)
-                .map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
-            let prev_mode = vm.evaluator_mode_sym.map(|s| vm.heap.symbols.get(s).value);
-            vm.set_evaluator_mode(EvaluatorMode::Compile);
-            let eval_res = vm.eval_str(&src);
-            if let (Some(sym), Some(val)) = (vm.evaluator_mode_sym, prev_mode) {
-                vm.heap.symbols.get_mut(sym).value = val;
+            let mut out_opt: Option<std::path::PathBuf> = None;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2
+                    && let Some(sr) = pair[0].as_symbol_raw()
+                    && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
+                    && let Some(op) = vm.heap.get_str(pair[1])
+                {
+                    out_opt = Some(std::path::PathBuf::from(op));
+                }
             }
-            eval_res?;
-            let fasl_path = format!("{p}.fasl");
-            let out_val = vm.heap.alloc_str(&fasl_path);
-            vm.multiple_values = vec![out_val, Value::NIL, Value::NIL];
+            let (out_path, warnings_p, failure_p) = crate::fasl::compile_file_to_fasl(
+                vm,
+                std::path::Path::new(&p),
+                out_opt.as_deref(),
+            )?;
+            let out_val = vm.heap.alloc_str(&out_path.to_string_lossy());
+            let w_val = if warnings_p { Value::T } else { Value::NIL };
+            let f_val = if failure_p { Value::T } else { Value::NIL };
+            vm.multiple_values = vec![out_val, w_val, f_val];
             Ok(out_val)
         });
 
@@ -14669,6 +14694,8 @@ impl Vm {
                  ,@body
                  RUCL::__PROG1_VAL))
 
+            (defmacro with-compilation-unit (options &rest body)
+              `(progn ,@body))
             (defmacro dolist (spec &rest body)
               (let ((var (car spec))
                     (list-form (car (cdr spec)))
