@@ -13012,6 +13012,39 @@ pub fn optimize_chunk(chunk: &mut BytecodeChunk) {
     optimize_chunk_with(chunk, true);
 }
 
+fn fold_const_binop(consts: &mut Vec<Value>, a_idx: u32, b_idx: u32, op: Op) -> Option<Op> {
+    let a = *consts.get(a_idx as usize)?;
+    let b = *consts.get(b_idx as usize)?;
+    if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
+        const MIN_FIX: i64 = -(1_i64 << 59);
+        const MAX_FIX: i64 = (1_i64 << 59) - 1;
+        let push_fix = |consts: &mut Vec<Value>, v: i64| -> Option<Op> {
+            if (MIN_FIX..=MAX_FIX).contains(&v) {
+                let idx = consts.len() as u32;
+                consts.push(Value::from_fixnum(v));
+                Some(Op::Const(idx))
+            } else {
+                None
+            }
+        };
+        let push_bool = |cond: bool| -> Op {
+            if cond { Op::True } else { Op::Nil }
+        };
+        return match op {
+            Op::Add2 => x.checked_add(y).and_then(|v| push_fix(consts, v)),
+            Op::Sub2 => x.checked_sub(y).and_then(|v| push_fix(consts, v)),
+            Op::Mul2 => x.checked_mul(y).and_then(|v| push_fix(consts, v)),
+            Op::Lt2 => Some(push_bool(x < y)),
+            Op::Le2 => Some(push_bool(x <= y)),
+            Op::Gt2 => Some(push_bool(x > y)),
+            Op::Ge2 => Some(push_bool(x >= y)),
+            Op::NumEq2 | Op::Eq2 | Op::Eql2 => Some(push_bool(x == y)),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
     enum PeepholeAction {
         Emit(Op, usize),
@@ -13097,7 +13130,7 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
         let mut out = Vec::with_capacity(len);
         let mut old_to_new = vec![0_u32; len + 1];
         let mut i = 0_usize;
-        let code = &chunk.code;
+        let code = chunk.code.clone();
         while i < len {
             let new_pc = out.len() as u32;
             let action = if i + 5 <= len && no_mid_targets(&is_target, i, 5) {
@@ -13267,6 +13300,10 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                             },
                             3,
                         )),
+                        [Op::Const(a), Op::Const(b), op] => {
+                            fold_const_binop(&mut chunk.consts, *a, *b, *op)
+                                .map(|folded| PeepholeAction::Emit(folded, 3))
+                        }
                         _ => None,
                     }
                 } else {
@@ -13276,9 +13313,9 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
             .or_else(|| {
                 if i + 2 <= len && no_mid_targets(&is_target, i, 2) {
                     match &code[i..i + 2] {
-                        [Op::Nil | Op::True | Op::Const(_) | Op::GetLocal(_), Op::Pop] => {
-                            Some(PeepholeAction::Delete(2))
-                        }
+                        [Op::Nil | Op::True | Op::Const(_) | Op::GetLocal(_), Op::Pop]
+                        | [Op::True, Op::JumpIfNil(_)]
+                        | [Op::Nil, Op::JumpIfTruthy(_)] => Some(PeepholeAction::Delete(2)),
                         [Op::SetLocal(slot), Op::Pop] => {
                             Some(PeepholeAction::Emit(Op::PopSetLocal(*slot), 2))
                         }
@@ -13295,6 +13332,33 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                         }
                         [Op::JumpIfNil(t_next), Op::Jump(t_end)] if *t_next as usize == i + 2 => {
                             Some(PeepholeAction::Emit(Op::JumpIfTruthy(*t_end), 2))
+                        }
+                        [Op::Nil, Op::JumpIfNil(target)] | [Op::True, Op::JumpIfTruthy(target)] => {
+                            Some(PeepholeAction::Emit(Op::Jump(*target), 2))
+                        }
+                        [Op::Const(c), Op::JumpIfNil(target)] => {
+                            if chunk.consts.get(*c as usize).is_some_and(|v| v.is_nil()) {
+                                Some(PeepholeAction::Emit(Op::Jump(*target), 2))
+                            } else {
+                                Some(PeepholeAction::Delete(2))
+                            }
+                        }
+                        [Op::Const(c), Op::JumpIfTruthy(target)] => {
+                            if chunk.consts.get(*c as usize).is_some_and(|v| !v.is_nil()) {
+                                Some(PeepholeAction::Emit(Op::Jump(*target), 2))
+                            } else {
+                                Some(PeepholeAction::Delete(2))
+                            }
+                        }
+                        [Op::Nil, Op::Not] => Some(PeepholeAction::Emit(Op::True, 2)),
+                        [Op::True, Op::Not] => Some(PeepholeAction::Emit(Op::Nil, 2)),
+                        [Op::Const(c), Op::Not] => {
+                            let res = if chunk.consts.get(*c as usize).is_some_and(|v| v.is_nil()) {
+                                Op::True
+                            } else {
+                                Op::Nil
+                            };
+                            Some(PeepholeAction::Emit(res, 2))
                         }
                         _ => None,
                     }

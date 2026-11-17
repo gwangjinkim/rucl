@@ -671,6 +671,8 @@ pub struct Vm {
     pub(crate) asdf_current_dir: Option<std::path::PathBuf>,
     pub(crate) asdf_central_registry_sym: Option<SymbolId>,
     pub(crate) compile_warnings: Vec<String>,
+    pub(crate) compilation_unit_depth: u32,
+    pub(crate) deferred_undef_syms: Vec<SymbolId>,
     /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
     pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
     pub(crate) next_foreign_addr: u64,
@@ -787,6 +789,8 @@ impl Vm {
             asdf_current_dir: None,
             asdf_central_registry_sym: None,
             compile_warnings: Vec::new(),
+            compilation_unit_depth: 0,
+            deferred_undef_syms: Vec::new(),
             foreign_buffers: Vec::new(),
             next_foreign_addr: 0x1000_0000,
             fuel_remaining: None,
@@ -12583,6 +12587,33 @@ impl Vm {
                 .collect();
             Ok(vm.heap.list(&items))
         });
+        self.def_builtin_in_pkg("RUCL", "%BEGIN-COMPILATION-UNIT", |vm, _args| {
+            if vm.compilation_unit_depth == 0 {
+                vm.compile_warnings.clear();
+                vm.deferred_undef_syms.clear();
+            }
+            vm.compilation_unit_depth += 1;
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("RUCL", "%END-COMPILATION-UNIT", |vm, _args| {
+            if vm.compilation_unit_depth > 0 {
+                vm.compilation_unit_depth -= 1;
+            }
+            if vm.compilation_unit_depth == 0 {
+                let deferred = std::mem::take(&mut vm.deferred_undef_syms);
+                for sym in deferred {
+                    if vm.heap.symbols.get(sym).function != Value::UNBOUND {
+                        let msg = format!("Undefined function {}", vm.heap.symbols.name(sym));
+                        vm.compile_warnings.retain(|w| w != &msg);
+                    }
+                }
+            }
+            Ok(if vm.compile_warnings.is_empty() {
+                Value::NIL
+            } else {
+                Value::T
+            })
+        });
 
         // Vector & FFI Array Primitives
         self.def_builtin("VECTOR", |vm, args| Ok(vm.heap.alloc_vector(args.to_vec())));
@@ -14706,7 +14737,11 @@ impl Vm {
                  RUCL::__PROG1_VAL))
 
             (defmacro with-compilation-unit (options &rest body)
-              `(progn ,@body))
+              `(unwind-protect
+                   (progn
+                     (rucl::%begin-compilation-unit)
+                     ,@body)
+                 (rucl::%end-compilation-unit)))
             (defmacro dolist (spec &rest body)
               (let ((var (car spec))
                     (list-form (car (cdr spec)))
