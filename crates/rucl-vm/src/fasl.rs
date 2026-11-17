@@ -2144,7 +2144,17 @@ fn collect_static_warnings(
         return;
     };
     let ops = chunk.code.clone();
+    let type_errs = chunk
+        .static_type_errors
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
     let protos: Vec<u32> = chunk.closure_protos.iter().map(|p| p.bc_idx).collect();
+    for msg in type_errs {
+        if !arity_warns.contains(&msg) {
+            arity_warns.push(msg);
+        }
+    }
     for op in ops {
         if let Op::CallGlobal { sym, argc } = op {
             let fn_val = vm.heap.symbols.get(sym).function;
