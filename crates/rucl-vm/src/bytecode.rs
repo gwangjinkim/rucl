@@ -92,6 +92,12 @@ pub enum Op {
     Logbitp,
     Mod2,
     Rem2,
+    Truncate2,
+    Floor2,
+    Abs,
+    Atom,
+    Symbolp,
+    Integerp,
     Zerop,
     Minusp,
     Plusp,
@@ -797,6 +803,13 @@ enum CompileOp {
     Logbitp,
     Mod,
     Rem,
+    Truncate,
+    Floor,
+    Abs,
+    Lognot,
+    Atom,
+    Symbolp,
+    Integerp,
     Zerop,
     Minusp,
     Plusp,
@@ -932,6 +945,13 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "LOGBITP" => CompileOp::Logbitp,
         "MOD" => CompileOp::Mod,
         "REM" => CompileOp::Rem,
+        "TRUNCATE" => CompileOp::Truncate,
+        "FLOOR" => CompileOp::Floor,
+        "ABS" => CompileOp::Abs,
+        "LOGNOT" => CompileOp::Lognot,
+        "ATOM" => CompileOp::Atom,
+        "SYMBOLP" => CompileOp::Symbolp,
+        "INTEGERP" => CompileOp::Integerp,
         "ZEROP" => CompileOp::Zerop,
         "MINUSP" => CompileOp::Minusp,
         "PLUSP" => CompileOp::Plusp,
@@ -3884,6 +3904,13 @@ impl Vm {
                             | CompileOp::Logbitp
                             | CompileOp::Mod
                             | CompileOp::Rem
+                            | CompileOp::Truncate
+                            | CompileOp::Floor
+                            | CompileOp::Abs
+                            | CompileOp::Lognot
+                            | CompileOp::Atom
+                            | CompileOp::Symbolp
+                            | CompileOp::Integerp
                             | CompileOp::Zerop
                             | CompileOp::Minusp
                             | CompileOp::Plusp
@@ -5654,6 +5681,17 @@ impl Vm {
                         chunk.emit(Op::Rem2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::Truncate
+                    | CompileOp::Floor
+                    | CompileOp::Abs
+                    | CompileOp::Lognot
+                    | CompileOp::Atom
+                    | CompileOp::Symbolp
+                    | CompileOp::Integerp => {
+                        self.compile_extra_cl_op(
+                            compile_op, &items, chunk, scope, macro_env, form,
+                        )?;
+                    }
                     CompileOp::Zerop if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::Zerop);
@@ -6215,6 +6253,13 @@ impl Vm {
                 | CompileOp::Logbitp
                 | CompileOp::Mod
                 | CompileOp::Rem
+                | CompileOp::Truncate
+                | CompileOp::Floor
+                | CompileOp::Abs
+                | CompileOp::Lognot
+                | CompileOp::Atom
+                | CompileOp::Symbolp
+                | CompileOp::Integerp
                 | CompileOp::Zerop
                 | CompileOp::Minusp
                 | CompileOp::Plusp
@@ -6620,6 +6665,79 @@ impl Vm {
         let let_form = self.heap.list(&[let_sym, bindings_list, dispatch]);
         let block_form = self.heap.list(&[block_sym, g_blk, let_form]);
         self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    #[inline(never)]
+    fn compile_extra_cl_op(
+        &mut self,
+        compile_op: CompileOp,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        match compile_op {
+            CompileOp::Truncate if items.len() == 3 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                self.compile_expr(items[2], chunk, scope, macro_env)?;
+                chunk.emit(Op::Truncate2);
+                scope.stack_depth -= 1;
+                Ok(())
+            }
+            CompileOp::Floor if items.len() == 3 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                self.compile_expr(items[2], chunk, scope, macro_env)?;
+                chunk.emit(Op::Floor2);
+                scope.stack_depth -= 1;
+                Ok(())
+            }
+            CompileOp::Abs if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                chunk.emit(Op::Abs);
+                Ok(())
+            }
+            CompileOp::Lognot if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                let minus_one = chunk.add_const(Value::from_fixnum(-1));
+                chunk.emit(Op::Const(minus_one));
+                scope.stack_depth += 1;
+                chunk.emit(Op::Logxor2);
+                scope.stack_depth -= 1;
+                Ok(())
+            }
+            CompileOp::Atom if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                chunk.emit(Op::Atom);
+                Ok(())
+            }
+            CompileOp::Symbolp if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                chunk.emit(Op::Symbolp);
+                Ok(())
+            }
+            CompileOp::Integerp if items.len() == 2 => {
+                self.compile_expr(items[1], chunk, scope, macro_env)?;
+                chunk.emit(Op::Integerp);
+                Ok(())
+            }
+            _ => {
+                let _ = form;
+                let callee = items[0];
+                let Some(sym_raw) = callee.as_symbol_raw() else {
+                    return Err(self.make_error("PROGRAM-ERROR", "Expected symbol", form));
+                };
+                for &arg in &items[1..] {
+                    self.compile_expr(arg, chunk, scope, macro_env)?;
+                }
+                chunk.emit(Op::CallGlobal {
+                    sym: SymbolId(sym_raw),
+                    argc: (items.len() - 1) as u8,
+                });
+                scope.stack_depth = scope.stack_depth + 1 - (items.len() - 1) as u16;
+                Ok(())
+            }
+        }
     }
 
     #[inline(never)]
@@ -7345,6 +7463,30 @@ impl Vm {
         }
     }
 
+    fn eval_abs(&mut self, x: Value) -> Result<Value, ControlSignal> {
+        if let Some(n) = x.as_fixnum() {
+            let abs = i128::from(n).abs();
+            if abs <= i128::from(Value::MOST_POSITIVE_FIXNUM) {
+                return Ok(Value::from_fixnum(abs as i64));
+            }
+            return Ok(self.heap.alloc_bigint(rucl_core::BigInt::from_i128(abs)));
+        }
+        if let Some(n) = self.heap.get_bigint(x) {
+            return Ok(self.heap.alloc_bigint(n.abs()));
+        }
+        if let Some((num, den)) = self.heap.get_ratio_big(x) {
+            return self
+                .heap
+                .alloc_ratio_big(num.abs(), den)
+                .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, x));
+        }
+        if let Some(f) = x.as_f32() {
+            return Ok(Value::from_f32(f.abs()));
+        }
+        let f = self.num_to_f64(x)?;
+        Ok(self.heap.alloc_f64(f.abs()))
+    }
+
     #[inline(always)]
     fn jit_host_error_signal(&mut self) -> ControlSignal {
         let sig = self
@@ -7384,6 +7526,10 @@ impl Vm {
             JitHostCallResult::Value(val) => {
                 if ctx.mv_active == 0 {
                     self.multiple_values.clear();
+                } else if ctx.mv_active == 2 {
+                    self.multiple_values.clear();
+                    self.multiple_values.push(val);
+                    self.multiple_values.push(Value(ctx.mv_val1));
                 }
                 Some(Ok(val))
             }
@@ -8146,6 +8292,26 @@ impl Vm {
                 let (_, rv) = crate::real_div_rem::<1>(self, args[0], args[1])?;
                 Ok(rv)
             }
+            host_op::FALLBACK_TRUNCATE2 => {
+                let (qv, rv) = crate::real_div_rem::<1>(self, args[0], args[1])?;
+                self.multiple_values.clear();
+                self.multiple_values.extend_from_slice(&[qv, rv]);
+                Ok(qv)
+            }
+            host_op::FALLBACK_FLOOR2 => {
+                let (qv, rv) = crate::real_div_rem::<0>(self, args[0], args[1])?;
+                self.multiple_values.clear();
+                self.multiple_values.extend_from_slice(&[qv, rv]);
+                Ok(qv)
+            }
+            host_op::FALLBACK_ABS => self.eval_abs(args[0]),
+            host_op::FALLBACK_INTEGERP => Ok(if args[0].is_fixnum()
+                || self.heap.get_bigint(args[0]).is_some()
+            {
+                Value::T
+            } else {
+                Value::NIL
+            }),
             host_op::FALLBACK_CHAR_CODE => {
                 let c = args[0].as_char().unwrap_or('\0') as i64;
                 Ok(Value::from_fixnum(c))
@@ -8371,6 +8537,10 @@ impl JitHost for Vm {
         }
         if ctx.mv_active == 0 {
             self.clear_stale_mv();
+        } else if ctx.mv_active == 2 && host_op::consumes_mv(op_kind) {
+            self.multiple_values.clear();
+            self.multiple_values.push(args[0]);
+            self.multiple_values.push(Value(ctx.mv_val1));
         }
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
         if res.is_ok() && host_op::may_reallocate_jit_ctx(op_kind) {
@@ -10170,6 +10340,47 @@ impl Vm {
                         stack.push(rv);
                     }
                 }
+                Op::Truncate2 => {
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    let (qv, rv) = crate::real_div_rem::<1>(self, va, vb)?;
+                    self.multiple_values.clear();
+                    self.multiple_values.extend_from_slice(&[qv, rv]);
+                    stack.push(qv);
+                }
+                Op::Floor2 => {
+                    let vb = stack.pop().unwrap_or(Value::NIL);
+                    let va = stack.pop().unwrap_or(Value::NIL);
+                    let (qv, rv) = crate::real_div_rem::<0>(self, va, vb)?;
+                    self.multiple_values.clear();
+                    self.multiple_values.extend_from_slice(&[qv, rv]);
+                    stack.push(qv);
+                }
+                Op::Abs => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let res = self.eval_abs(v)?;
+                    stack.push(res);
+                }
+                Op::Atom => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(if !v.is_cons() { Value::T } else { Value::NIL });
+                }
+                Op::Symbolp => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(if v.is_symbol() { Value::T } else { Value::NIL });
+                }
+                Op::Integerp => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    stack.push(if v.is_fixnum() || self.heap.get_bigint(v).is_some() {
+                        Value::T
+                    } else {
+                        Value::NIL
+                    });
+                }
                 Op::Zerop => {
                     self.clear_stale_mv();
                     let v = stack.pop().unwrap_or(Value::NIL);
@@ -10826,6 +11037,12 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::Logbitp => JitOp::Logbitp,
         Op::Mod2 => JitOp::Mod2,
         Op::Rem2 => JitOp::Rem2,
+        Op::Truncate2 => JitOp::Truncate2,
+        Op::Floor2 => JitOp::Floor2,
+        Op::Abs => JitOp::Abs,
+        Op::Atom => JitOp::Atom,
+        Op::Symbolp => JitOp::Symbolp,
+        Op::Integerp => JitOp::Integerp,
         Op::Zerop => JitOp::Zerop,
         Op::Minusp => JitOp::Minusp,
         Op::Plusp => JitOp::Plusp,
@@ -11035,6 +11252,12 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Logbitp
             | Op::Mod2
             | Op::Rem2
+            | Op::Truncate2
+            | Op::Floor2
+            | Op::Abs
+            | Op::Atom
+            | Op::Symbolp
+            | Op::Integerp
             | Op::CharEq2
             | Op::StrEq2
             | Op::Position2

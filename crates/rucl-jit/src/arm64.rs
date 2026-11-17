@@ -18,6 +18,7 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, cur_upvals_len) == 200);
     assert!(std::mem::offset_of!(JitRuntimeCtx, native_closures_ptr) == 208);
     assert!(std::mem::offset_of!(JitRuntimeCtx, native_closures_len) == 216);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val1) == 224);
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3502,6 +3503,10 @@ fn compute_slot_allocation(
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::Abs
+            | JitOp::Atom
+            | JitOp::Symbolp
+            | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
             | JitOp::BindMV1
@@ -3513,6 +3518,8 @@ fn compute_slot_allocation(
             | JitOp::Div2
             | JitOp::Mod2
             | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2
             | JitOp::Ash
             | JitOp::Logand2
             | JitOp::Logior2
@@ -3684,6 +3691,10 @@ fn compute_slot_allocation(
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::Abs
+            | JitOp::Atom
+            | JitOp::Symbolp
+            | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
             | JitOp::BindMV1
@@ -3698,6 +3709,8 @@ fn compute_slot_allocation(
             | JitOp::Div2
             | JitOp::Mod2
             | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2
             | JitOp::Ash
             | JitOp::Logand2
             | JitOp::Logior2
@@ -4418,6 +4431,8 @@ pub(crate) fn compile_arm64(
                 | JitOp::CallExternPadded { .. }
                 | JitOp::CallIndirect(_)
                 | JitOp::CallGeneric1 { .. }
+                | JitOp::Truncate2
+                | JitOp::Floor2
         ) || matches!(op, JitOp::HostCall { kind, .. } if host_op::may_produce_mv(u32::from(*kind)))
     });
     let has_self_call = program
@@ -4829,6 +4844,68 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::lsl_imm(rd, 14, 3));
                 asm.finish_slot_write(d - 2, rd);
                 asm.clear_mv_if_needed();
+            }
+            JitOp::Truncate2 => {
+                let ra = asm.load_slot(d - 2, 9);
+                let rb = asm.load_slot(d - 1, 10);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_TRUNCATE2,
+                    FallbackArg::Slot(d - 2),
+                    Some(FallbackArg::Slot(d - 1)),
+                    d - 2,
+                    next_pc,
+                );
+                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                asm.emit(enc::asr_imm(11, ra, 3));
+                asm.emit(enc::asr_imm(12, rb, 3));
+                asm.emit(enc::cmp_imm12(12, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                asm.emit(enc::sdiv(13, 11, 12)); // q
+                asm.emit(enc::msub(14, 13, 12, 11)); // r
+                let rd = asm.dst_reg(d - 2, 11);
+                asm.emit(enc::lsl_imm(rd, 13, 3));
+                asm.finish_slot_write(d - 2, rd);
+                asm.emit(enc::lsl_imm(14, 14, 3));
+                asm.emit(enc::str_uimm(14, 28, 224)); // ctx.mv_val1 = rem
+                asm.emit(enc::movz(11, 2, 0));
+                asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = 2
+            }
+            JitOp::Floor2 => {
+                let ra = asm.load_slot(d - 2, 9);
+                let rb = asm.load_slot(d - 1, 10);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_FLOOR2,
+                    FallbackArg::Slot(d - 2),
+                    Some(FallbackArg::Slot(d - 1)),
+                    d - 2,
+                    next_pc,
+                );
+                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                asm.emit(enc::asr_imm(11, ra, 3));
+                asm.emit(enc::asr_imm(12, rb, 3));
+                asm.emit(enc::cmp_imm12(12, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                asm.emit(enc::sdiv(13, 11, 12)); // q
+                asm.emit(enc::msub(14, 13, 12, 11)); // r
+                asm.emit(enc::cmp_imm12(14, 0));
+                let br_zero = asm.here();
+                asm.emit(0);
+                asm.emit(enc::eor_reg(15, 14, 12));
+                asm.emit(enc::cmp_imm12(15, 0));
+                let br_same = asm.here();
+                asm.emit(0);
+                asm.emit(enc::subs_imm12(13, 13, 1)); // q -= 1
+                asm.emit(enc::adds_reg(14, 14, 12)); // r += b
+                let lbl_done = asm.here();
+                asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
+                asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
+                let rd = asm.dst_reg(d - 2, 11);
+                asm.emit(enc::lsl_imm(rd, 13, 3));
+                asm.finish_slot_write(d - 2, rd);
+                asm.emit(enc::lsl_imm(14, 14, 3));
+                asm.emit(enc::str_uimm(14, 28, 224)); // ctx.mv_val1 = rem
+                asm.emit(enc::movz(11, 2, 0));
+                asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = 2
             }
             JitOp::Logbitp => {
                 let ra = asm.load_slot(d - 2, 9);
@@ -5952,8 +6029,8 @@ pub(crate) fn compile_arm64(
                     next_pc,
                 );
                 asm.emit(enc::ldr_w_uimm(9, 28, 76));
-                asm.emit(enc::cmp_w_imm12(9, 0));
-                asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                asm.emit(enc::cmp_w_imm12(9, 1));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
             }
             JitOp::SetCar => {
                 asm.emit_set_cons_field(
@@ -6162,6 +6239,92 @@ pub(crate) fn compile_arm64(
                     asm.emit_select_bool(d - 1, Cond::Eq);
                     asm.clear_mv_if_needed();
                 }
+            }
+            JitOp::Atom => {
+                let r = asm.load_slot(d - 1, 9);
+                asm.emit(enc::and_imm_0xf(15, r));
+                asm.emit(enc::cmp_imm12(15, 1)); // TAG_CONS == 1
+                if let Some((_, br_cond, br_target, skip)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Ne)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_remaining = skip;
+                } else {
+                    asm.emit_select_bool(d - 1, Cond::Ne);
+                    asm.clear_mv_if_needed();
+                }
+            }
+            JitOp::Symbolp => {
+                let r = asm.load_slot(d - 1, 9);
+                asm.emit(enc::and_imm_0xf(15, r));
+                asm.emit(enc::cmp_imm12(15, 2)); // TAG_SYMBOL == 2
+                if let Some((_, br_cond, br_target, skip)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_remaining = skip;
+                } else {
+                    asm.emit_select_bool(d - 1, Cond::Eq);
+                    asm.clear_mv_if_needed();
+                }
+            }
+            JitOp::Integerp => {
+                let r = asm.load_slot(d - 1, 9);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_INTEGERP,
+                    FallbackArg::Slot(d - 1),
+                    None,
+                    d - 1,
+                    next_pc,
+                );
+                asm.emit(enc::and_imm_0xf(15, r));
+                asm.emit(enc::cmp_imm12(15, 7)); // TAG_HEAP_NUM (bignum vs ratio/float)
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                asm.emit(enc::tst_imm7(r)); // Fixnum tag == 0
+                if let Some((_, br_cond, br_target, skip)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_remaining = skip;
+                } else {
+                    asm.emit_select_bool(d - 1, Cond::Eq);
+                    asm.clear_mv_if_needed();
+                }
+            }
+            JitOp::Abs => {
+                let r = asm.load_slot(d - 1, 9);
+                let fallback_target = asm.push_fallback(
+                    host_op::FALLBACK_ABS,
+                    FallbackArg::Slot(d - 1),
+                    None,
+                    d - 1,
+                    next_pc,
+                );
+                asm.emit(enc::tst_imm7(r));
+                asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                asm.emit(enc::cmp_imm12(r, 0));
+                let br_nonneg = asm.here();
+                asm.emit(0);
+                asm.emit(enc::subs_reg(11, 31, r));
+                asm.emit_branch(BranchKind::Cond(Cond::Vs), fallback_target);
+                let rd = asm.dst_reg(d - 1, 12);
+                asm.emit(enc::mov_reg(rd, 11));
+                asm.finish_slot_write(d - 1, rd);
+                let br_done = asm.here();
+                asm.emit(0);
+                let nonneg = asm.here();
+                asm.code[br_nonneg] = enc::b_cond_off(Cond::Ge, (nonneg - br_nonneg) as i32);
+                let rd2 = asm.dst_reg(d - 1, 12);
+                if rd2 != r {
+                    asm.emit(enc::mov_reg(rd2, r));
+                }
+                asm.finish_slot_write(d - 1, rd2);
+                let done = asm.here();
+                asm.code[br_done] = enc::b_off((done - br_done) as i32);
+                asm.clear_mv_if_needed();
             }
             JitOp::Schar => {
                 asm.emit_indexed_read(d - 2, d - 1, d - 2, false, next_pc);

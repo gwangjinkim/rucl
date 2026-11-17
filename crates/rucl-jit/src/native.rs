@@ -107,6 +107,10 @@ pub mod host_op {
     pub const FALLBACK_ASSOC_CDR: u32 = 0x802A;
     pub const FALLBACK_FUSED_AREF_MUL_ADD: u32 = 0x802B;
     pub const FALLBACK_REM2: u32 = 0x802C;
+    pub const FALLBACK_ABS: u32 = 0x802D;
+    pub const FALLBACK_INTEGERP: u32 = 0x802E;
+    pub const FALLBACK_TRUNCATE2: u32 = 0x802F;
+    pub const FALLBACK_FLOOR2: u32 = 0x8030;
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -130,6 +134,15 @@ pub mod host_op {
     #[must_use]
     pub const fn preserves_mv(kind: u32) -> bool {
         matches!(kind, UNBIND_DYNAMIC)
+    }
+
+    /// Returns `true` if `kind` consumes active `multiple_values` from `Vm::multiple_values`.
+    #[must_use]
+    pub const fn consumes_mv(kind: u32) -> bool {
+        matches!(
+            kind,
+            COLLECT_MV | NTH_VALUE_CONST | BIND_MV_1 | BIND_MV_STASH | PUSH_MV
+        )
     }
 
     /// Returns `true` if `kind` may allocate/mutate `conses`, `floats`, `vectors`,
@@ -165,6 +178,9 @@ pub mod host_op {
                 | FALLBACK_DIV2
                 | FALLBACK_MOD2
                 | FALLBACK_REM2
+                | FALLBACK_ABS
+                | FALLBACK_TRUNCATE2
+                | FALLBACK_FLOOR2
                 | FALLBACK_CONS
                 | FALLBACK_FUSED_AREF_MUL_ADD
         )
@@ -235,6 +251,12 @@ pub enum JitOp {
     Logbitp,
     Mod2,
     Rem2,
+    Truncate2,
+    Floor2,
+    Abs,
+    Atom,
+    Symbolp,
+    Integerp,
     CharCode,
     CodeChar,
     CharEq2,
@@ -517,6 +539,10 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Zerop
         | JitOp::Minusp
         | JitOp::Plusp
+        | JitOp::Abs
+        | JitOp::Atom
+        | JitOp::Symbolp
+        | JitOp::Integerp
         | JitOp::Car
         | JitOp::Cdr
         | JitOp::Cadr
@@ -542,6 +568,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Logxor2
         | JitOp::Mod2
         | JitOp::Rem2
+        | JitOp::Truncate2
+        | JitOp::Floor2
         | JitOp::CharEq2
         | JitOp::StrEq2
         | JitOp::Position2
@@ -721,7 +749,14 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Ash | JitOp::Logand2 | JitOp::Logior2 | JitOp::Logxor2 | JitOp::Mod2 | JitOp::Rem2 => {
+            JitOp::Ash
+            | JitOp::Logand2
+            | JitOp::Logior2
+            | JitOp::Logxor2
+            | JitOp::Mod2
+            | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2 => {
                 let b_res = TypeMasks::bit(d - 2);
                 st.clear_slot(d - 2);
                 st.fixnum |= b_res;
@@ -793,6 +828,10 @@ fn run_forward_masks(
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::Abs
+            | JitOp::Atom
+            | JitOp::Symbolp
+            | JitOp::Integerp
             | JitOp::Last1
             | JitOp::CallGeneric1 { .. } => {
                 st.clear_slot(d - 1);
@@ -1244,6 +1283,8 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Logxor2
             | JitOp::Mod2
             | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2
             | JitOp::CharEq2
             | JitOp::StrEq2
             | JitOp::Position2
@@ -1294,6 +1335,10 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
+            | JitOp::Abs
+            | JitOp::Atom
+            | JitOp::Symbolp
+            | JitOp::Integerp
             | JitOp::BindMV1
             | JitOp::SetUpval(_)
             | JitOp::SetGlobal(_)
@@ -1655,6 +1700,7 @@ pub struct JitRuntimeCtx {
     pub native_closures_ptr: *const JitNativeClosure,
     pub native_closures_len: u32,
     pub native_closures_pad: u32,
+    pub mv_val1: u64,
 }
 
 /// Flat 32-byte mirror of simple `NativeClosure` variants for inline ARM64 JIT dispatch.
@@ -1722,6 +1768,7 @@ impl JitRuntimeCtx {
             native_closures_ptr: std::ptr::null(),
             native_closures_len: 0,
             native_closures_pad: 0,
+            mv_val1: 0,
         }
     }
 
