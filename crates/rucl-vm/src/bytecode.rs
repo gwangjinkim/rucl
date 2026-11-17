@@ -7965,10 +7965,30 @@ impl Vm {
             let uses_floats = chunk.jit_uses_floats;
             let has_loop = chunk.has_loop;
             if needs_prep {
+                let eff = eff_arity as usize;
+                if eff <= 16 {
+                    let mut prep_buf = [Value::UNBOUND; 16];
+                    if let Err(sig) = self.prepare_chunk_slots(
+                        args,
+                        &mut prep_buf[..eff],
+                        bc_idx,
+                        Value::NIL,
+                    ) {
+                        return Some(Err(sig));
+                    }
+                    return self.call_jit_with_vm(
+                        &jit,
+                        &prep_buf[..eff],
+                        closure_idx,
+                        uses_cons,
+                        uses_floats,
+                        has_loop,
+                    );
+                }
                 let mut prep_buf = [Value::UNBOUND; 64];
                 if let Err(sig) = self.prepare_chunk_slots(
                     args,
-                    &mut prep_buf[..eff_arity as usize],
+                    &mut prep_buf[..eff],
                     bc_idx,
                     Value::NIL,
                 ) {
@@ -7976,7 +7996,7 @@ impl Vm {
                 }
                 return self.call_jit_with_vm(
                     &jit,
-                    &prep_buf[..eff_arity as usize],
+                    &prep_buf[..eff],
                     closure_idx,
                     uses_cons,
                     uses_floats,
