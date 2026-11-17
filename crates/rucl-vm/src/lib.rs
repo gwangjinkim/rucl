@@ -673,6 +673,10 @@ pub struct Vm {
     pub(crate) compile_warnings: Vec<String>,
     pub(crate) compilation_unit_depth: u32,
     pub(crate) deferred_undef_syms: Vec<SymbolId>,
+    pub(crate) base_pkg_count: usize,
+    pub(crate) base_sym_count: usize,
+    pub(crate) base_bc_count: usize,
+    pub(crate) base_closure_count: usize,
     /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
     pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
     pub(crate) next_foreign_addr: u64,
@@ -791,6 +795,10 @@ impl Vm {
             compile_warnings: Vec::new(),
             compilation_unit_depth: 0,
             deferred_undef_syms: Vec::new(),
+            base_pkg_count: 0,
+            base_sym_count: 0,
+            base_bc_count: 0,
+            base_closure_count: 0,
             foreign_buffers: Vec::new(),
             next_foreign_addr: 0x1000_0000,
             fuel_remaining: None,
@@ -840,7 +848,42 @@ impl Vm {
                (:method (instance &rest initargs) (declare (ignore initargs)) instance))",
         );
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_user_pkg;
+        vm.base_pkg_count = vm.heap.symbols.packages_slice().len();
+        vm.base_sym_count = vm.heap.symbols.symbol_count();
+        vm.base_bc_count = vm.bytecode_chunks.len();
+        vm.base_closure_count = vm.closures.len();
         vm
+    }
+
+    /// Boot a fresh VM and load a saved `RUCLCORE` image from disk.
+    pub fn load_core_file(path: &std::path::Path) -> Result<(Self, Option<Value>), ControlSignal> {
+        let mut vm = Self::new();
+        let bytes = std::fs::read(path).map_err(|e| {
+            let pv = vm.heap.alloc_str(&path.display().to_string());
+            vm.make_error("FILE-ERROR", &e.to_string(), pv)
+        })?;
+        let toplevel = crate::fasl::load_core_bytes(&mut vm, &bytes)?;
+        Ok((vm, toplevel))
+    }
+
+    pub(crate) fn alloc_closure_from_parts(
+        &mut self,
+        name: Option<SymbolId>,
+        params: LambdaList,
+        body: Vec<Value>,
+    ) -> Value {
+        let idx = self.closures.len() as u32;
+        self.closures.push(Closure {
+            name,
+            params: Rc::new(params),
+            body: Rc::from(body),
+            env: LexicalEnv::new(),
+            docstring: None,
+            call_count: 0,
+            compiled_bc: None,
+            upval_cells: Vec::new(),
+        });
+        Value::from_function(0, idx)
     }
 
     /// Return the active evaluator mode from `SB-EXT:*EVALUATOR-MODE*` (`:AUTO` default).
@@ -13908,6 +13951,29 @@ impl Vm {
                 _ => 0,
             };
             Ok(Value::from_fixnum(tier))
+        });
+
+        // `SB-EXT:SAVE-LISP-AND-DIE` -> Save precompiled core image (`RUCLCORE` v1)
+        self.def_builtin_in_pkg("SB-EXT", "SAVE-LISP-AND-DIE", |vm, args| {
+            let path_val = args.first().copied().ok_or_else(|| {
+                vm.make_error("PROGRAM-ERROR", "SAVE-LISP-AND-DIE requires a filename", Value::NIL)
+            })?;
+            let path_str = vm
+                .heap
+                .get_str(path_val)
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", path_val))?;
+            let mut toplevel: Option<Value> = None;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2
+                    && let Some(sr) = pair[0].as_symbol_raw()
+                    && vm.heap.symbols.name(SymbolId(sr)) == "TOPLEVEL"
+                    && !pair[1].is_nil()
+                {
+                    toplevel = Some(pair[1]);
+                }
+            }
+            crate::fasl::save_core_file(vm, std::path::Path::new(&path_str), toplevel)?;
+            Ok(Value::T)
         });
 
         // `SB-EXT:POSIX-GETENV` & `UIOP:GETENV` -> `std::env::var`

@@ -2591,3 +2591,584 @@ pub fn load_fasl_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<(), ControlSignal> {
     }
     Ok(())
 }
+
+const CORE_MAGIC: &[u8; 8] = b"RUCLCORE";
+const CORE_VERSION: u32 = 1;
+
+struct CorePkgDef {
+    name: String,
+    nicknames: Vec<String>,
+    uses: Vec<String>,
+    exports: Vec<String>,
+}
+
+enum CoreFnBody {
+    Chunk(FaslChunk),
+    Closure {
+        name: Option<u32>,
+        params: FaslLambdaList,
+        body: Vec<FaslVal>,
+    },
+}
+
+struct CoreFnEntry {
+    sym: u32,
+    is_setf: bool,
+    is_macro: bool,
+    body: CoreFnBody,
+}
+
+struct CoreVarEntry {
+    sym: u32,
+    is_special: bool,
+    is_constant: bool,
+    val: FaslVal,
+}
+
+enum CoreTop {
+    None,
+    Sym(u32),
+    Chunk(Box<FaslChunk>),
+}
+
+fn write_sym_table(w: &mut BinW, entries: &[FaslSymEntry]) {
+    w.u32(entries.len() as u32);
+    for entry in entries {
+        w.bool(entry.is_keyword);
+        match &entry.pkg_name {
+            None => w.u8(0),
+            Some(pn) => {
+                w.u8(1);
+                w.str(pn);
+            }
+        }
+        w.str(&entry.sym_name);
+    }
+}
+
+fn read_sym_table(vm: &mut Vm, r: &mut BinR<'_>) -> Result<Vec<SymbolId>, ControlSignal> {
+    let sym_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    let mut syms = Vec::with_capacity(sym_n);
+    for _ in 0..sym_n {
+        let is_kw = r
+            .bool()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let pkg_name = if r
+            .u8()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+            == 0
+        {
+            None
+        } else {
+            Some(
+                r.str()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            )
+        };
+        let sym_name = r
+            .str()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let sym_id = if is_kw {
+            vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, &sym_name)
+        } else if let Some(pn) = pkg_name {
+            let pkg_id = vm
+                .heap
+                .symbols
+                .find_package(&pn)
+                .unwrap_or_else(|| vm.heap.symbols.make_package(&pn, &[], &[vm.heap.symbols.cl_pkg]));
+            vm.heap.symbols.intern_in(pkg_id, &sym_name)
+        } else {
+            vm.heap
+                .symbols
+                .make_uninterned(&sym_name)
+                .as_symbol_raw()
+                .map(SymbolId)
+                .ok_or_else(|| vm.make_error("FILE-ERROR", "Bad uninterned symbol", Value::NIL))?
+        };
+        syms.push(sym_id);
+    }
+    Ok(syms)
+}
+
+/// Save user packages, globals, functions, macros, and optional `:toplevel` into a `RUCLCORE` file.
+pub fn save_core_file(
+    vm: &mut Vm,
+    output_path: &Path,
+    toplevel: Option<Value>,
+) -> Result<(), ControlSignal> {
+    let mut pkg_defs = Vec::new();
+    for pkg in vm.heap.symbols.packages_slice().iter().skip(vm.base_pkg_count) {
+        let uses: Vec<String> = pkg
+            .use_list
+            .iter()
+            .map(|&pid| vm.heap.symbols.package_name(pid).to_string())
+            .collect();
+        let exports: Vec<String> = pkg.exported.keys().cloned().collect();
+        pkg_defs.push(CorePkgDef {
+            name: pkg.name.clone(),
+            nicknames: pkg.nicknames.clone(),
+            uses,
+            exports,
+        });
+    }
+
+    // Eagerly compile eligible Tier-0 user closures/macros to bytecode before saving.
+    let sym_count = vm.heap.symbols.symbol_count();
+    for idx in 0..sym_count {
+        let sid = SymbolId(idx as u32);
+        let fn_val = vm.heap.symbols.get(sid).function;
+        if let Some((0, c_idx)) = fn_val.as_function()
+            && (c_idx as usize) >= vm.base_closure_count
+            && vm.closures[c_idx as usize].upval_cells.is_empty()
+            && vm.closures[c_idx as usize].env.is_empty()
+        {
+            let _ = vm.compile_closure_idx(c_idx as usize);
+        }
+    }
+
+    let mut interner = SymInterner::new();
+    let mut vars = Vec::new();
+    let mut fns = Vec::new();
+
+    for idx in 0..sym_count {
+        let sid = SymbolId(idx as u32);
+        let info = vm.heap.symbols.get(sid);
+        let val = info.value;
+        let fn_val = info.function;
+        let is_macro = info.is_macro;
+        let is_special = info.is_special;
+        let is_constant = info.is_constant;
+
+        if idx >= vm.base_sym_count
+            && val != Value::UNBOUND
+            && let Ok(fv) = encode_val(vm, &mut interner, val)
+        {
+            vars.push(CoreVarEntry {
+                sym: interner.intern(vm, sid),
+                is_special,
+                is_constant,
+                val: fv,
+            });
+        }
+
+        if let Some((tag, f_idx)) = fn_val.as_function() {
+            match tag {
+                2 if (f_idx as usize) >= vm.base_bc_count => {
+                    let chunk = vm.bytecode_chunks[f_idx as usize].clone();
+                    if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
+                        fns.push(CoreFnEntry {
+                            sym: interner.intern(vm, sid),
+                            is_setf: false,
+                            is_macro,
+                            body: CoreFnBody::Chunk(fc),
+                        });
+                    }
+                }
+                0 if (f_idx as usize) >= vm.base_closure_count => {
+                    let cl = vm.closures[f_idx as usize].clone();
+                    if let Some(bc_idx) = cl.compiled_bc {
+                        let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+                        if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
+                            fns.push(CoreFnEntry {
+                                sym: interner.intern(vm, sid),
+                                is_setf: false,
+                                is_macro,
+                                body: CoreFnBody::Chunk(fc),
+                            });
+                            continue;
+                        }
+                    }
+                    if let Ok(params) = encode_lambda_list(vm, &mut interner, &cl.params) {
+                        let mut body = Vec::with_capacity(cl.body.len());
+                        let mut ok = true;
+                        for &b in cl.body.iter() {
+                            if let Ok(fv) = encode_val(vm, &mut interner, b) {
+                                body.push(fv);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            fns.push(CoreFnEntry {
+                                sym: interner.intern(vm, sid),
+                                is_setf: false,
+                                is_macro,
+                                body: CoreFnBody::Closure {
+                                    name: cl.name.map(|s| interner.intern(vm, s)),
+                                    params,
+                                    body,
+                                },
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let setf_pairs: Vec<(SymbolId, Value)> =
+        vm.setf_functions.iter().map(|(&k, &v)| (k, v)).collect();
+    for (sid, fn_val) in setf_pairs {
+        if let Some((2, bc_idx)) = fn_val.as_function()
+            && (bc_idx as usize) >= vm.base_bc_count
+        {
+            let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+            if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
+                fns.push(CoreFnEntry {
+                    sym: interner.intern(vm, sid),
+                    is_setf: true,
+                    is_macro: false,
+                    body: CoreFnBody::Chunk(fc),
+                });
+            }
+        }
+    }
+
+    let core_top = match toplevel {
+        None => CoreTop::None,
+        Some(v) if v.is_symbol() && !v.is_nil() => {
+            let sid = SymbolId(v.as_symbol_raw().unwrap());
+            CoreTop::Sym(interner.intern(vm, sid))
+        }
+        Some(v) => match v.as_function() {
+            Some((2, bc_idx)) => {
+                let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+                if let Some(name_sym) = chunk.name
+                    && vm.heap.symbols.get(name_sym).function == v
+                {
+                    CoreTop::Sym(interner.intern(vm, name_sym))
+                } else {
+                    CoreTop::Chunk(Box::new(
+                        encode_chunk(vm, &mut interner, &chunk)
+                            .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, v))?,
+                    ))
+                }
+            }
+            Some((0, c_idx)) => {
+                if let Some(name_sym) = vm.closures[c_idx as usize].name {
+                    CoreTop::Sym(interner.intern(vm, name_sym))
+                } else if let Ok(Some(bc_idx)) = vm.compile_closure_idx(c_idx as usize) {
+                    let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
+                    CoreTop::Chunk(Box::new(
+                        encode_chunk(vm, &mut interner, &chunk)
+                            .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, v))?,
+                    ))
+                } else {
+                    CoreTop::None
+                }
+            }
+            _ => CoreTop::None,
+        },
+    };
+
+    let cur_pkg_name = vm
+        .heap
+        .symbols
+        .package_name(vm.current_package_id())
+        .to_string();
+    let asdf_loaded: Vec<String> = vm.asdf_loaded.iter().cloned().collect();
+
+    let mut w = BinW::new();
+    w.buf.extend_from_slice(CORE_MAGIC);
+    w.u32(CORE_VERSION);
+
+    w.u32(pkg_defs.len() as u32);
+    for p in &pkg_defs {
+        w.str(&p.name);
+        w.u32(p.nicknames.len() as u32);
+        for n in &p.nicknames {
+            w.str(n);
+        }
+        w.u32(p.uses.len() as u32);
+        for u in &p.uses {
+            w.str(u);
+        }
+        w.u32(p.exports.len() as u32);
+        for e in &p.exports {
+            w.str(e);
+        }
+    }
+
+    write_sym_table(&mut w, &interner.entries);
+
+    w.u32(vars.len() as u32);
+    for var in &vars {
+        w.u32(var.sym);
+        w.bool(var.is_special);
+        w.bool(var.is_constant);
+        write_val(&mut w, &var.val);
+    }
+
+    w.u32(fns.len() as u32);
+    for f in &fns {
+        w.u32(f.sym);
+        w.bool(f.is_setf);
+        w.bool(f.is_macro);
+        match &f.body {
+            CoreFnBody::Chunk(fc) => {
+                w.u8(0);
+                write_chunk(&mut w, fc);
+            }
+            CoreFnBody::Closure { name, params, body } => {
+                w.u8(1);
+                w.opt_u32(*name);
+                write_ll(&mut w, params);
+                w.u32(body.len() as u32);
+                for b in body {
+                    write_val(&mut w, b);
+                }
+            }
+        }
+    }
+
+    w.u32(asdf_loaded.len() as u32);
+    for s in &asdf_loaded {
+        w.str(s);
+    }
+    w.str(&cur_pkg_name);
+
+    match &core_top {
+        CoreTop::None => w.u8(0),
+        CoreTop::Sym(s) => {
+            w.u8(1);
+            w.u32(*s);
+        }
+        CoreTop::Chunk(fc) => {
+            w.u8(2);
+            write_chunk(&mut w, fc);
+        }
+    }
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(output_path, &w.buf).map_err(|e| {
+        let pv = vm.heap.alloc_str(&output_path.display().to_string());
+        vm.make_error("FILE-ERROR", &e.to_string(), pv)
+    })?;
+    Ok(())
+}
+
+/// Load a `RUCLCORE` binary image into `vm`, returning an optional `:toplevel` function.
+pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, ControlSignal> {
+    if bytes.len() < 12 || &bytes[0..8] != CORE_MAGIC {
+        return Err(vm.make_error("FILE-ERROR", "Invalid RUCLCORE header", Value::NIL));
+    }
+    let mut r = BinR::new(&bytes[8..]);
+    let ver = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+    if ver != CORE_VERSION {
+        return Err(vm.make_error(
+            "FILE-ERROR",
+            &format!("Unsupported RUCLCORE version {ver}"),
+            Value::NIL,
+        ));
+    }
+
+    let pkg_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    let mut deferred_uses: Vec<(String, Vec<String>)> = Vec::with_capacity(pkg_n);
+    let mut deferred_exports: Vec<(String, Vec<String>)> = Vec::with_capacity(pkg_n);
+    for _ in 0..pkg_n {
+        let name = r
+            .str()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let nick_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut nicks = Vec::with_capacity(nick_n);
+        for _ in 0..nick_n {
+            nicks.push(
+                r.str()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            );
+        }
+        let use_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut uses = Vec::with_capacity(use_n);
+        for _ in 0..use_n {
+            uses.push(
+                r.str()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            );
+        }
+        let exp_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut exports = Vec::with_capacity(exp_n);
+        for _ in 0..exp_n {
+            exports.push(
+                r.str()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            );
+        }
+        if vm.heap.symbols.find_package(&name).is_none() {
+            let nick_refs: Vec<&str> = nicks.iter().map(String::as_str).collect();
+            vm.heap.symbols.make_package(&name, &nick_refs, &[]);
+        }
+        deferred_uses.push((name.clone(), uses));
+        deferred_exports.push((name, exports));
+    }
+    for (name, uses) in deferred_uses {
+        if let Some(pid) = vm.heap.symbols.find_package(&name) {
+            let use_ids: Vec<PackageId> = uses
+                .iter()
+                .filter_map(|u| vm.heap.symbols.find_package(u))
+                .collect();
+            vm.heap.symbols.set_use_list(pid, use_ids);
+        }
+    }
+    for (name, exports) in deferred_exports {
+        if let Some(pid) = vm.heap.symbols.find_package(&name) {
+            for sym_name in exports {
+                let sid = vm.heap.symbols.intern_in(pid, &sym_name);
+                vm.heap.symbols.export(pid, sid);
+            }
+        }
+    }
+
+    let syms = read_sym_table(vm, &mut r)?;
+
+    let var_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..var_n {
+        let sym_idx = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let is_special = r
+            .bool()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let is_constant = r
+            .bool()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let fv = read_val(&mut r)
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let val = decode_val(vm, &syms, &fv)
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let sid = syms[sym_idx as usize];
+        let entry = vm.heap.symbols.get_mut(sid);
+        entry.is_special = is_special;
+        entry.is_constant = is_constant;
+        entry.value = val;
+    }
+
+    let fn_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..fn_n {
+        let sym_idx = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let is_setf = r
+            .bool()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let is_macro = r
+            .bool()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let tag = r
+            .u8()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let fn_val = match tag {
+            0 => {
+                let fc = read_chunk(&mut r)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let bc_idx = decode_chunk(vm, &syms, &fc)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                Value::from_function(2, bc_idx)
+            }
+            1 => {
+                let name = r
+                    .opt_u32()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                    .map(|idx| syms[idx as usize]);
+                let fll = read_ll(&mut r)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let params = decode_lambda_list(vm, &syms, &fll)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let body_n = r
+                    .u32()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                    as usize;
+                let mut body = Vec::with_capacity(body_n);
+                for _ in 0..body_n {
+                    let fv = read_val(&mut r)
+                        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                    body.push(
+                        decode_val(vm, &syms, &fv)
+                            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+                    );
+                }
+                vm.alloc_closure_from_parts(name, params, body)
+            }
+            other => {
+                return Err(vm.make_error(
+                    "FILE-ERROR",
+                    &format!("Unknown core function tag {other}"),
+                    Value::NIL,
+                ));
+            }
+        };
+        let target_sym = syms[sym_idx as usize];
+        if is_setf {
+            vm.setf_functions.insert(target_sym, fn_val);
+        } else {
+            let entry = vm.heap.symbols.get_mut(target_sym);
+            entry.function = fn_val;
+            entry.is_macro = is_macro;
+        }
+    }
+
+    let asdf_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..asdf_n {
+        let sys_name = r
+            .str()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        vm.asdf_loaded.insert(sys_name);
+    }
+
+    let cur_pkg_name = r
+        .str()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+    if let Some(pid) = vm.heap.symbols.find_package(&cur_pkg_name) {
+        vm.heap.symbols.current_pkg = pid;
+        if let Some(sp_sym) = vm.star_package_sym {
+            let pkg_val = vm.package_value(pid);
+            vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+        }
+    }
+
+    let top_tag = r
+        .u8()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+    let toplevel = match top_tag {
+        1 => {
+            let sym_idx = r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let sid = syms[sym_idx as usize];
+            Some(vm.heap.symbols.get(sid).function)
+        }
+        2 => {
+            let fc = read_chunk(&mut r)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let bc_idx = decode_chunk(vm, &syms, &fc)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            Some(Value::from_function(2, bc_idx))
+        }
+        _ => None,
+    };
+
+    Ok(toplevel)
+}

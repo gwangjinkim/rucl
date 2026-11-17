@@ -13,16 +13,48 @@ fn main() {
     let mut vm = Vm::new();
 
     let mut arg_idx = 1;
+    let mut core_toplevel = None;
     while arg_idx < args.len() {
         match args[arg_idx].as_str() {
             "--interpret" => vm.set_evaluator_mode(EvaluatorMode::Interpret),
             "--compile" => vm.set_evaluator_mode(EvaluatorMode::Compile),
             "--auto" => vm.set_evaluator_mode(EvaluatorMode::Auto),
+            "--core" => {
+                if arg_idx + 1 >= args.len() {
+                    eprintln!("error: option '--core' requires a file path");
+                    std::process::exit(1);
+                }
+                arg_idx += 1;
+                let (loaded_vm, top) = match Vm::load_core_file(std::path::Path::new(&args[arg_idx]))
+                {
+                    Ok(res) => res,
+                    Err(sig) => {
+                        eprintln!("{sig}");
+                        std::process::exit(1);
+                    }
+                };
+                vm = loaded_vm;
+                core_toplevel = top;
+            }
             _ => break,
         }
         arg_idx += 1;
     }
     let rest = &args[arg_idx..];
+
+    if rest.is_empty()
+        && let Some(top_fn) = core_toplevel
+    {
+        let mut top_env = rucl_vm::LexicalEnv::new();
+        if let Err(sig) = vm.apply_function(top_fn, &[], &mut top_env) {
+            eprintln!("{sig}");
+            std::process::exit(1);
+        }
+        if !vm.stdout_capture.is_empty() {
+            print!("{}", vm.stdout_capture);
+        }
+        return;
+    }
 
     if !rest.is_empty() && (rest[0] == "--help" || rest[0] == "-h") {
         println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / ruclo / rucll)");
