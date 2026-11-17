@@ -2129,7 +2129,13 @@ pub fn default_fasl_pathname(input: &Path) -> PathBuf {
     out
 }
 
-fn collect_undefined_callees(vm: &Vm, bc_idx: u32, seen: &mut Vec<u32>, out: &mut Vec<SymbolId>) {
+fn collect_static_warnings(
+    vm: &Vm,
+    bc_idx: u32,
+    seen: &mut Vec<u32>,
+    undef: &mut Vec<SymbolId>,
+    arity_warns: &mut Vec<String>,
+) {
     if seen.contains(&bc_idx) {
         return;
     }
@@ -2140,15 +2146,59 @@ fn collect_undefined_callees(vm: &Vm, bc_idx: u32, seen: &mut Vec<u32>, out: &mu
     let ops = chunk.code.clone();
     let protos: Vec<u32> = chunk.closure_protos.iter().map(|p| p.bc_idx).collect();
     for op in ops {
-        if let Op::CallGlobal { sym, .. } = op
-            && vm.heap.symbols.get(sym).function == Value::UNBOUND
-            && !out.contains(&sym)
-        {
-            out.push(sym);
+        if let Op::CallGlobal { sym, argc } = op {
+            let fn_val = vm.heap.symbols.get(sym).function;
+            if fn_val == Value::UNBOUND {
+                if !undef.contains(&sym) {
+                    undef.push(sym);
+                }
+            } else if let Some((tag, idx)) = fn_val.as_function() {
+                let range: Option<(usize, Option<usize>)> = match tag {
+                    2 => vm.bytecode_chunks.get(idx as usize).map(|c| {
+                        if let Some(ps) = c.param_spec.as_ref() {
+                            (ps.min_arity as usize, ps.max_arity.map(usize::from))
+                        } else {
+                            let arity = c.arity as usize;
+                            (arity, Some(arity))
+                        }
+                    }),
+                    0 => vm.closures.get(idx as usize).map(|cl| {
+                        let min = cl.params.required.len();
+                        let max = if cl.params.rest.is_some() || cl.params.has_keys {
+                            None
+                        } else {
+                            Some(min + cl.params.optional.len())
+                        };
+                        (min, max)
+                    }),
+                    _ => None,
+                };
+                if let Some((min, max_opt)) = range {
+                    let got = argc as usize;
+                    let bad = got < min || max_opt.is_some_and(|max| got > max);
+                    if bad {
+                        let name = vm.heap.symbols.name(sym);
+                        let msg = match max_opt {
+                            Some(max) if min == max => {
+                                format!("Arity mismatch calling {name}: expected {min} args, got {got}")
+                            }
+                            Some(max) => {
+                                format!("Arity mismatch calling {name}: expected {min}..{max} args, got {got}")
+                            }
+                            None => {
+                                format!("Arity mismatch calling {name}: expected at least {min} args, got {got}")
+                            }
+                        };
+                        if !arity_warns.contains(&msg) {
+                            arity_warns.push(msg);
+                        }
+                    }
+                }
+            }
         }
     }
     for child_bc in protos {
-        collect_undefined_callees(vm, child_bc, seen, out);
+        collect_static_warnings(vm, child_bc, seen, undef, arity_warns);
     }
 }
 
@@ -2333,14 +2383,23 @@ pub fn compile_file_to_fasl(
         return Ok((out_path, warnings_p, failure_p));
     }
 
-    // Upfront static check: report undefined global function references across compiled chunks.
+    // Upfront static checks: undefined global calls and arity mismatches across compiled chunks.
+    vm.compile_warnings.clear();
     let mut seen = Vec::new();
     let mut undef = Vec::new();
+    let mut arity_warns = Vec::new();
     for &bc_idx in &compiled_bcs {
-        collect_undefined_callees(vm, bc_idx, &mut seen, &mut undef);
+        collect_static_warnings(vm, bc_idx, &mut seen, &mut undef, &mut arity_warns);
     }
-    if !undef.is_empty() {
+    for sym in undef {
         warnings_p = true;
+        vm.compile_warnings
+            .push(format!("Undefined function {}", vm.heap.symbols.name(sym)));
+    }
+    for msg in arity_warns {
+        warnings_p = true;
+        failure_p = true;
+        vm.compile_warnings.push(msg);
     }
 
     vm.heap.symbols.current_pkg = saved_pkg_id;

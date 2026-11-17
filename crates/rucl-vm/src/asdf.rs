@@ -415,11 +415,53 @@ impl Vm {
         Ok(false)
     }
 
+    fn asdf_load_or_compile_file(
+        &mut self,
+        candidate: &Path,
+        force_compile: bool,
+    ) -> Result<(), ControlSignal> {
+        let fasl_path = crate::fasl::default_fasl_pathname(candidate);
+        let fasl_fresh = if fasl_path.is_file() {
+            if candidate.is_file() {
+                let lisp_mtime = std::fs::metadata(candidate).and_then(|m| m.modified()).ok();
+                let fasl_mtime = std::fs::metadata(&fasl_path).and_then(|m| m.modified()).ok();
+                matches!((lisp_mtime, fasl_mtime), (Some(lm), Some(fm)) if fm >= lm)
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !force_compile && fasl_fresh {
+            return self.load_file_with_context(&fasl_path, None);
+        }
+        if candidate.is_file() {
+            let saved_pkg = self.current_package_id();
+            let compile_res = crate::fasl::compile_file_to_fasl(self, candidate, Some(&fasl_path));
+            self.heap.symbols.current_pkg = saved_pkg;
+            if let Some(sp_sym) = self.star_package_sym {
+                let pkg_val = self.package_value(saved_pkg);
+                self.heap.symbols.get_mut(sp_sym).value = pkg_val;
+            }
+            if let Ok((_, _, false)) = compile_res
+                && fasl_path.is_file()
+            {
+                return self.load_file_with_context(&fasl_path, None);
+            }
+            return self.load_file_with_context(candidate, None);
+        }
+        if fasl_path.is_file() {
+            return self.load_file_with_context(&fasl_path, None);
+        }
+        self.load_file_with_context(candidate, None)
+    }
+
     fn asdf_load_components(
         &mut self,
         dir: &Path,
         serial: bool,
         components: &[AsdfComponent],
+        force_compile: bool,
     ) -> Result<(), ControlSignal> {
         let n = components.len();
         let name_to_idx: HashMap<&str, usize> = components
@@ -479,10 +521,10 @@ impl Vm {
                         if with_lisp.is_file() {
                             with_lisp
                         } else {
-                            dir.join(rel)
+                            dir.join(format!("{rel}.lisp"))
                         }
                     };
-                    self.load_file_with_context(&candidate, None)?;
+                    self.asdf_load_or_compile_file(&candidate, force_compile)?;
                 }
                 AsdfComponentKind::Module {
                     serial: mod_serial,
@@ -493,7 +535,7 @@ impl Vm {
                     } else {
                         dir.join(&comp.name)
                     };
-                    self.asdf_load_components(&sub_dir, *mod_serial, sub)?;
+                    self.asdf_load_components(&sub_dir, *mod_serial, sub, force_compile)?;
                 }
             }
         }
@@ -501,7 +543,19 @@ impl Vm {
     }
 
     pub(crate) fn asdf_load_system(&mut self, name: &str) -> Result<(), ControlSignal> {
+        self.asdf_load_system_opts(name, false, false)
+    }
+
+    pub(crate) fn asdf_load_system_opts(
+        &mut self,
+        name: &str,
+        force: bool,
+        force_compile: bool,
+    ) -> Result<(), ControlSignal> {
         let canon = name.to_ascii_lowercase();
+        if force {
+            self.asdf_loaded.remove(&canon);
+        }
         if self.asdf_loaded.contains(&canon) {
             return Ok(());
         }
@@ -517,14 +571,14 @@ impl Vm {
         self.asdf_loading.insert(canon.clone());
         let res = (|| {
             for dep in &sys.depends_on {
-                self.asdf_load_system(dep)?;
+                self.asdf_load_system_opts(dep, false, false)?;
             }
             let comp_dir = if let Some(p) = &sys.pathname {
                 join_rel(&sys.base_dir, p)
             } else {
                 sys.base_dir.clone()
             };
-            self.asdf_load_components(&comp_dir, sys.serial, &sys.components)?;
+            self.asdf_load_components(&comp_dir, sys.serial, &sys.components, force_compile)?;
             Ok(())
         })();
         self.asdf_loading.remove(&canon);
@@ -803,7 +857,30 @@ impl Vm {
         });
         self.def_builtin_in_pkg("ASDF", "LOAD-SYSTEM", |vm, args| {
             let sys_name = canon_name(vm, args.first().copied().unwrap_or(Value::NIL));
-            vm.asdf_load_system(&sys_name)?;
+            let mut force = false;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2
+                    && let Some(sr) = pair[0].as_symbol_raw()
+                    && vm.heap.symbols.name(SymbolId(sr)) == "FORCE"
+                {
+                    force = !pair[1].is_nil();
+                }
+            }
+            vm.asdf_load_system_opts(&sys_name, force, false)?;
+            Ok(Value::T)
+        });
+        self.def_builtin_in_pkg("ASDF", "COMPILE-SYSTEM", |vm, args| {
+            let sys_name = canon_name(vm, args.first().copied().unwrap_or(Value::NIL));
+            let mut force = true;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2
+                    && let Some(sr) = pair[0].as_symbol_raw()
+                    && vm.heap.symbols.name(SymbolId(sr)) == "FORCE"
+                {
+                    force = !pair[1].is_nil();
+                }
+            }
+            vm.asdf_load_system_opts(&sys_name, force, true)?;
             Ok(Value::T)
         });
         self.def_builtin_in_pkg("ASDF", "TEST-SYSTEM", |vm, args| {
@@ -822,6 +899,9 @@ impl Vm {
             let sys_name = canon_name(vm, args[1]);
             if op_name == "TEST-OP" {
                 vm.asdf_test_system(&sys_name)
+            } else if op_name == "COMPILE-OP" {
+                vm.asdf_load_system_opts(&sys_name, true, true)?;
+                Ok(Value::T)
             } else {
                 vm.asdf_load_system(&sys_name)?;
                 Ok(Value::T)

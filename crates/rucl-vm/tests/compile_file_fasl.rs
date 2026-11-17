@@ -111,3 +111,115 @@ fn compile_file_pathname_and_warnings_and_compilation_unit() {
     assert_eq!(cf_mvs[2], rucl_core::Value::NIL, "Expected failure-p = NIL");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compile_file_detects_static_arity_mismatch() {
+    let dir = std::env::temp_dir().join("rucl_fasl_test_arity");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lisp_path = dir.join("arity.lisp");
+
+    std::fs::write(
+        &lisp_path,
+        r#"
+(defun takes-two (a b)
+  (+ a b))
+
+(defun bad-caller ()
+  (takes-two 1))
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
+    let res = vm
+        .eval_str(&format!(
+            "(multiple-value-list (compile-file \"{lisp_str}\"))"
+        ))
+        .unwrap();
+    let mvs = vm.heap.list_to_vec(res).unwrap();
+    assert_eq!(mvs.len(), 3);
+    assert_eq!(mvs[1], rucl_core::Value::T, "Expected warnings-p = T");
+    assert_eq!(mvs[2], rucl_core::Value::T, "Expected failure-p = T for arity mismatch");
+    let warns = vm.eval_str("(rucl::last-compile-warnings)").unwrap();
+    let printed = vm.heap.prin1(warns);
+    assert!(
+        printed.contains("TAKES-TWO"),
+        "Expected arity warning mentioning TAKES-TWO, got {printed}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asdf_load_system_compiles_and_caches_fasl() {
+    let dir = std::env::temp_dir().join("rucl_asdf_fasl_cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let asd_path = dir.join("demo-cache.asd");
+    let pkg_lisp = dir.join("pkg.lisp");
+    let main_lisp = dir.join("main.lisp");
+
+    std::fs::write(
+        &asd_path,
+        r#"
+(asdf:defsystem #:demo-cache
+  :serial t
+  :components ((:file "pkg")
+               (:file "main")))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &pkg_lisp,
+        r#"
+(defpackage #:demo-cache
+  (:use #:cl)
+  (:export #:run))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &main_lisp,
+        r#"
+(in-package #:demo-cache)
+(defun square (x) (* x x))
+(defun run (n) (+ (square n) 1))
+"#,
+    )
+    .unwrap();
+
+    let dir_str = dir.to_string_lossy().replace('\\', "/");
+    let mut vm1 = Vm::new();
+    vm1.eval_str(&format!(
+        "(progn
+           (push \"{dir_str}/\" asdf:*central-registry*)
+           (asdf:compile-system :demo-cache)
+           (asdf:load-system :demo-cache :force t))"
+    ))
+    .unwrap();
+    let r1 = vm1.eval_str("(demo-cache:run 6)").unwrap();
+    assert_eq!(r1.as_fixnum(), Some(37));
+
+    let pkg_fasl = dir.join("pkg.fasl");
+    let main_fasl = dir.join("main.fasl");
+    assert!(pkg_fasl.exists(), "Expected pkg.fasl to be cached");
+    assert!(main_fasl.exists(), "Expected main.fasl to be cached");
+    assert!(std::fs::read(&main_fasl).unwrap().starts_with(b"RUCLFASL"));
+
+    // Remove .lisp sources; a fresh VM should load straight from the cached .fasl files.
+    std::fs::remove_file(&pkg_lisp).unwrap();
+    std::fs::remove_file(&main_lisp).unwrap();
+
+    let mut vm2 = Vm::new();
+    vm2.eval_str(&format!(
+        "(progn
+           (push \"{dir_str}/\" asdf:*central-registry*)
+           (asdf:load-system :demo-cache))"
+    ))
+    .unwrap();
+    let r2 = vm2.eval_str("(demo-cache:run 7)").unwrap();
+    assert_eq!(r2.as_fixnum(), Some(50));
+    let _ = std::fs::remove_dir_all(&dir);
+}

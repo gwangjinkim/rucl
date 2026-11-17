@@ -670,6 +670,7 @@ pub struct Vm {
     pub(crate) asdf_loading: std::collections::HashSet<String>,
     pub(crate) asdf_current_dir: Option<std::path::PathBuf>,
     pub(crate) asdf_central_registry_sym: Option<SymbolId>,
+    pub(crate) compile_warnings: Vec<String>,
     /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
     pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
     pub(crate) next_foreign_addr: u64,
@@ -785,6 +786,7 @@ impl Vm {
             asdf_loading: std::collections::HashSet::new(),
             asdf_current_dir: None,
             asdf_central_registry_sym: None,
+            compile_warnings: Vec::new(),
             foreign_buffers: Vec::new(),
             next_foreign_addr: 0x1000_0000,
             fuel_remaining: None,
@@ -12571,6 +12573,15 @@ impl Vm {
             let f_val = if failure_p { Value::T } else { Value::NIL };
             vm.multiple_values = vec![out_val, w_val, f_val];
             Ok(out_val)
+        });
+        self.def_builtin_in_pkg("RUCL", "LAST-COMPILE-WARNINGS", |vm, _args| {
+            let items: Vec<Value> = vm
+                .compile_warnings
+                .clone()
+                .into_iter()
+                .map(|s| vm.heap.alloc_str(&s))
+                .collect();
+            Ok(vm.heap.list(&items))
         });
 
         // Vector & FFI Array Primitives
