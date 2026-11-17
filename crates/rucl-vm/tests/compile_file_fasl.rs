@@ -223,3 +223,85 @@ fn asdf_load_system_compiles_and_caches_fasl() {
     assert_eq!(r2.as_fixnum(), Some(50));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compile_file_constant_folds_and_eliminates_dead_branch() {
+    let dir = std::env::temp_dir().join("rucl_fasl_test_const_fold");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lisp_path = dir.join("fold.lisp");
+
+    std::fs::write(
+        &lisp_path,
+        r#"
+(defun const-fold (x)
+  (if (< (+ 1 2) 5)
+      (+ x (* 3 4))
+      (never-called-dead-fn x)))
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
+    let res = vm
+        .eval_str(&format!(
+            "(multiple-value-list (compile-file \"{lisp_str}\"))"
+        ))
+        .unwrap();
+    let mvs = vm.heap.list_to_vec(res).unwrap();
+    assert_eq!(mvs.len(), 3);
+    assert_eq!(
+        mvs[1],
+        rucl_core::Value::NIL,
+        "Expected dead branch call to be eliminated so warnings-p = NIL"
+    );
+    assert_eq!(mvs[2], rucl_core::Value::NIL);
+    assert_eq!(vm.eval_str("(const-fold 10)").unwrap().as_fixnum(), Some(22));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_compilation_unit_resolves_cross_file_forward_refs() {
+    let dir = std::env::temp_dir().join("rucl_fasl_test_comp_unit");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_a = dir.join("a.lisp");
+    let file_b = dir.join("b.lisp");
+
+    std::fs::write(
+        &file_a,
+        r#"
+(defun call-later-fn (x)
+  (defined-in-file-b x))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &file_b,
+        r#"
+(defun defined-in-file-b (x)
+  (* x 2))
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    let a_str = file_a.to_string_lossy().replace('\\', "/");
+    let b_str = file_b.to_string_lossy().replace('\\', "/");
+    let warns = vm
+        .eval_str(&format!(
+            "(progn
+               (with-compilation-unit ()
+                 (compile-file \"{a_str}\")
+                 (compile-file \"{b_str}\"))
+               (rucl::last-compile-warnings))"
+        ))
+        .unwrap();
+    assert_eq!(
+        warns,
+        rucl_core::Value::NIL,
+        "Expected forward reference resolved by end of WITH-COMPILATION-UNIT"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

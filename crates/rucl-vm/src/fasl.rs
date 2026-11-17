@@ -2384,7 +2384,9 @@ pub fn compile_file_to_fasl(
     }
 
     // Upfront static checks: undefined global calls and arity mismatches across compiled chunks.
-    vm.compile_warnings.clear();
+    if vm.compilation_unit_depth == 0 {
+        vm.compile_warnings.clear();
+    }
     let mut seen = Vec::new();
     let mut undef = Vec::new();
     let mut arity_warns = Vec::new();
@@ -2393,13 +2395,20 @@ pub fn compile_file_to_fasl(
     }
     for sym in undef {
         warnings_p = true;
-        vm.compile_warnings
-            .push(format!("Undefined function {}", vm.heap.symbols.name(sym)));
+        if vm.compilation_unit_depth > 0 && !vm.deferred_undef_syms.contains(&sym) {
+            vm.deferred_undef_syms.push(sym);
+        }
+        let msg = format!("Undefined function {}", vm.heap.symbols.name(sym));
+        if !vm.compile_warnings.contains(&msg) {
+            vm.compile_warnings.push(msg);
+        }
     }
     for msg in arity_warns {
         warnings_p = true;
         failure_p = true;
-        vm.compile_warnings.push(msg);
+        if !vm.compile_warnings.contains(&msg) {
+            vm.compile_warnings.push(msg);
+        }
     }
 
     vm.heap.symbols.current_pkg = saved_pkg_id;
