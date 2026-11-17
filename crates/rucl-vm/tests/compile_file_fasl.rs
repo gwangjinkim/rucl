@@ -558,3 +558,64 @@ fn save_lisp_and_die_and_reload_core_image() {
     assert_eq!(top_res.as_fixnum(), Some(154));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asdf_out_of_tree_fasl_cache_mirrors_paths() {
+    let base = std::env::temp_dir().join("rucl_oot_cache_test");
+    let src_dir = base.join("readonly_src");
+    let cache_dir = base.join("fasl_cache");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    std::fs::write(
+        src_dir.join("oot-demo.asd"),
+        r#"
+(asdf:defsystem #:oot-demo
+  :components ((:file "lib")))
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("lib.lisp"),
+        r#"
+(defpackage #:oot-demo (:use #:cl) (:export #:triple))
+(in-package #:oot-demo)
+(defun triple (x) (* x 3))
+"#,
+    )
+    .unwrap();
+
+    let mut vm = Vm::new();
+    vm.asdf_fasl_cache_dir = Some(cache_dir.clone());
+    let src_str = src_dir.to_string_lossy().replace('\\', "/");
+    vm.eval_str(&format!(
+        "(progn
+           (push \"{src_str}/\" asdf:*central-registry*)
+           (asdf:load-system :oot-demo))"
+    ))
+    .unwrap();
+    assert_eq!(
+        vm.eval_str("(oot-demo:triple 14)").unwrap().as_fixnum(),
+        Some(42)
+    );
+
+    // Adjacent .fasl must NOT be created in src_dir; instead it lives under cache_dir!
+    assert!(
+        !src_dir.join("lib.fasl").exists(),
+        "Expected source dir to stay clean when out-of-tree cache is configured"
+    );
+    let cached_path = vm.eval_str(&format!(
+        "(uiop:compile-file-pathname* \"{src_str}/lib.lisp\")"
+    )).unwrap();
+    let cached_str = vm.heap.get_str(cached_path).unwrap();
+    assert!(
+        std::path::Path::new(&cached_str).starts_with(&cache_dir),
+        "Expected cached .fasl under {cache_dir:?}, got {cached_str}"
+    );
+    assert!(
+        std::path::Path::new(&cached_str).exists(),
+        "Expected cached .fasl to exist at {cached_str}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

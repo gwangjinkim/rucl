@@ -415,25 +415,54 @@ impl Vm {
         Ok(false)
     }
 
+    pub(crate) fn asdf_cached_fasl_pathname(&self, candidate: &Path) -> PathBuf {
+        if let Some(cache_root) = &self.asdf_fasl_cache_dir {
+            let abs = std::fs::canonicalize(candidate).unwrap_or_else(|_| {
+                if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else if let Ok(cwd) = std::env::current_dir() {
+                    cwd.join(candidate)
+                } else {
+                    candidate.to_path_buf()
+                }
+            });
+            let mut out = cache_root.clone();
+            for comp in abs.components() {
+                if let std::path::Component::Normal(part) = comp {
+                    out.push(part);
+                }
+            }
+            out.set_extension("fasl");
+            out
+        } else {
+            crate::fasl::default_fasl_pathname(candidate)
+        }
+    }
+
     fn asdf_load_or_compile_file(
         &mut self,
         candidate: &Path,
         force_compile: bool,
     ) -> Result<(), ControlSignal> {
-        let fasl_path = crate::fasl::default_fasl_pathname(candidate);
-        let fasl_fresh = if fasl_path.is_file() {
+        let fasl_path = self.asdf_cached_fasl_pathname(candidate);
+        let adj_fasl = crate::fasl::default_fasl_pathname(candidate);
+        let check_fresh = |p: &Path| -> bool {
+            if !p.is_file() {
+                return false;
+            }
             if candidate.is_file() {
                 let lisp_mtime = std::fs::metadata(candidate).and_then(|m| m.modified()).ok();
-                let fasl_mtime = std::fs::metadata(&fasl_path).and_then(|m| m.modified()).ok();
+                let fasl_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
                 matches!((lisp_mtime, fasl_mtime), (Some(lm), Some(fm)) if fm >= lm)
             } else {
                 true
             }
-        } else {
-            false
         };
-        if !force_compile && fasl_fresh {
+        if !force_compile && check_fresh(&fasl_path) {
             return self.load_file_with_context(&fasl_path, None);
+        }
+        if !force_compile && adj_fasl != fasl_path && check_fresh(&adj_fasl) {
+            return self.load_file_with_context(&adj_fasl, None);
         }
         if candidate.is_file() {
             let saved_pkg = self.current_package_id();
@@ -452,6 +481,9 @@ impl Vm {
         }
         if fasl_path.is_file() {
             return self.load_file_with_context(&fasl_path, None);
+        }
+        if adj_fasl.is_file() {
+            return self.load_file_with_context(&adj_fasl, None);
         }
         self.load_file_with_context(candidate, None)
     }
@@ -886,6 +918,14 @@ impl Vm {
         self.def_builtin_in_pkg("ASDF", "TEST-SYSTEM", |vm, args| {
             let sys_name = canon_name(vm, args.first().copied().unwrap_or(Value::NIL));
             vm.asdf_test_system(&sys_name)
+        });
+        self.def_builtin_in_pkg("UIOP", "COMPILE-FILE-PATHNAME*", |vm, args| {
+            let p = args
+                .first()
+                .and_then(|&v| path_str_from_value(vm, v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", Value::NIL))?;
+            let out = vm.asdf_cached_fasl_pathname(Path::new(&p));
+            Ok(vm.heap.alloc_str(&out.to_string_lossy()))
         });
         let operate_fn: crate::BuiltinFn = |vm, args| {
             if args.len() < 2 {
