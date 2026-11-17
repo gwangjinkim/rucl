@@ -289,7 +289,7 @@ impl Vm {
         path: &Path,
         initial_pkg: Option<PackageId>,
     ) -> Result<(), ControlSignal> {
-        let src = std::fs::read_to_string(path).map_err(|e| {
+        let bytes = std::fs::read(path).map_err(|e| {
             let p_val = self.heap.alloc_str(&path.display().to_string());
             self.make_error("FILE-ERROR", &e.to_string(), p_val)
         })?;
@@ -335,7 +335,15 @@ impl Vm {
             }
         }
 
-        let res = self.eval_str(&src);
+        let res = if bytes.starts_with(b"RUCLFASL") {
+            crate::fasl::load_fasl_bytes(self, &bytes).map(|()| Value::T)
+        } else {
+            let src = String::from_utf8(bytes).map_err(|e| {
+                let p_val = self.heap.alloc_str(&path.display().to_string());
+                self.make_error("FILE-ERROR", &e.to_string(), p_val)
+            })?;
+            self.eval_str(&src)
+        };
 
         self.asdf_current_dir = saved_asdf_dir;
         if let (Some(s), Some(v)) = (load_path_sym, saved_load_path) {
