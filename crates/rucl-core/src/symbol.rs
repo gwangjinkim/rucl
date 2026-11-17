@@ -402,4 +402,8 @@ impl SymbolTable {
             .filter_map(|(i, s)| (s.package.0 != u32::MAX).then_some(SymbolId(i as u32)))
             .collect()
     }
+
+    pub fn packages_slice(&self) -> &[Package] {
+        &self.packages
+    }
 }

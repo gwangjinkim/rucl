@@ -494,3 +494,67 @@ fn asdf_multi_file_with_macros_structs_and_types_via_fasl() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_lisp_and_die_and_reload_core_image() {
+    let dir = std::env::temp_dir().join("rucl_core_image_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let core_path = dir.join("app.core");
+    let core_str = core_path.to_string_lossy().replace('\\', "/");
+
+    let mut vm1 = Vm::new();
+    vm1.eval_str(
+        r#"
+(defpackage :core-app
+  (:use :cl)
+  (:export #:fib #:use-mac #:main-entry #:*app-val*))
+
+(in-package :core-app)
+
+(defvar *app-val* 99)
+
+(defmacro dbl (x)
+  `(* 2 ,x))
+
+(defun fib (n)
+  (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+
+(defun use-mac (x)
+  (dbl x))
+
+(defun main-entry ()
+  (+ (fib 10) *app-val*))
+"#,
+    )
+    .unwrap();
+    vm1.eval_str(&format!(
+        "(sb-ext:save-lisp-and-die \"{core_str}\" :toplevel #'core-app:main-entry)"
+    ))
+    .unwrap();
+
+    assert!(core_path.exists(), "Expected core file to be created");
+    let bytes = std::fs::read(&core_path).unwrap();
+    assert!(bytes.starts_with(b"RUCLCORE"), "Expected RUCLCORE header");
+
+    let (mut vm2, toplevel) = Vm::load_core_file(&core_path).unwrap();
+    assert!(toplevel.is_some(), "Expected saved :toplevel function");
+    assert_eq!(
+        vm2.eval_str("(core-app:fib 10)").unwrap().as_fixnum(),
+        Some(55)
+    );
+    assert_eq!(
+        vm2.eval_str("(core-app:use-mac 7)").unwrap().as_fixnum(),
+        Some(14)
+    );
+    assert_eq!(
+        vm2.eval_str("core-app:*app-val*").unwrap().as_fixnum(),
+        Some(99)
+    );
+    let mut top_env = rucl_vm::LexicalEnv::new();
+    let top_res = vm2
+        .apply_function(toplevel.unwrap(), &[], &mut top_env)
+        .unwrap();
+    assert_eq!(top_res.as_fixnum(), Some(154));
+    let _ = std::fs::remove_dir_all(&dir);
+}
