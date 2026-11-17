@@ -377,3 +377,120 @@ fn compile_file_accepts_valid_type_declarations() {
     assert_eq!(vm.eval_str("(good-typed 41)").unwrap().as_fixnum(), Some(42));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asdf_multi_file_with_macros_structs_and_types_via_fasl() {
+    let dir = std::env::temp_dir().join("rucl_asdf_alex_style");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("mini-alex.asd"),
+        r#"
+(asdf:defsystem #:mini-alex
+  :serial t
+  :components ((:file "package")
+               (:file "macros")
+               (:file "nums")))
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("package.lisp"),
+        r#"
+(defpackage #:mini-alex
+  (:use #:cl)
+  (:export #:with-gensyms #:clamp-fixnum #:make-pt #:pt-x #:pt-y))
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("macros.lisp"),
+        r#"
+(in-package #:mini-alex)
+
+(defmacro with-gensyms (names &body body)
+  `(let ,(mapcar (lambda (n) `(,n (gensym))) names)
+     ,@body))
+
+(defstruct pt
+  (x 0)
+  (y 0))
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("nums.lisp"),
+        r#"
+(in-package #:mini-alex)
+
+(defun clamp-fixnum (x lo hi)
+  (declare (type fixnum x lo hi))
+  (the fixnum
+       (if (< x lo)
+           lo
+           (if (> x hi) hi x))))
+
+(defun sum-pt (p)
+  (with-gensyms (a b)
+    (let ((a (pt-x p))
+          (b (pt-y p)))
+      (+ a b))))
+"#,
+    )
+    .unwrap();
+
+    let dir_str = dir.to_string_lossy().replace('\\', "/");
+    let mut vm1 = Vm::new();
+    let warns = vm1
+        .eval_str(&format!(
+            "(progn
+               (push \"{dir_str}/\" asdf:*central-registry*)
+               (with-compilation-unit ()
+                 (asdf:load-system :mini-alex))
+               (rucl::last-compile-warnings))"
+        ))
+        .unwrap();
+    assert_eq!(warns, rucl_core::Value::NIL, "Expected zero compile warnings");
+    assert_eq!(
+        vm1.eval_str("(mini-alex:clamp-fixnum 150 0 100)")
+            .unwrap()
+            .as_fixnum(),
+        Some(100)
+    );
+    assert_eq!(
+        vm1.eval_str("(mini-alex::sum-pt (mini-alex:make-pt :x 19 :y 23))")
+            .unwrap()
+            .as_fixnum(),
+        Some(42)
+    );
+
+    // Delete all .lisp source files; reload in a fresh VM purely from .fasl!
+    std::fs::remove_file(dir.join("package.lisp")).unwrap();
+    std::fs::remove_file(dir.join("macros.lisp")).unwrap();
+    std::fs::remove_file(dir.join("nums.lisp")).unwrap();
+
+    let mut vm2 = Vm::new();
+    vm2.eval_str(&format!(
+        "(progn
+           (push \"{dir_str}/\" asdf:*central-registry*)
+           (asdf:load-system :mini-alex))"
+    ))
+    .unwrap();
+    assert_eq!(
+        vm2.eval_str("(mini-alex:clamp-fixnum -5 0 100)")
+            .unwrap()
+            .as_fixnum(),
+        Some(0)
+    );
+    assert_eq!(
+        vm2.eval_str("(mini-alex::sum-pt (mini-alex:make-pt :x 7 :y 8))")
+            .unwrap()
+            .as_fixnum(),
+        Some(15)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

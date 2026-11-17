@@ -68,6 +68,48 @@ fn bench_gabriel_vm_bytecode_clos_and_snapshots() {
         snap_elapsed,
         snap_elapsed.as_nanos() as f64 / 10_000.0
     );
+
+    // 4. Cached .fasl LOAD vs .lisp source LOAD (50-function module)
+    let dir = std::env::temp_dir().join("rucl_bench_fasl");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lisp_path = dir.join("mod50.lisp");
+    let fasl_path = dir.join("mod50.fasl");
+    use std::fmt::Write as _;
+    let mut src = String::from("(defpackage :b50 (:use :cl))\n(in-package :b50)\n");
+    for i in 0..50 {
+        let _ = writeln!(
+            src,
+            "(defun f{i} (x) (declare (type fixnum x)) (the fixnum (+ (* x 3) {i})))"
+        );
+    }
+    std::fs::write(&lisp_path, &src).unwrap();
+    let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
+    let fasl_str = fasl_path.to_string_lossy().replace('\\', "/");
+
+    let mut vm_cf = Vm::new();
+    let t_cf = Instant::now();
+    vm_cf
+        .eval_str(&format!("(compile-file \"{lisp_str}\")"))
+        .unwrap();
+    let cf_elapsed = t_cf.elapsed();
+
+    let mut vm_src = Vm::new();
+    let t_src = Instant::now();
+    vm_src.eval_str(&format!("(load \"{lisp_str}\")")).unwrap();
+    let src_elapsed = t_src.elapsed();
+
+    let mut vm_fasl = Vm::new();
+    let t_fasl = Instant::now();
+    vm_fasl.eval_str(&format!("(load \"{fasl_str}\")")).unwrap();
+    let fasl_elapsed = t_fasl.elapsed();
+
+    assert_eq!(vm_fasl.eval_str("(b50::f49 10)").unwrap().as_fixnum(), Some(79));
+    println!(
+        "[BENCH] 50-fn module: COMPILE-FILE={:?}, LOAD .lisp={:?}, LOAD .fasl={:?}",
+        cf_elapsed, src_elapsed, fasl_elapsed
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn main() {
