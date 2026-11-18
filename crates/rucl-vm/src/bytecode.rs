@@ -8,7 +8,7 @@ use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
     JitCmp, JitCode, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx,
-    FastBuiltinIds, compile_jit_with_opts, compile_jit_with_opts_and_builtins, host_op,
+    FastBuiltinIds, compile_jit_with_opts, host_op,
     sync_jit_inst_descs, sync_jit_vec_descs,
 };
 use std::collections::HashMap;
@@ -417,6 +417,8 @@ pub struct BytecodeChunk {
     pub has_dyn_prologue: bool,
     /// True if function declared `(optimize ... (safety 0) ...)`, enabling JIT tag-check elision.
     pub safety_zero: bool,
+    /// Bitmask of parameter slots declared `(declare (type fixnum ...))` for JIT unboxed seeding.
+    pub declared_fixnum_params: u64,
     /// Nested closure prototypes referenced by `Op::MakeClosure`.
     pub closure_protos: Vec<ClosureProto>,
     /// Lexically catchable `(block sym ...)` PC ranges for non-local `RETURN-FROM`.
@@ -2626,6 +2628,18 @@ impl Vm {
             fn_scope.mark_special(sp);
         }
         fn_chunk.safety_zero = self.body_has_safety_zero(body);
+        let body_types = self.collect_declared_types(body);
+        let mut decl_fix_mask = 0_u64;
+        for (sym, ty) in body_types {
+            if ty == StaticType::Fixnum
+                && let Some(&( _, slot, false)) = fn_scope.locals.iter().find(|&&(s, _, _)| s == sym)
+                && (slot as usize) < 64
+                && !fn_scope.is_special(self, sym)
+            {
+                decl_fix_mask |= 1_u64 << slot;
+            }
+        }
+        fn_chunk.declared_fixnum_params = decl_fix_mask;
         for &sym in captured_env_vars {
             if !fn_scope.is_special(self, sym)
                 && fn_scope.resolve_upvalue(sym, false).is_none()
@@ -12204,7 +12218,7 @@ impl crate::Vm {
             eq_id: cl_builtin_idx("EQ"),
             eql_id: cl_builtin_idx("EQL"),
         };
-        let Some(jit) = compile_jit_with_opts_and_builtins(
+        let Some(jit) = rucl_jit::compile_jit_with_declared(
             &JitProgram {
                 arity: abi.frame_param_slots,
                 ops: lowered.ops,
@@ -12212,6 +12226,7 @@ impl crate::Vm {
             abi.min_arity,
             chunk.safety_zero,
             &fast_builtins,
+            chunk.declared_fixnum_params,
         ) else {
             return false;
         };

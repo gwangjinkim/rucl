@@ -1155,6 +1155,7 @@ fn compute_preheader_guards(
 fn analyze_dataflow(
     program: &JitProgram,
     depths: &[Option<u16>],
+    declared_fixnum_params: u64,
 ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
     let len = program.ops.len();
     let mut branch_targets = vec![false; len];
@@ -1169,9 +1170,15 @@ fn analyze_dataflow(
         }
     }
 
-    let zero_extra = vec![0_u64; len];
-    let pass1 = run_forward_masks(program, depths, &branch_targets, &zero_extra);
-    let preheader_fixnum_guards = compute_preheader_guards(program, depths, &pass1);
+    let mut entry_extra = vec![0_u64; len];
+    if !entry_extra.is_empty() {
+        entry_extra[0] = declared_fixnum_params;
+    }
+    let pass1 = run_forward_masks(program, depths, &branch_targets, &entry_extra);
+    let mut preheader_fixnum_guards = compute_preheader_guards(program, depths, &pass1);
+    if !preheader_fixnum_guards.is_empty() {
+        preheader_fixnum_guards[0] |= declared_fixnum_params;
+    }
     let final_masks = if preheader_fixnum_guards.iter().any(|&g| g != 0) {
         run_forward_masks(program, depths, &branch_targets, &preheader_fixnum_guards)
     } else {
@@ -1198,6 +1205,16 @@ pub fn verify_layout(program: &JitProgram) -> Option<VerifiedLayout> {
 /// Verify stack layout and compute typeflow for fixed or `&optional` (`min_arity..=program.arity`) programs.
 #[must_use]
 pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<VerifiedLayout> {
+    verify_layout_with_declared(program, min_arity, 0)
+}
+
+/// Verify stack layout and compute typeflow seeding `declared_fixnum_params` at `pc = 0`.
+#[must_use]
+pub fn verify_layout_with_declared(
+    program: &JitProgram,
+    min_arity: u16,
+    declared_fixnum_params: u64,
+) -> Option<VerifiedLayout> {
     let len = program.ops.len();
     if len == 0
         || min_arity > program.arity
@@ -1503,7 +1520,7 @@ pub fn verify_layout_with_min(program: &JitProgram, min_arity: u16) -> Option<Ve
         return None;
     }
     let (fixnum_masks, non_nil_masks, cons_masks, preheader_fixnum_guards) =
-        analyze_dataflow(program, &depths);
+        analyze_dataflow(program, &depths, declared_fixnum_params);
     Some(VerifiedLayout {
         depths,
         max_slots,
@@ -2278,7 +2295,19 @@ pub fn compile_jit_with_opts_and_builtins(
     safety_zero: bool,
     builtins: &FastBuiltinIds,
 ) -> Option<Arc<JitCode>> {
-    let layout = verify_layout_with_min(program, min_arity)?;
+    compile_jit_with_declared(program, min_arity, safety_zero, builtins, 0)
+}
+
+/// Compile a `JitProgram` with declared `FIXNUM` parameter bitmask seeded at entry.
+#[must_use]
+pub fn compile_jit_with_declared(
+    program: &JitProgram,
+    min_arity: u16,
+    safety_zero: bool,
+    builtins: &FastBuiltinIds,
+    declared_fixnum_params: u64,
+) -> Option<Arc<JitCode>> {
+    let layout = verify_layout_with_declared(program, min_arity, declared_fixnum_params)?;
     #[cfg(target_arch = "aarch64")]
     {
         crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero, builtins)
