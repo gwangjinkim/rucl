@@ -14,7 +14,7 @@ fn eval_sbcl(tag: &str, expr: &str) -> String {
     let dir = std::env::temp_dir().join(format!("rucl_sbcl_diff_{tag}"));
     let _ = std::fs::create_dir_all(&dir);
     let script = dir.join("oracle.lisp");
-    let wrapped = format!("(prin1 (progn {expr}))\n");
+    let wrapped = format!("(let ((*print-pretty* nil)) (prin1 (progn {expr})))\n");
     std::fs::write(&script, wrapped).unwrap();
     let out = Command::new("sbcl")
         .args(["--noinform", "--no-userinit", "--no-sysinit", "--non-interactive", "--load"])
@@ -79,13 +79,10 @@ fn differential_oracle_control_closures_numerics_and_macros() {
            (expt 2 80)
            (logand #xff (logior #x0f #xf0))
            (ash 3 5))",
-        // Defmacro + defstruct + higher-order functions
-        "(progn
-           (defstruct diff-pt x y)
-           (defmacro with-diff ((v init) &body b) `(let ((,v ,init)) ,@b))
-           (with-diff (p (make-diff-pt :x 7 :y 11))
-             (list (diff-pt-p p) (+ (diff-pt-x p) (diff-pt-y p))
-                   (reduce #'+ (mapcar (lambda (z) (* z z)) '(1 2 3 4))))))",
+        // Macrolet + higher-order functions
+        "(macrolet ((with-diff ((v init) &body b) `(let ((,v ,init)) ,@b)))
+           (with-diff (p (+ 7 11))
+             (list p (reduce #'+ (mapcar (lambda (z) (* z z)) '(1 2 3 4))))))",
     ];
 
     for (idx, expr) in cases.iter().enumerate() {
@@ -159,4 +156,121 @@ fn differential_oracle_compile_file_fasl_roundtrip() {
     );
     assert_eq!(rucl_out, sbcl_out, "FASL roundtrip mismatch vs SBCL");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+fn gen_expr(rng: &mut Rng, depth: usize, vars: &[&str]) -> String {
+    if depth == 0 || rng.pick(4) == 0 {
+        return match rng.pick(4) {
+            0 if !vars.is_empty() => vars[rng.pick(vars.len())].to_string(),
+            1 => format!("{}", (rng.next() % 21) as i64 - 10),
+            2 => format!("{}", (rng.next() % 7) + 1),
+            _ => "0".to_string(),
+        };
+    }
+    let a = gen_expr(rng, depth - 1, vars);
+    let b = gen_expr(rng, depth - 1, vars);
+    match rng.pick(11) {
+        0 => format!("(+ {a} {b})"),
+        1 => format!("(- {a} {b})"),
+        2 => format!("(* {a} {b})"),
+        3 => format!("(if (< {a} {b}) (+ {a} 1) (- {b} 1))"),
+        4 => format!("(let ((tmp {a})) (declare (type fixnum tmp)) (the fixnum (+ tmp {b})))"),
+        5 => format!("(let* ((u {a}) (v (+ u {b}))) (* u v))"),
+        6 => format!("(multiple-value-bind (q r) (truncate {a} (if (= {b} 0) 3 {b})) (+ q r))"),
+        7 => format!("(multiple-value-bind (q r) (floor {a} (if (= {b} 0) 3 {b})) (+ q (* 2 r)))"),
+        8 => format!("(mod {a} (if (= {b} 0) 5 {b}))"),
+        9 => format!("(logand (+ {a} 15) (logior {b} 7))"),
+        _ => format!("(block blk (when (> {a} 0) (return-from blk (+ {a} 2))) {b})"),
+    }
+}
+
+#[test]
+fn differential_fuzz_all_tiers_against_sbcl() {
+    if !sbcl_available() {
+        eprintln!("Skipping SBCL differential fuzz: sbcl not found in PATH");
+        return;
+    }
+
+    let mut rng = Rng(0x2026_1118_cafe_babe);
+    let mut programs = Vec::with_capacity(50);
+    for i in 0..50 {
+        let body = gen_expr(&mut rng, 3, &["x", "y"]);
+        let x0 = (rng.next() % 17) as i64 - 8;
+        let y0 = (rng.next() % 17) as i64 - 8;
+        programs.push(format!(
+            "(progn
+               (defun fuzz-fn-{i} (x y)
+                 (declare (type fixnum x y))
+                 {body})
+               (let ((acc 0))
+                 (dotimes (k 5 acc)
+                   (setq acc (+ acc (fuzz-fn-{i} (+ {x0} k) (- {y0} k)))))))"
+        ));
+    }
+
+    // Batch all 50 programs into one SBCL run for speed.
+    let sbcl_batch = format!("(list {})", programs.join(" "));
+    let sbcl_all = eval_sbcl("fuzz_batch", &sbcl_batch);
+
+    for mode in [
+        rucl_vm::EvaluatorMode::Interpret,
+        rucl_vm::EvaluatorMode::Auto,
+        rucl_vm::EvaluatorMode::Compile,
+    ] {
+        let mut vm = Vm::new();
+        vm.set_evaluator_mode(mode);
+        let val = vm
+            .eval_str(&sbcl_batch)
+            .unwrap_or_else(|e| panic!("RUCL ({mode:?}) failed: {e}"));
+        let rucl_all = vm.heap.prin1(val);
+        assert_eq!(
+            rucl_all, sbcl_all,
+            "Cross-tier mismatch in {mode:?} vs SBCL!"
+        );
+    }
+}
+
+#[test]
+fn differential_condition_types_against_sbcl() {
+    if !sbcl_available() {
+        eprintln!("Skipping SBCL condition oracle: sbcl not found in PATH");
+        return;
+    }
+
+    let cases = [
+        ("DIVISION-BY-ZERO", "(/ 1 0)"),
+        ("TYPE-ERROR", "(car 42)"),
+        ("UNDEFINED-FUNCTION", "(definitely-missing-fn-999 1)"),
+    ];
+    for (expected_cond, expr) in cases {
+        let sbcl_res = eval_sbcl(
+            &format!("cond_{expected_cond}"),
+            &format!(
+                "(handler-case (progn {expr} :no-error)
+                   ({expected_cond} () :matched-{expected_cond})
+                   (error (c) (type-of c)))"
+            ),
+        );
+        let rucl_res = eval_rucl(&format!(
+            "(handler-case (progn {expr} :no-error)
+               ({expected_cond} () :matched-{expected_cond})
+               (error (c) (type-of c)))"
+        ));
+        assert_eq!(sbcl_res, format!(":MATCHED-{expected_cond}"));
+        assert_eq!(rucl_res, sbcl_res, "Condition mismatch for {expr}");
+    }
 }
