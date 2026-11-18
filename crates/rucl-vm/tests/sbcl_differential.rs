@@ -274,3 +274,85 @@ fn differential_condition_types_against_sbcl() {
         assert_eq!(rucl_res, sbcl_res, "Condition mismatch for {expr}");
     }
 }
+
+#[test]
+fn differential_loop_sequences_hashtables_clos_and_conditions() {
+    if !sbcl_available() {
+        eprintln!("Skipping SBCL expanded differential suite: sbcl not found in PATH");
+        return;
+    }
+
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cases = [
+                // LOOP collect, sum, maximize, hash-table
+                "(let ((ht (make-hash-table)))
+                   (loop for i from 1 to 5 do (setf (gethash i ht) (* i i)))
+                   (list
+                     (loop for i from 1 to 5 sum (gethash i ht))
+                     (loop for i from 1 to 5 maximize (gethash i ht))
+                     (remhash 3 ht)
+                     (multiple-value-list (gethash 3 ht))))",
+                // Vectors, strings, subseq, nreverse, format
+                "(let ((v (vector 10 20 30 40)))
+                   (setf (aref v 1) 99)
+                   (list
+                     (aref v 1)
+                     (length v)
+                     (subseq \"abcdef\" 1 4)
+                     (format nil \"~A:~D:~{~A~^,~}\" :ok 42 '(1 2 3))
+                     (nreverse (list 1 2 3 4))))",
+                // CLOS generic method combination (:around + call-next-method)
+                "(progn
+                   (defclass diff-box ()
+                     ((val :initarg :val :accessor diff-box-val)))
+                   (defgeneric diff-step (obj delta))
+                   (defmethod diff-step ((obj diff-box) delta)
+                     (+ (diff-box-val obj) delta))
+                   (defmethod diff-step :around ((obj diff-box) delta)
+                     (* 2 (call-next-method)))
+                   (let ((b (make-instance 'diff-box :val 15)))
+                     (setf (diff-box-val b) 20)
+                     (diff-step b 5)))",
+                // Handler-bind + restart-case + invoke-restart + catch/throw + unwind-protect
+                "(let ((trace nil))
+                   (list
+                     (catch 'bail
+                       (unwind-protect
+                           (progn
+                             (push :try trace)
+                             (handler-bind ((simple-error
+                                              (lambda (c)
+                                                (declare (ignore c))
+                                                (invoke-restart 'use-val 77))))
+                               (restart-case (error \"boom\")
+                                 (use-val (v) (throw 'bail v)))))
+                         (push :unwound trace)))
+                     (nreverse trace)))",
+            ];
+
+            for (idx, expr) in cases.iter().enumerate() {
+                let sbcl_out = eval_sbcl(&format!("expanded_{idx}"), expr);
+                for mode in [
+                    rucl_vm::EvaluatorMode::Interpret,
+                    rucl_vm::EvaluatorMode::Auto,
+                    rucl_vm::EvaluatorMode::Compile,
+                ] {
+                    let mut vm = Vm::new();
+                    vm.set_evaluator_mode(mode);
+                    let val = vm
+                        .eval_str(expr)
+                        .unwrap_or_else(|e| panic!("RUCL ({mode:?}) failed on case #{idx}: {e}"));
+                    let rucl_out = vm.heap.prin1(val);
+                    assert_eq!(
+                        rucl_out, sbcl_out,
+                        "Expanded differential mismatch on case #{idx} in {mode:?} vs SBCL!"
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

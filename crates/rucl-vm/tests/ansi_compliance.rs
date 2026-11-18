@@ -3801,3 +3801,69 @@ fn ansi_cffi_and_sb_sys_foreign_memory() {
         .unwrap();
     assert_eq!(vm.heap.prin1(res), "(10 25 99 8 T)");
 }
+
+#[test]
+fn ansi_p33_setf_places_the_and_declare_types() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(progn
+               (defun p33-typed-loop (n)
+                 (declare (type fixnum n))
+                 (let ((acc 0))
+                   (declare (type fixnum acc))
+                   (dotimes (i n acc)
+                     (declare (type fixnum i))
+                     (setq acc (the fixnum (+ acc i))))))
+               (let ((c (cons 10 20))
+                     (v (vector 1 2 3)))
+                 (setf (the fixnum (car c)) 99)
+                 (setf (aref v 2) 77)
+                 (list (p33-typed-loop 10)
+                       (car c)
+                       (aref v 2))))",
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(45 99 77)");
+}
+
+#[test]
+fn ansi_p33_format_loop_and_multiple_values() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(list
+               (format nil \"~A-~D-~X-~{~A~^|~}\" :rucl 255 255 '(a b c))
+               (loop for x in '(1 2 3 4 5)
+                     when (oddp x) collect (* x 10))
+               (multiple-value-call #'+ (truncate 19 5) (floor 7 2)))",
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(\"RUCL-255-FF-A|B|C\" (10 30 50) 11)");
+}
+
+#[test]
+fn ansi_p33_conditions_handler_bind_and_restarts() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            "(let ((log nil))
+               (let ((ans
+                      (handler-bind ((simple-error
+                                       (lambda (c)
+                                         (declare (ignore c))
+                                         (push :handled log)
+                                         (invoke-restart 'recover 123))))
+                        (restart-case
+                            (progn (push :before-err log) (error \"oops\"))
+                          (recover (v)
+                            (push :restarted log)
+                            (* v 2))))))
+                 (list ans (nreverse log))))",
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(246 (:BEFORE-ERR :HANDLED :RESTARTED))"
+    );
+}
