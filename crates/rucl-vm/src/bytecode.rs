@@ -3047,6 +3047,11 @@ enum PlacePlan {
         kind: u8,
         reader_sym: SymbolId,
     },
+    MultiAref {
+        arr_expr: Value,
+        sub_exprs: Vec<Value>,
+        reader_sym: SymbolId,
+    },
     Gethash {
         key_expr: Value,
         ht_expr: Value,
@@ -3153,6 +3158,13 @@ impl Vm {
                         seq_expr: p_items[1],
                         idx_expr: p_items[2],
                         kind: 0,
+                        reader_sym: op_sym,
+                    });
+                }
+                "AREF" | "BIT" | "SBIT" if p_items.len() > 3 => {
+                    return Ok(PlacePlan::MultiAref {
+                        arr_expr: p_items[1],
+                        sub_exprs: p_items[2..].to_vec(),
                         reader_sym: op_sym,
                     });
                 }
@@ -3317,7 +3329,7 @@ impl Vm {
                     argc: 2,
                 });
             }
-            PlacePlan::Subseq { reader_sym, .. } => {
+            PlacePlan::MultiAref { reader_sym, .. } | PlacePlan::Subseq { reader_sym, .. } => {
                 for &slot in sub_slots {
                     chunk.emit(Op::GetLocal(slot));
                 }
@@ -3376,6 +3388,24 @@ impl Vm {
                 chunk.emit(Op::GetLocal(sub_slots[1]));
                 chunk.emit(Op::GetLocal(val_slot));
                 chunk.emit(Op::SetElem(*kind));
+            }
+            PlacePlan::MultiAref { .. } => {
+                chunk.emit(Op::GetLocal(sub_slots[0]));
+                for &slot in sub_slots {
+                    chunk.emit(Op::GetLocal(slot));
+                }
+                let rmi_sym = self
+                    .heap
+                    .symbols
+                    .find_package("COMMON-LISP")
+                    .and_then(|pkg| self.heap.symbols.find_in(pkg, "ARRAY-ROW-MAJOR-INDEX"))
+                    .expect("ARRAY-ROW-MAJOR-INDEX");
+                chunk.emit(Op::CallGlobal {
+                    sym: rmi_sym,
+                    argc: sub_slots.len() as u8,
+                });
+                chunk.emit(Op::GetLocal(val_slot));
+                chunk.emit(Op::SetElem(0));
             }
             PlacePlan::Gethash { .. } => {
                 chunk.emit(Op::GetLocal(sub_slots[0]));
@@ -3480,6 +3510,18 @@ impl Vm {
                 self.compile_expr(*seq_expr, chunk, scope, macro_env)?;
                 sub_slots.push(scope.stack_depth);
                 self.compile_expr(*idx_expr, chunk, scope, macro_env)?;
+            }
+            PlacePlan::MultiAref {
+                arr_expr,
+                sub_exprs,
+                ..
+            } => {
+                sub_slots.push(scope.stack_depth);
+                self.compile_expr(*arr_expr, chunk, scope, macro_env)?;
+                for &se in sub_exprs {
+                    sub_slots.push(scope.stack_depth);
+                    self.compile_expr(se, chunk, scope, macro_env)?;
+                }
             }
             PlacePlan::Gethash {
                 key_expr,
@@ -11495,6 +11537,10 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Caddr
             | Op::Consp
             | Op::Listp
+            | Op::Atom
+            | Op::Symbolp
+            | Op::Integerp
+            | Op::Abs
             | Op::CharCode
             | Op::CodeChar
             | Op::CharCase { .. }
@@ -11541,10 +11587,6 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::Rem2
             | Op::Truncate2
             | Op::Floor2
-            | Op::Abs
-            | Op::Atom
-            | Op::Symbolp
-            | Op::Integerp
             | Op::CharEq2
             | Op::StrEq2
             | Op::Position2

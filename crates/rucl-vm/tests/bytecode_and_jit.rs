@@ -992,3 +992,55 @@ fn p31_jit_get_global_member2_and_const_cons() {
         .expect("recursive labels search");
     assert_eq!(rec_res.as_fixnum(), Some(36));
 }
+
+#[test]
+fn frpoly_pplus_pcplus1_psimp_preserves_stack() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defmacro p-gp (x y) `(> (get ,x 'order) (get ,y 'order)))
+                 (defmacro p-coefp (e) `(atom ,e))
+                 (defmacro p-zerop (x) `(if (numberp ,x) (zerop ,x)))
+                 (defun p-simp (var x) (list :psimp-got var x))
+                 (defun p-cplus1 (c x)
+                   (cond ((null x) (if (p-zerop c) nil (cons 0 (cons c nil))))
+                         ((p-zerop (car x)) (p-plus c (cadr x)))
+                         (t (cons (car x) (cons (cadr x) (p-cplus1 c (cddr x)))))))
+                 (defun p-plus (x y)
+                   (cond ((p-coefp x) (list :pc x y))
+                         ((p-coefp y) (list :pc2 y x))
+                         ((eq (car x) (car y)) (list :eq x y))
+                         ((p-gp (car x) (car y)) (p-simp (car x) (p-cplus1 y (cdr x))))
+                         (t (p-simp (car y) (p-cplus1 x (cdr y))))))
+                 (setf (get 'x 'order) 1)
+                 (setf (get 'y 'order) 2)
+                 (p-cplus1 '(x 1 1 0 1) '(0 (y 1 1))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(:PSIMP-GOT Y (1 1 0 (X 1 1 0 1)))"
+    );
+}
+
+#[test]
+fn jit_truncate_ratio_preserves_multiple_values() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun ratio-digits (n)
+                   (let ((x (/ 355 113))
+                         (q 0)
+                         (r 0)
+                         (acc 0))
+                     (dotimes (i n acc)
+                       (multiple-value-setq (q r) (truncate x 1))
+                       (setf x (* r 10))
+                       (setf acc (+ (* acc 10) q)))))
+                 (ratio-digits 6))"#,
+        )
+        .unwrap();
+    assert_eq!(res.as_fixnum(), Some(314_159));
+}
