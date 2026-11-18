@@ -18,6 +18,8 @@ pub struct VectorMeta {
     pub string_chars: Option<Vec<char>>,
     /// Backing array and element offset when created with `:displaced-to`.
     pub displaced_to: Option<(Value, usize)>,
+    /// Multi-dimensional shape when rank != 1 (e.g. `(13, 512)` or `[]` for 0-D).
+    pub dimensions: Option<Vec<usize>>,
 }
 
 /// A 16-byte Common Lisp Cons cell stored contiguously inside `Vec<Cons>`.
@@ -797,6 +799,7 @@ impl Heap {
                 adjustable,
                 string_chars,
                 displaced_to: None,
+                dimensions: None,
             },
         );
         self.vectors.mark_dirty(idx);
@@ -866,6 +869,60 @@ impl Heap {
             SpecializedVector::F64(v) => Some(v.len()),
             SpecializedVector::I32(v) => Some(v.len()),
             SpecializedVector::U8(v) => Some(v.len()),
+        }
+    }
+
+    pub fn set_vector_dimensions(&mut self, val: Value, dims: Vec<usize>) {
+        if let Some((_, idx)) = val.as_vector() {
+            let total_size = self.vector_total_size(val).unwrap_or(0);
+            let meta = self.vector_meta.entry(idx).or_insert_with(|| VectorMeta {
+                total_size,
+                ..VectorMeta::default()
+            });
+            meta.dimensions = Some(dims);
+        }
+    }
+
+    #[inline]
+    pub fn vector_dimensions(&self, val: Value) -> Option<&[usize]> {
+        let (sub, idx) = val.as_vector()?;
+        if sub == 9 {
+            return None;
+        }
+        self.vector_meta.get(&idx)?.dimensions.as_deref()
+    }
+
+    pub fn compute_row_major_index(
+        &self,
+        val: Value,
+        subscripts: &[usize],
+    ) -> Result<usize, String> {
+        if let Some(dims) = self.vector_dimensions(val) {
+            if subscripts.len() != dims.len() {
+                return Err(format!(
+                    "Expected {} subscripts for array of rank {}, got {}",
+                    dims.len(),
+                    dims.len(),
+                    subscripts.len()
+                ));
+            }
+            let mut flat = 0usize;
+            for (&sub, &dim) in subscripts.iter().zip(dims.iter()) {
+                if sub >= dim {
+                    return Err(format!(
+                        "Array subscript {sub} out of bounds for dimension of size {dim}"
+                    ));
+                }
+                flat = flat * dim + sub;
+            }
+            Ok(flat)
+        } else if subscripts.len() == 1 {
+            Ok(subscripts[0])
+        } else {
+            Err(format!(
+                "Expected 1 subscript for 1-D vector, got {}",
+                subscripts.len()
+            ))
         }
     }
 
@@ -1220,6 +1277,7 @@ impl Heap {
                         adjustable: is_adjustable,
                         string_chars: Some(chars),
                         displaced_to: None,
+                        dimensions: None,
                     },
                 );
                 self.sync_char_prefix(target_idx);

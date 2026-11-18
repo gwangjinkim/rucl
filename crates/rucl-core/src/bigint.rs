@@ -345,14 +345,45 @@ impl BigInt {
     }
 
     pub fn gcd(&self, other: &Self) -> Self {
-        let mut a = self.abs();
-        let mut b = other.abs();
-        while !b.is_zero() {
-            let (_, r) = a.div_rem(&b).expect("b is non-zero");
-            a = b;
-            b = r;
+        if self.is_zero() {
+            return other.abs();
         }
-        a
+        if other.is_zero() {
+            return self.abs();
+        }
+        if self.limbs.len() <= 4 && other.limbs.len() <= 4 {
+            let mut a = limbs_to_u128(&self.limbs);
+            let mut b = limbs_to_u128(&other.limbs);
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            return Self::from_u128(a);
+        }
+        let mut a = self.limbs.clone();
+        let mut b = other.limbs.clone();
+        let tz_a = trailing_zeros_limbs(&a);
+        let tz_b = trailing_zeros_limbs(&b);
+        let common_tz = tz_a.min(tz_b);
+        shr_limbs_in_place(&mut a, tz_a);
+        shr_limbs_in_place(&mut b, tz_b);
+        loop {
+            match cmp_limbs(&a, &b) {
+                Ordering::Equal => break,
+                Ordering::Greater => std::mem::swap(&mut a, &mut b),
+                Ordering::Less => {}
+            }
+            sub_limbs_in_place(&mut b, &a);
+            let tz = trailing_zeros_limbs(&b);
+            shr_limbs_in_place(&mut b, tz);
+        }
+        let res = Self::from_parts(false, a);
+        if common_tz > 0 {
+            res.shl_bits(common_tz as u32)
+        } else {
+            res
+        }
     }
 
     pub fn lcm(&self, other: &Self) -> Self {
@@ -1044,6 +1075,67 @@ fn shr_limbs_small(limbs: &[u32], shift: u32) -> Vec<u32> {
         out.pop();
     }
     out
+}
+
+fn limbs_to_u128(limbs: &[u32]) -> u128 {
+    let mut val = 0_u128;
+    for (i, &w) in limbs.iter().take(4).enumerate() {
+        val |= u128::from(w) << (i * 32);
+    }
+    val
+}
+
+fn trailing_zeros_limbs(limbs: &[u32]) -> usize {
+    for (i, &w) in limbs.iter().enumerate() {
+        if w != 0 {
+            return i * 32 + w.trailing_zeros() as usize;
+        }
+    }
+    0
+}
+
+fn shr_limbs_in_place(limbs: &mut Vec<u32>, shift: usize) {
+    if shift == 0 || limbs.is_empty() {
+        return;
+    }
+    let word_shift = shift / 32;
+    let bit_shift = (shift % 32) as u32;
+    if word_shift >= limbs.len() {
+        limbs.clear();
+        return;
+    }
+    if word_shift > 0 {
+        limbs.drain(..word_shift);
+    }
+    if bit_shift > 0 {
+        for i in 0..limbs.len() {
+            let lo = limbs[i] >> bit_shift;
+            let hi = limbs.get(i + 1).map_or(0, |&w| w << (32 - bit_shift));
+            limbs[i] = lo | hi;
+        }
+    }
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+}
+
+/// Computes `a -= b` in-place assuming `a >= b`.
+fn sub_limbs_in_place(a: &mut Vec<u32>, b: &[u32]) {
+    let mut borrow = 0_i64;
+    for (i, ai) in a.iter_mut().enumerate() {
+        let bi = b.get(i).copied().unwrap_or(0);
+        let diff = i64::from(*ai) - i64::from(bi) - borrow;
+        if diff < 0 {
+            *ai = (diff + (1_i64 << 32)) as u32;
+            borrow = 1;
+        } else {
+            *ai = diff as u32;
+            borrow = 0;
+        }
+    }
+    while a.last() == Some(&0) {
+        a.pop();
+    }
 }
 
 /// Subtract `qhat * v` from `u_slice` (`len = v.len() + 1`); returns true if final borrow occurred.

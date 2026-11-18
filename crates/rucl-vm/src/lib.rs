@@ -5973,11 +5973,34 @@ impl Vm {
                 self.heap.conses.set_cdr(cid, new_val);
                 Ok(new_val)
             }
-            "AREF" | "ROW-MAJOR-AREF" | "SVREF" | "BIT" | "SBIT" => {
+            "ROW-MAJOR-AREF" => {
                 let arr = self.eval(p_items[1], env)?;
                 let idx_val = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
                 self.write_elem_place(arr, idx_val, new_val, 0, p_items[2])
+            }
+            "AREF" | "SVREF" | "BIT" | "SBIT" => {
+                let arr = self.eval(p_items[1], env)?;
+                if p_items.len() == 3 && self.heap.vector_dimensions(arr).is_none() {
+                    let idx_val = self.eval(p_items[2], env)?;
+                    let new_val = self.eval(val_expr, env)?;
+                    self.write_elem_place(arr, idx_val, new_val, 0, p_items[2])
+                } else {
+                    let mut subscripts = Vec::with_capacity(p_items.len().saturating_sub(2));
+                    for &sub_expr in &p_items[2..] {
+                        let sv = self.eval(sub_expr, env)?;
+                        let s = sv.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "Expected non-negative fixnum subscript", sv)
+                        })? as usize;
+                        subscripts.push(s);
+                    }
+                    let flat = self
+                        .heap
+                        .compute_row_major_index(arr, &subscripts)
+                        .map_err(|m| self.make_error("ERROR", &m, arr))?;
+                    let new_val = self.eval(val_expr, env)?;
+                    self.write_elem_place(arr, Value::from_fixnum(flat as i64), new_val, 0, p_items[2])
+                }
             }
             "CHAR" | "SCHAR" => {
                 let str_val = self.eval(p_items[1], env)?;
@@ -12067,6 +12090,7 @@ impl Vm {
         });
         self.def_builtin("MAKE-ARRAY", |vm, args| {
             let dim_arg = args.first().copied().unwrap_or(Value::from_fixnum(0));
+            let mut dims_vec: Option<Vec<usize>> = None;
             let total_len = if let Some(n) = dim_arg.as_fixnum() {
                 n.max(0) as usize
             } else if dim_arg.is_list() {
@@ -12074,9 +12098,15 @@ impl Vm {
                     .heap
                     .list_to_vec(dim_arg)
                     .map_err(|m| vm.make_error("TYPE-ERROR", &m, dim_arg))?;
-                dims.iter()
+                let parsed: Vec<usize> = dims
+                    .iter()
                     .map(|v| v.as_fixnum().unwrap_or(1).max(0) as usize)
-                    .product()
+                    .collect();
+                let prod = parsed.iter().copied().product();
+                if parsed.len() != 1 {
+                    dims_vec = Some(parsed);
+                }
+                prod
             } else {
                 0
             };
@@ -12170,6 +12200,9 @@ impl Vm {
                     vm.heap
                         .set_vector_displacement(res, target, displaced_offset);
                 }
+                if let Some(dims) = dims_vec {
+                    vm.heap.set_vector_dimensions(res, dims);
+                }
                 return Ok(res);
             }
             if matches!(
@@ -12208,6 +12241,9 @@ impl Vm {
                 if let Some(target) = displaced_to {
                     vm.heap
                         .set_vector_displacement(res, target, displaced_offset);
+                }
+                if let Some(dims) = dims_vec {
+                    vm.heap.set_vector_dimensions(res, dims);
                 }
                 return Ok(res);
             }
@@ -12301,6 +12337,9 @@ impl Vm {
             if let Some(target) = displaced_to {
                 vm.heap
                     .set_vector_displacement(res, target, displaced_offset);
+            }
+            if let Some(dims) = dims_vec {
+                vm.heap.set_vector_dimensions(res, dims);
             }
             Ok(res)
         });
@@ -12698,7 +12737,48 @@ impl Vm {
         });
         let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> =
             |vm, args| vm.read_array_elem(args[0], args[1], args[1]);
-        self.def_builtin("AREF", read_array_at);
+        self.def_builtin("AREF", |vm, args| {
+            if args.len() == 2 && vm.heap.vector_dimensions(args[0]).is_none() {
+                vm.read_array_elem(args[0], args[1], args[1])
+            } else if args.is_empty() {
+                Err(vm.make_error("PROGRAM-ERROR", "AREF requires an array", Value::NIL))
+            } else {
+                let mut subscripts = Vec::with_capacity(args.len().saturating_sub(1));
+                for &sv in &args[1..] {
+                    let s = sv.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected non-negative fixnum subscript", sv)
+                    })? as usize;
+                    subscripts.push(s);
+                }
+                let flat = vm
+                    .heap
+                    .compute_row_major_index(args[0], &subscripts)
+                    .map_err(|m| vm.make_error("ERROR", &m, args[0]))?;
+                let idx_val = Value::from_fixnum(flat as i64);
+                vm.read_array_elem(args[0], idx_val, args.get(1).copied().unwrap_or(idx_val))
+            }
+        });
+        self.def_builtin("ARRAY-ROW-MAJOR-INDEX", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ARRAY-ROW-MAJOR-INDEX requires an array",
+                    Value::NIL,
+                ));
+            }
+            let mut subscripts = Vec::with_capacity(args.len().saturating_sub(1));
+            for &sv in &args[1..] {
+                let s = sv.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Expected non-negative fixnum subscript", sv)
+                })? as usize;
+                subscripts.push(s);
+            }
+            let flat = vm
+                .heap
+                .compute_row_major_index(args[0], &subscripts)
+                .map_err(|m| vm.make_error("ERROR", &m, args[0]))?;
+            Ok(Value::from_fixnum(flat as i64))
+        });
         self.def_builtin("ROW-MAJOR-AREF", read_array_at);
         self.def_builtin("SVREF", read_array_at);
         self.def_builtin("ARRAY-DISPLACEMENT", |vm, args| {
@@ -12749,6 +12829,10 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
         });
         self.def_builtin("ARRAY-DIMENSIONS", |vm, args| {
+            if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
+                let vals: Vec<Value> = dims.iter().map(|&d| Value::from_fixnum(d as i64)).collect();
+                return Ok(vm.heap.list(&vals));
+            }
             let sz = vm
                 .heap
                 .vector_total_size(args[0])

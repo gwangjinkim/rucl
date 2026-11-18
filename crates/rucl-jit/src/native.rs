@@ -127,6 +127,8 @@ pub mod host_op {
                 | SIGNAL_CONDITION
                 | GETHASH
                 | VALUES
+                | FALLBACK_TRUNCATE2
+                | FALLBACK_FLOOR2
         )
     }
 
