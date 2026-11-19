@@ -3842,6 +3842,210 @@ impl Vm {
                     .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, v))
             }
         });
+        // Trigonometric, Hyperbolic, Bitwise, Complex, and Float-Rounding Math Builtins
+        self.def_builtin("TAN", |vm, args| vm.eval_unary_float_math(args, "TAN", f64::tan));
+        self.def_builtin("ASIN", |vm, args| vm.eval_unary_float_math(args, "ASIN", f64::asin));
+        self.def_builtin("ACOS", |vm, args| vm.eval_unary_float_math(args, "ACOS", f64::acos));
+        self.def_builtin("SINH", |vm, args| vm.eval_unary_float_math(args, "SINH", f64::sinh));
+        self.def_builtin("COSH", |vm, args| vm.eval_unary_float_math(args, "COSH", f64::cosh));
+        self.def_builtin("TANH", |vm, args| vm.eval_unary_float_math(args, "TANH", f64::tanh));
+        self.def_builtin("ASINH", |vm, args| vm.eval_unary_float_math(args, "ASINH", f64::asinh));
+        self.def_builtin("ACOSH", |vm, args| vm.eval_unary_float_math(args, "ACOSH", f64::acosh));
+        self.def_builtin("ATANH", |vm, args| vm.eval_unary_float_math(args, "ATANH", f64::atanh));
+        self.def_builtin("ATAN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ATAN requires 1 or 2 arguments", Value::NIL));
+            }
+            let y = vm.num_to_f64(args[0])?;
+            let is_double = vm.heap.get_double_f64(args[0]).is_some()
+                || args.get(1).is_some_and(|&x| vm.heap.get_double_f64(x).is_some());
+            let res = if let Some(&xv) = args.get(1) {
+                let x = vm.num_to_f64(xv)?;
+                y.atan2(x)
+            } else {
+                y.atan()
+            };
+            Ok(if is_double {
+                vm.heap.alloc_f64(res)
+            } else {
+                Value::from_f32(res as f32)
+            })
+        });
+        self.def_builtin("SIGNUM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SIGNUM requires 1 argument", Value::NIL));
+            }
+            let v = args[0];
+            if let Some(n) = vm.heap.get_bigint(v) {
+                return Ok(Value::from_fixnum(i64::from(n.signum())));
+            }
+            if let Some((num, _)) = vm.heap.get_ratio_big(v) {
+                return Ok(Value::from_fixnum(i64::from(num.signum())));
+            }
+            if let Some(f) = v.as_f32() {
+                let s = if f == 0.0 { f } else if f > 0.0 { 1.0 } else { -1.0 };
+                return Ok(Value::from_f32(s));
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let s = if d == 0.0 { d } else if d > 0.0 { 1.0 } else { -1.0 };
+                return Ok(vm.heap.alloc_f64(s));
+            }
+            if let Some((r, i)) = vm.heap.get_complex(v) {
+                let rf = vm.num_to_f64(r)?;
+                let if_ = vm.num_to_f64(i)?;
+                let mag = rf.hypot(if_);
+                if mag == 0.0 {
+                    return Ok(v);
+                }
+                let nr = vm.heap.alloc_f64(rf / mag);
+                let ni = vm.heap.alloc_f64(if_ / mag);
+                return Ok(vm.heap.alloc_complex(nr, ni));
+            }
+            Err(vm.make_error("TYPE-ERROR", "SIGNUM expects a NUMBER", v))
+        });
+        self.def_builtin("PHASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PHASE requires 1 argument", Value::NIL));
+            }
+            let v = args[0];
+            if let Some((r, i)) = vm.heap.get_complex(v) {
+                let rf = vm.num_to_f64(r)?;
+                let if_ = vm.num_to_f64(i)?;
+                let is_double = vm.heap.get_double_f64(r).is_some()
+                    || vm.heap.get_double_f64(i).is_some();
+                let res = if_.atan2(rf);
+                return Ok(if is_double {
+                    vm.heap.alloc_f64(res)
+                } else {
+                    Value::from_f32(res as f32)
+                });
+            }
+            let x = vm.num_to_f64(v)?;
+            let is_double = vm.heap.get_double_f64(v).is_some();
+            let res = if x < 0.0 || (x == 0.0 && x.is_sign_negative()) {
+                std::f64::consts::PI
+            } else {
+                0.0
+            };
+            Ok(if is_double {
+                vm.heap.alloc_f64(res)
+            } else {
+                Value::from_f32(res as f32)
+            })
+        });
+        self.def_builtin("CIS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CIS requires 1 argument", Value::NIL));
+            }
+            let x = vm.num_to_f64(args[0])?;
+            let is_double = vm.heap.get_double_f64(args[0]).is_some();
+            let (re, im) = if is_double {
+                (vm.heap.alloc_f64(x.cos()), vm.heap.alloc_f64(x.sin()))
+            } else {
+                (Value::from_f32(x.cos() as f32), Value::from_f32(x.sin() as f32))
+            };
+            Ok(vm.heap.alloc_complex(re, im))
+        });
+        self.def_builtin("UPGRADED-COMPLEX-PART-TYPE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UPGRADED-COMPLEX-PART-TYPE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(vm.heap.symbols.intern_cl("REAL"))
+        });
+        self.def_builtin("LOGEQV", |vm, args| {
+            let mut acc = BigInt::from_i64(-1);
+            for &a in args {
+                let n = vm.heap.get_bigint(a).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "LOGEQV expects INTEGER", a)
+                })?;
+                acc = acc.bitxor(&n).bitnot();
+            }
+            Ok(vm.heap.alloc_bigint(acc))
+        });
+        self.def_builtin("LOGNAND", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGNAND requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNAND expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNAND expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitand(&b).bitnot()))
+        });
+        self.def_builtin("LOGNOR", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGNOR requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNOR expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNOR expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitor(&b).bitnot()))
+        });
+        self.def_builtin("LOGANDC1", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGANDC1 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC1 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC1 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitnot().bitand(&b)))
+        });
+        self.def_builtin("LOGANDC2", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGANDC2 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC2 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC2 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitand(&b.bitnot())))
+        });
+        self.def_builtin("LOGORC1", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGORC1 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC1 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC1 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitnot().bitor(&b)))
+        });
+        self.def_builtin("LOGORC2", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGORC2 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC2 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC2 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitor(&b.bitnot())))
+        });
+        self.def_builtin("LOGTEST", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGTEST requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGTEST expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGTEST expects INTEGER", args[1]))?;
+            Ok(if !a.bitand(&b).is_zero() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("MASK-FIELD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MASK-FIELD requires 2 arguments", Value::NIL));
+            }
+            let (size, pos) = byte_spec_parts(vm, args[0]);
+            let integer = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "MASK-FIELD expects INTEGER", args[1]))?;
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one()).shl_bits(pos);
+            Ok(vm.heap.alloc_bigint(integer.bitand(&mask)))
+        });
+        self.def_builtin("DEPOSIT-FIELD", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DEPOSIT-FIELD requires 3 arguments", Value::NIL));
+            }
+            let newbyte = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "DEPOSIT-FIELD expects INTEGER", args[0]))?;
+            let (size, pos) = byte_spec_parts(vm, args[1]);
+            let integer = vm.heap.get_bigint(args[2]).ok_or_else(|| vm.make_error("TYPE-ERROR", "DEPOSIT-FIELD expects INTEGER", args[2]))?;
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one()).shl_bits(pos);
+            let res = integer.bitand(&mask.bitnot()).bitor(&newbyte.bitand(&mask));
+            Ok(vm.heap.alloc_bigint(res))
+        });
+        self.def_builtin("FFLOOR", |vm, args| vm.eval_float_round(args, 0));
+        self.def_builtin("FTRUNCATE", |vm, args| vm.eval_float_round(args, 1));
+        self.def_builtin("FCEILING", |vm, args| vm.eval_float_round(args, 2));
+        self.def_builtin("FROUND", |vm, args| vm.eval_float_round(args, 3));
         self.def_builtin("EQUALP", |vm, args| {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "EQUALP requires 2 arguments", Value::NIL));
@@ -5578,5 +5782,65 @@ impl Vm {
             self.write_array_elem(res, i, val, res)?;
         }
         Ok(res)
+    }
+
+    fn eval_unary_float_math(
+        &mut self,
+        args: &[Value],
+        name: &str,
+        op: fn(f64) -> f64,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("{name} requires 1 argument"),
+                Value::NIL,
+            ));
+        }
+        let v = args[0];
+        let x = self.num_to_f64(v)?;
+        let res = op(x);
+        if self.heap.get_double_f64(v).is_some() {
+            Ok(self.heap.alloc_f64(res))
+        } else {
+            Ok(Value::from_f32(res as f32))
+        }
+    }
+
+    fn eval_float_round(
+        &mut self,
+        args: &[Value],
+        mode: u8,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FFLOOR/FCEILING/FTRUNCATE/FROUND requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let a_val = args[0];
+        let b_val = args.get(1).copied().unwrap_or_else(|| Value::from_fixnum(1));
+        let x = self.num_to_f64(a_val)?;
+        let d = self.num_to_f64(b_val)?;
+        if d == 0.0 {
+            return Err(self.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+        }
+        let q = match mode {
+            0 => (x / d).floor(),
+            1 => (x / d).trunc(),
+            2 => (x / d).ceil(),
+            _ => (x / d).round_ties_even(),
+        };
+        let r = x - q * d;
+        let is_double = self.heap.get_double_f64(a_val).is_some()
+            || self.heap.get_double_f64(b_val).is_some();
+        let (qv, rv) = if is_double {
+            (self.heap.alloc_f64(q), self.heap.alloc_f64(r))
+        } else {
+            (Value::from_f32(q as f32), Value::from_f32(r as f32))
+        };
+        self.multiple_values = vec![qv, rv];
+        Ok(qv)
     }
 }
