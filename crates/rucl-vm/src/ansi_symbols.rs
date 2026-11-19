@@ -1915,15 +1915,128 @@ impl Vm {
             }
         });
         self.def_builtin("NAMESTRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = vm.heap.princ(args[0]);
             Ok(vm.heap.alloc_str(&s))
         });
+        self.def_builtin("HOST-NAMESTRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "HOST-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            Ok(vm.heap.alloc_str(""))
+        });
+        self.def_builtin("ENOUGH-NAMESTRING", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ENOUGH-NAMESTRING requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let p = vm.heap.princ(args[0]);
+            let def = if let Some(&d) = args.get(1) {
+                vm.heap.princ(d)
+            } else {
+                let cl_pkg = vm.heap.symbols.cl_pkg;
+                vm.heap
+                    .symbols
+                    .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
+                    .and_then(|(s, _)| vm.heap.get_str(vm.heap.symbols.get(s).value))
+                    .unwrap_or_default()
+            };
+            let enough = if !def.is_empty() && p.starts_with(&def) {
+                &p[def.len()..]
+            } else if let Some((ddir, _, _)) = (!def.is_empty()).then(|| split_posix_path(&def))
+                && let Some(dir) = ddir
+                && p.starts_with(&dir)
+            {
+                &p[dir.len()..]
+            } else {
+                &p
+            };
+            Ok(vm.heap.alloc_str(enough))
+        });
+        self.def_builtin("WILD-PATHNAME-P", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WILD-PATHNAME-P requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            let wild = p.contains('*') || p.contains('?');
+            Ok(if wild { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("PARSE-NAMESTRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARSE-NAMESTRING requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected string in PARSE-NAMESTRING", args[0])
+            })?;
+            let chars: Vec<char> = s.chars().collect();
+            let mut start_val: Option<Value> = None;
+            let mut end_val: Option<Value> = None;
+            if args.len() > 3 {
+                if !(args.len() - 3).is_multiple_of(2) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Odd keyword arguments in PARSE-NAMESTRING",
+                        Value::NIL,
+                    ));
+                }
+                for pair in args[3..].as_chunks::<2>().0 {
+                    match vm.designator_str(pair[0]).as_str() {
+                        "START" => start_val = Some(pair[1]),
+                        "END" => end_val = Some(pair[1]),
+                        _ => {}
+                    }
+                }
+            }
+            let (start, end) = vm.parse_seq_bounds(chars.len(), start_val, end_val, args[0])?;
+            let sub: String = chars[start..end].iter().collect();
+            let pval = vm.heap.alloc_str(&sub);
+            let pos = Value::from_fixnum(end as i64);
+            vm.multiple_values = vec![pval, pos];
+            Ok(pval)
+        });
         self.def_builtin("FILE-NAMESTRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FILE-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = vm.heap.get_str(args[0]).unwrap_or_default();
             let fname = s.rsplit('/').next().unwrap_or(&s);
             Ok(vm.heap.alloc_str(fname))
         });
         self.def_builtin("DIRECTORY-NAMESTRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DIRECTORY-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = vm.heap.get_str(args[0]).unwrap_or_default();
             let dir = match s.rfind('/') {
                 Some(idx) => &s[..=idx],
@@ -1968,7 +2081,7 @@ impl Vm {
             }
         }
         self.def_builtin("PATHNAME", |vm, args| {
-            if args.is_empty() {
+            if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME requires 1 argument", Value::NIL));
             }
             let s = vm.heap.get_str(args[0]).ok_or_else(|| {
@@ -1977,17 +2090,38 @@ impl Vm {
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("PATHNAMEP", |vm, args| {
-            Ok(if args.first().copied().and_then(|v| vm.heap.get_str(v)).is_some() {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAMEP requires 1 argument", Value::NIL));
+            }
+            Ok(if vm.heap.get_str(args[0]).is_some() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("PATHNAME-HOST", |_vm, _args| Ok(Value::NIL));
-        self.def_builtin("PATHNAME-DEVICE", |_vm, _args| Ok(Value::NIL));
-        self.def_builtin("PATHNAME-VERSION", |_vm, _args| Ok(Value::NIL));
+        self.def_builtin("PATHNAME-HOST", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-HOST requires 1 to 3 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PATHNAME-DEVICE", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DEVICE requires 1 to 3 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PATHNAME-VERSION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-VERSION requires 1 argument", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
         self.def_builtin("PATHNAME-DIRECTORY", |vm, args| {
-            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DIRECTORY requires 1 to 3 arguments", Value::NIL));
+            }
+            let s = vm.heap.get_str(args[0]).unwrap_or_default();
             let Some(slash_idx) = s.rfind('/') else {
                 return Ok(Value::NIL);
             };
@@ -2009,7 +2143,10 @@ impl Vm {
             Ok(vm.heap.list(&items))
         });
         self.def_builtin("PATHNAME-NAME", |vm, args| {
-            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-NAME requires 1 to 3 arguments", Value::NIL));
+            }
+            let s = vm.heap.get_str(args[0]).unwrap_or_default();
             let fname = s.rsplit('/').next().unwrap_or("");
             if fname.is_empty() {
                 return Ok(Value::NIL);
@@ -2025,7 +2162,10 @@ impl Vm {
             }
         });
         self.def_builtin("PATHNAME-TYPE", |vm, args| {
-            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-TYPE requires 1 to 3 arguments", Value::NIL));
+            }
+            let s = vm.heap.get_str(args[0]).unwrap_or_default();
             let fname = s.rsplit('/').next().unwrap_or("");
             match fname.rfind('.') {
                 Some(dot) if dot > 0 && dot + 1 < fname.len() => {
@@ -2035,6 +2175,13 @@ impl Vm {
             }
         });
         self.def_builtin("MAKE-PATHNAME", |vm, args| {
+            if !args.len().is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-PATHNAME expects keyword/value pairs",
+                    Value::NIL,
+                ));
+            }
             let mut dir_str: Option<String> = None;
             let mut name_str: Option<String> = None;
             let mut type_str: Option<String> = None;
@@ -2115,7 +2262,14 @@ impl Vm {
             )))
         });
         self.def_builtin("MERGE-PATHNAMES", |vm, args| {
-            let p = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MERGE-PATHNAMES requires 1 to 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let p = vm.heap.get_str(args[0]).unwrap_or_default();
             let def = if let Some(&d) = args.get(1) {
                 vm.heap.get_str(d).unwrap_or_default()
             } else {
@@ -2144,6 +2298,9 @@ impl Vm {
             )))
         });
         self.def_builtin("TRUENAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TRUENAME requires 1 argument", Value::NIL));
+            }
             let p = vm.heap.get_str(args[0]).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
             })?;
@@ -2154,6 +2311,9 @@ impl Vm {
             Ok(vm.heap.alloc_str(&canon.to_string_lossy()))
         });
         self.def_builtin("FILE-WRITE-DATE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FILE-WRITE-DATE requires 1 argument", Value::NIL));
+            }
             let p = vm.heap.get_str(args[0]).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
             })?;
@@ -2171,6 +2331,9 @@ impl Vm {
             Ok(Value::from_fixnum((unix_secs + 2_208_988_800) as i64))
         });
         self.def_builtin("DELETE-FILE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DELETE-FILE requires 1 argument", Value::NIL));
+            }
             let p = vm.heap.get_str(args[0]).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
             })?;
@@ -2181,6 +2344,9 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("ENSURE-DIRECTORIES-EXIST", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "ENSURE-DIRECTORIES-EXIST requires pathspec and keyword pairs", Value::NIL));
+            }
             let p = vm.heap.get_str(args[0]).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
             })?;
@@ -2204,6 +2370,9 @@ impl Vm {
             Ok(args[0])
         });
         self.def_builtin("TYPE-OF", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TYPE-OF requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             let name = match v.tag() {
                 Tag::Fixnum => "FIXNUM",
@@ -2553,8 +2722,15 @@ impl Vm {
             Ok(d_list)
         });
         self.def_builtin("DOCUMENTATION", |vm, args| {
-            let obj = args.first().copied().unwrap_or(Value::NIL);
-            let doc_ty = args.get(1).copied().unwrap_or(Value::NIL);
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DOCUMENTATION requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let doc_ty = args[1];
             Ok(match vm.get_documentation(obj, doc_ty) {
                 Some(s) => vm.heap.alloc_str(&s),
                 None => Value::NIL,
@@ -4512,7 +4688,6 @@ impl Vm {
                    (when ,found (setf ,place ,new-plist))
                    ,found)))
 
-            (defun nsubstitute (new old seq) (substitute new old seq))
             (defun nunion (l1 l2 &rest keys) (apply #'union l1 l2 keys))
             (defun nintersection (l1 l2 &rest keys) (apply #'intersection l1 l2 keys))
             (defun nset-difference (l1 l2 &rest keys) (apply #'set-difference l1 l2 keys))

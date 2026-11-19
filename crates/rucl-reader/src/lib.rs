@@ -540,19 +540,24 @@ impl<'a> Reader<'a> {
                 Ok(Some(heap.alloc_vector(elems)))
             }
             b'\\' => {
-                // Character literal `#\a`, `#\Space`, `#\Newline`, `#\Tab`
+                // Character literal `#\a`, `#\Space`, `#\Newline`, `#\Tab`, or UTF-8 chars
                 let tok_start = self.pos;
-                if let Some(first) = self.bump() {
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
-                            self.bump();
-                        } else {
-                            break;
+                if let Some(first_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
+                    for _ in 0..first_ch.len_utf8() {
+                        self.bump();
+                    }
+                    if first_ch.is_ascii() {
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
+                                self.bump();
+                            } else {
+                                break;
+                            }
                         }
                     }
                     let name = &self.src[tok_start..self.pos];
-                    let ch = if name.len() == 1 {
-                        first as char
+                    let ch = if name.chars().nth(1).is_none() {
+                        first_ch
                     } else {
                         match name.to_ascii_lowercase().as_str() {
                             "space" => ' ',
@@ -563,7 +568,7 @@ impl<'a> Reader<'a> {
                             "page" => '\x0c',
                             "rubout" => '\x7f',
                             "nul" | "null" => '\0',
-                            _ => name.chars().next().unwrap_or(first as char),
+                            _ => first_ch,
                         }
                     };
                     Ok(Some(Value::from_char(ch)))
@@ -604,7 +609,7 @@ impl<'a> Reader<'a> {
             }
             b':' => {
                 // Uninterned gensym `#:G1`
-                let (tok, _) = self.read_symbol_token();
+                let (tok, _, _) = self.read_symbol_token();
                 let sym = ctx.heap_mut().symbols.make_uninterned(&tok);
                 Ok(Some(sym))
             }
@@ -795,7 +800,7 @@ impl<'a> Reader<'a> {
         s_col: u32,
         heap: &mut Heap,
     ) -> Result<Value, ReadError> {
-        let (tok, _) = self.read_symbol_token();
+        let (tok, _, _) = self.read_symbol_token();
         if let Some((lhs, rhs)) = tok.split_once('/')
             && !rhs.starts_with(['+', '-'])
             && let (Some(num), Some(den)) = (
@@ -819,10 +824,11 @@ impl<'a> Reader<'a> {
             })
     }
 
-    fn read_symbol_token(&mut self) -> (String, bool) {
+    fn read_symbol_token(&mut self) -> (String, bool, Option<(usize, usize)>) {
         let mut tok = String::new();
         let mut in_bars = false;
         let mut has_escape = false;
+        let mut unescaped_colon: Option<(usize, usize)> = None;
         while let Some(b) = self.peek() {
             if !in_bars
                 && (b.is_ascii_whitespace()
@@ -841,15 +847,28 @@ impl<'a> Reader<'a> {
                 in_bars = !in_bars;
             } else if in_bars {
                 tok.push(b as char);
+            } else if b == b':' {
+                let colon_pos = tok.len();
+                tok.push(':');
+                let clen = if self.peek() == Some(b':') {
+                    self.bump();
+                    tok.push(':');
+                    2
+                } else {
+                    1
+                };
+                if unescaped_colon.is_none() {
+                    unescaped_colon = Some((colon_pos, clen));
+                }
             } else {
                 tok.push((b as char).to_ascii_uppercase());
             }
         }
-        (tok, has_escape)
+        (tok, has_escape, unescaped_colon)
     }
 
     fn read_atom_or_number(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
-        let (raw_tok, has_escape) = self.read_symbol_token();
+        let (raw_tok, has_escape, unescaped_colon) = self.read_symbol_token();
         // Common Lisp `1+` and `1-` are standard functions, not numbers!
         // Escaped tokens (`\123`, `|123|`) always read as symbols, never numbers.
         if !has_escape && raw_tok != "1+" && raw_tok != "1-" {
@@ -907,7 +926,27 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(heap.symbols.intern(&raw_tok))
+        match unescaped_colon {
+            None => {
+                let id = heap.symbols.intern_in(heap.symbols.current_pkg, &raw_tok);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+            Some((0, clen)) => {
+                let kw = &raw_tok[clen..];
+                let id = heap.symbols.intern_in(heap.symbols.keyword_pkg, kw);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+            Some((cpos, clen)) => {
+                let pkg_part = &raw_tok[..cpos];
+                let sym_part = &raw_tok[cpos + clen..];
+                let pkg = heap
+                    .symbols
+                    .find_package(pkg_part)
+                    .unwrap_or(heap.symbols.current_pkg);
+                let id = heap.symbols.intern_in(pkg, sym_part);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+        }
     }
 }
 

@@ -211,3 +211,129 @@ fn ansi_control_error_on_missing_throw_or_go_and_index_error_hierarchy() {
         "(:CAUGHT-THROW :CAUGHT-GO :CAUGHT-INDEX)"
     );
 }
+
+#[test]
+fn sbcl_array_and_bit_ops_with_sb_c_rust() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 ;; Adapted from SBCL tests/array.pure.lisp + SB-C-RUST compiler inspection
+                 (let* ((a2 (make-array '(2 3) :initial-contents '((1 2 3) (4 5 6))))
+                        (b1 #*1010)
+                        (b2 #*1100)
+                        (dest (make-array 4 :element-type 'bit :initial-element 0))
+                        (bv0 (make-array nil :element-type 'bit :initial-element 1))
+                        (adj (make-array 3 :adjustable t :initial-contents '(7 8 9))))
+                   (defun bit-kernel (x y)
+                     (bit-xor (bit-and x y) (bit-not x)))
+                   (bit-ior b1 b2 dest)
+                   (list (aref a2 1 2)
+                         (array-in-bounds-p a2 1 2)
+                         (array-in-bounds-p a2 2 0)
+                         (equalp (bit-and b1 b2) #*1000)
+                         (equalp dest #*1110)
+                         (equalp (bit-eqv b1 b2) #*1001)
+                         (equalp (bit-nand b1 b2) #*0111)
+                         (equalp (bit-nor b1 b2) #*0001)
+                         (equalp (bit-andc1 b1 b2) #*0100)
+                         (equalp (bit-andc2 b1 b2) #*0010)
+                         (equalp (bit-orc1 b1 b2) #*1101)
+                         (equalp (bit-orc2 b1 b2) #*1011)
+                         (aref (bit-not bv0))
+                         (equalp (bit-kernel b1 b2) #*1101)
+                         (typep #(1 2) 'simple-vector)
+                         (typep adj 'simple-vector)
+                         (typep "abc" 'simple-vector)
+                         (typep #*10 'bit-vector)
+                         (typep a2 'simple-array)
+                         (>= (sb-c-rust:function-tier #'bit-kernel) 1)
+                         (consp (sb-c-rust:bytecode-op-names #'bit-kernel))
+                         (>= (getf (sb-c-rust:compiler-info #'bit-kernel) :tier) 1))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(6 T NIL T T T T T T T T T 0 T T NIL NIL T T T T T)"
+    );
+}
+
+#[test]
+fn sbcl_sequence_ops_with_sb_c_rust() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 ;; Adapted from SBCL tests/seq.pure.lisp + SB-C-RUST inspection
+                 (defun seq-kernel (xs ys)
+                   (mismatch xs ys :from-end t :key #'abs))
+                 (let ((v1 (vector 1 2 3 2 4))
+                       (fp (make-array 5 :fill-pointer 0 :initial-element nil))
+                       (s1 (copy-seq "abacad")))
+                   (nsubstitute #\X #\a s1 :start 1 :count 2)
+                   (fill v1 9 :start 1 :end 4)
+                   (map-into fp #'+ '(1 2 3) '(10 20 30 40))
+                   (list (substitute 99 2 '(1 2 3 2 4) :count 1 :from-end t)
+                         (substitute-if 0 #'evenp '(1 2 3 4 5))
+                         (substitute-if-not 0 #'oddp '(1 2 3 4 5))
+                         s1
+                         (equalp v1 #(1 9 9 9 4))
+                         (mismatch '(1 2 3 4) '(1 2 9 4))
+                         (seq-kernel '(1 -2 3) '(9 2 3))
+                         (merge 'list '((1 a) (3 b)) '((2 c) (3 d)) #'< :key #'car)
+                         (equalp fp #(11 22 33))
+                         (fill-pointer fp)
+                         (>= (sb-c-rust:function-tier #'seq-kernel) 1)
+                         (>= (sb-c-rust:bytecode-length #'seq-kernel) 1))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "((1 2 3 99 4) (1 0 3 0 5) (1 0 3 0 5) \"abXcXd\" T 2 1 ((1 A) (2 C) (3 B) (3 D)) T 3 T T)"
+    );
+}
+
+#[test]
+fn sbcl_float_and_math_tower_with_sb_c_rust() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 ;; Adapted from SBCL tests/float.pure.lisp & tests/arith.pure.lisp
+                 (defun ieee-round-check (x)
+                   (multiple-value-bind (sig exp sgn) (decode-float x)
+                     (list (float-radix x)
+                           (float-digits x)
+                           (float-precision x)
+                           (float-sign -3.0d0 2.0d0)
+                           (scale-float (* sig sgn) exp))))
+                 (list (ieee-round-check 1.5d0)
+                       (rational 0.5)
+                       (rational -1.25d0)
+                       (multiple-value-list (ffloor 5.5 2.0))
+                       (multiple-value-list (fceiling -5.5 2.0))
+                       (multiple-value-list (ftruncate -5.5 2.0))
+                       (multiple-value-list (fround 5.0 2.0))
+                       (signum -42)
+                       (signum 3/4)
+                       (= (phase -1.0d0) pi)
+                       (< (abs (- (realpart (cis 0.0d0)) 1.0d0)) 1d-12)
+                       (logeqv -1 0)
+                       (lognand 6 3)
+                       (lognor 6 3)
+                       (logandc1 3 6)
+                       (logandc2 6 3)
+                       (logorc1 3 6)
+                       (logorc2 6 3)
+                       (logtest 6 2)
+                       (logtest 4 2)
+                       (mask-field (byte 4 4) #xFF)
+                       (deposit-field #x30 (byte 4 4) #xFF)
+                       (>= (sb-c-rust:function-tier #'ieee-round-check) 1)))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "((2 53 53 -2.0 1.5) 1/2 -5/4 (2.0 1.5) (-2.0 -1.5) (-2.0 -1.5) (2.0 1.0) -1 1 T T 0 -3 -8 4 4 -2 -2 T NIL 240 63 T)"
+    );
+}

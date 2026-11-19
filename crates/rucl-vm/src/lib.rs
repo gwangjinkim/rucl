@@ -6361,6 +6361,13 @@ impl Vm {
                     sub_vals[0] = new_val;
                     self.apply_function(setf_fn, &sub_vals, env)
                 } else if let Some(&slot_sym) = self.accessor_slots.get(&op_sym) {
+                    if p_items.len() != 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Accessor SETF place requires 1 argument",
+                            place,
+                        ));
+                    }
                     let inst = self.eval(p_items[1], env)?;
                     let new_val = self.eval(val_expr, env)?;
                     self.write_instance_slot(inst, slot_sym, new_val, place)?;
@@ -7874,37 +7881,107 @@ impl Vm {
     }
 
     fn register_builtin_classes(&mut self) {
-        self.package_class_id = self.register_builtin_class_hierarchy("PACKAGE", &[]);
-        self.register_builtin_class_hierarchy("SEQUENCE", &[]);
-        self.register_builtin_class_hierarchy("ARRAY", &[]);
-        self.register_builtin_class_hierarchy("VECTOR", &["ARRAY", "SEQUENCE"]);
-        self.register_builtin_class_hierarchy("STRING", &["VECTOR", "ARRAY", "SEQUENCE"]);
+        self.register_builtin_class_hierarchy("T", &[]);
+        self.register_builtin_class_hierarchy("SLOT-OBJECT", &["T"]);
+        self.register_builtin_class_hierarchy("STANDARD-OBJECT", &["SLOT-OBJECT", "T"]);
+        self.register_builtin_class_hierarchy("STRUCTURE-OBJECT", &["SLOT-OBJECT", "T"]);
+        self.register_builtin_class_hierarchy("CLASS", &["STANDARD-OBJECT", "T"]);
+        self.register_builtin_class_hierarchy(
+            "STANDARD-CLASS",
+            &["CLASS", "STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "BUILT-IN-CLASS",
+            &["CLASS", "STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "STRUCTURE-CLASS",
+            &["CLASS", "STANDARD-OBJECT", "T"],
+        );
+        self.package_class_id = self.register_builtin_class_hierarchy("PACKAGE", &["T"]);
+        self.register_builtin_class_hierarchy("SEQUENCE", &["T"]);
+        self.register_builtin_class_hierarchy("ARRAY", &["T"]);
+        self.register_builtin_class_hierarchy("SIMPLE-ARRAY", &["ARRAY", "T"]);
+        self.register_builtin_class_hierarchy("VECTOR", &["ARRAY", "SEQUENCE", "T"]);
+        self.register_builtin_class_hierarchy(
+            "SIMPLE-VECTOR",
+            &["VECTOR", "SIMPLE-ARRAY", "ARRAY", "SEQUENCE", "T"],
+        );
+        self.register_builtin_class_hierarchy("BIT-VECTOR", &["VECTOR", "ARRAY", "SEQUENCE", "T"]);
+        self.register_builtin_class_hierarchy(
+            "SIMPLE-BIT-VECTOR",
+            &["BIT-VECTOR", "VECTOR", "SIMPLE-ARRAY", "ARRAY", "SEQUENCE", "T"],
+        );
+        self.register_builtin_class_hierarchy("STRING", &["VECTOR", "ARRAY", "SEQUENCE", "T"]);
         self.register_builtin_class_hierarchy(
             "SIMPLE-STRING",
-            &["STRING", "VECTOR", "ARRAY", "SEQUENCE"],
+            &["STRING", "VECTOR", "SIMPLE-ARRAY", "ARRAY", "SEQUENCE", "T"],
         );
-        self.register_builtin_class_hierarchy("LIST", &["SEQUENCE"]);
-        self.register_builtin_class_hierarchy("CONS", &["LIST", "SEQUENCE"]);
-        self.register_builtin_class_hierarchy("SYMBOL", &[]);
-        self.register_builtin_class_hierarchy("NULL", &["SYMBOL", "LIST", "SEQUENCE"]);
-        self.register_builtin_class_hierarchy("NUMBER", &[]);
-        self.register_builtin_class_hierarchy("REAL", &["NUMBER"]);
-        self.register_builtin_class_hierarchy("RATIONAL", &["REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("INTEGER", &["RATIONAL", "REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("FIXNUM", &["INTEGER", "RATIONAL", "REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("RATIO", &["RATIONAL", "REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("FLOAT", &["REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("SINGLE-FLOAT", &["FLOAT", "REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("DOUBLE-FLOAT", &["FLOAT", "REAL", "NUMBER"]);
-        self.register_builtin_class_hierarchy("COMPLEX", &["NUMBER"]);
-        self.register_builtin_class_hierarchy("CHARACTER", &[]);
-        self.register_builtin_class_hierarchy("HASH-TABLE", &[]);
-        self.register_builtin_class_hierarchy("FUNCTION", &[]);
-        self.register_builtin_class_hierarchy("STREAM", &[]);
-        self.register_builtin_class_hierarchy("CONDITION", &[]);
-        self.register_builtin_class_hierarchy("SERIOUS-CONDITION", &["CONDITION"]);
-        self.register_builtin_class_hierarchy("WARNING", &["CONDITION"]);
-        self.register_builtin_class_hierarchy("ERROR", &["SERIOUS-CONDITION", "CONDITION"]);
+        self.register_builtin_class_hierarchy(
+            "BASE-STRING",
+            &["STRING", "VECTOR", "ARRAY", "SEQUENCE", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "SIMPLE-BASE-STRING",
+            &["BASE-STRING", "SIMPLE-STRING", "STRING", "VECTOR", "SIMPLE-ARRAY", "ARRAY", "SEQUENCE", "T"],
+        );
+        self.register_builtin_class_hierarchy("LIST", &["SEQUENCE", "T"]);
+        self.register_builtin_class_hierarchy("CONS", &["LIST", "SEQUENCE", "T"]);
+        self.register_builtin_class_hierarchy("SYMBOL", &["T"]);
+        self.register_builtin_class_hierarchy("KEYWORD", &["SYMBOL", "T"]);
+        self.register_builtin_class_hierarchy("NULL", &["SYMBOL", "LIST", "SEQUENCE", "T"]);
+        self.register_builtin_class_hierarchy("NUMBER", &["T"]);
+        self.register_builtin_class_hierarchy("REAL", &["NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("RATIONAL", &["REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("INTEGER", &["RATIONAL", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("FIXNUM", &["INTEGER", "RATIONAL", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("BIGNUM", &["INTEGER", "RATIONAL", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("RATIO", &["RATIONAL", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("FLOAT", &["REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("SHORT-FLOAT", &["FLOAT", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("SINGLE-FLOAT", &["FLOAT", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("DOUBLE-FLOAT", &["FLOAT", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("LONG-FLOAT", &["FLOAT", "REAL", "NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("COMPLEX", &["NUMBER", "T"]);
+        self.register_builtin_class_hierarchy("CHARACTER", &["T"]);
+        self.register_builtin_class_hierarchy("BASE-CHAR", &["CHARACTER", "T"]);
+        self.register_builtin_class_hierarchy("STANDARD-CHAR", &["BASE-CHAR", "CHARACTER", "T"]);
+        self.register_builtin_class_hierarchy("HASH-TABLE", &["T"]);
+        self.register_builtin_class_hierarchy("PATHNAME", &["T"]);
+        self.register_builtin_class_hierarchy("LOGICAL-PATHNAME", &["PATHNAME", "T"]);
+        self.register_builtin_class_hierarchy("READTABLE", &["T"]);
+        self.register_builtin_class_hierarchy("RANDOM-STATE", &["T"]);
+        self.register_builtin_class_hierarchy("FUNCTION", &["T"]);
+        self.register_builtin_class_hierarchy("COMPILED-FUNCTION", &["FUNCTION", "T"]);
+        self.register_builtin_class_hierarchy("METHOD", &["STANDARD-OBJECT", "T"]);
+        self.register_builtin_class_hierarchy(
+            "STANDARD-METHOD",
+            &["METHOD", "STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "METHOD-COMBINATION",
+            &["STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "GENERIC-FUNCTION",
+            &["FUNCTION", "STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy(
+            "STANDARD-GENERIC-FUNCTION",
+            &["GENERIC-FUNCTION", "FUNCTION", "STANDARD-OBJECT", "T"],
+        );
+        self.register_builtin_class_hierarchy("STREAM", &["T"]);
+        self.register_builtin_class_hierarchy("FILE-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("STRING-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("BROADCAST-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("CONCATENATED-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("ECHO-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("SYNONYM-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("TWO-WAY-STREAM", &["STREAM", "T"]);
+        self.register_builtin_class_hierarchy("CONDITION", &["T"]);
+        self.register_builtin_class_hierarchy("SERIOUS-CONDITION", &["CONDITION", "T"]);
+        self.register_builtin_class_hierarchy("WARNING", &["CONDITION", "T"]);
+        self.register_builtin_class_hierarchy("ERROR", &["SERIOUS-CONDITION", "CONDITION", "T"]);
         let sc_cid = self.register_builtin_class_hierarchy("SIMPLE-CONDITION", &["CONDITION"]);
         {
             let kw_pkg = self.heap.symbols.keyword_pkg;
@@ -8046,7 +8123,39 @@ impl Vm {
             &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
         self.register_builtin_class_hierarchy("STYLE-WARNING", &["WARNING", "CONDITION"]);
-        self.restart_class_id = self.register_builtin_class_hierarchy("RESTART", &[]);
+        self.register_builtin_class_hierarchy(
+            "NO-APPLICABLE-METHOD",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "NO-NEXT-METHOD",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "UNBOUND-SLOT",
+            &["CELL-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "PRINT-NOT-READABLE",
+            &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "FLOATING-POINT-OVERFLOW",
+            &["ARITHMETIC-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "FLOATING-POINT-UNDERFLOW",
+            &["ARITHMETIC-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "FLOATING-POINT-INEXACT",
+            &["ARITHMETIC-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.register_builtin_class_hierarchy(
+            "FLOATING-POINT-INVALID-OPERATION",
+            &["ARITHMETIC-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
+        );
+        self.restart_class_id = self.register_builtin_class_hierarchy("RESTART", &["T"]);
     }
 
     fn init_package_var(&mut self) {
@@ -12132,28 +12241,63 @@ impl Vm {
             vm.heap.princ(val)
         }
         self.def_builtin("PRINC", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PRINC requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let val = args[0];
             let s = princ_value_str(vm, val);
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
         self.def_builtin("PRIN1", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PRIN1 requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let val = args[0];
             let s = vm.heap.prin1(val);
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
         self.def_builtin("PRINT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PRINT requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let val = args[0];
             let s = format!("\n{} ", vm.heap.prin1(val));
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
         self.def_builtin("TERPRI", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "TERPRI takes at most 1 argument",
+                    Value::NIL,
+                ));
+            }
             write_to_stream(vm, args.first().copied(), "\n");
             Ok(Value::NIL)
         });
         self.def_builtin("WRITE-CHAR", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WRITE-CHAR requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let val = args[0];
             let ch = val
                 .as_char()
@@ -12167,6 +12311,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, ControlSignal> {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WRITE-STRING/WRITE-LINE requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let str_val = args[0];
             let raw = vm
                 .heap
@@ -12215,18 +12366,46 @@ impl Vm {
         self.def_builtin("WRITE-STRING", write_str_common::<false>);
         self.def_builtin("WRITE-LINE", write_str_common::<true>);
         self.def_builtin("PRIN1-TO-STRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PRIN1-TO-STRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = vm.heap.prin1(args[0]);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("PRINC-TO-STRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PRINC-TO-STRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = princ_value_str(vm, args[0]);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("WRITE-TO-STRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WRITE-TO-STRING requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let s = vm.heap.prin1(args[0]);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("READ-FROM-STRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "READ-FROM-STRING requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let raw_s = vm
                 .heap
                 .get_str(args[0])
@@ -12367,6 +12546,13 @@ impl Vm {
             Ok(if has_data { Value::T } else { Value::NIL })
         });
         self.def_builtin("MAKE-STRING-INPUT-STREAM", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-STRING-INPUT-STREAM requires 1 to 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let raw_s = vm
                 .heap
                 .get_str(args[0])
@@ -12393,6 +12579,13 @@ impl Vm {
             Ok(Value::from_vector(1, idx))
         });
         self.def_builtin("GET-OUTPUT-STREAM-STRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GET-OUTPUT-STREAM-STRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let Some((_, idx)) = args.first().and_then(|v| v.as_vector()) else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
@@ -12413,6 +12606,13 @@ impl Vm {
             Ok(vm.heap.alloc_str(&content))
         });
         self.def_builtin("SET-MACRO-CHARACTER", |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SET-MACRO-CHARACTER requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
             let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
@@ -12420,18 +12620,39 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("GET-MACRO-CHARACTER", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GET-MACRO-CHARACTER requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
             Ok(vm.reader_macros.get(&ch).copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("MAKE-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-DISPATCH-MACRO-CHARACTER requires 1 to 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let _ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
             Ok(Value::T)
         });
         self.def_builtin("SET-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            if args.len() < 3 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SET-DISPATCH-MACRO-CHARACTER requires 3 or 4 arguments",
+                    Value::NIL,
+                ));
+            }
             let disp = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
@@ -12447,6 +12668,13 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("GET-DISPATCH-MACRO-CHARACTER", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GET-DISPATCH-MACRO-CHARACTER requires 2 or 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let disp = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
@@ -13066,6 +13294,13 @@ impl Vm {
             }
         });
         self.def_builtin("PROBE-FILE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PROBE-FILE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let p = vm
                 .heap
                 .get_str(args[0])
@@ -13078,6 +13313,13 @@ impl Vm {
             }
         });
         self.def_builtin("LOAD", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOAD requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let p = vm
                 .heap
                 .get_str(args[0])
@@ -13086,6 +13328,13 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("COMPILE-FILE-PATHNAME", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COMPILE-FILE-PATHNAME requires input file and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let p = vm
                 .heap
                 .get_str(args[0])
@@ -13104,6 +13353,13 @@ impl Vm {
             Ok(vm.heap.alloc_str(&out.to_string_lossy()))
         });
         self.def_builtin("COMPILE-FILE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COMPILE-FILE requires input file and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let p = vm
                 .heap
                 .get_str(args[0])
@@ -13407,6 +13663,13 @@ impl Vm {
 
         // CLOS & `defstruct` Primitives (`MAKE-INSTANCE`, `SLOT-VALUE`, `RUCL-INSTANCE-OF-P`, `RUCL-SLOT-REF`)
         self.def_builtin("MAKE-INSTANCE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-INSTANCE requires a class and initarg pairs",
+                    Value::NIL,
+                ));
+            }
             let class_sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
             let Some(&class_id) = vm.class_by_name.get(&class_sym) else {
                 return Err(vm.make_error(
@@ -13441,6 +13704,13 @@ impl Vm {
         });
 
         self.def_builtin("SLOT-VALUE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SLOT-VALUE requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let (class_id, _) = args[0]
                 .as_instance()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", args[0]))?;
@@ -13465,6 +13735,13 @@ impl Vm {
         });
 
         self.def_builtin("COPY-STRUCTURE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COPY-STRUCTURE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             vm.heap
                 .copy_instance(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected structure instance", args[0]))
@@ -13489,6 +13766,13 @@ impl Vm {
         });
 
         self.def_builtin("SLOT-BOUNDP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SLOT-BOUNDP requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let (class_id, _) = args[0]
                 .as_instance()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", args[0]))?;
@@ -13534,10 +13818,24 @@ impl Vm {
         });
 
         self.def_builtin("TYPEP", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "TYPEP requires 2 or 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let matched = vm.check_typep(args[0], args[1])?;
             Ok(if matched { Value::T } else { Value::NIL })
         });
         self.def_builtin("SUBTYPEP", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SUBTYPEP requires 2 or 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let (sub, valid) = vm.check_subtypep(args[0], args[1])?;
             let v1 = if sub { Value::T } else { Value::NIL };
             let v2 = if valid { Value::T } else { Value::NIL };
@@ -14423,6 +14721,13 @@ impl Vm {
         });
 
         self.def_builtin("COERCE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COERCE requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let val = args[0];
             let ty_name = vm.designator_str(args[1]);
             match ty_name.as_str() {
@@ -15077,11 +15382,19 @@ impl Vm {
 
         // `CL:FIND-CLASS`, `CL:CLASS-NAME`, `CL:CLASS-OF` + `SB-MOP` / `CLOSER-MOP` introspection!
         self.def_builtin("FIND-CLASS", |vm, args| {
-            let sym_val = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FIND-CLASS requires 1 to 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let sym_val = args[0];
+            let Some(s_raw) = sym_val.as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "FIND-CLASS expects a SYMBOL", sym_val));
+            };
             let errorp = args.get(1).copied().unwrap_or(Value::T);
-            if let Some(s_raw) = sym_val.as_symbol_raw()
-                && vm.class_by_name.contains_key(&SymbolId(s_raw))
-            {
+            if vm.class_by_name.contains_key(&SymbolId(s_raw)) {
                 return Ok(sym_val);
             }
             if errorp.is_nil() {
