@@ -1337,74 +1337,103 @@ impl Vm {
         });
 
         // 3. Character & String Suite (`ALPHA-CHAR-P`, `DIGIT-CHAR-P`, `CHAR-UPCASE`, `CHAR-DOWNCASE`, `CHAR-CODE`, `CODE-CHAR`, `CHAR=`, `CHAR-EQUAL`, `STRING-TRIM`, `STRING-CAPITALIZE`, `MAKE-STRING`)
-        self.def_builtin("CHARACTERP", |_, args| {
+        self.def_builtin("CHARACTERP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHARACTERP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].as_char().is_some() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("ALPHA-CHAR-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_alphabetic) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+        self.def_builtin("ALPHA-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ALPHA-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ALPHA-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_alphabetic() { Value::T } else { Value::NIL })
         });
-        self.def_builtin("ALPHANUMERICP", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_alphanumeric) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+        self.def_builtin("ALPHANUMERICP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ALPHANUMERICP requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ALPHANUMERICP expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_alphanumeric() { Value::T } else { Value::NIL })
         });
-        self.def_builtin("DIGIT-CHAR-P", |_, args| {
-            let radix = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(10) as u32;
-            if let Some(c) = args[0].as_char()
-                && let Some(d) = c.to_digit(radix)
-            {
+        self.def_builtin("DIGIT-CHAR-P", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIGIT-CHAR-P requires 1 or 2 arguments", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DIGIT-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            let radix = if let Some(&rv) = args.get(1) {
+                rv.as_fixnum()
+                    .filter(|&r| (2..=36).contains(&r))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Radix must be an integer 2..36", rv))?
+                    as u32
+            } else {
+                10
+            };
+            if let Some(d) = c.to_digit(radix) {
                 Ok(Value::from_fixnum(d as i64))
             } else {
                 Ok(Value::NIL)
             }
         });
-        self.def_builtin("CHAR-UPCASE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0').to_ascii_uppercase();
-            Ok(Value::from_char(c))
+        self.def_builtin("CHAR-UPCASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-UPCASE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-UPCASE expects a CHARACTER", args[0])
+            })?;
+            Ok(Value::from_char(c.to_ascii_uppercase()))
         });
-        self.def_builtin("CHAR-DOWNCASE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0').to_ascii_lowercase();
-            Ok(Value::from_char(c))
+        self.def_builtin("CHAR-DOWNCASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-DOWNCASE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-DOWNCASE expects a CHARACTER", args[0])
+            })?;
+            Ok(Value::from_char(c.to_ascii_lowercase()))
         });
-        self.def_builtin("UPPER-CASE-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_uppercase) {
+        self.def_builtin("UPPER-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "UPPER-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "UPPER-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_uppercase() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("LOWER-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOWER-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LOWER-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_lowercase() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("BOTH-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOTH-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOTH-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_uppercase() || c.is_lowercase() {
                 Value::T
             } else {
                 Value::NIL
             })
-        });
-        self.def_builtin("LOWER-CASE-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_lowercase) {
-                Value::T
-            } else {
-                Value::NIL
-            })
-        });
-        self.def_builtin("BOTH-CASE-P", |_, args| {
-            Ok(
-                if args[0]
-                    .as_char()
-                    .is_some_and(|c| c.is_uppercase() || c.is_lowercase())
-                {
-                    Value::T
-                } else {
-                    Value::NIL
-                },
-            )
-        });
-        self.def_builtin("CHAR-CODE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0') as i64;
-            Ok(Value::from_fixnum(c))
         });
         self.def_builtin("CHAR-INT", |vm, args| {
             if args.len() != 1 {
@@ -2040,13 +2069,23 @@ impl Vm {
         });
 
         self.def_builtin("SYMBOL-NAME", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let name = vm.heap.symbols.name(sym).to_string();
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-NAME requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-NAME expects SYMBOL", args[0]));
+            };
+            let name = vm.heap.symbols.name(SymbolId(sr)).to_string();
             Ok(vm.heap.alloc_str(&name))
         });
         self.def_builtin("SYMBOL-VALUE", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let v = vm.heap.symbols.get(sym).value;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-VALUE requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-VALUE expects SYMBOL", args[0]));
+            };
+            let v = vm.heap.symbols.get(SymbolId(sr)).value;
             if v == Value::UNBOUND {
                 Err(vm.make_error("UNBOUND-VARIABLE", "Unbound symbol value", args[0]))
             } else {
@@ -2054,8 +2093,13 @@ impl Vm {
             }
         });
         self.def_builtin("SYMBOL-FUNCTION", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let f = vm.heap.symbols.get(sym).function;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-FUNCTION requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-FUNCTION expects SYMBOL", args[0]));
+            };
+            let f = vm.heap.symbols.get(SymbolId(sr)).function;
             if f == Value::UNBOUND {
                 Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", args[0]))
             } else {
@@ -2063,25 +2107,44 @@ impl Vm {
             }
         });
         self.def_builtin("SYMBOL-PLIST", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            Ok(vm.heap.symbols.get(sym).plist)
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-PLIST requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-PLIST expects SYMBOL", args[0]));
+            };
+            Ok(vm.heap.symbols.get(SymbolId(sr)).plist)
         });
         self.def_builtin("BOUNDP", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let bound = vm.heap.symbols.get(sym).value != Value::UNBOUND;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOUNDP requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "BOUNDP expects SYMBOL", args[0]));
+            };
+            let bound = vm.heap.symbols.get(SymbolId(sr)).value != Value::UNBOUND;
             Ok(if bound { Value::T } else { Value::NIL })
         });
         self.def_builtin("FBOUNDP", |vm, args| {
-            let spec = args.first().copied().unwrap_or(Value::NIL);
-            let fbound = match vm.parse_fn_specifier(spec) {
-                Some((true, base_sym)) => vm.setf_functions.contains_key(&base_sym),
-                Some((false, sym)) => vm.heap.symbols.get(sym).function != Value::UNBOUND,
-                None => false,
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FBOUNDP requires 1 argument", Value::NIL));
+            }
+            let spec = args[0];
+            let Some((is_setf, base_sym)) = vm.parse_fn_specifier(spec) else {
+                return Err(vm.make_error("TYPE-ERROR", "Invalid function name", spec));
+            };
+            let fbound = if is_setf {
+                vm.setf_functions.contains_key(&base_sym)
+            } else {
+                vm.heap.symbols.get(base_sym).function != Value::UNBOUND
             };
             Ok(if fbound { Value::T } else { Value::NIL })
         });
         self.def_builtin("FMAKUNBOUND", |vm, args| {
-            let spec = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FMAKUNBOUND requires 1 argument", Value::NIL));
+            }
+            let spec = args[0];
             let Some((is_setf, base_sym)) = vm.parse_fn_specifier(spec) else {
                 return Err(vm.make_error("TYPE-ERROR", "Invalid function name", spec));
             };
@@ -2455,7 +2518,13 @@ impl Vm {
         self.def_builtin("BIT", read_bit_fn);
         self.def_builtin("SBIT", read_bit_fn);
         self.def_builtin("GET", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET requires 2 or 3 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "GET expects SYMBOL", args[0]));
+            };
+            let sym = SymbolId(sr);
             let indicator = args[1];
             let default_val = args.get(2).copied().unwrap_or(Value::NIL);
             let plist = vm.heap.symbols.get(sym).plist;
@@ -3380,6 +3449,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, crate::ControlSignal> {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Character comparison requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let mut chars = Vec::with_capacity(args.len());
             for &arg in args {
                 let ch = arg
