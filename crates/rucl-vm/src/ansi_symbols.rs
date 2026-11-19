@@ -1235,6 +1235,12 @@ impl Vm {
             ("*PRINT-PRETTY*", Value::NIL),
             ("*PRINT-GENSYM*", Value::T),
             ("*PRINT-ARRAY*", Value::T),
+            ("*PRINT-CASE*", self.heap.symbols.intern(":UPCASE")),
+            ("*PRINT-LEVEL*", Value::NIL),
+            ("*PRINT-LENGTH*", Value::NIL),
+            ("*PRINT-LINES*", Value::NIL),
+            ("*PRINT-MISER-WIDTH*", Value::NIL),
+            ("*PRINT-RIGHT-MARGIN*", Value::NIL),
             ("*READ-EVAL*", Value::T),
             ("*READ-SUPPRESS*", Value::NIL),
             ("*STANDARD-INPUT*", Value::T),
@@ -2736,7 +2742,6 @@ impl Vm {
                 None => Value::NIL,
             })
         };
-        self.def_builtin("DOCUMENTATION", documentation_fn);
         self.def_builtin_in_pkg("RUCL", "%DOCUMENTATION", documentation_fn);
         self.def_builtin_in_pkg("RUCL", "%FORMAT-TO-STREAM", |vm, args| {
             if args.len() != 3 {
@@ -2791,21 +2796,16 @@ impl Vm {
                 ));
             }
             let obj = args[0];
-            let mut stream_opt: Option<Value> = None;
-            let mut escape = true;
-            for pair in args[1..].as_chunks::<2>().0 {
-                match vm.designator_str(pair[0]).as_str() {
-                    "STREAM" => stream_opt = Some(pair[1]),
-                    "ESCAPE" => escape = !pair[1].is_nil(),
-                    _ => {}
-                }
-            }
-            let s = if escape {
-                vm.heap.prin1(obj)
-            } else {
-                vm.heap.princ(obj)
-            };
-            vm.write_str_to_stream(stream_opt, &s);
+            let kw = vm.parse_write_kwargs(&args[1..]);
+            let s = vm.format_with_print_vars(
+                obj,
+                kw.escape,
+                kw.base,
+                kw.radix,
+                kw.case.as_deref(),
+                kw.gensym,
+            );
+            vm.write_str_to_stream(kw.stream, &s);
             Ok(obj)
         });
         self.def_builtin("PPRINT", |vm, args| {
@@ -2973,6 +2973,14 @@ impl Vm {
             }
             if let Some((1, idx)) = s.as_vector() {
                 let prev = vm.string_stream_modes.insert(idx, 3);
+                if prev != Some(3)
+                    && let Some((path, write_on_close)) = vm.file_streams.get(&idx).cloned()
+                    && write_on_close
+                    && let Some(rucl_core::SpecializedVector::String(content)) =
+                        vm.heap.vectors.get(idx as usize)
+                {
+                    let _ = std::fs::write(&path, content);
+                }
                 return Ok(if prev == Some(3) { Value::NIL } else { Value::T });
             }
             let was_open = vm.closed_streams.insert(s.0);
@@ -3224,6 +3232,133 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "Expected output STREAM in WRITE-BYTE", args[1]));
             }
             Ok(args[0])
+        });
+        self.def_builtin("FRESH-LINE", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FRESH-LINE takes at most 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let stream_opt = args.first().copied();
+            if vm.output_stream_at_line_start(stream_opt) {
+                Ok(Value::NIL)
+            } else {
+                vm.write_str_to_stream(stream_opt, "\n");
+                Ok(Value::T)
+            }
+        });
+        self.def_builtin("FILE-STRING-LENGTH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FILE-STRING-LENGTH requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_output_stream(args[0]) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected output STREAM in FILE-STRING-LENGTH",
+                    args[0],
+                ));
+            }
+            if let Some(ch) = args[1].as_char() {
+                let mut buf = [0u8; 4];
+                return Ok(Value::from_fixnum(ch.encode_utf8(&mut buf).len() as i64));
+            }
+            if let Some(s) = vm.heap.get_str(args[1]) {
+                return Ok(Value::from_fixnum(s.len() as i64));
+            }
+            Err(vm.make_error(
+                "TYPE-ERROR",
+                "Expected STRING or CHARACTER in FILE-STRING-LENGTH",
+                args[1],
+            ))
+        });
+        self.def_builtin("OPEN", Vm::eval_open);
+        self.def_builtin("FILE-POSITION", Vm::eval_file_position);
+        self.def_builtin("FILE-LENGTH", Vm::eval_file_length);
+        self.def_builtin("RENAME-FILE", Vm::eval_rename_file);
+        self.def_builtin("FILE-AUTHOR", Vm::eval_file_author);
+        self.def_builtin("PATHNAME-MATCH-P", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PATHNAME-MATCH-P requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let p = vm.resolve_pathspec_str(args[0])?;
+            let w = vm.resolve_pathspec_str(args[1])?;
+            Ok(if Vm::wildcard_match(&w, &p) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("LOGICAL-PATHNAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOGICAL-PATHNAME requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.resolve_pathspec_str(args[0])?;
+            Ok(vm.heap.alloc_str(&s))
+        });
+        self.def_builtin("TRANSLATE-LOGICAL-PATHNAME", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "TRANSLATE-LOGICAL-PATHNAME requires pathspec and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.resolve_pathspec_str(args[0])?;
+            let cleaned = if let Some((_, rest)) = s.split_once(':') {
+                rest.replace(';', "/")
+            } else {
+                s
+            };
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&cleaned));
+            Ok(vm.heap.alloc_str(&resolved.to_string_lossy()))
+        });
+        self.def_builtin("LOAD-LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOAD-LOGICAL-PATHNAME-TRANSLATIONS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if vm.heap.get_str(args[0]).is_none() {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected host STRING",
+                    args[0],
+                ));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOGICAL-PATHNAME-TRANSLATIONS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if vm.heap.get_str(args[0]).is_none() {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected host STRING",
+                    args[0],
+                ));
+            }
+            Ok(Value::NIL)
         });
         self.def_builtin("DIRECTORY", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
@@ -5513,9 +5648,173 @@ impl Vm {
 
             (defmacro loop-finish () '(return nil))
 
+            (defmacro pprint-logical-block (header &body body)
+              (let ((stream-sym (car header))
+                    (obj-form (cadr header))
+                    (kw-args (cddr header))
+                    (blk (gensym "PPBLK"))
+                    (list-var (gensym "PPLIST"))
+                    (strm-var (gensym "PPSTRM"))
+                    (pfx-var (gensym "PPFX"))
+                    (ppfx-var (gensym "PPPPFX"))
+                    (sfx-var (gensym "PPSFX"))
+                    (cnt-var (gensym "PPCNT"))
+                    (seen-var (gensym "PPSEEN"))
+                    (init-nil-var (gensym "PPNIL")))
+                (let ((prefix-form (getf kw-args :prefix))
+                      (per-line-form (getf kw-args :per-line-prefix))
+                      (suffix-form (getf kw-args :suffix))
+                      (stream-expr (cond ((null stream-sym) '*standard-output*)
+                                         ((eq stream-sym t) '*terminal-io*)
+                                         (t stream-sym))))
+                  `(let* ((,strm-var ,stream-expr)
+                          (,list-var ,obj-form)
+                          (,init-nil-var (null ,list-var))
+                          (,pfx-var ,prefix-form)
+                          (,ppfx-var ,per-line-form)
+                          (,sfx-var ,suffix-form)
+                          (,cnt-var 0)
+                          (,seen-var nil))
+                     (if (not (listp ,list-var))
+                         (progn (write ,list-var :stream ,strm-var) nil)
+                         (let ((,pfx-var (or ,pfx-var ,ppfx-var)))
+                           (when ,pfx-var (write-string ,pfx-var ,strm-var))
+                           (unwind-protect
+                               (block ,blk
+                                 (macrolet
+                                     ((pprint-exit-if-list-exhausted ()
+                                        ,(list 'quote (list 'when (list 'null list-var) (list 'return-from blk nil))))
+                                      (pprint-pop ()
+                                        ,(list 'quote
+                                               (list 'cond
+                                                     (list (list 'and (list '> cnt-var 0) list-var (list 'not (list 'consp list-var)))
+                                                           (list 'write-string ". " strm-var)
+                                                           (list 'write list-var :stream strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list 'not '*print-readably*) (list 'integerp '*print-length*) (list '>= cnt-var '*print-length*))
+                                                           (list 'write-string "..." strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list '> cnt-var 0) (list 'consp list-var) (list 'member list-var seen-var :test '#'eq))
+                                                           (list 'write-string ". " strm-var)
+                                                           (list 'write list-var :stream strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list 'null list-var) (list 'not init-nil-var))
+                                                           (list 'return-from blk nil))
+                                                     (list t
+                                                           (list 'incf cnt-var)
+                                                           (list 'when (list 'consp list-var) (list 'push list-var seen-var))
+                                                           (list 'prog1 (list 'car list-var)
+                                                                 (list 'setq list-var (list 'cdr list-var))))))))
+                                   ,@body))
+                             (when ,sfx-var (write-string ,sfx-var ,strm-var)))
+                           nil))))))
+
             (defgeneric documentation (x doc-type))
             (defmethod documentation ((x t) (doc-type t))
               (rucl::%documentation x doc-type))
+
+            (defgeneric make-instance (class &rest initargs))
+            (defmethod make-instance ((class t) &rest initargs)
+              (apply #'rucl::%make-instance class initargs))
+
+            (defgeneric allocate-instance (class &rest initargs))
+            (defmethod allocate-instance ((class t) &rest initargs)
+              (apply #'rucl::%allocate-instance class initargs))
+
+            (defgeneric initialize-instance (instance &rest initargs))
+            (defmethod initialize-instance ((instance t) &rest initargs)
+              (declare (ignore initargs))
+              instance)
+
+            (defgeneric reinitialize-instance (instance &rest initargs))
+            (defmethod reinitialize-instance ((instance t) &rest initargs)
+              (declare (ignore initargs))
+              instance)
+
+            (defgeneric shared-initialize (instance slot-names &rest initargs))
+            (defmethod shared-initialize ((instance t) slot-names &rest initargs)
+              (declare (ignore slot-names initargs))
+              instance)
+
+            (defgeneric change-class (instance new-class &rest initargs))
+            (defmethod change-class ((instance t) new-class &rest initargs)
+              (declare (ignore new-class initargs))
+              instance)
+
+            (defgeneric update-instance-for-different-class (previous current &rest initargs))
+            (defmethod update-instance-for-different-class ((previous t) (current t) &rest initargs)
+              (declare (ignore previous initargs))
+              current)
+
+            (defgeneric update-instance-for-redefined-class (instance added-slots discarded-slots property-list &rest initargs))
+            (defmethod update-instance-for-redefined-class ((instance t) added discarded plist &rest initargs)
+              (declare (ignore added discarded plist initargs))
+              instance)
+
+            (defgeneric make-instances-obsolete (class))
+            (defmethod make-instances-obsolete ((class t))
+              class)
+
+            (defgeneric make-load-form (object &optional environment))
+            (defmethod make-load-form ((object t) &optional environment)
+              (declare (ignore environment))
+              (error "No MAKE-LOAD-FORM method for ~S" object))
+
+            (defgeneric print-object (object stream))
+            (defmethod print-object ((object t) stream)
+              (prin1 object stream)
+              object)
+
+            (defgeneric describe-object (object stream))
+            (defmethod describe-object ((object t) stream)
+              (format stream "~S~%" object)
+              (values))
+
+            (defgeneric slot-missing (class object slot-name operation &optional new-value))
+            (defmethod slot-missing ((class t) object slot-name operation &optional new-value)
+              (declare (ignore class new-value))
+              (error "Missing slot ~S on ~S in ~S" slot-name object operation))
+
+            (defgeneric slot-unbound (class instance slot-name))
+            (defmethod slot-unbound ((class t) instance slot-name)
+              (declare (ignore class instance))
+              (error 'unbound-slot :name slot-name))
+
+            (defgeneric no-applicable-method (generic-function &rest function-arguments))
+            (defmethod no-applicable-method ((generic-function t) &rest function-arguments)
+              (error "No applicable method for ~S with ~S" generic-function function-arguments))
+
+            (defgeneric no-next-method (generic-function method &rest args))
+            (defmethod no-next-method ((generic-function t) method &rest args)
+              (error "No next method for ~S method ~S with ~S" generic-function method args))
+
+            (defgeneric find-method (generic-function method-qualifiers specializers &optional errorp))
+            (defmethod find-method ((generic-function t) qualifiers specializers &optional (errorp t))
+              (rucl::%find-method generic-function qualifiers specializers errorp))
+
+            (defgeneric add-method (generic-function method))
+            (defmethod add-method ((generic-function t) method)
+              (rucl::%add-method generic-function method))
+
+            (defgeneric remove-method (generic-function method))
+            (defmethod remove-method ((generic-function t) method)
+              (rucl::%remove-method generic-function method))
+
+            (defgeneric compute-applicable-methods (generic-function function-arguments))
+            (defmethod compute-applicable-methods ((generic-function t) function-arguments)
+              (rucl::%compute-applicable-methods generic-function function-arguments))
+
+            (defgeneric method-qualifiers (method))
+            (defmethod method-qualifiers ((method t))
+              (rucl::%method-qualifiers method))
+
+            (defgeneric function-keywords (method))
+            (defmethod function-keywords ((method t))
+              (values nil nil))
+
+            (defgeneric class-name (class))
+            (defmethod class-name ((class t))
+              (rucl::%class-name class))
 
             (let ((s (make-instance 'stream)))
               (setq *standard-input* s
@@ -7000,5 +7299,399 @@ impl Vm {
         let local_ut = days * 86_400 + hour * 3600 + min * 60 + sec + 2_208_988_800;
         let ut = local_ut + tz_secs;
         Ok(self.heap.alloc_int(i128::from(ut)))
+    }
+
+    pub(crate) fn prune_cl_exports(&mut self) {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let allowed: std::collections::HashSet<&'static str> =
+            ANSI_CL_978_SYMBOLS.iter().copied().collect();
+        let ext_syms = self.heap.symbols.package_external_symbols(cl_pkg);
+        let cl_user_pkg = self.heap.symbols.cl_user_pkg;
+        for sym_id in ext_syms {
+            let name = self.heap.symbols.name(sym_id).to_string();
+            if !allowed.contains(name.as_str()) {
+                let is_defined_ext = {
+                    let entry = self.heap.symbols.get(sym_id);
+                    entry.function != Value::UNBOUND
+                        || entry.value != Value::UNBOUND
+                        || entry.is_macro
+                        || entry.is_special
+                        || self.class_by_name.contains_key(&sym_id)
+                        || self.deftypes.contains_key(&sym_id)
+                };
+                self.heap.symbols.unexport(cl_pkg, sym_id);
+                if is_defined_ext
+                    && !name.starts_with("RUCL-")
+                    && !name.starts_with('%')
+                    && name != "*METHOD-COMBINATIONS*"
+                    && name != "ENTRY"
+                {
+                    self.heap.symbols.import_in(cl_user_pkg, sym_id);
+                }
+            }
+        }
+    }
+
+    fn wildcard_match(pat: &str, text: &str) -> bool {
+        let p: Vec<char> = pat.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn resolve_pathspec_str(&self, val: Value) -> Result<String, crate::ControlSignal> {
+        if let Some(s) = self.heap.get_str(val) {
+            return Ok(s);
+        }
+        if let Some((1, idx)) = val.as_vector()
+            && let Some((path, _)) = self.file_streams.get(&idx)
+        {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected pathname designator", val))
+    }
+
+    fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "OPEN requires filespec and keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let path_str = self.resolve_pathspec_str(args[0])?;
+        let resolved = self.resolve_default_pathname(std::path::Path::new(&path_str));
+        let mut direction = "INPUT".to_string();
+        let mut if_exists: Option<String> = None;
+        let mut if_dne: Option<String> = None;
+        let mut is_binary = false;
+        for pair in args[1..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "DIRECTION" => direction = self.designator_str(pair[1]),
+                "IF-EXISTS" => {
+                    if pair[1].is_nil() {
+                        if_exists = Some("NIL".to_string());
+                    } else {
+                        if_exists = Some(self.designator_str(pair[1]));
+                    }
+                }
+                "IF-DOES-NOT-EXIST" => {
+                    if pair[1].is_nil() {
+                        if_dne = Some("NIL".to_string());
+                    } else {
+                        if_dne = Some(self.designator_str(pair[1]));
+                    }
+                }
+                "ELEMENT-TYPE" => {
+                    let s = self.heap.prin1(pair[1]);
+                    if s.contains("UNSIGNED-BYTE") || s.contains("SIGNED-BYTE") || s.contains("BIT") {
+                        is_binary = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !matches!(direction.as_str(), "INPUT" | "OUTPUT" | "IO" | "PROBE") {
+            return Err(self.make_error("TYPE-ERROR", "Invalid :DIRECTION in OPEN", args[0]));
+        }
+        let eff_dne = if_dne.unwrap_or_else(|| match direction.as_str() {
+            "PROBE" => "NIL".to_string(),
+            "OUTPUT" | "IO" if if_exists.as_deref() != Some("OVERWRITE") && if_exists.as_deref() != Some("APPEND") => "CREATE".to_string(),
+            _ => "ERROR".to_string(),
+        });
+        let eff_exists = if_exists.unwrap_or_else(|| "NEW-VERSION".to_string());
+
+        let decode_bytes = |bytes: Vec<u8>| -> String {
+            if !is_binary
+                && let Ok(text) = String::from_utf8(bytes.clone())
+            {
+                return text;
+            }
+            bytes.into_iter().map(char::from).collect()
+        };
+
+        if direction == "PROBE" {
+            if resolved.exists() {
+                let idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(rucl_core::SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(idx, 3);
+                self.file_streams.insert(idx, (resolved, false));
+                return Ok(Value::from_vector(1, idx));
+            }
+            if eff_dne == "CREATE" {
+                std::fs::write(&resolved, b"").map_err(|e| {
+                    self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                })?;
+                let idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(rucl_core::SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(idx, 3);
+                self.file_streams.insert(idx, (resolved, false));
+                return Ok(Value::from_vector(1, idx));
+            }
+            if eff_dne == "ERROR" {
+                return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+            }
+            return Ok(Value::NIL);
+        }
+
+        if direction == "INPUT" {
+            if !resolved.exists() {
+                match eff_dne.as_str() {
+                    "NIL" => return Ok(Value::NIL),
+                    "CREATE" => {
+                        std::fs::write(&resolved, b"").map_err(|e| {
+                            self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                        })?;
+                    }
+                    _ => {
+                        return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+                    }
+                }
+            }
+            let bytes = std::fs::read(&resolved)
+                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+            let content = decode_bytes(bytes);
+            let idx = self.heap.vectors.len() as u32;
+            self.heap
+                .vectors
+                .push(rucl_core::SpecializedVector::String(content));
+            self.string_stream_modes.insert(idx, 1);
+            self.file_streams.insert(idx, (resolved, false));
+            return Ok(Value::from_vector(1, idx));
+        }
+
+        // `OUTPUT` or `IO`
+        let exists = resolved.exists();
+        if exists {
+            match eff_exists.as_str() {
+                "NIL" => return Ok(Value::NIL),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File already exists", args[0])),
+                _ => {}
+            }
+        } else {
+            match eff_dne.as_str() {
+                "NIL" => return Ok(Value::NIL),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File does not exist", args[0])),
+                _ => {}
+            }
+        }
+        let initial_buf = if exists && eff_exists == "APPEND" {
+            let bytes = std::fs::read(&resolved).unwrap_or_default();
+            decode_bytes(bytes)
+        } else if !exists {
+            std::fs::write(&resolved, b"").map_err(|e| {
+                self.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            String::new()
+        } else if direction == "OUTPUT" {
+            std::fs::write(&resolved, b"").map_err(|e| {
+                self.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            String::new()
+        } else {
+            let bytes = std::fs::read(&resolved).unwrap_or_default();
+            decode_bytes(bytes)
+        };
+        let mode = if direction == "IO" { 4 } else { 2 };
+        let idx = self.heap.vectors.len() as u32;
+        self.heap
+            .vectors
+            .push(rucl_core::SpecializedVector::String(initial_buf));
+        self.string_stream_modes.insert(idx, mode);
+        self.file_streams.insert(idx, (resolved, true));
+        Ok(Value::from_vector(1, idx))
+    }
+
+    fn eval_file_position(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-POSITION requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let stream = args[0];
+        let Some((1, idx)) = stream.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
+        };
+        let Some(&mode) = self.string_stream_modes.get(&idx) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
+        };
+        let file_meta = self.file_streams.get(&idx).cloned();
+        let buf_len = match self.heap.vectors.get(idx as usize) {
+            Some(rucl_core::SpecializedVector::String(s)) => s.len(),
+            _ => 0,
+        };
+        if args.len() == 1 {
+            let pos = if let Some((ref path, _)) = file_meta {
+                if mode == 2 {
+                    buf_len
+                } else if mode == 1 || mode == 4 {
+                    let disk_len = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+                    disk_len.saturating_sub(buf_len)
+                } else {
+                    0
+                }
+            } else if mode == 2 {
+                buf_len
+            } else {
+                0
+            };
+            return Ok(Value::from_fixnum(pos as i64));
+        }
+        let spec = args[1];
+        let target_opt: Option<usize> = if spec.is_nil() {
+            return Err(self.make_error("TYPE-ERROR", "Invalid position-spec", spec));
+        } else if let Some(sr) = spec.as_symbol_raw() {
+            match self.heap.symbols.name(SymbolId(sr)) {
+                "START" => Some(0),
+                "END" => None,
+                _ => return Err(self.make_error("TYPE-ERROR", "Invalid position-spec", spec)),
+            }
+        } else if let Some(k) = spec.as_fixnum().filter(|&n| n >= 0) {
+            Some(k as usize)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "Expected position-spec", spec));
+        };
+
+        if let Some((ref path, _)) = file_meta
+            && (mode == 1 || mode == 4)
+        {
+            let bytes = std::fs::read(path)
+                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), stream))?;
+            let full = match String::from_utf8(bytes.clone()) {
+                Ok(t) => t,
+                Err(_) => bytes.into_iter().map(char::from).collect(),
+            };
+            let rem = match target_opt {
+                None => String::new(),
+                Some(k) if k > full.len() => return Ok(Value::NIL),
+                Some(k) => {
+                    let safe_k = (0..=k)
+                        .rev()
+                        .find(|&pos| full.is_char_boundary(pos))
+                        .unwrap_or(0);
+                    full[safe_k..].to_string()
+                }
+            };
+            if let Some(rucl_core::SpecializedVector::String(buf)) =
+                self.heap.vectors.get_mut(idx as usize)
+            {
+                *buf = rem;
+            }
+            return Ok(Value::T);
+        }
+        if mode == 2 {
+            if let Some(rucl_core::SpecializedVector::String(buf)) =
+                self.heap.vectors.get_mut(idx as usize)
+            {
+                match target_opt {
+                    None => {}
+                    Some(0) => buf.clear(),
+                    Some(k) if k <= buf.len() => buf.truncate(k),
+                    Some(k) => buf.extend(std::iter::repeat_n('\0', k - buf.len())),
+                }
+            }
+            return Ok(Value::T);
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_file_length(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-LENGTH requires 1 argument",
+                Value::NIL,
+            ));
+        }
+        let stream = args[0];
+        let Some((1, idx)) = stream.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
+        };
+        let Some((path, _)) = self.file_streams.get(&idx) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
+        };
+        let buf_len = match self.heap.vectors.get(idx as usize) {
+            Some(rucl_core::SpecializedVector::String(s)) => s.len() as u64,
+            _ => 0,
+        };
+        let disk_len = std::fs::metadata(path).map_or(0, |m| m.len());
+        Ok(Value::from_fixnum(disk_len.max(buf_len) as i64))
+    }
+
+    fn eval_rename_file(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "RENAME-FILE requires 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let old_s = self.resolve_pathspec_str(args[0])?;
+        let new_s = self.resolve_pathspec_str(args[1])?;
+        let old_resolved = self.resolve_default_pathname(std::path::Path::new(&old_s));
+        let new_path = std::path::Path::new(&new_s);
+        let new_resolved = if !new_s.contains('/')
+            && !new_s.contains('\\')
+            && let Some(parent) = old_resolved.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            parent.join(new_path)
+        } else {
+            self.resolve_default_pathname(new_path)
+        };
+        let old_truename = std::fs::canonicalize(&old_resolved)
+            .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+        std::fs::rename(&old_resolved, &new_resolved)
+            .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+        let new_truename = std::fs::canonicalize(&new_resolved).unwrap_or_else(|_| new_resolved.clone());
+        let def_new = self.heap.alloc_str(&new_resolved.to_string_lossy());
+        let old_tr = self.heap.alloc_str(&old_truename.to_string_lossy());
+        let new_tr = self.heap.alloc_str(&new_truename.to_string_lossy());
+        self.multiple_values = vec![def_new, old_tr, new_tr];
+        Ok(def_new)
+    }
+
+    fn eval_file_author(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-AUTHOR requires 1 argument",
+                Value::NIL,
+            ));
+        }
+        let s = self.resolve_pathspec_str(args[0])?;
+        let resolved = self.resolve_default_pathname(std::path::Path::new(&s));
+        if !resolved.exists() {
+            return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+        }
+        let author = std::env::var("USER").unwrap_or_else(|_| "rucl".to_string());
+        Ok(self.heap.alloc_str(&author))
     }
 }

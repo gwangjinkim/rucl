@@ -1421,7 +1421,7 @@ line2\")
                (ct-err (let ((n 42))
                          (handler-case (progn (check-type n cons) :bad)
                            (type-error () :caught))))
-               (unimpl-err (handler-case (load-logical-pathname-translations \"UNIMPL\")
+               (unimpl-err (handler-case (ed)
                              (undefined-function () :signaled))))
            (list (nreverse s1-forms)
                  ch-seq
@@ -3948,4 +3948,66 @@ deftest_ansi!(
            (integerp (get-universal-time))
            (not (null (member 'apropos-list (apropos-list \"APROPOS\")))))))",
     "(T T T T T T :ANY :ANY T NIL NIL NIL 12 2 ((:BEFORE) NIL) \"updated doc\" 2 \"V=42hi!\" \"V=42\" T T T T T T NIL T NIL (10 20) \"res\" 3 (15 30 14 19 11 2026) T T)"
+);
+
+deftest_ansi!(
+    ansi_printer_clos_filestreams_subtypep_and_utf8_reader,
+    "(progn
+       (defclass batch2-box () ((v :initarg :v)))
+       (defmethod make-instance :around ((c (eql (find-class 'batch2-box))) &key (v 0))
+         (call-next-method c :v (+ v 100)))
+       (defgeneric batch2-sum (x)
+         (:method-combination +)
+         (:method + ((x integer)) 1)
+         (:method + ((x real)) 2)
+         (:method + ((x number)) 4))
+       (let* ((rt (copy-readtable nil))
+              (_ (setf (readtable-case rt) :downcase))
+              (sym1 '\\€)
+              (sym2 '|€|)
+              (b (make-instance 'batch2-box :v 5))
+              (radix-str (with-output-to-string (*standard-output*)
+                           (let ((*print-base* 2) (*print-radix* t))
+                             (prin1 5))))
+              (pp-str (with-output-to-string (os)
+                        (pprint-logical-block (os '(1 2 . 3) :prefix \"[\" :suffix \"]\")
+                          (write (pprint-pop) :stream os)
+                          (write-string \" \" os)
+                          (write (pprint-pop) :stream os)
+                          (write-string \" \" os)
+                          (pprint-pop))))
+              (fresh-res (with-output-to-string (os)
+                           (fresh-line os)
+                           (write-string \"a\" os)
+                           (fresh-line os)
+                           (fresh-line os)))
+              (f-path \"/tmp/rucl-batch2-stream-test.txt\")
+              (out-s (open f-path :direction :output :if-exists :supersede))
+              (_ (write-string \"hello\" out-s))
+              (pos-out (file-position out-s))
+              (_ (close out-s))
+              (in-s (open f-path :direction :input))
+              (flen (file-length in-s))
+              (c1 (read-char in-s))
+              (pos-in (file-position in-s))
+              (_ (file-position in-s 0))
+              (line (read-line in-s))
+              (_ (close in-s))
+              (_ (ignore-errors (delete-file f-path)))
+              (st1 (multiple-value-list (subtypep '(and symbol (not symbol)) nil)))
+              (st2 (multiple-value-list (subtypep 'symbol 'atom)))
+              (st3 (multiple-value-list (subtypep 'boolean 'symbol))))
+         (list
+           (readtable-case rt)
+           (string= (symbol-name sym1) (symbol-name sym2))
+           (slot-value b 'v)
+           (batch2-sum 1)
+           (typep #'make-instance 'standard-generic-function)
+           radix-str
+           pp-str
+           fresh-res
+           pos-out flen c1 pos-in line
+           st1 st2 st3)))",
+    "(:DOWNCASE T 105 7 T \"#b101\" \"[1 2 . 3]\" \"a
+\" 5 5 #\\h 1 \"hello\" (T T) (T T) (T T))"
 );

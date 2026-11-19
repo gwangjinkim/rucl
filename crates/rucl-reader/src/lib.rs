@@ -422,20 +422,23 @@ impl<'a> Reader<'a> {
                 break;
             }
             if b == b'\\' {
-                let Some(esc) = self.bump() else {
+                let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) else {
                     return Err(ReadError {
                         message: "EOF after '\\' in string literal".to_string(),
                         span: self.current_span(start, s_line, s_col),
                         agent_hint: None,
                     });
                 };
-                match esc {
-                    b'n' => buf.push('\n'),
-                    b't' => buf.push('\t'),
-                    b'r' => buf.push('\r'),
-                    b'"' => buf.push('"'),
-                    b'\\' => buf.push('\\'),
-                    other => buf.push(other as char),
+                for _ in 0..esc_ch.len_utf8() {
+                    self.bump();
+                }
+                match esc_ch {
+                    'n' => buf.push('\n'),
+                    't' => buf.push('\t'),
+                    'r' => buf.push('\r'),
+                    '"' => buf.push('"'),
+                    '\\' => buf.push('\\'),
+                    other => buf.push(other),
                 }
             } else {
                 // Handle multi-byte UTF-8 properly
@@ -839,14 +842,22 @@ impl<'a> Reader<'a> {
             self.bump();
             if b == b'\\' {
                 has_escape = true;
-                if let Some(esc) = self.bump() {
-                    tok.push(esc as char);
+                if let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
+                    for _ in 0..esc_ch.len_utf8() {
+                        self.bump();
+                    }
+                    tok.push(esc_ch);
                 }
             } else if b == b'|' {
                 has_escape = true;
                 in_bars = !in_bars;
             } else if in_bars {
-                tok.push(b as char);
+                let char_start = self.pos - 1;
+                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
+                for _ in 1..ch.len_utf8() {
+                    self.bump();
+                }
+                tok.push(ch);
             } else if b == b':' {
                 let colon_pos = tok.len();
                 tok.push(':');
@@ -861,7 +872,16 @@ impl<'a> Reader<'a> {
                     unescaped_colon = Some((colon_pos, clen));
                 }
             } else {
-                tok.push((b as char).to_ascii_uppercase());
+                let char_start = self.pos - 1;
+                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
+                for _ in 1..ch.len_utf8() {
+                    self.bump();
+                }
+                tok.push(if ch.is_ascii() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                });
             }
         }
         (tok, has_escape, unescaped_colon)
