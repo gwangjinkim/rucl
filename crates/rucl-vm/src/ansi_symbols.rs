@@ -2561,13 +2561,14 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("PACKAGE-NAME", |vm, args| {
-            let Some(&arg) = args.first() else {
+            if args.len() != 1 {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
                     "PACKAGE-NAME requires 1 arg",
                     Value::NIL,
                 ));
-            };
+            }
+            let arg = args[0];
             let Some(pid) = vm.resolve_package_id(arg) else {
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
@@ -2575,8 +2576,184 @@ impl Vm {
                     arg,
                 ));
             };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
             let pkg_name = vm.heap.symbols.package_name(pid).to_string();
             Ok(vm.heap.alloc_str(&pkg_name))
+        });
+        self.def_builtin("PACKAGE-NICKNAMES", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-NICKNAMES requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let nicks: Vec<String> = vm.heap.symbols.package_nicknames(pid).to_vec();
+            let vals: Vec<Value> = nicks.iter().map(|s| vm.heap.alloc_str(s)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-USE-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-USE-LIST requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let uses = vm.heap.symbols.package_use_list(pid).to_vec();
+            let vals: Vec<Value> = uses.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-USED-BY-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-USED-BY-LIST requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let used_by = vm.heap.symbols.package_used_by_list(pid);
+            let vals: Vec<Value> = used_by.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-SHADOWING-SYMBOLS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-SHADOWING-SYMBOLS requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let syms: Vec<Value> = vm
+                .heap
+                .symbols
+                .package_shadowing_symbols(pid)
+                .iter()
+                .map(|&id| Value::from_symbol_raw(id.0))
+                .collect();
+            Ok(vm.heap.list(&syms))
+        });
+        self.def_builtin("LIST-ALL-PACKAGES", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LIST-ALL-PACKAGES takes 0 args",
+                    Value::NIL,
+                ));
+            }
+            let pkgs = vm.heap.symbols.list_all_packages();
+            let vals: Vec<Value> = pkgs.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("FIND-ALL-SYMBOLS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FIND-ALL-SYMBOLS requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let name = vm.string_designator_exact(args[0])?;
+            let syms: Vec<Value> = vm
+                .heap
+                .symbols
+                .find_all_symbols(&name)
+                .into_iter()
+                .map(|id| Value::from_symbol_raw(id.0))
+                .collect();
+            Ok(vm.heap.list(&syms))
+        });
+        self.def_builtin("DELETE-PACKAGE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DELETE-PACKAGE requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            let deleted = vm.heap.symbols.delete_package(pid);
+            Ok(if deleted { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("RENAME-PACKAGE", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RENAME-PACKAGE requires 2 or 3 args",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            let new_name = vm.string_designator_exact(args[1])?;
+            let mut nicks = Vec::new();
+            if let Some(&nick_arg) = args.get(2) {
+                let items = vm
+                    .heap
+                    .list_to_vec(nick_arg)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, nick_arg))?;
+                for it in items {
+                    nicks.push(vm.string_designator_exact(it)?);
+                }
+            }
+            vm.heap
+                .symbols
+                .rename_package(pid, &new_name, &nicks)
+                .map_err(|m| vm.make_error("PACKAGE-ERROR", &m, args[0]))?;
+            Ok(vm.package_value(pid))
         });
         self.def_builtin("MAKE-PACKAGE", |vm, args| {
             if args.is_empty() {
@@ -2684,11 +2861,66 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("SHADOW", |vm, args| {
-            let syms_arg = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SHADOW requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
             let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
             let names = vm.collect_designator_names(syms_arg)?;
             for name in names {
                 vm.heap.symbols.shadow_in(pkg_id, &name);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("SHADOWING-IMPORT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SHADOWING-IMPORT requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
+            let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
+            let sym_ids = vm.collect_symbol_ids(syms_arg)?;
+            for sym_id in sym_ids {
+                vm.heap.symbols.shadowing_import_in(pkg_id, sym_id);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("UNINTERN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UNINTERN requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let sym_arg = args[0];
+            let sym_raw = sym_arg.as_symbol_raw().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "UNINTERN requires a SYMBOL", sym_arg)
+            })?;
+            let pkg_id = vm.resolve_opt_package(args.get(1), sym_arg)?;
+            let removed = vm.heap.symbols.unintern(pkg_id, SymbolId(sym_raw));
+            Ok(if removed { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("UNEXPORT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UNEXPORT requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
+            let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
+            let sym_ids = vm.collect_symbol_ids(syms_arg)?;
+            for sym_id in sym_ids {
+                vm.heap.symbols.unexport(pkg_id, sym_id);
             }
             Ok(Value::T)
         });
@@ -2711,50 +2943,145 @@ impl Vm {
                 x,
             ))
         });
-        self.def_builtin("BIT-VECTOR-P", |_, args| {
-            let ok = args
-                .first()
-                .and_then(|v| v.as_vector())
-                .is_some_and(|(sub, _)| sub == 5);
+        self.def_builtin("BIT-VECTOR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BIT-VECTOR-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            let ok = v.as_vector().is_some_and(|(sub, _)| sub == 5)
+                && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1);
             Ok(if ok { Value::T } else { Value::NIL })
         });
         self.def_builtin("SIMPLE-BIT-VECTOR-P", |vm, args| {
-            let ok = args.first().is_some_and(|&v| {
-                v.as_vector().is_some_and(|(sub, _)| {
-                    sub == 5
-                        && vm.heap.vector_fill_pointer(v).is_none()
-                        && !vm.heap.vector_adjustable(v)
-                })
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SIMPLE-BIT-VECTOR-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            let ok = v.as_vector().is_some_and(|(sub, _)| {
+                sub == 5
+                    && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1)
+                    && vm.heap.vector_fill_pointer(v).is_none()
+                    && !vm.heap.vector_adjustable(v)
             });
             Ok(if ok { Value::T } else { Value::NIL })
         });
         let read_bit_fn: crate::BuiltinFn = |vm, args| {
-            let bv = args.first().copied().unwrap_or(Value::NIL);
-            let Some((5, v_idx)) = bv.as_vector() else {
-                return Err(vm.make_error("TYPE-ERROR", "Expected BIT-VECTOR", bv));
-            };
-            let idx = args
-                .get(1)
-                .and_then(|v| v.as_fixnum())
-                .filter(|&n| n >= 0)
-                .ok_or_else(|| {
-                    vm.make_error(
-                        "TYPE-ERROR",
-                        "Expected non-negative bit index",
-                        args.get(1).copied().unwrap_or(Value::NIL),
-                    )
-                })? as usize;
-            let active = vm.heap.vector_active_len(bv).unwrap_or(0);
-            if idx >= active {
-                return Err(vm.make_error("INDEX-ERROR", "Bit index out of bounds", args[1]));
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BIT/SBIT requires a bit-array",
+                    Value::NIL,
+                ));
             }
+            let bv = args[0];
+            let Some((5, v_idx)) = bv.as_vector() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected BIT-ARRAY", bv));
+            };
+            let flat = if args.len() == 2 && vm.heap.vector_dimensions(bv).is_none() {
+                let idx = args[1]
+                    .as_fixnum()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected non-negative bit index", args[1])
+                    })? as usize;
+                let total = vm.heap.vector_total_size(bv).unwrap_or(0);
+                if idx >= total {
+                    return Err(vm.make_error("INDEX-ERROR", "Bit index out of bounds", args[1]));
+                }
+                idx
+            } else {
+                let mut subscripts = Vec::with_capacity(args.len().saturating_sub(1));
+                for &sv in &args[1..] {
+                    let s = sv.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected non-negative fixnum subscript", sv)
+                    })? as usize;
+                    subscripts.push(s);
+                }
+                vm.heap
+                    .compute_row_major_index(bv, &subscripts)
+                    .map_err(|m| vm.make_error("ERROR", &m, bv))?
+            };
             let rucl_core::SpecializedVector::U8(bits) = &vm.heap.vectors[v_idx as usize] else {
                 return Ok(Value::from_fixnum(0));
             };
-            Ok(Value::from_fixnum(i64::from(bits[idx])))
+            Ok(Value::from_fixnum(i64::from(bits[flat])))
         };
         self.def_builtin("BIT", read_bit_fn);
         self.def_builtin("SBIT", read_bit_fn);
+        self.def_builtin("ARRAY-IN-BOUNDS-P", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ARRAY-IN-BOUNDS-P requires an array",
+                    Value::NIL,
+                ));
+            }
+            let arr = args[0];
+            let Some(total) = vm.heap.vector_total_size(arr) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", arr));
+            };
+            let dims: Vec<usize> = vm
+                .heap
+                .vector_dimensions(arr)
+                .map_or_else(|| vec![total], <[usize]>::to_vec);
+            if args.len() - 1 != dims.len() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Wrong number of subscripts for ARRAY-IN-BOUNDS-P",
+                    arr,
+                ));
+            }
+            let mut in_bounds = true;
+            for (&sv, &dim) in args[1..].iter().zip(&dims) {
+                if let Some(n) = sv.as_fixnum() {
+                    if n < 0 || (n as usize) >= dim {
+                        in_bounds = false;
+                    }
+                } else if vm.heap.get_bigint(sv).is_some() {
+                    in_bounds = false;
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "ARRAY-IN-BOUNDS-P subscript must be an integer",
+                        sv,
+                    ));
+                }
+            }
+            Ok(if in_bounds { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("BIT-AND", |vm, args| vm.eval_bit_binary(args, |a, b| a & b));
+        self.def_builtin("BIT-IOR", |vm, args| vm.eval_bit_binary(args, |a, b| a | b));
+        self.def_builtin("BIT-XOR", |vm, args| vm.eval_bit_binary(args, |a, b| a ^ b));
+        self.def_builtin("BIT-EQV", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a ^ b)) & 1)
+        });
+        self.def_builtin("BIT-NAND", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a & b)) & 1)
+        });
+        self.def_builtin("BIT-NOR", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a | b)) & 1)
+        });
+        self.def_builtin("BIT-ANDC1", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| ((!a) & b) & 1)
+        });
+        self.def_builtin("BIT-ANDC2", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (a & (!b)) & 1)
+        });
+        self.def_builtin("BIT-ORC1", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| ((!a) | b) & 1)
+        });
+        self.def_builtin("BIT-ORC2", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (a | (!b)) & 1)
+        });
+        self.def_builtin("BIT-NOT", Vm::eval_bit_not);
         self.def_builtin("GET", |vm, args| {
             if args.len() < 2 || args.len() > 3 {
                 return Err(vm.make_error("PROGRAM-ERROR", "GET requires 2 or 3 arguments", Value::NIL));
@@ -4041,4 +4368,138 @@ fn join_posix_path(dir: Option<&str>, name: Option<&str>, ty: Option<&str>) -> S
         out.push_str(t);
     }
     out
+}
+
+impl Vm {
+    fn bit_array_info(&mut self, val: Value) -> Result<(u32, Vec<usize>), crate::ControlSignal> {
+        let Some((5, v_idx)) = val.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a BIT-ARRAY", val));
+        };
+        let dims = self.heap.vector_dimensions(val).map_or_else(
+            || vec![self.heap.vector_total_size(val).unwrap_or(0)],
+            <[usize]>::to_vec,
+        );
+        Ok((v_idx, dims))
+    }
+
+    fn eval_bit_binary(
+        &mut self,
+        args: &[Value],
+        op: fn(u8, u8) -> u8,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || args.len() > 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Bit-array logical operation requires 2 or 3 arguments",
+                Value::NIL,
+            ));
+        }
+        let (idx1, dims1) = self.bit_array_info(args[0])?;
+        let (idx2, dims2) = self.bit_array_info(args[1])?;
+        if dims1 != dims2 {
+            return Err(self.make_error(
+                "ERROR",
+                "Bit arrays must have identical dimensions",
+                args[1],
+            ));
+        }
+        let total: usize = dims1.iter().product();
+        let out_bits: Vec<u8> = match (
+            &self.heap.vectors[idx1 as usize],
+            &self.heap.vectors[idx2 as usize],
+        ) {
+            (
+                rucl_core::SpecializedVector::U8(b1),
+                rucl_core::SpecializedVector::U8(b2),
+            ) => (0..total)
+                .map(|i| {
+                    let a = b1.get(i).copied().unwrap_or(0) & 1;
+                    let b = b2.get(i).copied().unwrap_or(0) & 1;
+                    op(a, b) & 1
+                })
+                .collect(),
+            _ => {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "Expected BIT-ARRAY storage",
+                    args[0],
+                ));
+            }
+        };
+        self.write_bit_result(args[0], idx1, dims1, args.get(2).copied(), out_bits)
+    }
+
+    fn eval_bit_not(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "BIT-NOT requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let (idx1, dims1) = self.bit_array_info(args[0])?;
+        let total: usize = dims1.iter().product();
+        let out_bits: Vec<u8> = match &self.heap.vectors[idx1 as usize] {
+            rucl_core::SpecializedVector::U8(b1) => (0..total)
+                .map(|i| (!b1.get(i).copied().unwrap_or(0)) & 1)
+                .collect(),
+            _ => {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "Expected BIT-ARRAY storage",
+                    args[0],
+                ));
+            }
+        };
+        self.write_bit_result(args[0], idx1, dims1, args.get(1).copied(), out_bits)
+    }
+
+    fn write_bit_result(
+        &mut self,
+        first_arr: Value,
+        idx1: u32,
+        dims1: Vec<usize>,
+        opt_arg: Option<Value>,
+        out_bits: Vec<u8>,
+    ) -> Result<Value, crate::ControlSignal> {
+        match opt_arg {
+            None | Some(Value::NIL) => {
+                let res = self.heap.alloc_bit_vector(out_bits, None, false);
+                if dims1.len() != 1 {
+                    self.heap.set_vector_dimensions(res, dims1);
+                }
+                Ok(res)
+            }
+            Some(Value::T) => {
+                if let rucl_core::SpecializedVector::U8(dst) =
+                    &mut self.heap.vectors[idx1 as usize]
+                {
+                    if dst.len() < out_bits.len() {
+                        dst.resize(out_bits.len(), 0);
+                    }
+                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                }
+                Ok(first_arr)
+            }
+            Some(dest) => {
+                let (dest_idx, dest_dims) = self.bit_array_info(dest)?;
+                if dest_dims != dims1 {
+                    return Err(self.make_error(
+                        "ERROR",
+                        "Result bit array must have identical dimensions",
+                        dest,
+                    ));
+                }
+                if let rucl_core::SpecializedVector::U8(dst) =
+                    &mut self.heap.vectors[dest_idx as usize]
+                {
+                    if dst.len() < out_bits.len() {
+                        dst.resize(out_bits.len(), 0);
+                    }
+                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                }
+                Ok(dest)
+            }
+        }
+    }
 }

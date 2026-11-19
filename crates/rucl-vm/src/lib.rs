@@ -7317,16 +7317,42 @@ impl Vm {
                     .as_symbol_raw()
                     .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s))),
                 "BOOLEAN" => val.is_nil() || val == Value::T,
-                "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                "STRING" | "BASE-STRING" => {
                     self.heap.is_str(val)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
                 }
-                "BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| sub == 5),
+                "SIMPLE-STRING" | "SIMPLE-BASE-STRING" => {
+                    self.heap.is_str(val)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                        && self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                }
+                "BIT-VECTOR" => {
+                    val.as_vector().is_some_and(|(sub, _)| sub == 5)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                }
                 "SIMPLE-BIT-VECTOR" => val.as_vector().is_some_and(|(sub, _)| {
                     sub == 5
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
                         && self.heap.vector_fill_pointer(val).is_none()
                         && !self.heap.vector_adjustable(val)
                 }),
-                "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => self.is_vector_or_str(val),
+                "VECTOR" => {
+                    self.is_vector_or_str(val)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                }
+                "SIMPLE-VECTOR" => {
+                    val.as_vector().is_some_and(|(sub, _)| sub == 0)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                        && self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                }
+                "ARRAY" => self.is_vector_or_str(val),
+                "SIMPLE-ARRAY" => {
+                    self.is_vector_or_str(val)
+                        && self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                }
                 "HASH-TABLE" => self.heap.hash_table_id(val).is_some(),
                 "FUNCTION" => val.tag() == Tag::Function,
                 "COMPILED-FUNCTION" => match val.as_function() {
