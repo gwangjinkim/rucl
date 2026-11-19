@@ -11128,6 +11128,9 @@ impl Vm {
             Ok(if is_real { Value::T } else { Value::NIL })
         });
         self.def_builtin("COMPLEXP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COMPLEXP requires 1 argument", Value::NIL));
+            }
             Ok(if vm.heap.get_complex(args[0]).is_some() {
                 Value::T
             } else {
@@ -11135,6 +11138,9 @@ impl Vm {
             })
         });
         self.def_builtin("STRINGP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STRINGP requires 1 argument", Value::NIL));
+            }
             Ok(if vm.heap.get_str(args[0]).is_some() {
                 Value::T
             } else {
@@ -11142,6 +11148,9 @@ impl Vm {
             })
         });
         self.def_builtin("SIMPLE-STRING-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SIMPLE-STRING-P requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             Ok(
                 if vm.heap.get_str(v).is_some()
@@ -11155,6 +11164,9 @@ impl Vm {
             )
         });
         self.def_builtin("ARRAYP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAYP requires 1 argument", Value::NIL));
+            }
             Ok(if vm.is_vector_or_str(args[0]) {
                 Value::T
             } else {
@@ -13103,6 +13115,19 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))?;
             Ok(vm.heap.list(&[Value::from_fixnum(sz as i64)]))
         });
+        self.def_builtin("ARRAY-RANK", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-RANK requires 1 argument", Value::NIL));
+            }
+            if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
+                return Ok(Value::from_fixnum(dims.len() as i64));
+            }
+            if vm.heap.vector_total_size(args[0]).is_some() {
+                Ok(Value::from_fixnum(1))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
+            }
+        });
         self.def_builtin("VECTOR-PUSH", |vm, args| {
             match vm.heap.vector_push(args[0], args[1], None) {
                 Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
@@ -13333,6 +13358,9 @@ impl Vm {
             Ok(vm.heap.symbols.intern_cl(name))
         });
         self.def_builtin("HASH-TABLE-SIZE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "HASH-TABLE-SIZE requires 1 argument", Value::NIL));
+            }
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
@@ -13341,9 +13369,15 @@ impl Vm {
             ))
         });
         self.def_builtin("GETHASH", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GETHASH requires 2 or 3 arguments", Value::NIL));
+            }
             vm.fast_gethash(args[0], args[1], args.get(2).copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("REMHASH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REMHASH requires 2 arguments", Value::NIL));
+            }
             let key = args[0];
             let ht = args[1];
             let Some(ht_id) = vm.heap.hash_table_id(ht) else {
@@ -13356,6 +13390,9 @@ impl Vm {
             })
         });
         self.def_builtin("HASH-TABLE-COUNT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "HASH-TABLE-COUNT requires 1 argument", Value::NIL));
+            }
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
@@ -14203,6 +14240,9 @@ impl Vm {
         self.def_builtin("STRING-DOWNCASE", string_case_fn::<1>);
         self.def_builtin("STRING-CAPITALIZE", string_case_fn::<2>);
         let read_char_at = |vm: &mut Self, args: &[Value]| -> Result<Value, ControlSignal> {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR/SCHAR requires 2 arguments", Value::NIL));
+            }
             if vm.heap.get_str(args[0]).is_none() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected STRING", args[0]));
             }
@@ -14218,6 +14258,9 @@ impl Vm {
         self.def_builtin("CHAR", read_char_at);
         self.def_builtin("SCHAR", read_char_at);
         self.def_builtin("SUBSEQ", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SUBSEQ requires 2 or 3 arguments", Value::NIL));
+            }
             vm.subseq_value(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("CONCATENATE", |vm, args| {

@@ -91,3 +91,33 @@ fn ansi_pathname_and_package_helpers() {
         "((:ABSOLUTE \"tmp\" \"ansi-test\") \"gclload1\" \"lsp\" \"/tmp/ansi-test/rt.lsp\" \"/tmp/ansi-test/auxiliary/\")"
     );
 }
+
+#[test]
+fn sbcl_pure_tests_adapted_for_rucl_and_sb_c_rust() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 ;; Adapted from SBCL tests/case.pure.lisp, tests/character.pure.lisp, tests/coerce.pure.lisp
+                 (defun checked-compile-rucl (form)
+                   (let ((fn (compile nil form)))
+                     (assert (functionp fn))
+                     fn))
+                 (let ((f1 (checked-compile-rucl '(lambda (x) (case x (t 'thing)))))
+                       (f2 (checked-compile-rucl '(lambda (x) (ecase x (a 1) (b 2)))))
+                       (f3 (checked-compile-rucl '(lambda (x) (coerce x 'list)))))
+                   (list (funcall f1 'anything)
+                         (funcall f2 'b)
+                         (handler-case (funcall f2 'c)
+                           (type-error (c) (type-error-datum c)))
+                         (funcall f3 "abc")
+                         (char-code (code-char 65))
+                         (>= (sb-c-rust:function-tier f1) 1)
+                         (>= (sb-c-rust:bytecode-length f2) 1))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(THING 2 C (#\\a #\\b #\\c) 65 T T)"
+    );
+}

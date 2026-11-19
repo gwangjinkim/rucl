@@ -656,6 +656,42 @@ impl<'a> Reader<'a> {
                 Ok(Some(ctx.heap_mut().alloc_bit_vector(bits, None, false)))
             }
             b'p' | b'P' => self.read_form_opt_ctx(ctx),
+            b'a' | b'A' => {
+                let rank = infix.ok_or_else(|| ReadError {
+                    message: "Array literal '#A' requires a rank (e.g. #2A(...))".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                let contents = self.read_form_opt_ctx(ctx)?.unwrap_or(Value::NIL);
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                if rank == 0 {
+                    let arr = ctx.heap_mut().alloc_vector(vec![contents]);
+                    ctx.heap_mut().set_vector_dimensions(arr, Vec::new());
+                    return Ok(Some(arr));
+                }
+                let mut dims = Vec::with_capacity(rank);
+                let mut elems = Vec::new();
+                collect_array_dims_and_elems(
+                    ctx.heap(),
+                    contents,
+                    rank,
+                    0,
+                    &mut dims,
+                    &mut elems,
+                )
+                .map_err(|msg| ReadError {
+                    message: msg,
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                let arr = ctx.heap_mut().alloc_vector(elems);
+                if rank != 1 {
+                    ctx.heap_mut().set_vector_dimensions(arr, dims);
+                }
+                Ok(Some(arr))
+            }
             b'r' | b'R' if infix.is_some() => {
                 let radix = infix.unwrap() as u32;
                 if !(2..=36).contains(&radix) {
@@ -822,6 +858,52 @@ impl<'a> Reader<'a> {
         }
         Ok(heap.symbols.intern(&raw_tok))
     }
+}
+
+fn collect_array_dims_and_elems(
+    heap: &Heap,
+    val: Value,
+    rank: usize,
+    depth: usize,
+    dims: &mut Vec<usize>,
+    elems: &mut Vec<Value>,
+) -> Result<(), String> {
+    if depth == rank {
+        elems.push(val);
+        return Ok(());
+    }
+    let items: Vec<Value> = if val.is_list() {
+        heap.list_to_vec(val)?
+    } else if let Some((_, v_idx)) = val.as_vector() {
+        match &heap.vectors[v_idx as usize] {
+            rucl_core::SpecializedVector::General(v) => v.clone(),
+            rucl_core::SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
+            rucl_core::SpecializedVector::F64(v) => {
+                return Err(format!("Unsupported F64 nested vector in #A: {}", v.len()));
+            }
+            rucl_core::SpecializedVector::I32(v) => {
+                v.iter().map(|&n| Value::from_fixnum(i64::from(n))).collect()
+            }
+            rucl_core::SpecializedVector::U8(v) => {
+                v.iter().map(|&n| Value::from_fixnum(i64::from(n))).collect()
+            }
+        }
+    } else {
+        return Err("Expected sequence in #A array literal".to_string());
+    };
+    if dims.len() == depth {
+        dims.push(items.len());
+    } else if dims[depth] != items.len() {
+        return Err(format!(
+            "Inconsistent #A array dimension at axis {depth}: expected {}, got {}",
+            dims[depth],
+            items.len()
+        ));
+    }
+    for item in items {
+        collect_array_dims_and_elems(heap, item, rank, depth + 1, dims, elems)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
