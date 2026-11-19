@@ -3997,17 +3997,106 @@ deftest_ansi!(
               (st1 (multiple-value-list (subtypep '(and symbol (not symbol)) nil)))
               (st2 (multiple-value-list (subtypep 'symbol 'atom)))
               (st3 (multiple-value-list (subtypep 'boolean 'symbol))))
-         (list
-           (readtable-case rt)
-           (string= (symbol-name sym1) (symbol-name sym2))
-           (slot-value b 'v)
-           (batch2-sum 1)
-           (typep #'make-instance 'standard-generic-function)
-           radix-str
-           pp-str
-           fresh-res
-           pos-out flen c1 pos-in line
-           st1 st2 st3)))",
+           (list
+             (readtable-case rt)
+             (string= (symbol-name sym1) (symbol-name sym2))
+             (slot-value b 'v)
+             (batch2-sum 1)
+             (typep #'make-instance 'standard-generic-function)
+             radix-str
+             pp-str
+             fresh-res
+             pos-out flen c1 pos-in line
+             st1 st2 st3)))",
     "(:DOWNCASE T 105 7 T \"#b101\" \"[1 2 . 3]\" \"a
 \" 5 5 #\\h 1 \"hello\" (T T) (T T) (T T))"
+);
+
+deftest_ansi!(
+    ansi_clos_protocols_coerce_conditions_pathspecs_and_symbols,
+    "(progn
+       (defclass batch3-a ()
+         ((r :initarg :r1 :initarg :r2 :reader b3-r)
+          (c :initarg :c :allocation :class :accessor b3-c :initform :shared)
+          (s :initarg :s :writer b3-w :initform 1)))
+       (defclass batch3-b ()
+         ((r :initarg :r :accessor b3-br)
+          (extra :initform :fresh)))
+       (let* ((a1 (make-instance 'batch3-a :r1 :first :r2 :second))
+              (a2 (make-instance 'batch3-a :r2 :second-only))
+              (_ (setf (b3-c a1) :updated-shared))
+              (shared-seen (b3-c a2))
+              (gf-setf-p (typep #'(setf b3-c) 'generic-function))
+              (_ (b3-w 99 a1))
+              (_ (reinitialize-instance a1 :s 77))
+              (after-reinit (slot-value a1 's))
+              (_ (change-class a1 'batch3-b))
+              (changed-ok (list (eq (class-of a1) 'batch3-b)
+                                (slot-value a1 'r)
+                                (slot-value a1 'extra)))
+              (mv-setf (let ((sym (copy-symbol 'batch3-tmp nil)))
+                         (list (multiple-value-list (setf (symbol-value sym) (values 10 20)))
+                               (multiple-value-list (setf (get sym :k) (values 30 40)))
+                               (multiple-value-list (setf (symbol-plist sym) (values '(:x 1) 50)))
+                               (get sym :x))))
+              (disjoint-ok (list (stringp *standard-output*)
+                                 (stringp *readtable*)
+                                 (pathnamep *standard-input*)
+                                 (simple-vector-p *standard-output*)
+                                 (typep *readtable* 'readtable)
+                                 (type-of *readtable*)
+                                 (multiple-value-list (subtypep 'generic-function 'slot-object))
+                                 (multiple-value-list (subtypep 'standard-generic-function 'slot-object))))
+              (bv (coerce '(1 0 1 1) 'bit-vector))
+              (coerce-res (list (coerce #(#\\a #\\b) 'string)
+                                (bit-vector-p bv)
+                                (coerce bv 'list)
+                                (funcall (coerce '(lambda (x) (+ x 3)) 'function) 4)
+                                (typep (coerce 2.0d0 'single-float) 'single-float)
+                                (handler-case (progn (coerce '(1 2) '(vector t 3)) :ok)
+                                  (type-error () :ty-err))
+                                (handler-case (progn (coerce 'if 'function) :ok)
+                                  (type-error () :mac-err))))
+              (cond1 (make-condition 'simple-type-error
+                                     :datum :bad :expected-type 'integer
+                                     :format-control \"bad ~S\" :format-arguments '(:x)))
+              (cond2 (make-condition 'arithmetic-error :operation '+ :operands '(1 2)))
+              (cond-ok (list (type-error-datum cond1)
+                             (type-error-expected-type cond1)
+                             (simple-condition-format-control cond1)
+                             (arithmetic-error-operation cond2)
+                             (arithmetic-error-operands cond2)
+                             (handler-case (progn (type-error-datum (make-condition 'type-error)) :ok)
+                               (unbound-slot (e) (list (cell-error-name e) (typep e 'unbound-slot))))))
+              (f-path \"/tmp/rucl-batch3-pathspec.txt\")
+              (s-out (open f-path :direction :output :if-exists :supersede))
+              (_ (write-string \"hi\" s-out))
+              (_ (close s-out))
+              (probe-ok (and (probe-file s-out) (truename s-out) t))
+              (_ (ignore-errors (delete-file f-path)))
+              (wild-ok (handler-case (progn (probe-file \"/tmp/rucl-wild-*.txt\") :ok)
+                         (file-error () :wild-err)))
+              (puo-str (with-output-to-string (os)
+                         (print-unreadable-object (123 os :type t)
+                           (princ \"val\" os))))
+              (puo-err (handler-case
+                           (let ((*print-readably* t))
+                             (with-output-to-string (os)
+                               (print-unreadable-object (123 os :type t))))
+                         (print-not-readable (c) (print-not-readable-object c))))
+              (big-gs (symbol-name (let ((*gensym-counter* 100000000000000000000))
+                                     (list (gensym \"B\") *gensym-counter*)
+                                     (gensym \"B\"))))
+              (rt-invert (let ((*readtable* (copy-readtable nil)))
+                           (setf (readtable-case *readtable*) :invert)
+                           (with-output-to-string (os)
+                             (prin1 '|FOO| os)
+                             (write-char #\\Space os)
+                             (prin1 '|foo| os)
+                             (write-char #\\Space os)
+                             (prin1 '|Foo| os)))))
+         (list (b3-r a2) shared-seen gf-setf-p after-reinit changed-ok
+               mv-setf disjoint-ok coerce-res cond-ok probe-ok wild-ok
+               puo-str puo-err big-gs rt-invert)))",
+    "(:SECOND-ONLY :UPDATED-SHARED T 77 (T :FIRST :FRESH) ((10) (30) ((:X 1)) 1) (NIL NIL NIL NIL T READTABLE (T T) (T T)) (\"ab\" T (1 0 1 1) 7 T :TY-ERR :MAC-ERR) (:BAD INTEGER \"bad ~S\" + (1 2) (DATUM T)) T :WILD-ERR \"#<FIXNUM val>\" 123 \"B100000000000000000001\" \"foo FOO Foo\")"
 );

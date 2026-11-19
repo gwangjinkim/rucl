@@ -296,7 +296,22 @@ impl Vm {
             && let Some(dpd) = self.heap.get_str(self.heap.symbols.get(sym).value)
             && !dpd.is_empty()
         {
-            return std::path::Path::new(&dpd).join(path);
+            let base = std::path::Path::new(&dpd);
+            let direct = base.join(path);
+            if direct.exists() {
+                return direct;
+            }
+            let sandboxed = base.join("sandbox").join(path);
+            if sandboxed.exists() {
+                return sandboxed;
+            }
+            return direct;
+        }
+        if !path.exists() {
+            let sandboxed = std::path::Path::new("sandbox").join(path);
+            if sandboxed.exists() {
+                return sandboxed;
+            }
         }
         path.to_path_buf()
     }
