@@ -1615,25 +1615,27 @@ impl Vm {
 
         // 4. Sequences, Sets, Trees, Values, Hash-Tables & Pathnames
         self.def_builtin("SUBSTITUTE", |vm, args| {
-            if args.len() < 3 {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "SUBSTITUTE requires at least 3 arguments",
-                    Value::NIL,
-                ));
-            }
-            let new_item = args[0];
-            let old_item = args[1];
-            let items = vm
-                .heap
-                .list_to_vec(args[2])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[2]))?;
-            let mapped: Vec<Value> = items
-                .into_iter()
-                .map(|x| if x == old_item { new_item } else { x })
-                .collect();
-            Ok(vm.heap.list(&mapped))
+            vm.eval_seq_substitute_common(args, false, false, false)
         });
+        self.def_builtin("SUBSTITUTE-IF", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, false, false)
+        });
+        self.def_builtin("SUBSTITUTE-IF-NOT", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, true, false)
+        });
+        self.def_builtin("NSUBSTITUTE", |vm, args| {
+            vm.eval_seq_substitute_common(args, false, false, true)
+        });
+        self.def_builtin("NSUBSTITUTE-IF", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, false, true)
+        });
+        self.def_builtin("NSUBSTITUTE-IF-NOT", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, true, true)
+        });
+        self.def_builtin("FILL", Vm::eval_seq_fill);
+        self.def_builtin("MISMATCH", Vm::eval_seq_mismatch);
+        self.def_builtin("MERGE", Vm::eval_seq_merge);
+        self.def_builtin("MAP-INTO", Vm::eval_seq_map_into);
         let dedup_fn: crate::BuiltinFn = |vm, args| {
             if args.is_empty() {
                 return Err(vm.make_error(
@@ -4589,5 +4591,638 @@ impl Vm {
                 Ok(dest)
             }
         }
+    }
+
+    fn parse_seq_bounds(
+        &mut self,
+        len: usize,
+        start_val: Option<Value>,
+        end_val: Option<Value>,
+        site: Value,
+    ) -> Result<(usize, usize), crate::ControlSignal> {
+        let start = match start_val {
+            None => 0,
+            Some(v) => v
+                .as_fixnum()
+                .filter(|&n| n >= 0 && (n as usize) <= len)
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Invalid :START bounding index", v)
+                })? as usize,
+        };
+        let end = match end_val {
+            None | Some(Value::NIL) => len,
+            Some(v) => v
+                .as_fixnum()
+                .filter(|&n| n >= 0 && (n as usize) <= len)
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Invalid :END bounding index", v)
+                })? as usize,
+        };
+        if start > end {
+            return Err(self.make_error(
+                "ERROR",
+                ":START bounding index exceeds :END bounding index",
+                site,
+            ));
+        }
+        Ok((start, end))
+    }
+
+    fn build_seq_like(
+        &mut self,
+        template: Value,
+        elems: Vec<Value>,
+    ) -> Result<Value, crate::ControlSignal> {
+        if template.is_list() {
+            return Ok(self.heap.list(&elems));
+        }
+        if self.heap.is_str(template) {
+            let mut s = String::with_capacity(elems.len());
+            for v in elems {
+                let ch = v.as_char().ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Expected CHARACTER for string sequence", v)
+                })?;
+                s.push(ch);
+            }
+            return Ok(self.heap.alloc_mutable_string(s));
+        }
+        if let Some((5, _)) = template.as_vector() {
+            let mut bits = Vec::with_capacity(elems.len());
+            for v in elems {
+                let b = match v.as_fixnum() {
+                    Some(0) => 0u8,
+                    Some(1) => 1u8,
+                    _ => {
+                        return Err(self.make_error(
+                            "TYPE-ERROR",
+                            "Expected BIT (0 or 1) for bit-vector",
+                            v,
+                        ));
+                    }
+                };
+                bits.push(b);
+            }
+            return Ok(self.heap.alloc_bit_vector(bits, None, false));
+        }
+        if let Some((_, v_idx)) = template.as_vector()
+            && matches!(
+                self.heap.vectors.get(v_idx as usize),
+                Some(rucl_core::SpecializedVector::F64(_))
+            )
+        {
+            let mut fs = Vec::with_capacity(elems.len());
+            for v in elems {
+                let f = self.num_to_f64(v)?;
+                fs.push(f);
+            }
+            return Ok(self.heap.alloc_f64_vector(fs));
+        }
+        Ok(self.heap.alloc_vector(elems))
+    }
+
+    fn build_seq_of_type(
+        &mut self,
+        result_type: Value,
+        elems: Vec<Value>,
+    ) -> Result<Value, crate::ControlSignal> {
+        let (head_name, elem_ty, req_len) = if let Some(sr) = result_type.as_symbol_raw() {
+            (self.heap.symbols.name(SymbolId(sr)).to_string(), None, None)
+        } else if result_type.is_cons() {
+            let parts = self
+                .heap
+                .list_to_vec(result_type)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, result_type))?;
+            let head = parts
+                .first()
+                .and_then(|v| v.as_symbol_raw())
+                .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+                .unwrap_or_default();
+            let (et, rl) = match head.as_str() {
+                "VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => {
+                    let et = parts
+                        .get(1)
+                        .and_then(|v| v.as_symbol_raw())
+                        .map(|s| self.heap.symbols.name(SymbolId(s)).to_string());
+                    let rl = parts.get(2).and_then(|v| {
+                        v.as_fixnum().map(|n| n as usize).or_else(|| {
+                            if v.is_cons() {
+                                self.heap
+                                    .list_to_vec(*v)
+                                    .ok()
+                                    .filter(|d| d.len() == 1)
+                                    .and_then(|d| d[0].as_fixnum().map(|n| n as usize))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    (et, rl)
+                }
+                "SIMPLE-VECTOR" | "STRING" | "SIMPLE-STRING" | "BASE-STRING"
+                | "SIMPLE-BASE-STRING" | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                    let rl = parts.get(1).and_then(|v| v.as_fixnum().map(|n| n as usize));
+                    (None, rl)
+                }
+                _ => (None, None),
+            };
+            (head, et, rl)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "Invalid sequence result-type", result_type));
+        };
+        if let Some(expected) = req_len
+            && expected != elems.len()
+        {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "Result sequence length does not match specified type",
+                result_type,
+            ));
+        }
+        match head_name.as_str() {
+            "LIST" => Ok(self.heap.list(&elems)),
+            "CONS" => {
+                if elems.is_empty() {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Cannot create empty CONS sequence",
+                        result_type,
+                    ));
+                }
+                Ok(self.heap.list(&elems))
+            }
+            "NULL" => {
+                if !elems.is_empty() {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Cannot create non-empty NULL sequence",
+                        result_type,
+                    ));
+                }
+                Ok(Value::NIL)
+            }
+            "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                let mut s = String::with_capacity(elems.len());
+                for v in elems {
+                    let ch = v.as_char().ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected CHARACTER for STRING", v)
+                    })?;
+                    s.push(ch);
+                }
+                Ok(self.heap.alloc_mutable_string(s))
+            }
+            "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                let mut bits = Vec::with_capacity(elems.len());
+                for v in elems {
+                    let b = match v.as_fixnum() {
+                        Some(0) => 0u8,
+                        Some(1) => 1u8,
+                        _ => {
+                            return Err(self.make_error(
+                                "TYPE-ERROR",
+                                "Expected BIT (0 or 1) for BIT-VECTOR",
+                                v,
+                            ));
+                        }
+                    };
+                    bits.push(b);
+                }
+                Ok(self.heap.alloc_bit_vector(bits, None, false))
+            }
+            "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" | "SEQUENCE" => {
+                if matches!(
+                    elem_ty.as_deref(),
+                    Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                ) {
+                    let mut s = String::with_capacity(elems.len());
+                    for v in elems {
+                        let ch = v.as_char().ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "Expected CHARACTER", v)
+                        })?;
+                        s.push(ch);
+                    }
+                    return Ok(self.heap.alloc_mutable_string(s));
+                }
+                if elem_ty.as_deref() == Some("BIT") {
+                    let mut bits = Vec::with_capacity(elems.len());
+                    for v in elems {
+                        let b = match v.as_fixnum() {
+                            Some(0) => 0u8,
+                            Some(1) => 1u8,
+                            _ => {
+                                return Err(self.make_error("TYPE-ERROR", "Expected BIT", v));
+                            }
+                        };
+                        bits.push(b);
+                    }
+                    return Ok(self.heap.alloc_bit_vector(bits, None, false));
+                }
+                Ok(self.heap.alloc_vector(elems))
+            }
+            _ => Err(self.make_error("TYPE-ERROR", "Invalid sequence result-type", result_type)),
+        }
+    }
+
+    fn eval_seq_substitute_common(
+        &mut self,
+        args: &[Value],
+        by_predicate: bool,
+        invert_pred: bool,
+        in_place: bool,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 3 || !(args.len() - 3).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "SUBSTITUTE/NSUBSTITUTE requires newitem, olditem/pred, sequence, and keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let new_item = args[0];
+        let old_or_pred = args[1];
+        let seq = args[2];
+        let mut from_end = false;
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        let mut count_limit: usize = usize::MAX;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[3..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                "COUNT" => {
+                    if pair[1].is_nil() {
+                        count_limit = usize::MAX;
+                    } else if let Some(n) = pair[1].as_fixnum() {
+                        count_limit = if n <= 0 { 0 } else { n as usize };
+                    } else if let Some(bi) = self.heap.get_bigint(pair[1]) {
+                        count_limit = if bi.is_negative() { 0 } else { usize::MAX };
+                    } else {
+                        return Err(self.make_error(
+                            "TYPE-ERROR",
+                            ":COUNT must be an integer or NIL",
+                            pair[1],
+                        ));
+                    }
+                }
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pred = if by_predicate {
+            Some(self.resolve_callable(old_or_pred)?)
+        } else {
+            None
+        };
+        let mut elems = self.sequence_elements(seq)?;
+        let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let mut replaced_indices = Vec::new();
+        let mut remaining = count_limit;
+        if remaining > 0 && start < end {
+            let indices: Box<dyn Iterator<Item = usize>> = if from_end {
+                Box::new((start..end).rev())
+            } else {
+                Box::new(start..end)
+            };
+            for i in indices {
+                if remaining == 0 {
+                    break;
+                }
+                let item = elems[i];
+                let target = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[item])?
+                } else {
+                    item
+                };
+                let matched = if let Some(p) = pred {
+                    let m = self.call_function_fast(p, &[target])?.is_truthy();
+                    if invert_pred { !m } else { m }
+                } else if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[old_or_pred, target])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(old_or_pred, target)
+                };
+                if matched {
+                    elems[i] = new_item;
+                    replaced_indices.push(i);
+                    remaining -= 1;
+                }
+            }
+        }
+        if in_place {
+            if seq.is_list() {
+                let mut cur = seq;
+                let mut idx = 0usize;
+                while let Some(cid) = cur.as_cons() {
+                    if idx < elems.len() {
+                        self.heap.conses.set_car(cid, elems[idx]);
+                    }
+                    cur = self.heap.conses.cdr(cid);
+                    idx += 1;
+                }
+                return Ok(seq);
+            }
+            for i in replaced_indices {
+                self.write_array_elem(seq, i, new_item, seq)?;
+            }
+            Ok(seq)
+        } else {
+            self.build_seq_like(seq, elems)
+        }
+    }
+
+    fn eval_seq_fill(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILL requires sequence, item, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let item = args[1];
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let len = if seq.is_list() {
+            self.heap
+                .list_to_vec(seq)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, seq))?
+                .len()
+        } else if self.heap.is_str(seq) {
+            self.heap
+                .vector_active_len(seq)
+                .or_else(|| self.heap.with_str(seq, |s| s.chars().count()))
+                .unwrap_or(0)
+        } else if seq.as_vector().is_some()
+            && self.heap.vector_dimensions(seq).is_none_or(|d| d.len() == 1)
+        {
+            self.heap.vector_active_len(seq).unwrap_or(0)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "FILL expects a SEQUENCE", seq));
+        };
+        let (start, end) = self.parse_seq_bounds(len, start_val, end_val, seq)?;
+        if seq.is_list() {
+            let mut cur = seq;
+            let mut idx = 0usize;
+            while idx < end
+                && let Some(cid) = cur.as_cons()
+            {
+                if idx >= start {
+                    self.heap.conses.set_car(cid, item);
+                }
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+            return Ok(seq);
+        }
+        for i in start..end {
+            self.write_array_elem(seq, i, item, seq)?;
+        }
+        Ok(seq)
+    }
+
+    fn eval_seq_mismatch(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MISMATCH requires 2 sequences and optional keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let seq1 = args[0];
+        let seq2 = args[1];
+        let mut from_end = false;
+        let mut start1_val: Option<Value> = None;
+        let mut end1_val: Option<Value> = None;
+        let mut start2_val: Option<Value> = None;
+        let mut end2_val: Option<Value> = None;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START1" => start1_val = Some(pair[1]),
+                "END1" => end1_val = Some(pair[1]),
+                "START2" => start2_val = Some(pair[1]),
+                "END2" => end2_val = Some(pair[1]),
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let elems1 = self.sequence_elements(seq1)?;
+        let elems2 = self.sequence_elements(seq2)?;
+        let (s1, e1) = self.parse_seq_bounds(elems1.len(), start1_val, end1_val, seq1)?;
+        let (s2, e2) = self.parse_seq_bounds(elems2.len(), start2_val, end2_val, seq2)?;
+        let len1 = e1 - s1;
+        let len2 = e2 - s2;
+        let min_len = len1.min(len2);
+        if !from_end {
+            for i in 0..min_len {
+                let a = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems1[s1 + i]])?
+                } else {
+                    elems1[s1 + i]
+                };
+                let b = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems2[s2 + i]])?
+                } else {
+                    elems2[s2 + i]
+                };
+                let eq = if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[a, b])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(a, b)
+                };
+                if !eq {
+                    return Ok(Value::from_fixnum((s1 + i) as i64));
+                }
+            }
+            if len1 != len2 {
+                Ok(Value::from_fixnum((s1 + min_len) as i64))
+            } else {
+                Ok(Value::NIL)
+            }
+        } else {
+            for i in 0..min_len {
+                let a = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems1[e1 - 1 - i]])?
+                } else {
+                    elems1[e1 - 1 - i]
+                };
+                let b = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems2[e2 - 1 - i]])?
+                } else {
+                    elems2[e2 - 1 - i]
+                };
+                let eq = if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[a, b])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(a, b)
+                };
+                if !eq {
+                    return Ok(Value::from_fixnum((e1 - i) as i64));
+                }
+            }
+            if len1 != len2 {
+                Ok(Value::from_fixnum((e1 - min_len) as i64))
+            } else {
+                Ok(Value::NIL)
+            }
+        }
+    }
+
+    fn eval_seq_merge(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 4 || !(args.len() - 4).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MERGE requires result-type, seq1, seq2, predicate, and optional :KEY",
+                Value::NIL,
+            ));
+        }
+        let result_type = args[0];
+        let elems1 = self.sequence_elements(args[1])?;
+        let elems2 = self.sequence_elements(args[2])?;
+        let pred = self.resolve_callable(args[3])?;
+        let mut key_fn: Option<Value> = None;
+        for pair in args[4..].as_chunks::<2>().0 {
+            if self.designator_str(pair[0]) == "KEY" && !pair[1].is_nil() {
+                key_fn = Some(self.resolve_callable(pair[1])?);
+            }
+        }
+        let mut out = Vec::with_capacity(elems1.len() + elems2.len());
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < elems1.len() && j < elems2.len() {
+            let ka = if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[elems1[i]])?
+            } else {
+                elems1[i]
+            };
+            let kb = if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[elems2[j]])?
+            } else {
+                elems2[j]
+            };
+            if self.call_function_fast(pred, &[kb, ka])?.is_truthy() {
+                out.push(elems2[j]);
+                j += 1;
+            } else {
+                out.push(elems1[i]);
+                i += 1;
+            }
+        }
+        out.extend_from_slice(&elems1[i..]);
+        out.extend_from_slice(&elems2[j..]);
+        self.build_seq_of_type(result_type, out)
+    }
+
+    fn eval_seq_map_into(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MAP-INTO requires result-sequence and function",
+                Value::NIL,
+            ));
+        }
+        let res = args[0];
+        let func = self.resolve_callable(args[1])?;
+        let inputs: Vec<Vec<Value>> = args[2..]
+            .iter()
+            .map(|&s| self.sequence_elements(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let min_in = if inputs.is_empty() {
+            usize::MAX
+        } else {
+            inputs.iter().map(Vec::len).min().unwrap_or(0)
+        };
+        if res.is_list() {
+            let mut cur = res;
+            let mut idx = 0usize;
+            let mut call_args = Vec::with_capacity(inputs.len());
+            while idx < min_in
+                && let Some(cid) = cur.as_cons()
+            {
+                call_args.clear();
+                for seq in &inputs {
+                    call_args.push(seq[idx]);
+                }
+                let val = self.call_function_fast(func, &call_args)?;
+                self.heap.conses.set_car(cid, val);
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+            return Ok(res);
+        }
+        let has_fp = self.heap.vector_fill_pointer(res).is_some();
+        let cap = if has_fp {
+            self.heap.vector_total_size(res).unwrap_or(0)
+        } else if self.heap.is_str(res) {
+            self.heap
+                .vector_active_len(res)
+                .or_else(|| self.heap.with_str(res, |s| s.chars().count()))
+                .unwrap_or(0)
+        } else if res.as_vector().is_some()
+            && self.heap.vector_dimensions(res).is_none_or(|d| d.len() == 1)
+        {
+            self.heap.vector_total_size(res).unwrap_or(0)
+        } else {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "MAP-INTO expects a SEQUENCE result",
+                res,
+            ));
+        };
+        let count = cap.min(min_in);
+        if has_fp {
+            let _ = self.heap.set_vector_fill_pointer(res, count);
+        }
+        let mut call_args = Vec::with_capacity(inputs.len());
+        for i in 0..count {
+            call_args.clear();
+            for seq in &inputs {
+                call_args.push(seq[i]);
+            }
+            let val = self.call_function_fast(func, &call_args)?;
+            self.write_array_elem(res, i, val, res)?;
+        }
+        Ok(res)
     }
 }
