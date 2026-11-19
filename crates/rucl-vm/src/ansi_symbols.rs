@@ -1671,6 +1671,278 @@ impl Vm {
             };
             Ok(vm.heap.alloc_str(dir))
         });
+        {
+            let default_dir = std::env::current_dir().map_or_else(
+                |_| "/".to_string(),
+                |p| {
+                    let mut s = p.to_string_lossy().into_owned();
+                    if !s.ends_with('/') {
+                        s.push('/');
+                    }
+                    s
+                },
+            );
+            let dpd = self.heap.alloc_str(&default_dir);
+            let dpd_sym = self.heap.symbols.intern_cl("*DEFAULT-PATHNAME-DEFAULTS*");
+            if let Some(sid) = dpd_sym.as_symbol_raw() {
+                let s = SymbolId(sid);
+                self.heap.symbols.get_mut(s).value = dpd;
+                self.heap.symbols.get_mut(s).is_special = true;
+            }
+            for var in [
+                "*LOAD-PATHNAME*",
+                "*LOAD-TRUENAME*",
+                "*LOAD-VERBOSE*",
+                "*LOAD-PRINT*",
+                "*COMPILE-VERBOSE*",
+                "*COMPILE-PRINT*",
+                "*COMPILE-FILE-PATHNAME*",
+                "*COMPILE-FILE-TRUENAME*",
+            ] {
+                let sym = self.heap.symbols.intern_cl(var);
+                if let Some(sid) = sym.as_symbol_raw() {
+                    let s = SymbolId(sid);
+                    self.heap.symbols.get_mut(s).value = Value::NIL;
+                    self.heap.symbols.get_mut(s).is_special = true;
+                }
+            }
+        }
+        self.def_builtin("PATHNAME", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME requires 1 argument", Value::NIL));
+            }
+            let s = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            Ok(vm.heap.alloc_str(&s))
+        });
+        self.def_builtin("PATHNAMEP", |vm, args| {
+            Ok(if args.first().copied().and_then(|v| vm.heap.get_str(v)).is_some() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("PATHNAME-HOST", |_vm, _args| Ok(Value::NIL));
+        self.def_builtin("PATHNAME-DEVICE", |_vm, _args| Ok(Value::NIL));
+        self.def_builtin("PATHNAME-VERSION", |_vm, _args| Ok(Value::NIL));
+        self.def_builtin("PATHNAME-DIRECTORY", |vm, args| {
+            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            let Some(slash_idx) = s.rfind('/') else {
+                return Ok(Value::NIL);
+            };
+            let dir_part = &s[..slash_idx];
+            let mut items = Vec::new();
+            if s.starts_with('/') {
+                let sym = vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, "ABSOLUTE");
+                items.push(Value::from_symbol_raw(sym.0));
+                for seg in dir_part.split('/').filter(|p| !p.is_empty()) {
+                    items.push(vm.heap.alloc_str(seg));
+                }
+            } else {
+                let sym = vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, "RELATIVE");
+                items.push(Value::from_symbol_raw(sym.0));
+                for seg in dir_part.split('/').filter(|p| !p.is_empty()) {
+                    items.push(vm.heap.alloc_str(seg));
+                }
+            }
+            Ok(vm.heap.list(&items))
+        });
+        self.def_builtin("PATHNAME-NAME", |vm, args| {
+            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            let fname = s.rsplit('/').next().unwrap_or("");
+            if fname.is_empty() {
+                return Ok(Value::NIL);
+            }
+            let stem = match fname.rfind('.') {
+                Some(dot) if dot > 0 => &fname[..dot],
+                _ => fname,
+            };
+            if stem.is_empty() {
+                Ok(Value::NIL)
+            } else {
+                Ok(vm.heap.alloc_str(stem))
+            }
+        });
+        self.def_builtin("PATHNAME-TYPE", |vm, args| {
+            let s = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            let fname = s.rsplit('/').next().unwrap_or("");
+            match fname.rfind('.') {
+                Some(dot) if dot > 0 && dot + 1 < fname.len() => {
+                    Ok(vm.heap.alloc_str(&fname[dot + 1..]))
+                }
+                _ => Ok(Value::NIL),
+            }
+        });
+        self.def_builtin("MAKE-PATHNAME", |vm, args| {
+            let mut dir_str: Option<String> = None;
+            let mut name_str: Option<String> = None;
+            let mut type_str: Option<String> = None;
+            for pair in args.as_chunks::<2>().0 {
+                let key = vm.designator_str(pair[0]);
+                match key.as_str() {
+                    "DEFAULTS" => {
+                        if let Some(def) = vm.heap.get_str(pair[1]) {
+                            let (d, n, t) = split_posix_path(&def);
+                            if dir_str.is_none() {
+                                dir_str = d;
+                            }
+                            if name_str.is_none() {
+                                name_str = n;
+                            }
+                            if type_str.is_none() {
+                                type_str = t;
+                            }
+                        }
+                    }
+                    "DIRECTORY" => {
+                        if pair[1].is_nil() {
+                            dir_str = None;
+                        } else if let Some(s) = vm.heap.get_str(pair[1]) {
+                            let mut d = s;
+                            if !d.is_empty() && !d.ends_with('/') {
+                                d.push('/');
+                            }
+                            dir_str = Some(d);
+                        } else if pair[1].is_list() {
+                            let parts = vm
+                                .heap
+                                .list_to_vec(pair[1])
+                                .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
+                            let mut out = String::new();
+                            for (i, &part) in parts.iter().enumerate() {
+                                if i == 0 && part.as_symbol_raw().is_some() {
+                                    let k = vm.designator_str(part);
+                                    if k == "ABSOLUTE" {
+                                        out.push('/');
+                                    }
+                                    continue;
+                                }
+                                if part.as_symbol_raw().is_some() {
+                                    let k = vm.designator_str(part);
+                                    if k == "UP" || k == "BACK" {
+                                        out.push_str("../");
+                                    }
+                                } else if let Some(seg) = vm.heap.get_str(part) {
+                                    out.push_str(&seg);
+                                    out.push('/');
+                                }
+                            }
+                            dir_str = Some(out);
+                        }
+                    }
+                    "NAME" => {
+                        name_str = if pair[1].is_nil() {
+                            None
+                        } else {
+                            vm.heap.get_str(pair[1])
+                        };
+                    }
+                    "TYPE" => {
+                        type_str = if pair[1].is_nil() {
+                            None
+                        } else {
+                            vm.heap.get_str(pair[1])
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Ok(vm.heap.alloc_str(&join_posix_path(
+                dir_str.as_deref(),
+                name_str.as_deref(),
+                type_str.as_deref(),
+            )))
+        });
+        self.def_builtin("MERGE-PATHNAMES", |vm, args| {
+            let p = args.first().copied().and_then(|v| vm.heap.get_str(v)).unwrap_or_default();
+            let def = if let Some(&d) = args.get(1) {
+                vm.heap.get_str(d).unwrap_or_default()
+            } else {
+                let cl_pkg = vm.heap.symbols.cl_pkg;
+                vm.heap
+                    .symbols
+                    .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
+                    .and_then(|(s, _)| vm.heap.get_str(vm.heap.symbols.get(s).value))
+                    .unwrap_or_default()
+            };
+            let (pd, pn, pt) = split_posix_path(&p);
+            let (dd, dn, dt) = split_posix_path(&def);
+            let merged_dir = match (pd, dd) {
+                (Some(ref pdir), Some(ref ddir)) if !pdir.starts_with('/') => {
+                    Some(format!("{ddir}{pdir}"))
+                }
+                (Some(pdir), _) => Some(pdir),
+                (None, ddir) => ddir,
+            };
+            let merged_name = pn.or(dn);
+            let merged_type = pt.or(dt);
+            Ok(vm.heap.alloc_str(&join_posix_path(
+                merged_dir.as_deref(),
+                merged_name.as_deref(),
+                merged_type.as_deref(),
+            )))
+        });
+        self.def_builtin("TRUENAME", |vm, args| {
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let canon = std::fs::canonicalize(&resolved).map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            Ok(vm.heap.alloc_str(&canon.to_string_lossy()))
+        });
+        self.def_builtin("FILE-WRITE-DATE", |vm, args| {
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let meta = std::fs::metadata(&resolved).map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            let mtime = meta.modified().map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            let unix_secs = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            // CL universal time epoch is 1900-01-01 (2_208_988_800s before 1970-01-01).
+            Ok(Value::from_fixnum((unix_secs + 2_208_988_800) as i64))
+        });
+        self.def_builtin("DELETE-FILE", |vm, args| {
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            std::fs::remove_file(&resolved).map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            Ok(Value::T)
+        });
+        self.def_builtin("ENSURE-DIRECTORIES-EXIST", |vm, args| {
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator", args[0])
+            })?;
+            let path = std::path::Path::new(&p);
+            let dir = if p.ends_with('/') {
+                Some(path)
+            } else {
+                path.parent()
+            };
+            let mut created = Value::NIL;
+            if let Some(d) = dir
+                && !d.as_os_str().is_empty()
+                && !d.exists()
+            {
+                std::fs::create_dir_all(d).map_err(|e| {
+                    vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+                })?;
+                created = Value::T;
+            }
+            vm.multiple_values = vec![args[0], created];
+            Ok(args[0])
+        });
         self.def_builtin("TYPE-OF", |vm, args| {
             let v = args[0];
             let name = match v.tag() {
@@ -1885,6 +2157,62 @@ impl Vm {
                 None => Value::NIL,
             })
         });
+        self.def_builtin("USE-PACKAGE", |vm, args| {
+            let Some(&to_use) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "USE-PACKAGE requires 1-2 args", Value::NIL));
+            };
+            let target_pkg = if let Some(&p) = args.get(1) {
+                vm.resolve_package_id(p).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(p)), p)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let items = if to_use.is_nil() {
+                Vec::new()
+            } else if to_use.is_cons() {
+                vm.heap
+                    .list_to_vec(to_use)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, to_use))?
+            } else {
+                vec![to_use]
+            };
+            for item in items {
+                let uid = vm.resolve_package_id(item).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(item)), item)
+                })?;
+                vm.heap.symbols.use_package(target_pkg, uid);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("UNUSE-PACKAGE", |vm, args| {
+            let Some(&to_unuse) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "UNUSE-PACKAGE requires 1-2 args", Value::NIL));
+            };
+            let target_pkg = if let Some(&p) = args.get(1) {
+                vm.resolve_package_id(p).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(p)), p)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let items = if to_unuse.is_nil() {
+                Vec::new()
+            } else if to_unuse.is_cons() {
+                vm.heap
+                    .list_to_vec(to_unuse)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, to_unuse))?
+            } else {
+                vec![to_unuse]
+            };
+            for item in items {
+                let uid = vm.resolve_package_id(item).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(item)), item)
+                })?;
+                vm.heap.symbols.unuse_package(target_pkg, uid);
+            }
+            Ok(Value::T)
+        });
         self.def_builtin("PACKAGE-NAME", |vm, args| {
             let Some(&arg) = args.first() else {
                 return Err(vm.make_error(
@@ -2094,6 +2422,9 @@ impl Vm {
             Ok(default_val)
         });
         self.def_builtin("GETF", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GETF requires 2 or 3 arguments", Value::NIL));
+            }
             let items = vm.heap.list_to_vec(args[0]).unwrap_or_default();
             let indicator = args[1];
             let default_val = args.get(2).copied().unwrap_or(Value::NIL);
@@ -2465,10 +2796,16 @@ impl Vm {
             }
         });
         self.def_builtin("ACONS", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ACONS requires 3 arguments", Value::NIL));
+            }
             let pair = vm.heap.cons(args[0], args[1]);
             Ok(vm.heap.cons(pair, args[2]))
         });
         self.def_builtin("PAIRLIS", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PAIRLIS requires 2 or 3 arguments", Value::NIL));
+            }
             let keys = vm
                 .heap
                 .list_to_vec(args[0])
@@ -2485,10 +2822,18 @@ impl Vm {
             Ok(cur)
         });
         self.def_builtin("MAKE-LIST", |vm, args| {
-            let len = args[0].as_fixnum().unwrap_or(0).max(0) as usize;
+            let Some(&len_val) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-LIST requires at least 1 argument", Value::NIL));
+            };
+            let len = len_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "MAKE-LIST length must be a non-negative integer", len_val)
+            })? as usize;
+            if (args.len() - 1) % 2 != 0 {
+                return Err(vm.make_error("PROGRAM-ERROR", "Odd number of keyword arguments to MAKE-LIST", Value::NIL));
+            }
             let mut init_elem = Value::NIL;
-            for pair in args[1..].chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+            for pair in args[1..].as_chunks::<2>().0 {
+                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
                     init_elem = pair[1];
                 }
             }
@@ -2720,6 +3065,21 @@ impl Vm {
                    (unless (typep ,val ',typespec)
                      (error 'type-error :datum ,val :expected-type ',typespec))
                    nil)))
+
+            (defvar *method-combinations* (make-hash-table :test 'eq))
+            (defmacro define-method-combination (name &rest args)
+              `(progn
+                 (setf (gethash ',name *method-combinations*) ',args)
+                 ',name))
+
+            (let ((s (make-instance 'stream)))
+              (setq *standard-input* s
+                    *standard-output* s
+                    *error-output* s
+                    *trace-output* s
+                    *query-io* s
+                    *debug-io* s
+                    *terminal-io* s))
         "#;
         self.eval_str(extra_boot)
             .expect("ANSI 978 extended stdlib must compile and load cleanly");
@@ -3005,4 +3365,42 @@ pub(crate) fn string_eq_values(
     let s1 = vm.string_designator_exact(a)?;
     let s2 = vm.string_designator_exact(b)?;
     Ok(if s1 == s2 { Value::T } else { Value::NIL })
+}
+
+fn split_posix_path(path: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let (dir, fname) = match path.rfind('/') {
+        Some(idx) => (Some(path[..=idx].to_string()), &path[idx + 1..]),
+        None => (None, path),
+    };
+    if fname.is_empty() {
+        return (dir, None, None);
+    }
+    match fname.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < fname.len() => (
+            dir,
+            Some(fname[..dot].to_string()),
+            Some(fname[dot + 1..].to_string()),
+        ),
+        _ => (dir, Some(fname.to_string()), None),
+    }
+}
+
+fn join_posix_path(dir: Option<&str>, name: Option<&str>, ty: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(d) = dir {
+        out.push_str(d);
+        if !d.is_empty() && !d.ends_with('/') {
+            out.push('/');
+        }
+    }
+    if let Some(n) = name {
+        out.push_str(n);
+    }
+    if let Some(t) = ty
+        && !t.is_empty()
+    {
+        out.push('.');
+        out.push_str(t);
+    }
+    out
 }

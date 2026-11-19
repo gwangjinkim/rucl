@@ -1,0 +1,93 @@
+use rucl_vm::Vm;
+
+#[test]
+fn sb_c_rust_compiler_introspection_and_jit_tiers() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun add1 (x) (+ x 1))
+                 (defun sum-loop (n)
+                   (let ((acc 0))
+                     (dotimes (i n acc)
+                       (setf acc (+ acc i)))))
+                 (add1 1)
+                 (list (sb-c-rust:function-tier #'add1)
+                       (sb-c-rust:jit-compiled-p #'add1)
+                       (plusp (sb-c-rust:bytecode-length #'add1))
+                       (consp (sb-c-rust:bytecode-op-names #'add1))
+                       (sum-loop 10)
+                       (sb-c-rust:function-tier #'sum-loop)
+                       (sb-c-rust:jit-compiled-p #'sum-loop)
+                       (getf (sb-c-rust:compiler-info #'sum-loop) :tier)
+                       (getf (sb-c-rust:compiler-info #'sum-loop) :has-loop)))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(1 NIL T T 45 2 T 2 T)");
+}
+
+#[test]
+fn sb_c_rust_tail_call_and_constant_folding_inspection() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun folded () (+ 1 2 3))
+                 (defun tail-rec (n acc)
+                   (if (zerop n) acc (tail-rec (1- n) (+ acc n))))
+                 (list (folded)
+                       (tail-rec 100 0)
+                       (<= (sb-c-rust:bytecode-length #'folded) 3)
+                       (not (null (member "TailCallSelf"
+                                          (sb-c-rust:bytecode-op-names #'tail-rec)
+                                          :test (lambda (needle op)
+                                                  (search needle op)))))))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(6 5050 T T)");
+}
+
+#[test]
+fn ansi_condition_slots_and_predicates_work() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(list
+                 (handler-case (car 42)
+                   (type-error (c)
+                     (list (type-error-datum c)
+                           (typep (type-error-datum c) (type-error-expected-type c)))))
+                 (handler-case (nonexistent-fn-xyz)
+                   (undefined-function (c)
+                     (cell-error-name c)))
+                 (keywordp :foo)
+                 (keywordp 'foo)
+                 (streamp *standard-output*)
+                 (streamp t)
+                 (cond (42)))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "((42 NIL) NONEXISTENT-FN-XYZ T NIL T NIL 42)"
+    );
+}
+
+#[test]
+fn ansi_pathname_and_package_helpers() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(list
+                 (pathname-directory "/tmp/ansi-test/gclload1.lsp")
+                 (pathname-name "/tmp/ansi-test/gclload1.lsp")
+                 (pathname-type "/tmp/ansi-test/gclload1.lsp")
+                 (make-pathname :directory '(:absolute "tmp" "ansi-test") :name "rt" :type "lsp")
+                 (merge-pathnames "auxiliary/" "/tmp/ansi-test/"))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "((:ABSOLUTE \"tmp\" \"ansi-test\") \"gclload1\" \"lsp\" \"/tmp/ansi-test/rt.lsp\" \"/tmp/ansi-test/auxiliary/\")"
+    );
+}

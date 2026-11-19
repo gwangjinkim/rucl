@@ -370,8 +370,9 @@ pub struct ConditionReport {
     pub message: String,
     pub form: String,
     pub restarts: Vec<RestartOption>,
-    pub instance: Option<Value>,
+    pub instance: Value,
     pub handlers_invoked: bool,
+    pub datum_raw: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1360,8 +1361,9 @@ impl Vm {
                         message: other.to_string(),
                         form: src.to_string(),
                         restarts: self.active_restarts.clone(),
-                        instance: None,
+                        instance: Value::UNBOUND,
                         handlers_invoked: true,
+                        datum_raw: Value::UNBOUND.0,
                     }),
                 }
             }
@@ -1374,8 +1376,9 @@ impl Vm {
             message: msg.to_string(),
             form: self.heap.prin1(form),
             restarts: self.active_restarts.clone(),
-            instance: None,
+            instance: Value::UNBOUND,
             handlers_invoked: false,
+            datum_raw: form.0,
         })
     }
 
@@ -3587,8 +3590,45 @@ impl Vm {
     }
 
     fn condition_value_for_report(&mut self, rep: &ConditionReport) -> Value {
-        if let Some(inst) = rep.instance {
-            return inst;
+        if rep.instance != Value::UNBOUND {
+            return rep.instance;
+        }
+        let cond_sym = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.cl_pkg, &rep.condition_type);
+        if let Some(&cid) = self.class_by_name.get(&cond_sym) {
+            let mut slot_vals: Vec<Value> = self.classes[cid.0 as usize]
+                .slots
+                .iter()
+                .map(|(_, _, def_val)| *def_val)
+                .collect();
+            let datum = if rep.datum_raw == Value::UNBOUND.0 {
+                Value::NIL
+            } else {
+                Value(rep.datum_raw)
+            };
+            let cell_name = if rep.condition_type == "UNDEFINED-FUNCTION" && datum.is_cons() {
+                datum
+                    .as_cons()
+                    .map_or(datum, |cid| self.heap.conses.car(cid))
+            } else {
+                datum
+            };
+            let msg_val = self.heap.alloc_str(&rep.message);
+            let cl_pkg = self.heap.symbols.cl_pkg;
+            for (i, (slot_sym, _, _)) in self.classes[cid.0 as usize].slots.iter().enumerate() {
+                let sname = self.heap.symbols.name(*slot_sym);
+                match sname {
+                    "DATUM" | "PATHNAME" | "PACKAGE" => slot_vals[i] = datum,
+                    "NAME" => slot_vals[i] = cell_name,
+                    "EXPECTED-TYPE" => slot_vals[i] = Value::NIL,
+                    "FORMAT-CONTROL" => slot_vals[i] = msg_val,
+                    _ => {}
+                }
+            }
+            let _ = cl_pkg;
+            return self.heap.alloc_instance(cid, slot_vals);
         }
         self.heap.alloc_str(&rep.message)
     }
@@ -3607,8 +3647,8 @@ impl Vm {
             if name == rep.condition_type {
                 return Ok(true);
             }
-            if let Some(inst) = rep.instance
-                && let Some((cid, _)) = inst.as_instance()
+            if rep.instance != Value::UNBOUND
+                && let Some((cid, _)) = rep.instance.as_instance()
                 && let Some(target_cid) = self.class_by_name.get(&sym)
                 && self.classes[cid.0 as usize].cpl.contains(target_cid)
             {
@@ -7821,10 +7861,25 @@ impl Vm {
             "SIMPLE-WARNING",
             &["SIMPLE-CONDITION", "WARNING", "CONDITION"],
         );
-        self.register_builtin_class_hierarchy(
+        let te_cid = self.register_builtin_class_hierarchy(
             "TYPE-ERROR",
             &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
+        {
+            let cl_pkg = self.heap.symbols.cl_pkg;
+            let kw_pkg = self.heap.symbols.keyword_pkg;
+            let d_slot = SymbolId(self.heap.symbols.intern_in(cl_pkg, "DATUM").0);
+            let e_slot = SymbolId(self.heap.symbols.intern_in(cl_pkg, "EXPECTED-TYPE").0);
+            let d_kw = SymbolId(self.heap.symbols.intern_in(kw_pkg, "DATUM").0);
+            let e_kw = SymbolId(self.heap.symbols.intern_in(kw_pkg, "EXPECTED-TYPE").0);
+            let meta = &mut self.classes[te_cid.0 as usize];
+            meta.slots = vec![
+                (d_slot, Some(d_kw), Value::NIL),
+                (e_slot, Some(e_kw), Value::NIL),
+            ];
+            meta.read_only_slots = vec![false, false];
+            meta.slot_initfuncs = vec![None, None];
+        }
         self.register_builtin_class_hierarchy(
             "SIMPLE-TYPE-ERROR",
             &[
@@ -7847,10 +7902,20 @@ impl Vm {
             "CONTROL-ERROR",
             &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
-        self.register_builtin_class_hierarchy(
+        let ce_cid = self.register_builtin_class_hierarchy(
             "CELL-ERROR",
             &["ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
+        {
+            let cl_pkg = self.heap.symbols.cl_pkg;
+            let kw_pkg = self.heap.symbols.keyword_pkg;
+            let n_slot = SymbolId(self.heap.symbols.intern_in(cl_pkg, "NAME").0);
+            let n_kw = SymbolId(self.heap.symbols.intern_in(kw_pkg, "NAME").0);
+            let meta = &mut self.classes[ce_cid.0 as usize];
+            meta.slots = vec![(n_slot, Some(n_kw), Value::NIL)];
+            meta.read_only_slots = vec![false];
+            meta.slot_initfuncs = vec![None];
+        }
         self.register_builtin_class_hierarchy(
             "UNBOUND-VARIABLE",
             &["CELL-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
@@ -8203,8 +8268,9 @@ impl Vm {
                         message: formatted_msg.unwrap_or(cond_name),
                         form: self.heap.prin1(form),
                         restarts: self.active_restarts.clone(),
-                        instance: Some(inst),
+                        instance: inst,
                         handlers_invoked: false,
+                        datum_raw: Value::UNBOUND.0,
                     });
                 }
                 return self.make_error(
@@ -9234,8 +9300,9 @@ impl Vm {
                 message: msg,
                 form: heap.prin1(site),
                 restarts: Vec::new(),
-                instance: None,
+                instance: Value::UNBOUND,
                 handlers_invoked: false,
+                datum_raw: site.0,
             })
         };
         if !key_slice.len().is_multiple_of(2) {
@@ -10681,26 +10748,41 @@ impl Vm {
             Ok(vm.heap.cons(args[0], args[1]))
         });
         self.def_builtin("CAR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CAR requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .car(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("CDR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CDR requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .cdr(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("FIRST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FIRST requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .car(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("REST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REST requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .cdr(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("RPLACA", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "RPLACA requires 2 arguments", Value::NIL));
+            }
             let Some(cid) = args[0].as_cons() else {
                 return Err(vm.make_error("TYPE-ERROR", "RPLACA requires a CONS", args[0]));
             };
@@ -10708,6 +10790,9 @@ impl Vm {
             Ok(args[0])
         });
         self.def_builtin("RPLACD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "RPLACD requires 2 arguments", Value::NIL));
+            }
             let Some(cid) = args[0].as_cons() else {
                 return Err(vm.make_error("TYPE-ERROR", "RPLACD requires a CONS", args[0]));
             };
@@ -10747,12 +10832,30 @@ impl Vm {
             }
             Ok(acc)
         });
-        self.def_builtin("REVERSE", |vm, args| vm.reverse_value(args[0]));
-        self.def_builtin("LENGTH", |vm, args| vm.seq_length(args[0]));
-        self.def_builtin("NTH", |vm, args| vm.list_nth(args[0], args[1]));
+        self.def_builtin("REVERSE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REVERSE requires 1 argument", Value::NIL));
+            }
+            vm.reverse_value(args[0])
+        });
+        self.def_builtin("LENGTH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LENGTH requires 1 argument", Value::NIL));
+            }
+            vm.seq_length(args[0])
+        });
+        self.def_builtin("NTH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NTH requires 2 arguments", Value::NIL));
+            }
+            vm.list_nth(args[0], args[1])
+        });
 
         // Type Predicates & Equality
-        self.def_builtin("EQ", |_, args| {
+        self.def_builtin("EQ", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EQ requires 2 arguments", Value::NIL));
+            }
             Ok(if args[0] == args[1] {
                 Value::T
             } else {
@@ -10760,6 +10863,9 @@ impl Vm {
             })
         });
         self.def_builtin("EQL", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EQL requires 2 arguments", Value::NIL));
+            }
             Ok(if vm.values_eql(args[0], args[1]) {
                 Value::T
             } else {
@@ -10767,41 +10873,59 @@ impl Vm {
             })
         });
         self.def_builtin("EQUAL", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EQUAL requires 2 arguments", Value::NIL));
+            }
             Ok(if vm.heap.prin1(args[0]) == vm.heap.prin1(args[1]) {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("NULL", |_, args| {
+        self.def_builtin("NULL", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NULL requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_nil() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("NOT", |_, args| {
+        self.def_builtin("NOT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NOT requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_nil() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("ATOM", |_, args| {
+        self.def_builtin("ATOM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ATOM requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_atom() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("CONSP", |_, args| {
+        self.def_builtin("CONSP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CONSP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_cons() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("LISTP", |_, args| {
+        self.def_builtin("LISTP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LISTP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_list() {
                 Value::T
             } else {
@@ -10809,6 +10933,9 @@ impl Vm {
             })
         });
         self.def_builtin("ENDP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ENDP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if v.is_nil() {
                 Ok(Value::T)
@@ -10858,12 +10985,111 @@ impl Vm {
             }
             Ok(list)
         });
-        self.def_builtin("SYMBOLP", |_, args| {
+        self.def_builtin("SYMBOLP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOLP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].is_symbol() {
                 Value::T
             } else {
                 Value::NIL
             })
+        });
+        self.def_builtin("KEYWORDP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "KEYWORDP requires 1 argument", Value::NIL));
+            }
+            Ok(
+                if args[0]
+                    .as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
+        });
+        self.def_builtin("STREAMP", |vm, args| {
+            let Some(v) = args.first().copied() else {
+                return Ok(Value::NIL);
+            };
+            if let Some((cid, _)) = v.as_instance() {
+                let is_stream = vm
+                    .heap
+                    .symbols
+                    .find_package("COMMON-LISP")
+                    .and_then(|pkg| vm.heap.symbols.find_in(pkg, "STREAM"))
+                    .and_then(|sym| vm.class_by_name.get(&sym).copied())
+                    .is_some_and(|stream_cid| {
+                        cid == stream_cid || vm.classes[cid.0 as usize].cpl.contains(&stream_cid)
+                    });
+                return Ok(if is_stream { Value::T } else { Value::NIL });
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("STREAM-ERROR-STREAM", |vm, args| {
+            let Some(c) = args.first().copied() else {
+                return Ok(Value::NIL);
+            };
+            let stream_sym = vm
+                .heap
+                .symbols
+                .find_package("COMMON-LISP")
+                .and_then(|pkg| vm.heap.symbols.find_in(pkg, "STREAM"));
+            if let Some(stream_sym) = stream_sym
+                && let Some((cid, inst_idx)) = c.as_instance()
+                && let Some(slot_idx) = vm.classes[cid.0 as usize]
+                    .slots
+                    .iter()
+                    .position(|s| s.0 == stream_sym)
+            {
+                return Ok(vm.heap.instances[inst_idx as usize][slot_idx]);
+            }
+            Ok(Value::NIL)
+        });
+        fn read_cond_slot(vm: &Vm, args: &[Value], slot_name: &str, default_val: Value) -> Value {
+            let Some(c) = args.first().copied() else {
+                return default_val;
+            };
+            if let Some((cid, inst_idx)) = c.as_instance()
+                && let Some(pkg) = vm.heap.symbols.find_package("COMMON-LISP")
+                && let Some(slot_sym) = vm.heap.symbols.find_in(pkg, slot_name)
+                && let Some(slot_idx) = vm.classes[cid.0 as usize]
+                    .slots
+                    .iter()
+                    .position(|s| s.0 == slot_sym)
+            {
+                return vm.heap.instances[inst_idx as usize][slot_idx];
+            }
+            default_val
+        }
+        self.def_builtin("TYPE-ERROR-DATUM", |vm, args| {
+            Ok(read_cond_slot(vm, args, "DATUM", Value::NIL))
+        });
+        self.def_builtin("TYPE-ERROR-EXPECTED-TYPE", |vm, args| {
+            Ok(read_cond_slot(vm, args, "EXPECTED-TYPE", Value::NIL))
+        });
+        self.def_builtin("CELL-ERROR-NAME", |vm, args| {
+            Ok(read_cond_slot(vm, args, "NAME", Value::NIL))
+        });
+        self.def_builtin("FILE-ERROR-PATHNAME", |vm, args| {
+            Ok(read_cond_slot(vm, args, "PATHNAME", Value::NIL))
+        });
+        self.def_builtin("PACKAGE-ERROR-PACKAGE", |vm, args| {
+            Ok(read_cond_slot(vm, args, "PACKAGE", Value::NIL))
+        });
+        self.def_builtin("ARITHMETIC-ERROR-OPERATION", |vm, args| {
+            Ok(read_cond_slot(vm, args, "OPERATION", Value::NIL))
+        });
+        self.def_builtin("ARITHMETIC-ERROR-OPERANDS", |vm, args| {
+            Ok(read_cond_slot(vm, args, "OPERANDS", Value::NIL))
+        });
+        self.def_builtin("SIMPLE-CONDITION-FORMAT-CONTROL", |vm, args| {
+            Ok(read_cond_slot(vm, args, "FORMAT-CONTROL", Value::NIL))
+        });
+        self.def_builtin("SIMPLE-CONDITION-FORMAT-ARGUMENTS", |vm, args| {
+            Ok(read_cond_slot(vm, args, "FORMAT-ARGUMENTS", Value::NIL))
         });
         self.def_builtin("NUMBERP", |_, args| {
             let is_num = matches!(
@@ -11144,7 +11370,14 @@ impl Vm {
         });
 
         self.def_builtin("MIN", |vm, args| {
-            let mut best = args[0];
+            let Some(&first) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MIN requires at least 1 argument",
+                    Value::NIL,
+                ));
+            };
+            let mut best = first;
             for &a in &args[1..] {
                 if vm.num_cmp(a, best)? == std::cmp::Ordering::Less {
                     best = a;
@@ -11154,7 +11387,14 @@ impl Vm {
         });
 
         self.def_builtin("MAX", |vm, args| {
-            let mut best = args[0];
+            let Some(&first) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAX requires at least 1 argument",
+                    Value::NIL,
+                ));
+            };
+            let mut best = first;
             for &a in &args[1..] {
                 if vm.num_cmp(a, best)? == std::cmp::Ordering::Greater {
                     best = a;
@@ -11644,9 +11884,30 @@ impl Vm {
             }
             vm.stdout_capture.push_str(s);
         }
+        fn princ_value_str(vm: &Vm, val: Value) -> String {
+            if let Some((cid, inst_idx)) = val.as_instance()
+                && let Some(pkg) = vm.heap.symbols.find_package("COMMON-LISP")
+                && let Some(cond_sym) = vm.heap.symbols.find_in(pkg, "CONDITION")
+                && let Some(&cond_cid) = vm.class_by_name.get(&cond_sym)
+                && (cid == cond_cid || vm.classes[cid.0 as usize].cpl.contains(&cond_cid))
+            {
+                if let Some(fc_sym) = vm.heap.symbols.find_in(pkg, "FORMAT-CONTROL")
+                    && let Some(slot_idx) = vm.classes[cid.0 as usize]
+                        .slots
+                        .iter()
+                        .position(|s| s.0 == fc_sym)
+                    && let Some(msg) = vm.heap.get_str(vm.heap.instances[inst_idx as usize][slot_idx])
+                    && !msg.is_empty()
+                {
+                    return msg;
+                }
+                return vm.heap.symbols.name(vm.classes[cid.0 as usize].name).to_string();
+            }
+            vm.heap.princ(val)
+        }
         self.def_builtin("PRINC", |vm, args| {
             let val = args[0];
-            let s = vm.heap.princ(val);
+            let s = princ_value_str(vm, val);
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
@@ -11732,7 +11993,7 @@ impl Vm {
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("PRINC-TO-STRING", |vm, args| {
-            let s = vm.heap.princ(args[0]);
+            let s = princ_value_str(vm, args[0]);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("WRITE-TO-STRING", |vm, args| {
@@ -12605,8 +12866,9 @@ impl Vm {
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
-            if std::path::Path::new(&p).exists() {
-                Ok(vm.heap.alloc_str(&p))
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            if resolved.exists() {
+                Ok(vm.heap.alloc_str(&resolved.to_string_lossy()))
             } else {
                 Ok(Value::NIL)
             }
@@ -12624,14 +12886,15 @@ impl Vm {
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
-            let mut out = crate::fasl::default_fasl_pathname(std::path::Path::new(&p));
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let mut out = crate::fasl::default_fasl_pathname(&resolved);
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2
                     && let Some(sr) = pair[0].as_symbol_raw()
                     && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
                     && let Some(op) = vm.heap.get_str(pair[1])
                 {
-                    out = std::path::PathBuf::from(op);
+                    out = vm.resolve_default_pathname(std::path::Path::new(&op));
                 }
             }
             Ok(vm.heap.alloc_str(&out.to_string_lossy()))
@@ -12641,6 +12904,7 @@ impl Vm {
                 .heap
                 .get_str(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
             let mut out_opt: Option<std::path::PathBuf> = None;
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2
@@ -12648,12 +12912,12 @@ impl Vm {
                     && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
                     && let Some(op) = vm.heap.get_str(pair[1])
                 {
-                    out_opt = Some(std::path::PathBuf::from(op));
+                    out_opt = Some(vm.resolve_default_pathname(std::path::Path::new(&op)));
                 }
             }
             let (out_path, warnings_p, failure_p) = crate::fasl::compile_file_to_fasl(
                 vm,
-                std::path::Path::new(&p),
+                &resolved,
                 out_opt.as_deref(),
             )?;
             let out_val = vm.heap.alloc_str(&out_path.to_string_lossy());
@@ -13100,6 +13364,9 @@ impl Vm {
 
         // Sequence & Alist Primitives (`ASSOC`, `MEMBER`, `FIND`, `POSITION`, `COUNT`, `EVERY`, `SOME`, `SORT`)
         self.def_builtin("ASSOC", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ASSOC requires at least 2 arguments", Value::NIL));
+            }
             let key = args[0];
             if args.len() == 2 {
                 return vm.assoc_fast(key, args[1]);
@@ -13154,6 +13421,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("MEMBER", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MEMBER requires at least 2 arguments", Value::NIL));
+            }
             let item = args[0];
             let mut key_fn: Option<Value> = None;
             let mut test_fn: Option<(Value, bool)> = None;
@@ -13417,11 +13687,24 @@ impl Vm {
                 .car(cur)
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, cur))
         }
-        let cadr_fn: BuiltinFn = |vm, args| nth_cdr_car(vm, args[0], 1);
-        let caddr_fn: BuiltinFn = |vm, args| nth_cdr_car(vm, args[0], 2);
+        let cadr_fn: BuiltinFn = |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CADR/SECOND requires 1 argument", Value::NIL));
+            }
+            nth_cdr_car(vm, args[0], 1)
+        };
+        let caddr_fn: BuiltinFn = |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CADDR/THIRD requires 1 argument", Value::NIL));
+            }
+            nth_cdr_car(vm, args[0], 2)
+        };
         self.def_builtin("CADR", cadr_fn);
         self.def_builtin("SECOND", cadr_fn);
         self.def_builtin("CDDR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CDDR requires 1 argument", Value::NIL));
+            }
             let d = vm
                 .heap
                 .cdr(args[0])
@@ -13432,8 +13715,16 @@ impl Vm {
         });
         self.def_builtin("CADDR", caddr_fn);
         self.def_builtin("THIRD", caddr_fn);
-        self.def_builtin("IDENTITY", |_, args| Ok(args[0]));
+        self.def_builtin("IDENTITY", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "IDENTITY requires 1 argument", Value::NIL));
+            }
+            Ok(args[0])
+        });
         self.def_builtin("ZEROP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ZEROP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if let Some(n) = v.as_fixnum() {
                 return Ok(if n == 0 { Value::T } else { Value::NIL });
@@ -13765,6 +14056,9 @@ impl Vm {
         });
 
         self.def_builtin("MAPCAN", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAPCAN requires at least 2 arguments", Value::NIL));
+            }
             let fn_val = vm.resolve_callable(args[0])?;
             let mut out = Vec::new();
             let mut cur = args[1];
@@ -13940,6 +14234,7 @@ impl Vm {
         let cl_pkg = self.heap.symbols.cl_pkg;
         for (pkg, nicks) in [
             ("SB-EXT", &[][..]),
+            ("SB-C-RUST", &[][..]),
             ("SB-THREAD", &[][..]),
             ("SB-SYS", &[][..]),
             ("SB-INTROSPECT", &[][..]),
@@ -14037,6 +14332,97 @@ impl Vm {
                 _ => 0,
             };
             Ok(Value::from_fixnum(tier))
+        });
+
+        // `SB-C-RUST` — Rust/RUCL compiler & JIT introspection equivalents to SBCL's `SB-C`!
+        fn resolve_bc_idx(vm: &Vm, target: Value) -> Option<u32> {
+            let fn_val = if let Some(s) = target.as_symbol_raw() {
+                vm.heap.symbols.get(SymbolId(s)).function
+            } else {
+                target
+            };
+            match fn_val.as_function() {
+                Some((2, bc_idx)) => Some(bc_idx),
+                Some((0, c_idx)) => vm.closures[c_idx as usize].compiled_bc,
+                _ => None,
+            }
+        }
+        self.def_builtin_in_pkg("SB-C-RUST", "FUNCTION-TIER", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let tier = match resolve_bc_idx(vm, target) {
+                Some(bc_idx) if vm.bytecode_chunks[bc_idx as usize].jit_code.is_some() => 2,
+                Some(_) => 1,
+                None => {
+                    let fn_val = if let Some(s) = target.as_symbol_raw() {
+                        vm.heap.symbols.get(SymbolId(s)).function
+                    } else {
+                        target
+                    };
+                    if matches!(fn_val.as_function(), Some((1, _))) {
+                        2
+                    } else {
+                        0
+                    }
+                }
+            };
+            Ok(Value::from_fixnum(tier))
+        });
+        self.def_builtin_in_pkg("SB-C-RUST", "JIT-COMPILED-P", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let is_jit = resolve_bc_idx(vm, target)
+                .is_some_and(|bc_idx| vm.bytecode_chunks[bc_idx as usize].jit_code.is_some());
+            Ok(if is_jit { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("SB-C-RUST", "BYTECODE-LENGTH", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            Ok(match resolve_bc_idx(vm, target) {
+                Some(bc_idx) => {
+                    Value::from_fixnum(vm.bytecode_chunks[bc_idx as usize].code.len() as i64)
+                }
+                None => Value::NIL,
+            })
+        });
+        self.def_builtin_in_pkg("SB-C-RUST", "BYTECODE-OP-NAMES", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let Some(bc_idx) = resolve_bc_idx(vm, target) else {
+                return Ok(Value::NIL);
+            };
+            let ops: Vec<String> = vm.bytecode_chunks[bc_idx as usize]
+                .code
+                .iter()
+                .map(|op| format!("{op:?}"))
+                .collect();
+            let vals: Vec<Value> = ops.into_iter().map(|s| vm.heap.alloc_str(&s)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin_in_pkg("SB-C-RUST", "COMPILER-INFO", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let Some(bc_idx) = resolve_bc_idx(vm, target) else {
+                return Ok(Value::NIL);
+            };
+            let chunk = &vm.bytecode_chunks[bc_idx as usize];
+            let tier = if chunk.jit_code.is_some() { 2 } else { 1 };
+            let ops_len = chunk.code.len() as i64;
+            let has_loop = if chunk.has_loop { Value::T } else { Value::NIL };
+            let callees_len = chunk.jit_callees.len() as i64;
+            let gfs_len = chunk.jit_gfs.len() as i64;
+            let k_tier = vm.heap.symbols.intern(":TIER");
+            let k_ops = vm.heap.symbols.intern(":OPS");
+            let k_loop = vm.heap.symbols.intern(":HAS-LOOP");
+            let k_callees = vm.heap.symbols.intern(":JIT-CALLEES");
+            let k_gfs = vm.heap.symbols.intern(":JIT-GFS");
+            Ok(vm.heap.list(&[
+                k_tier,
+                Value::from_fixnum(tier),
+                k_ops,
+                Value::from_fixnum(ops_len),
+                k_loop,
+                has_loop,
+                k_callees,
+                Value::from_fixnum(callees_len),
+                k_gfs,
+                Value::from_fixnum(gfs_len),
+            ]))
         });
 
         // `SB-EXT:SAVE-LISP-AND-DIE` -> Save precompiled core image (`RUCLCORE` v1)
@@ -14349,6 +14735,104 @@ impl Vm {
                 Ok(Value::NIL)
             } else {
                 Err(vm.make_error("ERROR", "Class not found", sym_val))
+            }
+        });
+        self.def_builtin("FIND-METHOD", |vm, args| {
+            let gf = args.first().copied().unwrap_or(Value::NIL);
+            let quals = args.get(1).copied().unwrap_or(Value::NIL);
+            let specs = args.get(2).copied().unwrap_or(Value::NIL);
+            let errorp = args.get(3).copied().unwrap_or(Value::T);
+            let Some((3, gf_idx)) = gf.as_function() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a generic function", gf));
+            };
+            let target_qual = if quals.is_nil() {
+                MethodQualifier::Primary
+            } else {
+                let qlist = vm
+                    .heap
+                    .list_to_vec(quals)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, quals))?;
+                if qlist.is_empty() {
+                    MethodQualifier::Primary
+                } else if qlist.len() == 1 {
+                    match vm.designator_str(qlist[0]).as_str() {
+                        "BEFORE" => MethodQualifier::Before,
+                        "AFTER" => MethodQualifier::After,
+                        "AROUND" => MethodQualifier::Around,
+                        _ => {
+                            if errorp.is_nil() {
+                                return Ok(Value::NIL);
+                            }
+                            return Err(vm.make_error("ERROR", "Method not found", gf));
+                        }
+                    }
+                } else if errorp.is_nil() {
+                    return Ok(Value::NIL);
+                } else {
+                    return Err(vm.make_error("ERROR", "Method not found", gf));
+                }
+            };
+            let spec_list = if specs.is_nil() {
+                Vec::new()
+            } else {
+                vm.heap
+                    .list_to_vec(specs)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, specs))?
+            };
+            let mut target_cids: Vec<Option<rucl_core::ClassId>> = Vec::with_capacity(spec_list.len());
+            let mut target_eqls: Vec<Option<Value>> = Vec::with_capacity(spec_list.len());
+            for s in spec_list {
+                if let Some(sr) = s.as_symbol_raw() {
+                    let sym = SymbolId(sr);
+                    if vm.heap.symbols.name(sym) == "T" {
+                        target_cids.push(None);
+                    } else {
+                        target_cids.push(vm.class_by_name.get(&sym).copied());
+                    }
+                    target_eqls.push(None);
+                } else if s.is_cons() {
+                    let parts = vm
+                        .heap
+                        .list_to_vec(s)
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, s))?;
+                    if parts.len() == 2
+                        && parts[0].as_symbol_raw().is_some_and(|sr| {
+                            vm.heap.symbols.name(SymbolId(sr)) == "EQL"
+                        })
+                    {
+                        target_cids.push(None);
+                        target_eqls.push(Some(parts[1]));
+                    } else {
+                        target_cids.push(None);
+                        target_eqls.push(None);
+                    }
+                } else {
+                    target_cids.push(None);
+                    target_eqls.push(None);
+                }
+            }
+            if let Some(g) = vm.generics.get(gf_idx as usize) {
+                for m in &g.methods {
+                    if m.qualifier == target_qual
+                        && m.specializers == target_cids
+                        && m.eql_specializers.len() == target_eqls.len()
+                        && m.eql_specializers
+                            .iter()
+                            .zip(target_eqls.iter())
+                            .all(|(a, b)| match (a, b) {
+                                (None, None) => true,
+                                (Some(va), Some(vb)) => vm.values_eql(*va, *vb),
+                                _ => false,
+                            })
+                    {
+                        return Ok(m.closure);
+                    }
+                }
+            }
+            if errorp.is_nil() {
+                Ok(Value::NIL)
+            } else {
+                Err(vm.make_error("ERROR", "No matching method found", gf))
             }
         });
         self.def_builtin("CLASS-NAME", |vm, args| {
@@ -14861,11 +15345,15 @@ impl Vm {
                   nil
                   (let ((clause (car clauses))
                         (rest-clauses (cdr clauses)))
-                    (if (eq (car clause) t)
-                        `(progn ,@(cdr clause))
-                        `(if ,(car clause)
-                             (progn ,@(cdr clause))
-                             (cond ,@rest-clauses))))))
+                    (if (null (cdr clause))
+                        (let ((tmp (gensym "COND")))
+                          `(let ((,tmp ,(car clause)))
+                             (if ,tmp ,tmp (cond ,@rest-clauses))))
+                        (if (eq (car clause) t)
+                            `(progn ,@(cdr clause))
+                            `(if ,(car clause)
+                                 (progn ,@(cdr clause))
+                                 (cond ,@rest-clauses)))))))
 
             (defmacro and (&rest forms)
               (if (null forms)

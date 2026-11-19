@@ -655,6 +655,7 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Some(ctx.heap_mut().alloc_bit_vector(bits, None, false)))
             }
+            b'p' | b'P' => self.read_form_opt_ctx(ctx),
             b'r' | b'R' if infix.is_some() => {
                 let radix = infix.unwrap() as u32;
                 if !(2..=36).contains(&radix) {

@@ -6010,8 +6010,12 @@ impl Vm {
                         chunk.emit(Op::Zerop);
                         chunk.emit(Op::Not);
                     }
-                    CompileOp::Reduce => {
-                        let init_pair = (items.len() == 5).then_some((items[3], items[4]));
+                    CompileOp::Reduce if items.len() == 3 || items.len() == 5 => {
+                        let init_pair = if items.len() == 5 {
+                            Some((items[3], items[4]))
+                        } else {
+                            None
+                        };
                         self.compile_reduce_hof(
                             sym, items[1], items[2], init_pair, chunk, scope, macro_env,
                         )?;

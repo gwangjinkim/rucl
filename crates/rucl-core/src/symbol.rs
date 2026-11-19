@@ -153,6 +153,12 @@ impl SymbolTable {
         }
     }
 
+    pub fn unuse_package(&mut self, pkg_id: PackageId, unused_id: PackageId) {
+        self.packages[pkg_id.0 as usize]
+            .use_list
+            .retain(|&id| id != unused_id);
+    }
+
     pub fn set_use_list(&mut self, pkg_id: PackageId, uses: Vec<PackageId>) {
         self.packages[pkg_id.0 as usize].use_list = uses;
     }

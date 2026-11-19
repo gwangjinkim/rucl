@@ -284,11 +284,30 @@ fn compare_versions_le(a: &str, b: &str) -> bool {
 }
 
 impl Vm {
+    pub(crate) fn resolve_default_pathname(&self, path: &Path) -> std::path::PathBuf {
+        if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        if let Some((sym, _)) = self
+            .heap
+            .symbols
+            .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
+            && let Some(dpd) = self.heap.get_str(self.heap.symbols.get(sym).value)
+            && !dpd.is_empty()
+        {
+            return std::path::Path::new(&dpd).join(path);
+        }
+        path.to_path_buf()
+    }
+
     pub(crate) fn load_file_with_context(
         &mut self,
         path: &Path,
         initial_pkg: Option<PackageId>,
     ) -> Result<(), ControlSignal> {
+        let resolved = self.resolve_default_pathname(path);
+        let path = resolved.as_path();
         let bytes = std::fs::read(path).map_err(|e| {
             let p_val = self.heap.alloc_str(&path.display().to_string());
             self.make_error("FILE-ERROR", &e.to_string(), p_val)
