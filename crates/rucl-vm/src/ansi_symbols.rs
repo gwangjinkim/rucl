@@ -1251,6 +1251,16 @@ impl Vm {
             ("*DEBUG-IO*", Value::T),
             ("*TERMINAL-IO*", Value::T),
             ("*MODULES*", Value::NIL),
+            ("*", Value::NIL),
+            ("**", Value::NIL),
+            ("***", Value::NIL),
+            ("+", Value::NIL),
+            ("++", Value::NIL),
+            ("+++", Value::NIL),
+            ("-", Value::NIL),
+            ("/", Value::NIL),
+            ("//", Value::NIL),
+            ("///", Value::NIL),
             (
                 "*READ-DEFAULT-FLOAT-FORMAT*",
                 self.heap.symbols.intern_cl("SINGLE-FLOAT"),
@@ -1920,6 +1930,131 @@ impl Vm {
                 Ok(f)
             }
         });
+        fn validate_kwargs(
+            vm: &Vm,
+            kw_args: &[Value],
+            allowed: &[&str],
+        ) -> Result<(), crate::ControlSignal> {
+            if !kw_args.len().is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Odd number of keyword arguments",
+                    Value::NIL,
+                ));
+            }
+            let aok = kw_args
+                .chunks(2)
+                .find(|p| {
+                    p[0].as_symbol_raw().is_some_and(|sr| {
+                        let s = SymbolId(sr);
+                        vm.heap.symbols.is_keyword(s)
+                            && vm.heap.symbols.name(s) == "ALLOW-OTHER-KEYS"
+                    })
+                })
+                .is_some_and(|p| !p[1].is_nil());
+            for pair in kw_args.chunks(2) {
+                if aok {
+                    continue;
+                }
+                let k = pair[0];
+                let Some(sr) = k.as_symbol_raw() else {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Keyword argument name must be a symbol",
+                        k,
+                    ));
+                };
+                let s = SymbolId(sr);
+                let name = vm.heap.symbols.name(s);
+                if !vm.heap.symbols.is_keyword(s) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Expected keyword argument, got {name}"),
+                        k,
+                    ));
+                }
+                if name != "ALLOW-OTHER-KEYS" && !allowed.contains(&name) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unknown keyword argument :{name}"),
+                        k,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        fn apply_pathname_case(
+            vm: &mut Vm,
+            v: Value,
+            to_common: bool,
+            is_logical: bool,
+        ) -> Value {
+            if !to_common || is_logical {
+                return v;
+            }
+            if let Some(s) = vm.is_real_str(v).then(|| vm.heap.get_str(v)).flatten() {
+                let has_up = s.bytes().any(|b| b.is_ascii_uppercase());
+                let has_lo = s.bytes().any(|b| b.is_ascii_lowercase());
+                if has_lo && !has_up {
+                    return vm.heap.alloc_str(&s.to_ascii_uppercase());
+                } else if has_up && !has_lo {
+                    return vm.heap.alloc_str(&s.to_ascii_lowercase());
+                }
+            } else if v.is_cons()
+                && let Ok(items) = vm.heap.list_to_vec(v)
+            {
+                let conv: Vec<Value> = items
+                    .into_iter()
+                    .map(|it| apply_pathname_case(vm, it, to_common, is_logical))
+                    .collect();
+                return vm.heap.list(&conv);
+            }
+            v
+        }
+        fn pathname_comp_is_wild(vm: &Vm, v: Value) -> bool {
+            if let Some(sr) = v.as_symbol_raw() {
+                let name = vm.heap.symbols.name(SymbolId(sr));
+                return matches!(name, "WILD" | "WILD-INFERIORS");
+            }
+            if vm.is_real_str(v)
+                && let Some(s) = vm.heap.get_str(v)
+            {
+                return s.contains('*') || s.contains('?');
+            }
+            if let Ok(items) = vm.heap.list_to_vec(v) {
+                return items.into_iter().any(|it| pathname_comp_is_wild(vm, it));
+            }
+            false
+        }
+        fn validate_pathname_case_arg(
+            vm: &mut Vm,
+            kw_args: &[Value],
+        ) -> Result<bool, crate::ControlSignal> {
+            for pair in kw_args.chunks(2) {
+                if pair[0].as_symbol_raw().is_some_and(|sr| {
+                    let s = SymbolId(sr);
+                    vm.heap.symbols.is_keyword(s) && vm.heap.symbols.name(s) == "CASE"
+                }) {
+                    return match pair[1]
+                        .as_symbol_raw()
+                        .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                        .map(|sr| vm.heap.symbols.name(SymbolId(sr)))
+                    {
+                        Some("LOCAL") => Ok(false),
+                        Some("COMMON") => Ok(true),
+                        _ => {
+                            let exp = vm.heap.symbols.intern_cl("SYMBOL");
+                            Err(vm.make_type_error_with_expected(
+                                pair[1],
+                                exp,
+                                ":CASE must be :LOCAL or :COMMON",
+                            ))
+                        }
+                    };
+                }
+            }
+            Ok(false)
+        }
         self.def_builtin("NAMESTRING", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error(
@@ -1928,7 +2063,8 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let s = vm.pathname_to_namestring(pn).unwrap_or_default();
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("HOST-NAMESTRING", |vm, args| {
@@ -1939,8 +2075,12 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let _ = vm.pathspec_raw_str(args[0])?;
-            Ok(vm.heap.alloc_str(""))
+            let pn = vm.pathname_from_designator(args[0])?;
+            let host = vm
+                .pathname_slots(pn)
+                .and_then(|s| vm.heap.get_str(s[0]))
+                .unwrap_or_default();
+            Ok(vm.heap.alloc_str(&host))
         });
         self.def_builtin("ENOUGH-NAMESTRING", |vm, args| {
             if args.is_empty() || args.len() > 2 {
@@ -1950,17 +2090,13 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm.pathspec_raw_str(args[0])?;
-            let def = if let Some(&d) = args.get(1) {
-                vm.pathspec_raw_str(d)?
-            } else {
-                let cl_pkg = vm.heap.symbols.cl_pkg;
-                vm.heap
-                    .symbols
-                    .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
-                    .and_then(|(s, _)| vm.heap.get_str(vm.heap.symbols.get(s).value))
-                    .unwrap_or_default()
+            let p_pn = vm.pathname_from_designator(args[0])?;
+            let p = vm.pathname_to_namestring(p_pn).unwrap_or_default();
+            let def_pn = match args.get(1).copied() {
+                Some(d) => vm.pathname_from_designator(d)?,
+                None => vm.resolve_dpd_pathname(),
             };
+            let def = vm.pathname_to_namestring(def_pn).unwrap_or_default();
             let enough = if !def.is_empty() && p.starts_with(&def) {
                 &p[def.len()..]
             } else if let Some((ddir, _, _)) = (!def.is_empty()).then(|| split_posix_path(&def))
@@ -1981,48 +2117,51 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm.pathspec_raw_str(args[0])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
             let wild = match args.get(1).copied() {
-                None | Some(Value::NIL) => p.contains('*') || p.contains('?'),
-                Some(fk) => {
-                    let (d, n, t) = split_posix_path(&p);
-                    match vm.designator_str(fk).as_str() {
-                        "DIRECTORY" => d.is_some_and(|s| s.contains('*') || s.contains('?')),
-                        "NAME" => n.is_some_and(|s| s.contains('*') || s.contains('?')),
-                        "TYPE" => t.is_some_and(|s| s.contains('*') || s.contains('?')),
-                        "HOST" | "DEVICE" | "VERSION" => false,
-                        _ => {
-                            return Err(vm.make_error(
-                                "TYPE-ERROR",
-                                "Invalid field-key in WILD-PATHNAME-P",
-                                fk,
-                            ));
-                        }
+                None | Some(Value::NIL) => slots.iter().any(|&v| pathname_comp_is_wild(vm, v)),
+                Some(fk) => match vm.designator_str(fk).as_str() {
+                    "HOST" => pathname_comp_is_wild(vm, slots[0]),
+                    "DEVICE" => pathname_comp_is_wild(vm, slots[1]),
+                    "DIRECTORY" => pathname_comp_is_wild(vm, slots[2]),
+                    "NAME" => pathname_comp_is_wild(vm, slots[3]),
+                    "TYPE" => pathname_comp_is_wild(vm, slots[4]),
+                    "VERSION" => pathname_comp_is_wild(vm, slots[5]),
+                    _ => {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Invalid field-key in WILD-PATHNAME-P",
+                            fk,
+                        ));
                     }
-                }
+                },
             };
             Ok(if wild { Value::T } else { Value::NIL })
         });
         self.def_builtin("PARSE-NAMESTRING", |vm, args| {
-            if args.is_empty() || args.len() > 7 {
+            if args.is_empty() {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "PARSE-NAMESTRING requires 1 to 7 arguments",
+                    "PARSE-NAMESTRING requires at least 1 argument",
                     Value::NIL,
                 ));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
+            if args.len() > 3 {
+                validate_kwargs(vm, &args[3..], &["START", "END", "JUNK-ALLOWED"])?;
+            }
+            let thing = args[0];
+            if !vm.is_real_str(thing) {
+                let pn = vm.pathname_from_designator(thing)?;
+                let pos = Value::from_fixnum(0);
+                vm.multiple_values = vec![pn, pos];
+                return Ok(pn);
+            }
+            let s = vm.heap.get_str(thing).unwrap_or_default();
             let chars: Vec<char> = s.chars().collect();
             let mut start_val: Option<Value> = None;
             let mut end_val: Option<Value> = None;
             if args.len() > 3 {
-                if !(args.len() - 3).is_multiple_of(2) {
-                    return Err(vm.make_error(
-                        "PROGRAM-ERROR",
-                        "Odd keyword arguments in PARSE-NAMESTRING",
-                        Value::NIL,
-                    ));
-                }
                 for pair in args[3..].as_chunks::<2>().0 {
                     match vm.designator_str(pair[0]).as_str() {
                         "START" => start_val = Some(pair[1]),
@@ -2031,9 +2170,21 @@ impl Vm {
                     }
                 }
             }
-            let (start, end) = vm.parse_seq_bounds(chars.len(), start_val, end_val, args[0])?;
+            let (start, end) = vm.parse_seq_bounds(chars.len(), start_val, end_val, thing)?;
             let sub: String = chars[start..end].iter().collect();
-            let pval = vm.heap.alloc_str(&sub);
+            let pval = vm.parse_pathname_str(&sub);
+            if let Some(&host_arg) = args.get(1)
+                && !host_arg.is_nil()
+            {
+                let pn_host = vm.pathname_slots(pval).map_or(Value::NIL, |sl| sl[0]);
+                if !vm.values_equal(pn_host, host_arg) {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Host does not match parsed namestring in PARSE-NAMESTRING",
+                        thing,
+                    ));
+                }
+            }
             let pos = Value::from_fixnum(end as i64);
             vm.multiple_values = vec![pval, pos];
             Ok(pval)
@@ -2046,9 +2197,18 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            let fname = s.rsplit('/').next().unwrap_or(&s);
-            Ok(vm.heap.alloc_str(fname))
+            let pn = vm.pathname_from_designator(args[0])?;
+            let logical = vm.is_logical_pathname_val(pn);
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let mut out = String::new();
+            if let Some(n) = vm.pathname_comp_to_str(slots[3], logical) {
+                out.push_str(&n);
+            }
+            if let Some(t) = vm.pathname_comp_to_str(slots[4], logical) {
+                out.push('.');
+                out.push_str(&t);
+            }
+            Ok(vm.heap.alloc_str(&out))
         });
         self.def_builtin("DIRECTORY-NAMESTRING", |vm, args| {
             if args.len() != 1 {
@@ -2058,12 +2218,39 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            let dir = match s.rfind('/') {
-                Some(idx) => &s[..=idx],
-                None => "",
-            };
-            Ok(vm.heap.alloc_str(dir))
+            let pn = vm.pathname_from_designator(args[0])?;
+            let logical = vm.is_logical_pathname_val(pn);
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let mut out = String::new();
+            if let Ok(segs) = vm.heap.list_to_vec(slots[2])
+                && !segs.is_empty()
+            {
+                let is_abs = segs[0]
+                    .as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "ABSOLUTE");
+                if logical {
+                    if !is_abs {
+                        out.push(';');
+                    }
+                    for &seg in &segs[1..] {
+                        if let Some(s) = vm.pathname_comp_to_str(seg, true) {
+                            out.push_str(&s);
+                            out.push(';');
+                        }
+                    }
+                } else {
+                    if is_abs {
+                        out.push('/');
+                    }
+                    for &seg in &segs[1..] {
+                        if let Some(s) = vm.pathname_comp_to_str(seg, false) {
+                            out.push_str(&s);
+                            out.push('/');
+                        }
+                    }
+                }
+            }
+            Ok(vm.heap.alloc_str(&out))
         });
         {
             let default_dir = std::env::current_dir().map_or_else(
@@ -2076,7 +2263,7 @@ impl Vm {
                     s
                 },
             );
-            let dpd = self.heap.alloc_str(&default_dir);
+            let dpd = self.parse_pathname_str(&default_dir);
             let dpd_sym = self.heap.symbols.intern_cl("*DEFAULT-PATHNAME-DEFAULTS*");
             if let Some(sid) = dpd_sym.as_symbol_raw() {
                 let s = SymbolId(sid);
@@ -2105,201 +2292,327 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME requires 1 argument", Value::NIL));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            Ok(vm.heap.alloc_str(&s))
+            vm.pathname_from_designator(args[0])
         });
         self.def_builtin("PATHNAMEP", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "PATHNAMEP requires 1 argument", Value::NIL));
             }
-            Ok(if vm.is_real_str(args[0]) {
+            Ok(if vm.is_pathname_val(args[0]) {
                 Value::T
             } else {
                 Value::NIL
             })
         });
         self.def_builtin("PATHNAME-HOST", |vm, args| {
-            if args.is_empty() || args.len() > 3 {
-                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-HOST requires 1 to 3 arguments", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-HOST requires at least 1 argument", Value::NIL));
             }
-            let _ = vm.pathspec_raw_str(args[0])?;
-            Ok(Value::NIL)
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[0]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
         });
         self.def_builtin("PATHNAME-DEVICE", |vm, args| {
-            if args.is_empty() || args.len() > 3 {
-                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DEVICE requires 1 to 3 arguments", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DEVICE requires at least 1 argument", Value::NIL));
             }
-            let _ = vm.pathspec_raw_str(args[0])?;
-            Ok(Value::NIL)
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[1]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
         });
         self.def_builtin("PATHNAME-VERSION", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-VERSION requires 1 argument", Value::NIL));
             }
-            let _ = vm.pathspec_raw_str(args[0])?;
-            Ok(Value::NIL)
+            let pn = vm.pathname_from_designator(args[0])?;
+            Ok(vm.pathname_slots(pn).map_or(Value::NIL, |s| s[5]))
         });
         self.def_builtin("PATHNAME-DIRECTORY", |vm, args| {
-            if args.is_empty() || args.len() > 3 {
-                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DIRECTORY requires 1 to 3 arguments", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DIRECTORY requires at least 1 argument", Value::NIL));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            let Some(slash_idx) = s.rfind('/') else {
-                return Ok(Value::NIL);
-            };
-            let dir_part = &s[..slash_idx];
-            let mut items = Vec::new();
-            if s.starts_with('/') {
-                let sym = vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, "ABSOLUTE");
-                items.push(Value::from_symbol_raw(sym.0));
-                for seg in dir_part.split('/').filter(|p| !p.is_empty()) {
-                    items.push(vm.heap.alloc_str(seg));
-                }
-            } else {
-                let sym = vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, "RELATIVE");
-                items.push(Value::from_symbol_raw(sym.0));
-                for seg in dir_part.split('/').filter(|p| !p.is_empty()) {
-                    items.push(vm.heap.alloc_str(seg));
-                }
-            }
-            Ok(vm.heap.list(&items))
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[2]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
         });
         self.def_builtin("PATHNAME-NAME", |vm, args| {
-            if args.is_empty() || args.len() > 3 {
-                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-NAME requires 1 to 3 arguments", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-NAME requires at least 1 argument", Value::NIL));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            let fname = s.rsplit('/').next().unwrap_or("");
-            if fname.is_empty() {
-                return Ok(Value::NIL);
-            }
-            let stem = match fname.rfind('.') {
-                Some(dot) if dot > 0 => &fname[..dot],
-                _ => fname,
-            };
-            if stem.is_empty() {
-                Ok(Value::NIL)
-            } else {
-                Ok(vm.heap.alloc_str(stem))
-            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[3]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
         });
         self.def_builtin("PATHNAME-TYPE", |vm, args| {
-            if args.is_empty() || args.len() > 3 {
-                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-TYPE requires 1 to 3 arguments", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-TYPE requires at least 1 argument", Value::NIL));
             }
-            let s = vm.pathspec_raw_str(args[0])?;
-            let fname = s.rsplit('/').next().unwrap_or("");
-            match fname.rfind('.') {
-                Some(dot) if dot > 0 && dot + 1 < fname.len() => {
-                    Ok(vm.heap.alloc_str(&fname[dot + 1..]))
-                }
-                _ => Ok(Value::NIL),
-            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[4]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
         });
         self.def_builtin("MAKE-PATHNAME", |vm, args| {
-            if !args.len().is_multiple_of(2) {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "MAKE-PATHNAME expects keyword/value pairs",
-                    Value::NIL,
-                ));
-            }
-            let mut dir_str: Option<String> = None;
-            let mut name_str: Option<String> = None;
-            let mut type_str: Option<String> = None;
+            validate_kwargs(
+                vm,
+                args,
+                &[
+                    "HOST",
+                    "DEVICE",
+                    "DIRECTORY",
+                    "NAME",
+                    "TYPE",
+                    "VERSION",
+                    "DEFAULTS",
+                    "CASE",
+                ],
+            )?;
+            let from_common = validate_pathname_case_arg(vm, args)?;
+            let normalize_make_str = |vm: &mut Vm, s: &str, is_log: bool| -> Value {
+                if is_log {
+                    vm.heap.alloc_str(&s.to_ascii_uppercase())
+                } else if from_common {
+                    let has_up = s.bytes().any(|b| b.is_ascii_uppercase());
+                    let has_lo = s.bytes().any(|b| b.is_ascii_lowercase());
+                    if has_up && !has_lo {
+                        vm.heap.alloc_str(&s.to_ascii_lowercase())
+                    } else if has_lo && !has_up {
+                        vm.heap.alloc_str(&s.to_ascii_uppercase())
+                    } else {
+                        vm.heap.alloc_str(s)
+                    }
+                } else {
+                    vm.heap.alloc_str(s)
+                }
+            };
+            let mut def_opt: Option<Value> = None;
+            let mut host_arg: Option<Value> = None;
+            let mut dev_arg: Option<Value> = None;
+            let mut dir_arg: Option<Value> = None;
+            let mut name_arg: Option<Value> = None;
+            let mut type_arg: Option<Value> = None;
+            let mut ver_arg: Option<Value> = None;
             for pair in args.as_chunks::<2>().0 {
-                let key = vm.designator_str(pair[0]);
-                match key.as_str() {
-                    "DEFAULTS" => {
-                        let def = vm.pathspec_raw_str(pair[1])?;
-                        let (d, n, t) = split_posix_path(&def);
-                        if dir_str.is_none() {
-                            dir_str = d;
-                        }
-                        if name_str.is_none() {
-                            name_str = n;
-                        }
-                        if type_str.is_none() {
-                            type_str = t;
-                        }
-                    }
-                    "DIRECTORY" => {
-                        if pair[1].is_nil() {
-                            dir_str = None;
-                        } else if vm.is_real_str(pair[1])
-                            && let Some(s) = vm.heap.get_str(pair[1])
-                        {
-                            let mut d = s;
-                            if !d.is_empty() && !d.ends_with('/') {
-                                d.push('/');
-                            }
-                            dir_str = Some(d);
-                        } else if pair[1].is_list() {
-                            let parts = vm
-                                .heap
-                                .list_to_vec(pair[1])
-                                .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
-                            let mut out = String::new();
-                            for (i, &part) in parts.iter().enumerate() {
-                                if i == 0 && part.as_symbol_raw().is_some() {
-                                    let k = vm.designator_str(part);
-                                    if k == "ABSOLUTE" {
-                                        out.push('/');
-                                    }
-                                    continue;
-                                }
-                                if part.as_symbol_raw().is_some() {
-                                    let k = vm.designator_str(part);
-                                    match k.as_str() {
-                                        "UP" | "BACK" => out.push_str("../"),
-                                        "WILD" => out.push_str("*/"),
-                                        "WILD-INFERIORS" => out.push_str("**/"),
-                                        _ => {}
-                                    }
-                                } else if vm.is_real_str(part)
-                                    && let Some(seg) = vm.heap.get_str(part)
-                                {
-                                    out.push_str(&seg);
-                                    out.push('/');
-                                }
-                            }
-                            dir_str = Some(out);
-                        } else if pair[1].as_symbol_raw().is_some()
-                            && vm.designator_str(pair[1]) == "WILD"
-                        {
-                            dir_str = Some("**/".to_string());
-                        }
-                    }
-                    "NAME" => {
-                        name_str = if pair[1].is_nil() {
-                            None
-                        } else if pair[1].as_symbol_raw().is_some()
-                            && vm.designator_str(pair[1]) == "WILD"
-                        {
-                            Some("*".to_string())
-                        } else {
-                            vm.heap.get_str(pair[1])
-                        };
-                    }
-                    "TYPE" => {
-                        type_str = if pair[1].is_nil() {
-                            None
-                        } else if pair[1].as_symbol_raw().is_some()
-                            && vm.designator_str(pair[1]) == "WILD"
-                        {
-                            Some("*".to_string())
-                        } else {
-                            vm.heap.get_str(pair[1])
-                        };
-                    }
+                match vm.designator_str(pair[0]).as_str() {
+                    "DEFAULTS" if def_opt.is_none() => def_opt = Some(pair[1]),
+                    "HOST" if host_arg.is_none() => host_arg = Some(pair[1]),
+                    "DEVICE" if dev_arg.is_none() => dev_arg = Some(pair[1]),
+                    "DIRECTORY" if dir_arg.is_none() => dir_arg = Some(pair[1]),
+                    "NAME" if name_arg.is_none() => name_arg = Some(pair[1]),
+                    "TYPE" if type_arg.is_none() => type_arg = Some(pair[1]),
+                    "VERSION" if ver_arg.is_none() => ver_arg = Some(pair[1]),
                     _ => {}
                 }
             }
-            Ok(vm.heap.alloc_str(&join_posix_path(
-                dir_str.as_deref(),
-                name_str.as_deref(),
-                type_str.as_deref(),
-            )))
+            let def_pn = if let Some(d) = def_opt {
+                vm.pathname_from_designator(d)?
+            } else {
+                let dpd = vm.resolve_dpd_pathname();
+                let dhost = vm.pathname_slots(dpd).map_or(Value::NIL, |s| s[0]);
+                let log = vm.is_logical_pathname_val(dpd);
+                vm.alloc_pathname(log, [dhost, Value::NIL, Value::NIL, Value::NIL, Value::NIL, Value::NIL])
+            };
+            let [mut host, mut dev, mut dir, mut name, mut ty, mut ver] =
+                vm.pathname_slots(def_pn).unwrap_or([Value::NIL; 6]);
+            if let Some(h) = host_arg {
+                host = if h.is_nil() {
+                    Value::NIL
+                } else if vm.is_real_str(h)
+                    && let Some(hs) = vm.heap.get_str(h)
+                {
+                    let up = hs.to_ascii_uppercase();
+                    if vm.logical_hosts.contains_key(&up) {
+                        vm.heap.alloc_str(&up)
+                    } else {
+                        vm.heap.alloc_str(&hs)
+                    }
+                } else if h.as_symbol_raw().is_some() && vm.designator_str(h) == "UNSPECIFIC" {
+                    vm.heap.symbols.intern(":UNSPECIFIC")
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :HOST in MAKE-PATHNAME", h));
+                };
+            }
+            let is_logical = vm
+                .heap
+                .get_str(host)
+                .is_some_and(|hs| vm.logical_hosts.contains_key(&hs.to_ascii_uppercase()));
+            if let Some(dv) = dev_arg {
+                dev = if dv.is_nil() {
+                    Value::NIL
+                } else if dv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(dv).as_str(), "UNSPECIFIC" | "WILD")
+                {
+                    dv
+                } else if vm.is_real_str(dv)
+                    && let Some(s) = vm.heap.get_str(dv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :DEVICE in MAKE-PATHNAME", dv));
+                };
+            }
+            if let Some(dr) = dir_arg {
+                dir = if dr.is_nil() {
+                    Value::NIL
+                } else if vm.is_real_str(dr)
+                    && let Some(s) = vm.heap.get_str(dr)
+                {
+                    let abs = vm.heap.symbols.intern(":ABSOLUTE");
+                    let seg = normalize_make_str(vm, &s, is_logical);
+                    vm.heap.list(&[abs, seg])
+                } else if dr.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(dr).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    if vm.designator_str(dr) == "WILD" {
+                        let abs = vm.heap.symbols.intern(":ABSOLUTE");
+                        let wi = vm.heap.symbols.intern(":WILD-INFERIORS");
+                        vm.heap.list(&[abs, wi])
+                    } else {
+                        vm.heap.symbols.intern(":UNSPECIFIC")
+                    }
+                } else if dr.is_cons() {
+                    let parts = vm
+                        .heap
+                        .list_to_vec(dr)
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, dr))?;
+                    if parts.is_empty() {
+                        Value::NIL
+                    } else {
+                        let head_name = parts[0]
+                            .as_symbol_raw()
+                            .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                            .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+                        let is_abs = match head_name {
+                            Some("ABSOLUTE") => true,
+                            Some("RELATIVE") => false,
+                            _ => {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    "Directory list must start with :ABSOLUTE or :RELATIVE",
+                                    dr,
+                                ));
+                            }
+                        };
+                        let mut out_items = vec![parts[0]];
+                        let mut seen_wi = false;
+                        for (i, &seg) in parts[1..].iter().enumerate() {
+                            if let Some(sr) = seg.as_symbol_raw() {
+                                let k = vm.heap.symbols.name(SymbolId(sr));
+                                match k {
+                                    "UP" | "BACK" => {
+                                        if (is_abs && i == 0) || seen_wi {
+                                            return Err(vm.make_error(
+                                                "FILE-ERROR",
+                                                "Invalid :UP/:BACK in MAKE-PATHNAME :DIRECTORY",
+                                                dr,
+                                            ));
+                                        }
+                                        out_items.push(vm.heap.symbols.intern(":UP"));
+                                    }
+                                    "WILD" => {
+                                        out_items.push(vm.heap.symbols.intern(":WILD"));
+                                    }
+                                    "WILD-INFERIORS" => {
+                                        seen_wi = true;
+                                        out_items.push(vm.heap.symbols.intern(":WILD-INFERIORS"));
+                                    }
+                                    _ => {
+                                        return Err(vm.make_error(
+                                            "FILE-ERROR",
+                                            "Invalid symbol in MAKE-PATHNAME :DIRECTORY",
+                                            dr,
+                                        ));
+                                    }
+                                }
+                            } else if vm.is_real_str(seg)
+                                && let Some(ss) = vm.heap.get_str(seg)
+                            {
+                                out_items.push(normalize_make_str(vm, &ss, is_logical));
+                            } else {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    "Invalid directory component in MAKE-PATHNAME",
+                                    seg,
+                                ));
+                            }
+                        }
+                        vm.heap.list(&out_items)
+                    }
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Invalid :DIRECTORY in MAKE-PATHNAME",
+                        dr,
+                    ));
+                };
+            }
+            if let Some(nv) = name_arg {
+                name = if nv.is_nil() {
+                    Value::NIL
+                } else if nv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(nv).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    nv
+                } else if vm.is_real_str(nv)
+                    && let Some(s) = vm.heap.get_str(nv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :NAME in MAKE-PATHNAME", nv));
+                };
+            }
+            if let Some(tv) = type_arg {
+                ty = if tv.is_nil() {
+                    Value::NIL
+                } else if tv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(tv).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    tv
+                } else if vm.is_real_str(tv)
+                    && let Some(s) = vm.heap.get_str(tv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :TYPE in MAKE-PATHNAME", tv));
+                };
+            }
+            if let Some(vv) = ver_arg {
+                ver = if vv.is_nil() {
+                    Value::NIL
+                } else if vv.as_symbol_raw().is_some()
+                    && matches!(
+                        vm.designator_str(vv).as_str(),
+                        "WILD" | "NEWEST" | "UNSPECIFIC"
+                    )
+                {
+                    vv
+                } else if let Some(n) = vm.heap.get_int(vv)
+                    && n > 0
+                {
+                    vv
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Invalid :VERSION in MAKE-PATHNAME",
+                        vv,
+                    ));
+                };
+            }
+            Ok(vm.alloc_pathname(is_logical, [host, dev, dir, name, ty, ver]))
         });
         self.def_builtin("MERGE-PATHNAMES", |vm, args| {
             if args.is_empty() || args.len() > 3 {
@@ -2309,33 +2622,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm.pathspec_raw_str(args[0])?;
-            let def = if let Some(&d) = args.get(1) {
-                vm.pathspec_raw_str(d)?
-            } else {
-                let cl_pkg = vm.heap.symbols.cl_pkg;
-                vm.heap
-                    .symbols
-                    .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
-                    .and_then(|(s, _)| vm.heap.get_str(vm.heap.symbols.get(s).value))
-                    .unwrap_or_default()
-            };
-            let (pd, pn, pt) = split_posix_path(&p);
-            let (dd, dn, dt) = split_posix_path(&def);
-            let merged_dir = match (pd, dd) {
-                (Some(ref pdir), Some(ref ddir)) if !pdir.starts_with('/') => {
-                    Some(format!("{ddir}{pdir}"))
-                }
-                (Some(pdir), _) => Some(pdir),
-                (None, ddir) => ddir,
-            };
-            let merged_name = pn.or(dn);
-            let merged_type = pt.or(dt);
-            Ok(vm.heap.alloc_str(&join_posix_path(
-                merged_dir.as_deref(),
-                merged_name.as_deref(),
-                merged_type.as_deref(),
-            )))
+            vm.merge_pathnames_val(args[0], args.get(1).copied(), args.get(2).copied())
         });
         self.def_builtin("TRUENAME", |vm, args| {
             if args.len() != 1 {
@@ -2353,7 +2640,8 @@ impl Vm {
             let canon = std::fs::canonicalize(&resolved).map_err(|e| {
                 vm.make_error("FILE-ERROR", &e.to_string(), args[0])
             })?;
-            Ok(vm.heap.alloc_str(&canon.to_string_lossy()))
+            let cs = canon.to_string_lossy().into_owned();
+            Ok(vm.parse_pathname_str(&cs))
         });
         self.def_builtin("FILE-WRITE-DATE", |vm, args| {
             if args.len() != 1 {
@@ -2393,16 +2681,21 @@ impl Vm {
                 ));
             }
             let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
-            std::fs::remove_file(&resolved).map_err(|e| {
-                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
-            })?;
+            let rm_res = if resolved.is_dir() {
+                std::fs::remove_dir(&resolved)
+            } else {
+                std::fs::remove_file(&resolved)
+            };
+            rm_res.map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
             Ok(Value::T)
         });
         self.def_builtin("ENSURE-DIRECTORIES-EXIST", |vm, args| {
-            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
-                return Err(vm.make_error("PROGRAM-ERROR", "ENSURE-DIRECTORIES-EXIST requires pathspec and keyword pairs", Value::NIL));
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "ENSURE-DIRECTORIES-EXIST requires at least 1 argument", Value::NIL));
             }
-            let p = vm.resolve_pathspec_str(args[0])?;
+            validate_kwargs(vm, &args[1..], &["VERBOSE"])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let p = vm.resolve_pathspec_str(pn)?;
             if p.contains('*') || p.contains('?') {
                 return Err(vm.make_error(
                     "FILE-ERROR",
@@ -2426,8 +2719,8 @@ impl Vm {
                 })?;
                 created = Value::T;
             }
-            vm.multiple_values = vec![args[0], created];
-            Ok(args[0])
+            vm.multiple_values = vec![pn, created];
+            Ok(pn)
         });
         self.def_builtin("TYPE-OF", |vm, args| {
             if args.len() != 1 {
@@ -2621,6 +2914,7 @@ impl Vm {
                 vm.setf_functions.contains_key(&base_sym)
             } else {
                 vm.heap.symbols.get(base_sym).function != Value::UNBOUND
+                    || vm.is_builtin_cl_macro(base_sym)
             };
             Ok(if fbound { Value::T } else { Value::NIL })
         });
@@ -2719,16 +3013,37 @@ impl Vm {
         });
         self.def_builtin("GENTEMP", |vm, args| {
             if args.len() > 2 {
-                return Err(vm.make_error("PROGRAM-ERROR", "GENTEMP takes at most 2 arguments", Value::NIL));
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GENTEMP takes at most 2 arguments",
+                    Value::NIL,
+                ));
             }
             let prefix = if let Some(&p) = args.first() {
-                vm.heap
-                    .get_str(p)
-                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "GENTEMP prefix must be a STRING", p))?
+                vm.is_real_str(p)
+                    .then(|| vm.heap.get_str(p))
+                    .flatten()
+                    .ok_or_else(|| {
+                        let exp = vm.heap.symbols.intern_cl("STRING");
+                        vm.make_type_error_with_expected(p, exp, "GENTEMP prefix must be a STRING")
+                    })?
             } else {
                 "T".to_string()
             };
             let pkg = if let Some(&pk) = args.get(1) {
+                let is_pkg = pk
+                    .as_instance()
+                    .is_some_and(|(cid, _)| cid == vm.package_class_id);
+                let is_str_desig =
+                    vm.is_real_str(pk) || pk.as_symbol_raw().is_some() || pk.as_char().is_some();
+                if !is_pkg && !is_str_desig {
+                    let exp = vm.heap.symbols.intern_cl("PACKAGE");
+                    return Err(vm.make_type_error_with_expected(
+                        pk,
+                        exp,
+                        "GENTEMP package must be a PACKAGE or string designator",
+                    ));
+                }
                 vm.resolve_package_id(pk).ok_or_else(|| {
                     vm.make_error("PACKAGE-ERROR", "Unknown package in GENTEMP", pk)
                 })?
@@ -2837,13 +3152,23 @@ impl Vm {
             Ok(Value::from_symbol_raw(id.0))
         });
         self.def_builtin("MACRO-FUNCTION", |vm, args| {
-            let sym_val = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MACRO-FUNCTION requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let sym_val = args[0];
             let Some(sym_raw) = sym_val.as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "MACRO-FUNCTION expects SYMBOL", sym_val));
             };
-            let entry = vm.heap.symbols.get(SymbolId(sym_raw));
+            let sym = SymbolId(sym_raw);
+            let entry = vm.heap.symbols.get(sym);
             if entry.is_macro && entry.function != Value::UNBOUND {
                 Ok(entry.function)
+            } else if vm.is_builtin_cl_macro(sym) {
+                Ok(vm.builtin_macro_stub)
             } else {
                 Ok(Value::NIL)
             }
@@ -2960,6 +3285,7 @@ impl Vm {
             let s = vm.format_with_print_vars(
                 obj,
                 kw.escape,
+                kw.readably,
                 kw.base,
                 kw.radix,
                 kw.case.as_deref(),
@@ -3466,8 +3792,16 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.resolve_pathspec_str(args[0])?;
-            Ok(vm.heap.alloc_str(&s))
+            let pn = vm.pathname_from_designator(args[0])?;
+            if !vm.is_logical_pathname_val(pn) {
+                let exp = vm.heap.symbols.intern_cl("LOGICAL-PATHNAME");
+                return Err(vm.make_type_error_with_expected(
+                    args[0],
+                    exp,
+                    "Expected a LOGICAL-PATHNAME or logical namestring",
+                ));
+            }
+            Ok(pn)
         });
         self.def_builtin("TRANSLATE-LOGICAL-PATHNAME", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
@@ -3477,14 +3811,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.resolve_pathspec_str(args[0])?;
-            let cleaned = if let Some((_, rest)) = s.split_once(':') {
-                rest.replace(';', "/")
-            } else {
-                s
-            };
-            let resolved = vm.resolve_default_pathname(std::path::Path::new(&cleaned));
-            Ok(vm.heap.alloc_str(&resolved.to_string_lossy()))
+            vm.translate_logical_pathname_val(args[0])
         });
         self.def_builtin("LOAD-LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
             if args.len() != 1 {
@@ -3494,14 +3821,22 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            if !vm.is_real_str(args[0]) {
+            let Some(host_s) = vm.is_real_str(args[0]).then(|| vm.heap.get_str(args[0])).flatten() else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
                     "Expected host STRING",
                     args[0],
                 ));
+            };
+            if vm.logical_hosts.contains_key(&host_s.to_ascii_uppercase()) {
+                Ok(Value::NIL)
+            } else {
+                Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Unknown logical pathname host",
+                    args[0],
+                ))
             }
-            Ok(Value::NIL)
         });
         self.def_builtin("LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
             if args.len() != 1 {
@@ -3511,14 +3846,29 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            if !vm.is_real_str(args[0]) {
+            let Some(host_s) = vm.is_real_str(args[0]).then(|| vm.heap.get_str(args[0])).flatten() else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
                     "Expected host STRING",
                     args[0],
                 ));
-            }
-            Ok(Value::NIL)
+            };
+            let Some(pairs) = vm.logical_hosts.get(&host_s.to_ascii_uppercase()).cloned() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Host is not a defined logical pathname host",
+                    args[0],
+                ));
+            };
+            let items: Vec<Value> = pairs
+                .into_iter()
+                .map(|(f, t)| {
+                    let fv = vm.parse_pathname_str(&f);
+                    let tv = vm.parse_pathname_str(&t);
+                    vm.heap.list(&[fv, tv])
+                })
+                .collect();
+            Ok(vm.heap.list(&items))
         });
         self.def_builtin("DIRECTORY", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
@@ -3542,7 +3892,8 @@ impl Vm {
                             continue;
                         }
                         if let Ok(canon) = std::fs::canonicalize(entry.path()) {
-                            out.push(vm.heap.alloc_str(&canon.to_string_lossy()));
+                            let s = canon.to_string_lossy().into_owned();
+                            out.push(vm.parse_pathname_str(&s));
                         }
                     }
                 }
@@ -3551,7 +3902,8 @@ impl Vm {
             if resolved.exists()
                 && let Ok(canon) = std::fs::canonicalize(&resolved)
             {
-                let v = vm.heap.alloc_str(&canon.to_string_lossy());
+                let s = canon.to_string_lossy().into_owned();
+                let v = vm.parse_pathname_str(&s);
                 return Ok(vm.heap.list(&[v]));
             }
             Ok(Value::NIL)
@@ -5243,18 +5595,55 @@ impl Vm {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "EQUALP requires 2 arguments", Value::NIL));
             }
-            let a = args[0];
-            let b = args[1];
-            let eq = if a == b {
-                true
-            } else if let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b)) {
-                sa.eq_ignore_ascii_case(&sb)
-            } else if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
-                ca.eq_ignore_ascii_case(&cb)
-            } else {
+            fn equalp_vals(vm: &Vm, a: Value, b: Value) -> bool {
+                if a == b || vm.values_eql(a, b) {
+                    return true;
+                }
+                if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
+                    return equalp_vals(vm, vm.heap.conses.car(ca), vm.heap.conses.car(cb))
+                        && equalp_vals(vm, vm.heap.conses.cdr(ca), vm.heap.conses.cdr(cb));
+                }
+                if vm.is_real_str(a)
+                    && vm.is_real_str(b)
+                    && let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b))
+                {
+                    return sa.eq_ignore_ascii_case(&sb);
+                }
+                if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
+                    return ca.eq_ignore_ascii_case(&cb);
+                }
+                if let (Some((ca, ia)), Some((cb, ib))) =
+                    (vm.instance_class_and_idx(a), vm.instance_class_and_idx(b))
+                    && ca == cb
+                    && (ca == vm.pathname_cid || ca == vm.logical_pathname_cid)
+                    && let (Some(sa), Some(sb)) = (
+                        vm.heap.instances.get(ia as usize),
+                        vm.heap.instances.get(ib as usize),
+                    )
+                {
+                    return sa.len() == sb.len()
+                        && sa
+                            .iter()
+                            .zip(sb.iter())
+                            .all(|(&va, &vb)| equalp_vals(vm, va, vb));
+                }
+                if let (Some((5, idx_a)), Some((5, idx_b))) = (a.as_vector(), b.as_vector()) {
+                    let len_a = vm.heap.vector_active_len(a).unwrap_or(0);
+                    let len_b = vm.heap.vector_active_len(b).unwrap_or(0);
+                    if len_a == len_b
+                        && let (Some(SpecializedVector::U8(va)), Some(SpecializedVector::U8(vb))) =
+                            (vm.heap.vectors.get(idx_a as usize), vm.heap.vectors.get(idx_b as usize))
+                    {
+                        return va.get(..len_a) == vb.get(..len_b);
+                    }
+                }
                 vm.heap.prin1(a).eq_ignore_ascii_case(&vm.heap.prin1(b))
-            };
-            Ok(if eq { Value::T } else { Value::NIL })
+            }
+            Ok(if equalp_vals(vm, args[0], args[1]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
         self.def_builtin("ELT", |vm, args| {
             if args.len() != 2 {
@@ -5916,10 +6305,14 @@ impl Vm {
               (rucl::%documentation x doc-type))
 
             (defgeneric make-instance (class &rest initargs))
+            (defmethod make-instance ((class symbol) &rest initargs)
+              (apply #'make-instance (find-class class) initargs))
             (defmethod make-instance ((class t) &rest initargs)
               (apply #'rucl::%make-instance class initargs))
 
             (defgeneric allocate-instance (class &rest initargs))
+            (defmethod allocate-instance ((class symbol) &rest initargs)
+              (apply #'allocate-instance (find-class class) initargs))
             (defmethod allocate-instance ((class t) &rest initargs)
               (apply #'rucl::%allocate-instance class initargs))
 
@@ -6031,11 +6424,18 @@ impl Vm {
         //    so `fboundp`/`boundp` reflect the catalog, while failing loudly with the
         //    exact operator name on accidental calls instead of silently returning `args[0]`.
         for &sym_name in &ANSI_CL_978_SYMBOLS {
+            if sym_name.starts_with('&')
+                || matches!(
+                    sym_name,
+                    "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
+                )
+            {
+                continue;
+            }
             let sym_id = self.heap.symbols.intern_in(cl_pkg, sym_name);
             let entry = self.heap.symbols.get(sym_id);
             if entry.value == Value::UNBOUND && entry.function == Value::UNBOUND {
-                if sym_name.starts_with('&')
-                    || sym_name.starts_with('*')
+                if sym_name.starts_with('*')
                     || sym_name.contains("-FLOAT")
                     || sym_name.contains("-EPSILON")
                     || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///")
@@ -6340,26 +6740,6 @@ fn split_posix_path(path: &str) -> (Option<String>, Option<String>, Option<Strin
         ),
         _ => (dir, Some(fname.to_string()), None),
     }
-}
-
-fn join_posix_path(dir: Option<&str>, name: Option<&str>, ty: Option<&str>) -> String {
-    let mut out = String::new();
-    if let Some(d) = dir {
-        out.push_str(d);
-        if !d.is_empty() && !d.ends_with('/') {
-            out.push('/');
-        }
-    }
-    if let Some(n) = name {
-        out.push_str(n);
-    }
-    if let Some(t) = ty
-        && !t.is_empty()
-    {
-        out.push('.');
-        out.push_str(t);
-    }
-    out
 }
 
 impl Vm {
@@ -7531,7 +7911,7 @@ impl Vm {
         }
     }
 
-    fn wildcard_match(pat: &str, text: &str) -> bool {
+    pub(crate) fn wildcard_match(pat: &str, text: &str) -> bool {
         let p: Vec<char> = pat.chars().collect();
         let t: Vec<char> = text.chars().collect();
         let (mut pi, mut ti) = (0usize, 0usize);
@@ -7559,7 +7939,10 @@ impl Vm {
         pi == p.len()
     }
 
-    fn pathspec_raw_str(&self, val: Value) -> Result<String, crate::ControlSignal> {
+    pub(crate) fn pathspec_raw_str(&self, val: Value) -> Result<String, crate::ControlSignal> {
+        if let Some(s) = self.pathname_to_namestring(val) {
+            return Ok(s);
+        }
         if self.is_real_str(val)
             && let Some(s) = self.heap.get_str(val)
         {
@@ -7573,37 +7956,14 @@ impl Vm {
         Err(self.make_error("TYPE-ERROR", "Expected pathname designator", val))
     }
 
-    pub(crate) fn resolve_pathspec_str(&self, val: Value) -> Result<String, crate::ControlSignal> {
-        let raw = self.pathspec_raw_str(val)?;
-        let dpd_str = self
-            .heap
-            .symbols
-            .find_symbol_with_status(self.heap.symbols.cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
-            .and_then(|(s, _)| self.heap.get_str(self.heap.symbols.get(s).value))
-            .unwrap_or_default();
-        let up = raw.to_ascii_uppercase();
-        if up.starts_with("CLTEST:") {
-            let rest = raw["CLTEST:".len()..].replace(';', "/");
-            let rel = rest.trim_start_matches('/');
-            let base = std::path::Path::new(&dpd_str);
-            let sandbox = base.join("sandbox");
-            if !dpd_str.is_empty() && sandbox.is_dir() {
-                return Ok(sandbox.join(rel).to_string_lossy().into_owned());
-            }
-            return Ok(rel.to_string());
-        }
-        if up.starts_with("CLTESTROOT:") {
-            let rest = raw["CLTESTROOT:".len()..].replace(';', "/");
-            let rel = rest.trim_start_matches('/');
-            if !dpd_str.is_empty() {
-                return Ok(std::path::Path::new(&dpd_str)
-                    .join(rel)
-                    .to_string_lossy()
-                    .into_owned());
-            }
-            return Ok(rel.to_string());
-        }
-        Ok(raw)
+    pub(crate) fn resolve_pathspec_str(&mut self, val: Value) -> Result<String, crate::ControlSignal> {
+        let pn = self.pathname_from_designator(val)?;
+        let phys = if self.is_logical_pathname_val(pn) {
+            self.translate_logical_pathname_val(pn)?
+        } else {
+            pn
+        };
+        Ok(self.pathname_to_namestring(phys).unwrap_or_default())
     }
 
     fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
@@ -7894,8 +8254,9 @@ impl Vm {
                 Value::NIL,
             ));
         }
-        let old_s = self.resolve_pathspec_str(args[0])?;
-        let new_s = self.resolve_pathspec_str(args[1])?;
+        let old_pn = self.pathname_from_designator(args[0])?;
+        let new_pn = self.pathname_from_designator(args[1])?;
+        let old_s = self.resolve_pathspec_str(old_pn)?;
         if old_s.contains('*') || old_s.contains('?') {
             return Err(self.make_error(
                 "FILE-ERROR",
@@ -7903,6 +8264,9 @@ impl Vm {
                 args[0],
             ));
         }
+        let old_ver = self.pathname_slots(old_pn).map(|s| s[5]);
+        let def_new_pn = self.merge_pathnames_val(new_pn, Some(old_pn), old_ver)?;
+        let new_s = self.resolve_pathspec_str(def_new_pn)?;
         if new_s.contains('*') || new_s.contains('?') {
             return Err(self.make_error(
                 "FILE-ERROR",
@@ -7911,26 +8275,17 @@ impl Vm {
             ));
         }
         let old_resolved = self.resolve_default_pathname(std::path::Path::new(&old_s));
-        let new_path = std::path::Path::new(&new_s);
-        let new_resolved = if !new_s.contains('/')
-            && !new_s.contains('\\')
-            && let Some(parent) = old_resolved.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            parent.join(new_path)
-        } else {
-            self.resolve_default_pathname(new_path)
-        };
+        let new_resolved = self.resolve_default_pathname(std::path::Path::new(&new_s));
         let old_truename = std::fs::canonicalize(&old_resolved)
             .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
         std::fs::rename(&old_resolved, &new_resolved)
             .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
-        let new_truename = std::fs::canonicalize(&new_resolved).unwrap_or_else(|_| new_resolved.clone());
-        let def_new = self.heap.alloc_str(&new_resolved.to_string_lossy());
-        let old_tr = self.heap.alloc_str(&old_truename.to_string_lossy());
-        let new_tr = self.heap.alloc_str(&new_truename.to_string_lossy());
-        self.multiple_values = vec![def_new, old_tr, new_tr];
-        Ok(def_new)
+        let new_truename =
+            std::fs::canonicalize(&new_resolved).unwrap_or_else(|_| new_resolved.clone());
+        let old_tr = self.parse_pathname_str(&old_truename.to_string_lossy());
+        let new_tr = self.parse_pathname_str(&new_truename.to_string_lossy());
+        self.multiple_values = vec![def_new_pn, old_tr, new_tr];
+        Ok(def_new_pn)
     }
 
     fn eval_file_author(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {

@@ -199,6 +199,8 @@ pub struct Closure {
 pub struct ClassMeta {
     pub id: rucl_core::ClassId,
     pub name: SymbolId,
+    /// First-class singleton `CLASS` (`STANDARD-CLASS` / `BUILT-IN-CLASS` / `STRUCTURE-CLASS`) object.
+    pub class_object: Value,
     /// Topological Class Precedence List (CPL), starting with `self.id`, followed by superclasses.
     pub cpl: Vec<rucl_core::ClassId>,
     /// `(slot_sym, initarg_kw_opt, initform_val)`
@@ -639,6 +641,7 @@ pub enum EvaluatorMode {
 pub(crate) struct WriteKwargs {
     pub stream: Option<Value>,
     pub escape: Option<bool>,
+    pub readably: Option<bool>,
     pub base: Option<u32>,
     pub radix: Option<bool>,
     pub case: Option<String>,
@@ -656,6 +659,8 @@ pub struct Vm {
     pub builtins: Vec<(&'static str, BuiltinFn)>,
     pub classes: Vec<ClassMeta>,
     pub class_by_name: HashMap<SymbolId, rucl_core::ClassId>,
+    /// Map from `class_object` instance index -> represented `ClassId`.
+    pub class_id_by_object: HashMap<u32, rucl_core::ClassId>,
     pub generics: Vec<GenericFunction>,
     pub accessor_slots: HashMap<SymbolId, SymbolId>,
     /// User-defined `DEFTYPE` expanders keyed by type symbol.
@@ -668,8 +673,12 @@ pub struct Vm {
     pub compiler_macros: HashMap<(bool, SymbolId), Value>,
     /// `DOCUMENTATION` strings keyed by `(kind_tag, symbol_or_pkg_id)`.
     pub docstrings: HashMap<(u64, u32), String>,
-    /// Canonical `PACKAGE` CLOS class ID and cached `Value` per `PackageId`.
+    /// Canonical `PACKAGE`, `PATHNAME`, and `LOGICAL-PATHNAME` CLOS class IDs and caches.
     pub package_class_id: rucl_core::ClassId,
+    pub pathname_cid: rucl_core::ClassId,
+    pub logical_pathname_cid: rucl_core::ClassId,
+    pub logical_hosts: HashMap<String, Vec<(String, String)>>,
+    pub builtin_macro_stub: Value,
     pub package_values: Vec<Value>,
     star_package_sym: Option<SymbolId>,
     pub next_method_stack: Vec<(Vec<Value>, Vec<NextMethodStep>)>,
@@ -794,6 +803,7 @@ impl Vm {
             builtins: Vec::new(),
             classes: Vec::new(),
             class_by_name: HashMap::new(),
+            class_id_by_object: HashMap::new(),
             generics: Vec::new(),
             accessor_slots: HashMap::new(),
             deftypes: HashMap::new(),
@@ -802,6 +812,13 @@ impl Vm {
             compiler_macros: HashMap::new(),
             docstrings: HashMap::new(),
             package_class_id: rucl_core::ClassId(0),
+            pathname_cid: rucl_core::ClassId(0),
+            logical_pathname_cid: rucl_core::ClassId(0),
+            logical_hosts: HashMap::from([
+                ("CLTEST".to_string(), Vec::new()),
+                ("CLTESTROOT".to_string(), Vec::new()),
+            ]),
+            builtin_macro_stub: Value::NIL,
             package_values: Vec::new(),
             star_package_sym: None,
             next_method_stack: Vec::new(),
@@ -1172,9 +1189,7 @@ impl Vm {
         self.eval(form, &mut env)
     }
 
-    /// Construct a `Reader` synchronized with the current `*FEATURES*` list.
-    pub fn make_reader<'a>(&self, src: &'a str) -> Reader<'a> {
-        let mut reader = Reader::new(src);
+    fn sync_reader_state(&self, reader: &mut Reader<'_>) {
         if let Some(cl_pkg) = self.heap.symbols.find_package("COMMON-LISP")
             && let Some(feat_sym) = self.heap.symbols.find_in(cl_pkg, "*FEATURES*")
         {
@@ -1193,14 +1208,153 @@ impl Vm {
                 reader.features = feats;
             }
         }
+        reader.read_base = self
+            .cl_special_value("*READ-BASE*")
+            .and_then(Value::as_fixnum)
+            .filter(|&b| (2..=36).contains(&b))
+            .map_or(10, |b| b as u32);
+        reader.read_suppress = self
+            .cl_special_value("*READ-SUPPRESS*")
+            .is_some_and(|v| !v.is_nil());
+        reader.readtable_case = self
+            .cl_special_value("*READTABLE*")
+            .and_then(Value::as_vector)
+            .and_then(|(k, idx)| {
+                if k == 0
+                    && let Some(SpecializedVector::General(elems)) =
+                        self.heap.vectors.get(idx as usize)
+                    && let Some(&case_val) = elems.get(1)
+                {
+                    Some(self.designator_str(case_val))
+                } else {
+                    None
+                }
+            })
+            .map_or(rucl_reader::ReadtableCase::Upcase, |c| match c.as_str() {
+                "DOWNCASE" => rucl_reader::ReadtableCase::Downcase,
+                "PRESERVE" => rucl_reader::ReadtableCase::Preserve,
+                "INVERT" => rucl_reader::ReadtableCase::Invert,
+                _ => rucl_reader::ReadtableCase::Upcase,
+            });
+    }
+
+    fn eval_struct_literal(&mut self, form: Value) -> Result<Value, ControlSignal> {
+        let items = self
+            .heap
+            .list_to_vec(form)
+            .map_err(|m| self.make_error("READER-ERROR", &m, form))?;
+        if items.is_empty() || !(items.len() - 1).is_multiple_of(2) {
+            return Err(self.make_error(
+                "READER-ERROR",
+                "Malformed #S(...) structure literal",
+                form,
+            ));
+        }
+        let Some(sym_raw) = items[0].as_symbol_raw() else {
+            return Err(self.make_error(
+                "READER-ERROR",
+                "Structure type in #S(...) must be a symbol",
+                items[0],
+            ));
+        };
+        let struct_sym = SymbolId(sym_raw);
+        let Some(cid) = self.class_by_name.get(&struct_sym).copied() else {
+            return Err(self.make_error(
+                "READER-ERROR",
+                &format!("Unknown structure type in #S: {}", self.heap.symbols.name(struct_sym)),
+                items[0],
+            ));
+        };
+        let struct_obj_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "STRUCTURE-OBJECT")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        let meta = self.classes[cid.0 as usize].clone();
+        if struct_obj_cid.is_none_or(|scid| cid == scid || !meta.cpl.contains(&scid)) {
+            return Err(self.make_error(
+                "READER-ERROR",
+                &format!("{} is not a DEFSTRUCT type in #S(...)", self.heap.symbols.name(struct_sym)),
+                items[0],
+            ));
+        }
+
+        let key_name = |v: Value| -> Result<String, ControlSignal> {
+            if let Some(s) = v.as_symbol_raw() {
+                return Ok(self.heap.symbols.name(SymbolId(s)).to_string());
+            }
+            if let Some(s) = self.heap.get_str(v) {
+                return Ok(s);
+            }
+            if let Some(ch) = v.as_char() {
+                return Ok(ch.to_string());
+            }
+            Err(self.make_error(
+                "READER-ERROR",
+                "Invalid slot key in #S(...) structure literal",
+                v,
+            ))
+        };
+
+        let mut pairs = Vec::with_capacity((items.len() - 1) / 2);
+        for pair in items[1..].as_chunks::<2>().0 {
+            pairs.push((key_name(pair[0])?, pair[1]));
+        }
+        let allow_other = pairs
+            .iter()
+            .find(|(k, _)| k == "ALLOW-OTHER-KEYS")
+            .is_some_and(|(_, v)| !v.is_nil());
+
+        let mut vals = Vec::with_capacity(meta.slots.len());
+        let mut env = LexicalEnv::new();
+        for (idx, (_, _, default_val)) in meta.slots.iter().enumerate() {
+            let initform = meta
+                .struct_initforms
+                .get(idx)
+                .copied()
+                .unwrap_or(*default_val);
+            let v = if initform.is_nil() {
+                Value::NIL
+            } else {
+                self.eval(initform, &mut env)?
+            };
+            vals.push(v);
+        }
+        let mut seen = vec![false; meta.slots.len()];
+        for (k, v) in pairs {
+            if let Some(idx) = meta
+                .slots
+                .iter()
+                .position(|&(slot_sym, _, _)| self.heap.symbols.name(slot_sym) == k)
+            {
+                if !seen[idx] {
+                    seen[idx] = true;
+                    vals[idx] = v;
+                }
+            } else if k != "ALLOW-OTHER-KEYS" && !allow_other {
+                return Err(self.make_error(
+                    "ERROR",
+                    &format!("Unknown slot {k} for structure #S({})", self.heap.symbols.name(struct_sym)),
+                    form,
+                ));
+            }
+        }
+        Ok(self.heap.alloc_instance(cid, vals))
+    }
+
+    /// Construct a `Reader` synchronized with `*FEATURES*`, `*READ-BASE*`, `*READ-SUPPRESS*`, and `*READTABLE*`.
+    pub fn make_reader<'a>(&self, src: &'a str) -> Reader<'a> {
+        let mut reader = Reader::new(src);
+        self.sync_reader_state(&mut reader);
         reader
     }
 
-    /// Read the next top-level form using this VM for `#.` read-time evaluation.
+    /// Read the next top-level form using this VM for `#.`, `#P`, and `#S`.
     pub fn read_next_with_vm(
         &mut self,
         reader: &mut Reader<'_>,
     ) -> Result<Option<Value>, ControlSignal> {
+        self.sync_reader_state(reader);
         struct VmReadCtx<'a> {
             vm: &'a mut Vm,
             signal: Option<ControlSignal>,
@@ -1225,6 +1379,19 @@ impl Vm {
                 let mut env = LexicalEnv::new();
                 match self.vm.eval(form, &mut env) {
                     Ok(v) => Ok(v),
+                    Err(sig) => {
+                        let msg = format!("{sig:?}");
+                        self.signal = Some(sig);
+                        Err(msg)
+                    }
+                }
+            }
+            fn make_pathname_from_str(&mut self, s: &str) -> Option<Value> {
+                Some(self.vm.parse_pathname_str(s))
+            }
+            fn make_struct_from_form(&mut self, form: Value) -> Result<Option<Value>, String> {
+                match self.vm.eval_struct_literal(form) {
+                    Ok(v) => Ok(Some(v)),
                     Err(sig) => {
                         let msg = format!("{sig:?}");
                         self.signal = Some(sig);
@@ -1481,7 +1648,7 @@ impl Vm {
             match self.designator_str(pair[0]).as_str() {
                 "STREAM" => kw.stream = Some(pair[1]),
                 "ESCAPE" => kw.escape = Some(!pair[1].is_nil()),
-                "READABLY" if !pair[1].is_nil() => kw.escape = Some(true),
+                "READABLY" => kw.readably = Some(!pair[1].is_nil()),
                 "BASE" => {
                     if let Some(b) = pair[1].as_fixnum()
                         && (2..=36).contains(&b)
@@ -1524,18 +1691,47 @@ impl Vm {
         Some(self.heap.symbols.name(self.classes[cid.0 as usize].name).to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn format_with_print_vars(
         &self,
         val: Value,
         escape_override: Option<bool>,
+        readably_override: Option<bool>,
         base_override: Option<u32>,
         radix_override: Option<bool>,
         case_override: Option<&str>,
         gensym_override: Option<bool>,
     ) -> String {
-        let readably = self
-            .cl_special_value("*PRINT-READABLY*")
-            .is_some_and(|v| !v.is_nil());
+        let mut out = String::new();
+        self.format_into_with_print_vars(
+            val,
+            &mut out,
+            escape_override,
+            readably_override,
+            base_override,
+            radix_override,
+            case_override,
+            gensym_override,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn format_into_with_print_vars(
+        &self,
+        val: Value,
+        out: &mut String,
+        escape_override: Option<bool>,
+        readably_override: Option<bool>,
+        base_override: Option<u32>,
+        radix_override: Option<bool>,
+        case_override: Option<&str>,
+        gensym_override: Option<bool>,
+    ) {
+        let readably = readably_override.unwrap_or_else(|| {
+            self.cl_special_value("*PRINT-READABLY*")
+                .is_some_and(|v| !v.is_nil())
+        });
         let escape = readably
             || escape_override.unwrap_or_else(|| {
                 self.cl_special_value("*PRINT-ESCAPE*")
@@ -1564,11 +1760,10 @@ impl Vm {
             self.cl_special_value("*PRINT-GENSYM*")
                 .is_none_or(|v| !v.is_nil())
         });
-        let mut out = String::new();
         let mut active = Vec::new();
         self.fmt_with_print_vars(
             val,
-            &mut out,
+            out,
             escape,
             base,
             radix,
@@ -1577,7 +1772,194 @@ impl Vm {
             0,
             &mut active,
         );
-        out
+    }
+
+    fn readtable_case_name(&self) -> String {
+        self.cl_special_value("*READTABLE*")
+            .and_then(rucl_core::Value::as_vector)
+            .and_then(|(k, idx)| {
+                if k == 0
+                    && let Some(SpecializedVector::General(elems)) =
+                        self.heap.vectors.get(idx as usize)
+                    && let Some(&case_val) = elems.get(1)
+                {
+                    Some(self.designator_str(case_val))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "UPCASE".to_string())
+    }
+
+    fn fmt_symbol_token(
+        out: &mut String,
+        name: &str,
+        escape: bool,
+        base: u32,
+        rt_case: &str,
+        print_case: &str,
+    ) {
+        let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = name.bytes().any(|b| b.is_ascii_lowercase());
+        let looks_like_number = !name.is_empty()
+            && name != "1+"
+            && name != "1-"
+            && name != "+"
+            && name != "-"
+            && (name.bytes().all(|b| b == b'.')
+                || BigInt::from_str_radix(name, base).is_some()
+                || name.strip_suffix('.').is_some_and(|s| {
+                    s != "+" && s != "-" && BigInt::from_str_radix(s, 10).is_some()
+                })
+                || name.split_once('/').is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a != "+"
+                        && a != "-"
+                        && !b.starts_with(['+', '-'])
+                        && BigInt::from_str_radix(a, base).is_some()
+                        && BigInt::from_str_radix(b, base).is_some()
+                })
+                || (name.bytes().any(|b| b.is_ascii_digit())
+                    && name
+                        .replace(['D', 'd', 'F', 'f', 'S', 's', 'L', 'l'], "e")
+                        .parse::<f64>()
+                        .is_ok()));
+        let needs_esc = escape
+            && (name.is_empty()
+                || looks_like_number
+                || name.starts_with('#')
+                || name.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '(' | ')' | '"' | '\'' | '`' | ',' | ';' | ':' | '|' | '\\'
+                        )
+                })
+                || (rt_case == "UPCASE" && has_lower)
+                || (rt_case == "DOWNCASE" && has_upper));
+        if needs_esc {
+            out.push('|');
+            for ch in name.chars() {
+                if ch == '|' || ch == '\\' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('|');
+            return;
+        }
+        match rt_case {
+            "PRESERVE" => out.push_str(name),
+            "INVERT" => {
+                if has_upper && !has_lower {
+                    for ch in name.chars() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                } else if has_lower && !has_upper {
+                    for ch in name.chars() {
+                        out.push(ch.to_ascii_uppercase());
+                    }
+                } else {
+                    out.push_str(name);
+                }
+            }
+            "DOWNCASE" => match print_case {
+                "UPCASE" => {
+                    for ch in name.chars() {
+                        out.push(ch.to_ascii_uppercase());
+                    }
+                }
+                "CAPITALIZE" => {
+                    let mut word_start = true;
+                    for ch in name.chars() {
+                        if ch.is_ascii_alphanumeric() {
+                            if word_start {
+                                out.push(ch.to_ascii_uppercase());
+                                word_start = false;
+                            } else {
+                                out.push(ch);
+                            }
+                        } else {
+                            out.push(ch);
+                            word_start = true;
+                        }
+                    }
+                }
+                _ => out.push_str(name),
+            },
+            _ => match print_case {
+                "DOWNCASE" => {
+                    for ch in name.chars() {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                }
+                "CAPITALIZE" => {
+                    let mut word_start = true;
+                    for ch in name.chars() {
+                        if ch.is_ascii_alphanumeric() {
+                            if word_start {
+                                out.push(ch);
+                                word_start = false;
+                            } else {
+                                out.push(ch.to_ascii_lowercase());
+                            }
+                        } else {
+                            out.push(ch);
+                            word_start = true;
+                        }
+                    }
+                }
+                _ => out.push_str(name),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fmt_symbol_with_vars(
+        &self,
+        sym: SymbolId,
+        out: &mut String,
+        escape: bool,
+        base: u32,
+        rt_case: &str,
+        print_case: &str,
+        gensym: bool,
+        cur_pkg: rucl_core::PackageId,
+    ) {
+        let is_kw = self.heap.symbols.is_keyword(sym);
+        let is_un = self.heap.symbols.is_uninterned(sym);
+        let name = self.heap.symbols.name(sym);
+        if escape {
+            if is_kw {
+                out.push(':');
+            } else if is_un {
+                if gensym {
+                    out.push_str("#:");
+                }
+            } else if self
+                .heap
+                .symbols
+                .find_symbol_with_status(cur_pkg, name)
+                .is_none_or(|(id, _)| id != sym)
+            {
+                let home_pkg = self.heap.symbols.get(sym).package;
+                if home_pkg.0 == u32::MAX || self.heap.symbols.is_package_deleted(home_pkg) {
+                    if gensym {
+                        out.push_str("#:");
+                    }
+                } else {
+                    let pkg_name = self.heap.symbols.package_name(home_pkg);
+                    Self::fmt_symbol_token(out, pkg_name, true, base, rt_case, print_case);
+                    let is_ext = matches!(
+                        self.heap.symbols.find_symbol_with_status(home_pkg, name),
+                        Some((id, rucl_core::SymbolStatus::External)) if id == sym
+                    );
+                    out.push_str(if is_ext { ":" } else { "::" });
+                }
+            }
+        }
+        Self::fmt_symbol_token(out, name, escape, base, rt_case, print_case);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1680,129 +2062,10 @@ impl Vm {
         }
         if let Some(raw_sym) = val.as_symbol_raw() {
             let sym = SymbolId(raw_sym);
-            let is_kw = self.heap.symbols.is_keyword(sym);
-            let is_un = self.heap.symbols.is_uninterned(sym);
-            let name = self.heap.symbols.name(sym);
-            if escape && is_kw {
-                out.push(':');
-            } else if escape && is_un && gensym {
-                out.push_str("#:");
-            }
-            let rt_case = self
-                .cl_special_value("*READTABLE*")
-                .and_then(rucl_core::Value::as_vector)
-                .and_then(|(k, idx)| {
-                    if k == 0
-                        && let Some(SpecializedVector::General(elems)) =
-                            self.heap.vectors.get(idx as usize)
-                        && let Some(&case_val) = elems.get(1)
-                    {
-                        Some(self.designator_str(case_val))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "UPCASE".to_string());
-            let has_upper = name.bytes().any(|b| b.is_ascii_uppercase());
-            let has_lower = name.bytes().any(|b| b.is_ascii_lowercase());
-            let needs_esc = escape
-                && (name.is_empty()
-                    || name == "."
-                    || name.bytes().all(|b| b.is_ascii_digit())
-                    || name.chars().any(|c| {
-                        c.is_whitespace()
-                            || matches!(c, '(' | ')' | '"' | '\'' | '`' | ',' | ';' | ':' | '|' | '\\')
-                    })
-                    || (rt_case == "UPCASE" && has_lower)
-                    || (rt_case == "DOWNCASE" && has_upper));
-            if needs_esc {
-                out.push('|');
-                for ch in name.chars() {
-                    if ch == '|' || ch == '\\' {
-                        out.push('\\');
-                    }
-                    out.push(ch);
-                }
-                out.push('|');
-                return;
-            }
-            match rt_case.as_str() {
-                "PRESERVE" => {
-                    out.push_str(name);
-                    return;
-                }
-                "INVERT" => {
-                    if has_upper && !has_lower {
-                        for ch in name.chars() {
-                            out.push(ch.to_ascii_lowercase());
-                        }
-                    } else if has_lower && !has_upper {
-                        for ch in name.chars() {
-                            out.push(ch.to_ascii_uppercase());
-                        }
-                    } else {
-                        out.push_str(name);
-                    }
-                    return;
-                }
-                "DOWNCASE" => {
-                    match print_case {
-                        "UPCASE" => {
-                            for ch in name.chars() {
-                                out.push(ch.to_ascii_uppercase());
-                            }
-                        }
-                        "CAPITALIZE" => {
-                            let mut word_start = true;
-                            for ch in name.chars() {
-                                if ch.is_ascii_alphanumeric() {
-                                    if word_start {
-                                        out.push(ch.to_ascii_uppercase());
-                                        word_start = false;
-                                    } else {
-                                        out.push(ch);
-                                    }
-                                } else {
-                                    out.push(ch);
-                                    word_start = true;
-                                }
-                            }
-                        }
-                        _ => out.push_str(name),
-                    }
-                    return;
-                }
-                _ => {
-                    match print_case {
-                        "DOWNCASE" => {
-                            for ch in name.chars() {
-                                out.push(ch.to_ascii_lowercase());
-                            }
-                            return;
-                        }
-                        "CAPITALIZE" => {
-                            let mut word_start = true;
-                            for ch in name.chars() {
-                                if ch.is_ascii_alphanumeric() {
-                                    if word_start {
-                                        out.push(ch);
-                                        word_start = false;
-                                    } else {
-                                        out.push(ch.to_ascii_lowercase());
-                                    }
-                                } else {
-                                    out.push(ch);
-                                    word_start = true;
-                                }
-                            }
-                            return;
-                        }
-                        _ => {}
-                    }
-                    out.push_str(name);
-                    return;
-                }
-            }
+            let rt_case = self.readtable_case_name();
+            let cur_pkg = self.current_package_id();
+            self.fmt_symbol_with_vars(sym, out, escape, base, &rt_case, print_case, gensym, cur_pkg);
+            return;
         }
         if val.is_cons() {
             if active.contains(&val.0) {
@@ -1883,6 +2146,94 @@ impl Vm {
                 }
                 self.fmt_with_print_vars(
                     elem,
+                    out,
+                    escape,
+                    base,
+                    radix,
+                    print_case,
+                    gensym,
+                    depth + 1,
+                    active,
+                );
+            }
+            active.pop();
+            out.push(')');
+            return;
+        }
+        if let Some(ns) = self.pathname_to_namestring(val) {
+            if escape {
+                out.push_str("#P\"");
+                for ch in ns.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(&ns);
+            }
+            return;
+        }
+        if let Some((meta_cid, inst_idx)) = val.as_instance()
+            && let Some(&target_cid) = self.class_id_by_object.get(&inst_idx)
+        {
+            let meta_name = self
+                .heap
+                .symbols
+                .name(self.classes[meta_cid.0 as usize].name);
+            let target_name = self
+                .heap
+                .symbols
+                .name(self.classes[target_cid.0 as usize].name);
+            out.push_str("#<");
+            out.push_str(meta_name);
+            out.push(' ');
+            out.push_str(target_name);
+            out.push('>');
+            return;
+        }
+        if let Some(struct_cid) = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "STRUCTURE-OBJECT")
+            .and_then(|s| self.class_by_name.get(&s).copied())
+            && let Some((cid, inst_idx)) = self.instance_class_and_idx(val)
+            && cid != struct_cid
+            && self.classes[cid.0 as usize].cpl.contains(&struct_cid)
+        {
+            if active.contains(&val.0) {
+                out.push_str("#S(...)");
+                return;
+            }
+            active.push(val.0);
+            let meta = &self.classes[cid.0 as usize];
+            let rt_case = self.readtable_case_name();
+            let cur_pkg = self.current_package_id();
+            out.push_str("#S(");
+            self.fmt_symbol_with_vars(
+                meta.name,
+                out,
+                escape,
+                base,
+                &rt_case,
+                print_case,
+                gensym,
+                cur_pkg,
+            );
+            let slot_vals = self.heap.instances[inst_idx as usize].clone();
+            for (i, &(slot_sym, _, _)) in meta.slots.iter().enumerate() {
+                if i >= 256 || out.len() > 65_536 {
+                    out.push_str(" ...");
+                    break;
+                }
+                out.push_str(" :");
+                let sname = self.heap.symbols.name(slot_sym);
+                Self::fmt_symbol_token(out, sname, escape, base, &rt_case, print_case);
+                out.push(' ');
+                let s_val = slot_vals.get(i).copied().unwrap_or(Value::NIL);
+                self.fmt_with_print_vars(
+                    s_val,
                     out,
                     escape,
                     base,
@@ -5882,9 +6233,16 @@ impl Vm {
             .map(|(_, kw_opt, _)| kw_opt.iter().copied().collect())
             .collect();
         let n_struct_slots = class_slots.len();
+        let existing_obj = self
+            .class_by_name
+            .get(&struct_sym)
+            .and_then(|&cid| self.classes.get(cid.0 as usize))
+            .map(|m| m.class_object)
+            .filter(|v| !v.is_nil());
         self.classes.push(ClassMeta {
             id: class_id,
             name: struct_sym,
+            class_object: existing_obj.unwrap_or(Value::NIL),
             cpl,
             slots: class_slots,
             slot_initargs,
@@ -5896,6 +6254,13 @@ impl Vm {
             default_initargs: Vec::new(),
         });
         self.class_by_name.insert(struct_sym, class_id);
+        if let Some(prev_obj) = existing_obj {
+            if let Some((_, inst_idx)) = prev_obj.as_instance() {
+                self.class_id_by_object.insert(inst_idx, class_id);
+            }
+        } else {
+            let _ = self.init_class_object(class_id, "STRUCTURE-CLASS");
+        }
 
         // 1. Constructors (keyword and/or BOA, possibly multiple or nil-suppressed)
         for (ctor_sym, boa_opt) in constructors {
@@ -6290,9 +6655,16 @@ impl Vm {
             }
         }
 
+        let existing_obj = self
+            .class_by_name
+            .get(&class_sym)
+            .and_then(|&cid| self.classes.get(cid.0 as usize))
+            .map(|m| m.class_object)
+            .filter(|v| !v.is_nil());
         self.classes.push(ClassMeta {
             id: class_id,
             name: class_sym,
+            class_object: existing_obj.unwrap_or(Value::NIL),
             cpl,
             read_only_slots: vec![false; slots.len()],
             struct_initforms: Vec::new(),
@@ -6304,11 +6676,19 @@ impl Vm {
             default_initargs,
         });
         self.class_by_name.insert(class_sym, class_id);
+        let class_obj = if let Some(prev_obj) = existing_obj {
+            if let Some((_, inst_idx)) = prev_obj.as_instance() {
+                self.class_id_by_object.insert(inst_idx, class_id);
+            }
+            prev_obj
+        } else {
+            self.init_class_object(class_id, "STANDARD-CLASS")
+        };
         for gf in &mut self.generics {
             gf.dispatch_cache.clear();
             gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
         }
-        Ok(parts[0])
+        Ok(class_obj)
     }
 
     /// Returns `true` if `sym` belongs to an accelerated ecosystem package and is
@@ -6580,7 +6960,15 @@ impl Vm {
                     && spec_pair.len() == 2
                 {
                     clean_params.push(spec_pair[0]);
-                    if let Some(cls_raw) = spec_pair[1].as_symbol_raw() {
+                    if let Some(cls_cid) = self.resolve_class_id(spec_pair[1]) {
+                        let t_sym = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, "T");
+                        if Some(self.classes[cls_cid.0 as usize].name) == t_sym {
+                            specializers.push(None);
+                        } else {
+                            specializers.push(Some(cls_cid));
+                        }
+                        eql_specializers.push(None);
+                    } else if let Some(cls_raw) = spec_pair[1].as_symbol_raw() {
                         let cls_sym = SymbolId(cls_raw);
                         if self.heap.symbols.name(cls_sym) == "T" {
                             specializers.push(None);
@@ -7136,6 +7524,7 @@ impl Vm {
                 | "MACRO-FUNCTION"
                 | "COMPILER-MACRO-FUNCTION"
                 | "DOCUMENTATION"
+                | "LOGICAL-PATHNAME-TRANSLATIONS"
         ) || Self::parse_list_place(&op_name).is_some();
         if is_builtin_place
             || self.setf_functions.contains_key(&op_sym)
@@ -7702,6 +8091,36 @@ impl Vm {
                     }
                     _ => Err(self.make_error("TYPE-ERROR", "Expected READTABLE", rt_val)),
                 }
+            }
+            "LOGICAL-PATHNAME-TRANSLATIONS" => {
+                let host_val = self.eval(p_items[1], env)?;
+                let new_val = self.eval(val_expr, env)?;
+                let host_str = self
+                    .is_real_str(host_val)
+                    .then(|| self.heap.get_str(host_val))
+                    .flatten()
+                    .ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected host STRING", host_val)
+                    })?;
+                let mut pairs = Vec::new();
+                let list = self
+                    .heap
+                    .list_to_vec(new_val)
+                    .map_err(|m| self.make_error("TYPE-ERROR", &m, new_val))?;
+                for item in list {
+                    let elems = self
+                        .heap
+                        .list_to_vec(item)
+                        .map_err(|m| self.make_error("TYPE-ERROR", &m, item))?;
+                    if elems.len() >= 2 {
+                        let from_s = self.pathspec_raw_str(elems[0])?;
+                        let to_s = self.pathspec_raw_str(elems[1])?;
+                        pairs.push((from_s, to_s));
+                    }
+                }
+                self.logical_hosts
+                    .insert(host_str.to_ascii_uppercase(), pairs);
+                Ok(new_val)
             }
             "THE" if p_items.len() == 3 => self.eval_setf_pair(p_items[2], val_expr, env),
             "SUBSEQ" if p_items.len() >= 3 => {
@@ -8559,8 +8978,39 @@ impl Vm {
             return self.values_equal(self.heap.conses.car(ca), self.heap.conses.car(cb))
                 && self.values_equal(self.heap.conses.cdr(ca), self.heap.conses.cdr(cb));
         }
-        if let (Some(sa), Some(sb)) = (self.heap.get_str(a), self.heap.get_str(b)) {
+        if self.is_real_str(a)
+            && self.is_real_str(b)
+            && let (Some(sa), Some(sb)) = (self.heap.get_str(a), self.heap.get_str(b))
+        {
             return sa == sb;
+        }
+        if let (Some((5, idx_a)), Some((5, idx_b))) = (a.as_vector(), b.as_vector()) {
+            let len_a = self.heap.vector_active_len(a).unwrap_or(0);
+            let len_b = self.heap.vector_active_len(b).unwrap_or(0);
+            if len_a != len_b {
+                return false;
+            }
+            if let (Some(SpecializedVector::U8(va)), Some(SpecializedVector::U8(vb))) = (
+                self.heap.vectors.get(idx_a as usize),
+                self.heap.vectors.get(idx_b as usize),
+            ) {
+                return va.get(..len_a) == vb.get(..len_b);
+            }
+        }
+        if let (Some((ca, ia)), Some((cb, ib))) =
+            (self.instance_class_and_idx(a), self.instance_class_and_idx(b))
+            && ca == cb
+            && (ca == self.pathname_cid || ca == self.logical_pathname_cid)
+            && let (Some(sa), Some(sb)) = (
+                self.heap.instances.get(ia as usize),
+                self.heap.instances.get(ib as usize),
+            )
+        {
+            return sa.len() == sb.len()
+                && sa
+                    .iter()
+                    .zip(sb.iter())
+                    .all(|(&va, &vb)| self.values_equal(va, vb));
         }
         false
     }
@@ -8733,6 +9183,16 @@ impl Vm {
         raw_spec: Value,
     ) -> Result<bool, ControlSignal> {
         let spec = self.expand_type_spec(raw_spec)?;
+        if spec.as_symbol_raw().is_none()
+            && let Some(expected_cid) = self.resolve_class_id(spec)
+        {
+            let obj_cid = self
+                .instance_class_and_idx(val)
+                .map(|(cid, _)| cid)
+                .or_else(|| self.builtin_class_id(val));
+            return Ok(obj_cid
+                .is_some_and(|inst_cid| self.classes[inst_cid.0 as usize].cpl.contains(&expected_cid)));
+        }
         if let Some(ty_raw) = spec.as_symbol_raw() {
             let ty_sym = SymbolId(ty_raw);
             let ty_name = self.heap.symbols.name(ty_sym);
@@ -9105,8 +9565,18 @@ impl Vm {
         raw_t1: Value,
         raw_t2: Value,
     ) -> Result<(bool, bool), ControlSignal> {
-        let t1 = self.expand_type_spec(raw_t1)?;
-        let t2 = self.expand_type_spec(raw_t2)?;
+        let mut t1 = self.expand_type_spec(raw_t1)?;
+        let mut t2 = self.expand_type_spec(raw_t2)?;
+        if t1.as_symbol_raw().is_none()
+            && let Some(c1) = self.resolve_class_id(t1)
+        {
+            t1 = Value::from_symbol_raw(self.classes[c1.0 as usize].name.0);
+        }
+        if t2.as_symbol_raw().is_none()
+            && let Some(c2) = self.resolve_class_id(t2)
+        {
+            t2 = Value::from_symbol_raw(self.classes[c2.0 as usize].name.0);
+        }
 
         if self.values_equal(t1, t2) {
             return Ok((true, true));
@@ -9421,6 +9891,7 @@ impl Vm {
         self.classes.push(ClassMeta {
             id: class_id,
             name: sym,
+            class_object: Value::NIL,
             cpl,
             read_only_slots,
             struct_initforms: Vec::new(),
@@ -9478,6 +9949,11 @@ impl Vm {
             Tag::Symbol => {
                 if val.is_nil() {
                     "NULL"
+                } else if val
+                    .as_symbol_raw()
+                    .is_some_and(|sr| self.heap.symbols.is_keyword(SymbolId(sr)))
+                {
+                    "KEYWORD"
                 } else {
                     "SYMBOL"
                 }
@@ -9539,6 +10015,9 @@ impl Vm {
         self.register_builtin_class_hierarchy("STANDARD-OBJECT", &["SLOT-OBJECT", "T"]);
         self.register_builtin_class_hierarchy("STRUCTURE-OBJECT", &["SLOT-OBJECT", "T"]);
         self.register_builtin_class_hierarchy("CLASS", &["STANDARD-OBJECT", "T"]);
+        if let Some(&class_cid) = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, "CLASS").and_then(|s| self.class_by_name.get(&s)) {
+            self.set_builtin_condition_slots(class_cid, &[("NAME", Value::UNBOUND)]);
+        }
         self.register_builtin_class_hierarchy(
             "STANDARD-CLASS",
             &["CLASS", "STANDARD-OBJECT", "T"],
@@ -9600,8 +10079,20 @@ impl Vm {
         self.register_builtin_class_hierarchy("BASE-CHAR", &["CHARACTER", "T"]);
         self.register_builtin_class_hierarchy("STANDARD-CHAR", &["BASE-CHAR", "CHARACTER", "T"]);
         self.register_builtin_class_hierarchy("HASH-TABLE", &["T"]);
-        self.register_builtin_class_hierarchy("PATHNAME", &["T"]);
-        self.register_builtin_class_hierarchy("LOGICAL-PATHNAME", &["PATHNAME", "T"]);
+        self.pathname_cid = self.register_builtin_class_hierarchy("PATHNAME", &["T"]);
+        self.set_builtin_condition_slots(
+            self.pathname_cid,
+            &[
+                ("HOST", Value::NIL),
+                ("DEVICE", Value::NIL),
+                ("DIRECTORY", Value::NIL),
+                ("NAME", Value::NIL),
+                ("TYPE", Value::NIL),
+                ("VERSION", Value::NIL),
+            ],
+        );
+        self.logical_pathname_cid =
+            self.register_builtin_class_hierarchy("LOGICAL-PATHNAME", &["PATHNAME", "T"]);
         self.register_builtin_class_hierarchy("READTABLE", &["T"]);
         self.register_builtin_class_hierarchy("RANDOM-STATE", &["T"]);
         self.register_builtin_class_hierarchy("FUNCTION", &["T"]);
@@ -9787,6 +10278,652 @@ impl Vm {
             &["ARITHMETIC-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
         self.restart_class_id = self.register_builtin_class_hierarchy("RESTART", &["T"]);
+
+        let cond_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "CONDITION")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        let n_classes = self.classes.len();
+        for idx in 0..n_classes {
+            let cid = rucl_core::ClassId(idx as u32);
+            let cname = self.heap.symbols.name(self.classes[idx].name);
+            let meta_name = if cname == "STRUCTURE-OBJECT" {
+                "STRUCTURE-CLASS"
+            } else if matches!(
+                cname,
+                "STANDARD-OBJECT"
+                    | "SLOT-OBJECT"
+                    | "GENERIC-FUNCTION"
+                    | "STANDARD-GENERIC-FUNCTION"
+                    | "METHOD"
+                    | "STANDARD-METHOD"
+                    | "METHOD-COMBINATION"
+                    | "CLASS"
+                    | "STANDARD-CLASS"
+                    | "STRUCTURE-CLASS"
+                    | "BUILT-IN-CLASS"
+                    | "CONDITION"
+            ) || cond_cid
+                .is_some_and(|cc| self.classes[idx].cpl.contains(&cc))
+            {
+                "STANDARD-CLASS"
+            } else {
+                "BUILT-IN-CLASS"
+            };
+            let _ = self.init_class_object(cid, meta_name);
+        }
+    }
+
+    pub(crate) fn init_class_object(
+        &mut self,
+        cid: rucl_core::ClassId,
+        metaclass_name: &str,
+    ) -> Value {
+        let meta_sym = self.heap.symbols.intern_cl(metaclass_name);
+        let Some(meta_sr) = meta_sym.as_symbol_raw() else {
+            return Value::NIL;
+        };
+        let Some(&meta_cid) = self.class_by_name.get(&SymbolId(meta_sr)) else {
+            return Value::NIL;
+        };
+        let name_val = Value::from_symbol_raw(self.classes[cid.0 as usize].name.0);
+        let obj = self.heap.alloc_instance(meta_cid, vec![name_val]);
+        if let Some((_, inst_idx)) = obj.as_instance() {
+            self.class_id_by_object.insert(inst_idx, cid);
+        }
+        self.classes[cid.0 as usize].class_object = obj;
+        obj
+    }
+
+    #[inline]
+    pub(crate) fn resolve_class_id(&self, val: Value) -> Option<rucl_core::ClassId> {
+        if let Some(s_raw) = val.as_symbol_raw() {
+            return self.class_by_name.get(&SymbolId(s_raw)).copied();
+        }
+        if let Some((_, inst_idx)) = val.as_instance() {
+            return self.class_id_by_object.get(&inst_idx).copied();
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn is_builtin_cl_macro(&self, sym: SymbolId) -> bool {
+        let entry = self.heap.symbols.get(sym);
+        if entry.package != self.heap.symbols.cl_pkg {
+            return false;
+        }
+        matches!(
+            self.heap.symbols.name(sym),
+            "ASSERT"
+                | "CASE"
+                | "CCASE"
+                | "ECASE"
+                | "DECLAIM"
+                | "DEFCLASS"
+                | "DEFCONSTANT"
+                | "DEFGENERIC"
+                | "DEFINE-COMPILER-MACRO"
+                | "DEFINE-CONDITION"
+                | "DEFINE-MODIFY-MACRO"
+                | "DEFINE-SETF-EXPANDER"
+                | "DEFINE-SYMBOL-MACRO"
+                | "DEFMACRO"
+                | "DEFMETHOD"
+                | "DEFPACKAGE"
+                | "DEFPARAMETER"
+                | "DEFVAR"
+                | "DEFSETF"
+                | "DEFSTRUCT"
+                | "DEFTYPE"
+                | "DEFUN"
+                | "DESTRUCTURING-BIND"
+                | "DO"
+                | "DO*"
+                | "DO-SYMBOLS"
+                | "DO-EXTERNAL-SYMBOLS"
+                | "DO-ALL-SYMBOLS"
+                | "HANDLER-BIND"
+                | "HANDLER-CASE"
+                | "IGNORE-ERRORS"
+                | "IN-PACKAGE"
+                | "INCF"
+                | "DECF"
+                | "LAMBDA"
+                | "LOOP"
+                | "MULTIPLE-VALUE-BIND"
+                | "MULTIPLE-VALUE-LIST"
+                | "MULTIPLE-VALUE-SETQ"
+                | "PROG2"
+                | "PSETQ"
+                | "RESTART-BIND"
+                | "RESTART-CASE"
+                | "ROTATEF"
+                | "SETF"
+                | "PSETF"
+                | "SHIFTF"
+                | "STEP"
+                | "TRACE"
+                | "UNTRACE"
+                | "TYPECASE"
+                | "CTYPECASE"
+                | "ETYPECASE"
+                | "WITH-CONDITION-RESTARTS"
+                | "WITH-INPUT-FROM-STRING"
+                | "WITH-OPEN-FILE"
+                | "WITH-OUTPUT-TO-STRING"
+                | "WITH-PACKAGE-ITERATOR"
+                | "WITH-SIMPLE-RESTART"
+                | "WITH-SLOTS"
+        )
+    }
+
+    #[inline]
+    pub(crate) fn is_pathname_val(&self, v: Value) -> bool {
+        self.instance_class_and_idx(v)
+            .is_some_and(|(cid, _)| cid == self.pathname_cid || cid == self.logical_pathname_cid)
+    }
+
+    #[inline]
+    pub(crate) fn is_logical_pathname_val(&self, v: Value) -> bool {
+        self.instance_class_and_idx(v)
+            .is_some_and(|(cid, _)| cid == self.logical_pathname_cid)
+    }
+
+    pub(crate) fn pathname_slots(&self, v: Value) -> Option<[Value; 6]> {
+        let (cid, inst_idx) = self.instance_class_and_idx(v)?;
+        if cid != self.pathname_cid && cid != self.logical_pathname_cid {
+            return None;
+        }
+        let s = self.heap.instances.get(inst_idx as usize)?;
+        if s.len() < 6 {
+            return None;
+        }
+        Some([s[0], s[1], s[2], s[3], s[4], s[5]])
+    }
+
+    pub(crate) fn alloc_pathname(&mut self, logical: bool, slots: [Value; 6]) -> Value {
+        let cid = if logical {
+            self.logical_pathname_cid
+        } else {
+            self.pathname_cid
+        };
+        self.heap.alloc_instance(cid, slots.to_vec())
+    }
+
+    pub(crate) fn parse_pathname_str(&mut self, s: &str) -> Value {
+        if let Some((host_raw, rest)) = s.split_once(':')
+            && !host_raw.is_empty()
+            && !host_raw.contains('/')
+            && host_raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            let host_up = host_raw.to_ascii_uppercase();
+            if self.logical_hosts.contains_key(&host_up) {
+                let host_val = self.heap.alloc_str(&host_up);
+                let dev_val = self.heap.symbols.intern(":UNSPECIFIC");
+                let (dir_opt, file_raw) = match rest.rfind(';') {
+                    Some(idx) => (Some(&rest[..=idx]), &rest[idx + 1..]),
+                    None => (None, rest),
+                };
+                let dir_val = if let Some(dir_part) = dir_opt {
+                    let is_rel = dir_part.starts_with(';');
+                    let mut items = Vec::new();
+                    items.push(if is_rel {
+                        self.heap.symbols.intern(":RELATIVE")
+                    } else {
+                        self.heap.symbols.intern(":ABSOLUTE")
+                    });
+                    for seg in dir_part.split(';').filter(|p| !p.is_empty()) {
+                        if seg == "*" {
+                            items.push(self.heap.symbols.intern(":WILD"));
+                        } else if seg == "**" {
+                            items.push(self.heap.symbols.intern(":WILD-INFERIORS"));
+                        } else {
+                            items.push(self.heap.alloc_str(&seg.to_ascii_uppercase()));
+                        }
+                    }
+                    self.heap.list(&items)
+                } else {
+                    Value::NIL
+                };
+                let (name_val, type_val, ver_val) = if file_raw.is_empty() {
+                    (Value::NIL, Value::NIL, Value::NIL)
+                } else {
+                    let parts: Vec<&str> = file_raw.split('.').collect();
+                    let nv = match parts.first().copied() {
+                        Some("") | None => Value::NIL,
+                        Some("*") => self.heap.symbols.intern(":WILD"),
+                        Some(p) => self.heap.alloc_str(&p.to_ascii_uppercase()),
+                    };
+                    let tv = match parts.get(1).copied() {
+                        Some("") | None => Value::NIL,
+                        Some("*") => self.heap.symbols.intern(":WILD"),
+                        Some(p) => self.heap.alloc_str(&p.to_ascii_uppercase()),
+                    };
+                    let vv = match parts.get(2).copied() {
+                        Some("") | None => Value::NIL,
+                        Some("*") => self.heap.symbols.intern(":WILD"),
+                        Some(p) if p.eq_ignore_ascii_case("NEWEST") => {
+                            self.heap.symbols.intern(":NEWEST")
+                        }
+                        Some(p) => match p.parse::<i64>() {
+                            Ok(n) if n > 0 => Value::from_fixnum(n),
+                            _ => Value::NIL,
+                        },
+                    };
+                    (nv, tv, vv)
+                };
+                return self.alloc_pathname(true, [host_val, dev_val, dir_val, name_val, type_val, ver_val]);
+            }
+        }
+        let (dir_opt, file_raw) = match s.rfind('/') {
+            Some(idx) => (Some(&s[..=idx]), &s[idx + 1..]),
+            None => (None, s),
+        };
+        let dir_val = if let Some(dir_part) = dir_opt {
+            let mut items = Vec::new();
+            items.push(if s.starts_with('/') {
+                self.heap.symbols.intern(":ABSOLUTE")
+            } else {
+                self.heap.symbols.intern(":RELATIVE")
+            });
+            for seg in dir_part.split('/').filter(|p| !p.is_empty() && *p != ".") {
+                if seg == ".." {
+                    items.push(self.heap.symbols.intern(":UP"));
+                } else if seg == "*" {
+                    items.push(self.heap.symbols.intern(":WILD"));
+                } else if seg == "**" {
+                    items.push(self.heap.symbols.intern(":WILD-INFERIORS"));
+                } else {
+                    items.push(self.heap.alloc_str(seg));
+                }
+            }
+            self.heap.list(&items)
+        } else {
+            Value::NIL
+        };
+        let (name_val, type_val) = if file_raw.is_empty() {
+            (Value::NIL, Value::NIL)
+        } else {
+            let encode_comp = |vm: &mut Vm, raw: &str| -> Value {
+                if raw == "*" {
+                    vm.heap.symbols.intern(":WILD")
+                } else {
+                    vm.heap.alloc_str(raw)
+                }
+            };
+            match file_raw.rfind('.') {
+                Some(dot) if dot > 0 && dot + 1 < file_raw.len() => (
+                    encode_comp(self, &file_raw[..dot]),
+                    encode_comp(self, &file_raw[dot + 1..]),
+                ),
+                _ => (encode_comp(self, file_raw), Value::NIL),
+            }
+        };
+        self.alloc_pathname(false, [Value::NIL, Value::NIL, dir_val, name_val, type_val, Value::NIL])
+    }
+
+    pub(crate) fn pathname_comp_to_str(&self, v: Value, _logical: bool) -> Option<String> {
+        if v.is_nil() {
+            return None;
+        }
+        if let Some(sr) = v.as_symbol_raw() {
+            return match self.heap.symbols.name(SymbolId(sr)) {
+                "WILD" => Some("*".to_string()),
+                "WILD-INFERIORS" => Some("**".to_string()),
+                "UP" | "BACK" => Some("..".to_string()),
+                "UNSPECIFIC" | "NEWEST" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        if let Some(n) = self.heap.get_int(v) {
+            return Some(n.to_string());
+        }
+        self.heap.get_str(v)
+    }
+
+    pub(crate) fn pathname_to_namestring(&self, v: Value) -> Option<String> {
+        let [host, _dev, dir, name, ty, ver] = self.pathname_slots(v)?;
+        let logical = self.is_logical_pathname_val(v);
+        let mut out = String::new();
+        if logical && let Some(h) = self.heap.get_str(host) {
+            out.push_str(&h);
+            out.push(':');
+        }
+        if !dir.is_nil()
+            && let Ok(segs) = self.heap.list_to_vec(dir)
+            && !segs.is_empty()
+        {
+            let is_abs = segs[0]
+                .as_symbol_raw()
+                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "ABSOLUTE");
+            if logical {
+                if !is_abs {
+                    out.push(';');
+                }
+                for &seg in &segs[1..] {
+                    if let Some(s) = self.pathname_comp_to_str(seg, true) {
+                        out.push_str(&s);
+                        out.push(';');
+                    }
+                }
+            } else {
+                if is_abs {
+                    out.push('/');
+                }
+                for &seg in &segs[1..] {
+                    if let Some(s) = self.pathname_comp_to_str(seg, false) {
+                        out.push_str(&s);
+                        out.push('/');
+                    }
+                }
+            }
+        }
+        if let Some(n) = self.pathname_comp_to_str(name, logical) {
+            out.push_str(&n);
+        }
+        if let Some(t) = self.pathname_comp_to_str(ty, logical) {
+            out.push('.');
+            out.push_str(&t);
+        }
+        if logical && let Some(vs) = self.pathname_comp_to_str(ver, true) {
+            out.push('.');
+            out.push_str(&vs);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn pathname_from_designator(&mut self, val: Value) -> Result<Value, ControlSignal> {
+        if self.is_pathname_val(val) {
+            return Ok(val);
+        }
+        if self.is_real_str(val)
+            && let Some(s) = self.heap.get_str(val)
+        {
+            return Ok(self.parse_pathname_str(&s));
+        }
+        if let Some((1, idx)) = val.as_vector()
+            && let Some((path, _)) = self.file_streams.get(&idx)
+        {
+            let s = path.to_string_lossy().into_owned();
+            return Ok(self.parse_pathname_str(&s));
+        }
+        let exp = self.heap.symbols.intern_cl("PATHNAME");
+        Err(self.make_type_error_with_expected(val, exp, "Expected pathname designator"))
+    }
+
+    pub(crate) fn resolve_dpd_pathname(&mut self) -> Value {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        if let Some((sym, _)) = self
+            .heap
+            .symbols
+            .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
+        {
+            let v = self.heap.symbols.get(sym).value;
+            if self.is_pathname_val(v) {
+                return v;
+            }
+            if let Some(s) = self.heap.get_str(v) {
+                return self.parse_pathname_str(&s);
+            }
+        }
+        self.alloc_pathname(false, [Value::NIL; 6])
+    }
+
+    pub(crate) fn merge_pathnames_val(
+        &mut self,
+        pn_desig: Value,
+        def_opt: Option<Value>,
+        def_ver_opt: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        let pn = self.pathname_from_designator(pn_desig)?;
+        let def = match def_opt {
+            Some(d) => self.pathname_from_designator(d)?,
+            None => self.resolve_dpd_pathname(),
+        };
+        let default_ver = def_ver_opt.unwrap_or_else(|| self.heap.symbols.intern(":NEWEST"));
+        let [ph, pdv, pdir, pname, pty, pver] = self.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+        let [dh, ddv, ddir, dname, dty, dver] = self.pathname_slots(def).unwrap_or([Value::NIL; 6]);
+        let host = if ph.is_nil() { dh } else { ph };
+        let same_host = ph.is_nil() || self.values_equal(ph, dh);
+        let logical =
+            self.is_logical_pathname_val(pn) || (ph.is_nil() && self.is_logical_pathname_val(def));
+        let dev = if pdv.is_nil() && same_host {
+            ddv
+        } else if logical && pdv.is_nil() {
+            self.heap.symbols.intern(":UNSPECIFIC")
+        } else {
+            pdv
+        };
+        let dir = if pdir.is_nil() {
+            ddir
+        } else if let Ok(p_segs) = self.heap.list_to_vec(pdir)
+            && !p_segs.is_empty()
+            && p_segs[0]
+                .as_symbol_raw()
+                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "RELATIVE")
+            && !ddir.is_nil()
+            && let Ok(mut d_segs) = self.heap.list_to_vec(ddir)
+        {
+            d_segs.extend_from_slice(&p_segs[1..]);
+            self.heap.list(&d_segs)
+        } else {
+            pdir
+        };
+        let name = if pname.is_nil() { dname } else { pname };
+        let ty = if pty.is_nil() { dty } else { pty };
+        let ver = if !pver.is_nil() {
+            pver
+        } else if pname.is_nil() && !dver.is_nil() {
+            dver
+        } else {
+            default_ver
+        };
+        Ok(self.alloc_pathname(logical, [host, dev, dir, name, ty, ver]))
+    }
+
+    fn lpn_match_segments(pat: &[u8], txt: &[u8], caps: &mut Vec<String>) -> bool {
+        if pat.is_empty() {
+            return txt.is_empty();
+        }
+        if pat.starts_with(b";**;") {
+            let rest_pat = &pat[4..];
+            if !txt.starts_with(b";") {
+                return false;
+            }
+            let after_semi = &txt[1..];
+            caps.push(String::new());
+            if Self::lpn_match_segments(rest_pat, after_semi, caps) {
+                return true;
+            }
+            caps.pop();
+            let mut ti = 0;
+            while ti < after_semi.len() {
+                if after_semi[ti] == b';' {
+                    let captured = String::from_utf8_lossy(&after_semi[..ti]).into_owned();
+                    caps.push(captured);
+                    if Self::lpn_match_segments(rest_pat, &after_semi[ti + 1..], caps) {
+                        return true;
+                    }
+                    caps.pop();
+                }
+                ti += 1;
+            }
+            return false;
+        }
+        if pat.starts_with(b"**") {
+            let rest_pat = &pat[2..];
+            for split in (0..=txt.len()).rev() {
+                let captured = String::from_utf8_lossy(&txt[..split]).into_owned();
+                caps.push(captured);
+                if Self::lpn_match_segments(rest_pat, &txt[split..], caps) {
+                    return true;
+                }
+                caps.pop();
+            }
+            return false;
+        }
+        if pat[0] == b'*' {
+            let rest_pat = &pat[1..];
+            let max_span = txt.iter().position(|&b| b == b';').unwrap_or(txt.len());
+            for split in (0..=max_span).rev() {
+                let captured = String::from_utf8_lossy(&txt[..split]).into_owned();
+                caps.push(captured);
+                if Self::lpn_match_segments(rest_pat, &txt[split..], caps) {
+                    return true;
+                }
+                caps.pop();
+            }
+            return false;
+        }
+        if txt.is_empty() || !pat[0].eq_ignore_ascii_case(&txt[0]) {
+            return false;
+        }
+        Self::lpn_match_segments(&pat[1..], &txt[1..], caps)
+    }
+
+    fn apply_lpn_rule(&self, from_pat: &str, to_pat: &str, full_lpn: &str) -> Option<String> {
+        let target_text = if from_pat.contains(':') {
+            full_lpn
+        } else {
+            full_lpn.split_once(':').map_or(full_lpn, |(_, rest)| rest)
+        };
+        let pat_up = from_pat.to_ascii_uppercase();
+        let txt_up = target_text.to_ascii_uppercase();
+        let mut caps = Vec::new();
+        if !Self::lpn_match_segments(pat_up.as_bytes(), txt_up.as_bytes(), &mut caps) {
+            return None;
+        }
+        let target_is_logical = to_pat
+            .split_once(':')
+            .is_some_and(|(h, _)| self.logical_hosts.contains_key(&h.to_ascii_uppercase()));
+        let mut out = String::with_capacity(to_pat.len() + 32);
+        let tb = to_pat.as_bytes();
+        let mut i = 0usize;
+        let mut cap_idx = 0usize;
+        while i < tb.len() {
+            if tb[i..].starts_with(b"/**/") {
+                let cap = caps.get(cap_idx).map_or("", String::as_str);
+                cap_idx += 1;
+                out.push('/');
+                if !cap.is_empty() {
+                    let seg = if target_is_logical {
+                        cap.to_string()
+                    } else {
+                        cap.to_ascii_lowercase().replace(';', "/")
+                    };
+                    out.push_str(seg.trim_matches('/'));
+                    out.push('/');
+                }
+                i += 4;
+            } else if tb[i..].starts_with(b"**") {
+                let cap = caps.get(cap_idx).map_or("", String::as_str);
+                cap_idx += 1;
+                if target_is_logical {
+                    out.push_str(cap);
+                } else {
+                    out.push_str(&cap.to_ascii_lowercase().replace(';', "/"));
+                }
+                i += 2;
+            } else if tb[i] == b'*' {
+                let cap = caps.get(cap_idx).map_or("", String::as_str);
+                cap_idx += 1;
+                if target_is_logical {
+                    out.push_str(cap);
+                } else {
+                    out.push_str(&cap.to_ascii_lowercase().replace(';', "/"));
+                }
+                i += 1;
+            } else {
+                let ch = to_pat[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn translate_logical_pathname_val(
+        &mut self,
+        desig: Value,
+    ) -> Result<Value, ControlSignal> {
+        let pn = self.pathname_from_designator(desig)?;
+        if !self.is_logical_pathname_val(pn) {
+            return Ok(pn);
+        }
+        let [host_v, _dev_v, dir_v, name_v, type_v, _ver_v] =
+            self.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+        let host_up = self
+            .heap
+            .get_str(host_v)
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if let Some(rules) = self.logical_hosts.get(&host_up).cloned()
+            && !rules.is_empty()
+        {
+            let full_lpn = self.pathname_to_namestring(pn).unwrap_or_default();
+            for (from_pat, to_pat) in rules {
+                if let Some(translated) = self.apply_lpn_rule(&from_pat, &to_pat, &full_lpn) {
+                    return Ok(self.parse_pathname_str(&translated));
+                }
+            }
+        }
+        let dpd_pn = self.resolve_dpd_pathname();
+        let dpd_str = self.pathname_to_namestring(dpd_pn).unwrap_or_default();
+        let base_path = std::path::Path::new(&dpd_str);
+        let base_dir: std::path::PathBuf = if host_up == "CLTEST" {
+            let direct_sb = base_path.join("sandbox");
+            if direct_sb.is_dir() {
+                direct_sb
+            } else if let Some(p_sb) = base_path.parent().map(|p| p.join("sandbox"))
+                && p_sb.is_dir()
+            {
+                p_sb
+            } else {
+                std::path::PathBuf::from("sandbox")
+            }
+        } else if host_up == "CLTESTROOT" {
+            if base_path.file_name().is_some_and(|n| n == "files")
+                && let Some(p) = base_path.parent()
+                && p.join("gclload1.lsp").exists()
+            {
+                p.to_path_buf()
+            } else {
+                base_path.to_path_buf()
+            }
+        } else {
+            base_path.to_path_buf()
+        };
+        let mut out_path = base_dir;
+        if !dir_v.is_nil()
+            && let Ok(segs) = self.heap.list_to_vec(dir_v)
+        {
+            for &seg in segs.iter().skip(1) {
+                if let Some(s) = self.pathname_comp_to_str(seg, true) {
+                    out_path.push(s.to_ascii_lowercase());
+                }
+            }
+        }
+        let mut out_str = out_path.to_string_lossy().into_owned();
+        if !out_str.ends_with('/') && !out_str.is_empty() {
+            out_str.push('/');
+        }
+        let low_name = self
+            .pathname_comp_to_str(name_v, true)
+            .map(|s| s.to_ascii_lowercase());
+        let low_type = self
+            .pathname_comp_to_str(type_v, true)
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(n) = low_name {
+            out_str.push_str(&n);
+        }
+        if let Some(t) = low_type {
+            out_str.push('.');
+            out_str.push_str(&t);
+        }
+        Ok(self.parse_pathname_str(&out_str))
     }
 
     fn init_package_var(&mut self) {
@@ -12013,6 +13150,198 @@ impl Vm {
         }
     }
 
+    fn format_integer_radix(
+        n: &BigInt,
+        radix: u32,
+        colon_mod: bool,
+        at_mod: bool,
+        commachar: char,
+        comma_interval: usize,
+    ) -> String {
+        let neg = n.is_negative();
+        let raw_digits = n.abs().to_radix_string(radix.clamp(2, 36), true);
+        let mut out = String::with_capacity(raw_digits.len() + 8);
+        if neg {
+            out.push('-');
+        } else if at_mod {
+            out.push('+');
+        }
+        if colon_mod && raw_digits.len() > comma_interval.max(1) {
+            let interval = comma_interval.max(1);
+            let len = raw_digits.len();
+            for (i, ch) in raw_digits.chars().enumerate() {
+                if i > 0 && (len - i).is_multiple_of(interval) {
+                    out.push(commachar);
+                }
+                out.push(ch);
+            }
+        } else {
+            out.push_str(&raw_digits);
+        }
+        out
+    }
+
+    fn format_roman(n: &BigInt, old: bool) -> Option<String> {
+        let val = n.to_i64()?;
+        let max_val = if old { 4999 } else { 3999 };
+        if val <= 0 || val > max_val {
+            return None;
+        }
+        let mut rem = val;
+        let table: &[(i64, &str)] = if old {
+            &[
+                (1000, "M"),
+                (500, "D"),
+                (100, "C"),
+                (50, "L"),
+                (10, "X"),
+                (5, "V"),
+                (1, "I"),
+            ]
+        } else {
+            &[
+                (1000, "M"),
+                (900, "CM"),
+                (500, "D"),
+                (400, "CD"),
+                (100, "C"),
+                (90, "XC"),
+                (50, "L"),
+                (40, "XL"),
+                (10, "X"),
+                (9, "IX"),
+                (5, "V"),
+                (4, "IV"),
+                (1, "I"),
+            ]
+        };
+        let mut out = String::new();
+        for &(unit, sym) in table {
+            while rem >= unit {
+                out.push_str(sym);
+                rem -= unit;
+            }
+        }
+        Some(out)
+    }
+
+    fn english_under_1000(n: u32, ordinal: bool) -> String {
+        const CARD: [&str; 20] = [
+            "", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen",
+        ];
+        const ORD: [&str; 20] = [
+            "", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+            "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth",
+            "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+        ];
+        const TENS_CARD: [&str; 10] = [
+            "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+        ];
+        const TENS_ORD: [&str; 10] = [
+            "", "", "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth",
+            "eightieth", "ninetieth",
+        ];
+        let mut parts = String::new();
+        let h = (n / 100) as usize;
+        let rem = (n % 100) as usize;
+        if h > 0 {
+            parts.push_str(CARD[h]);
+            parts.push_str(" hundred");
+            if rem == 0 {
+                if ordinal {
+                    parts.push_str("th");
+                }
+                return parts;
+            }
+            parts.push(' ');
+        }
+        if rem < 20 {
+            parts.push_str(if ordinal { ORD[rem] } else { CARD[rem] });
+        } else {
+            let t = rem / 10;
+            let u = rem % 10;
+            if u == 0 {
+                parts.push_str(if ordinal { TENS_ORD[t] } else { TENS_CARD[t] });
+            } else {
+                parts.push_str(TENS_CARD[t]);
+                parts.push('-');
+                parts.push_str(if ordinal { ORD[u] } else { CARD[u] });
+            }
+        }
+        parts
+    }
+
+    fn format_english_int(n: &BigInt, ordinal: bool) -> String {
+        const SCALES: [&str; 21] = [
+            "",
+            "thousand",
+            "million",
+            "billion",
+            "trillion",
+            "quadrillion",
+            "quintillion",
+            "sextillion",
+            "septillion",
+            "octillion",
+            "nonillion",
+            "decillion",
+            "undecillion",
+            "duodecillion",
+            "tredecillion",
+            "quattuordecillion",
+            "quindecillion",
+            "sexdecillion",
+            "septendecillion",
+            "octodecillion",
+            "novemdecillion",
+        ];
+        if n.is_zero() {
+            return if ordinal { "zeroth" } else { "zero" }.to_string();
+        }
+        let neg = n.is_negative();
+        let digits = n.abs().to_radix_string(10, true);
+        let mut chunks: Vec<(u32, usize)> = Vec::new();
+        let mut end = digits.len();
+        let mut scale_idx = 0usize;
+        while end > 0 {
+            let start = end.saturating_sub(3);
+            let val: u32 = digits[start..end].parse().unwrap_or(0);
+            if val > 0 {
+                chunks.push((val, scale_idx));
+            }
+            scale_idx += 1;
+            end = start;
+        }
+        if chunks.iter().any(|&(_, s)| s >= SCALES.len()) {
+            return n.to_radix_string(10, true);
+        }
+        chunks.reverse();
+        let last_idx = chunks.len().saturating_sub(1);
+        let mut out = String::new();
+        if neg {
+            out.push_str("minus ");
+        }
+        for (i, &(val, s_idx)) in chunks.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let is_last = i == last_idx;
+            if s_idx == 0 {
+                out.push_str(&Self::english_under_1000(val, ordinal && is_last));
+            } else {
+                out.push_str(&Self::english_under_1000(val, false));
+                out.push(' ');
+                out.push_str(SCALES[s_idx]);
+                if ordinal && is_last {
+                    out.push_str("th");
+                }
+            }
+        }
+        out
+    }
+
     pub fn format_control(&self, fmt_str: &str, args: &[Value]) -> (String, usize, bool) {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(fmt_str.len() + args.len() * 8);
@@ -12033,13 +13362,22 @@ impl Vm {
             if pos >= bytes.len() {
                 break;
             }
-            // Zero-allocation fast path for unparameterized common directives (~A, ~S, ~D, ~%, ~~).
+            // Fast path for unparameterized common directives (~A, ~S, ~D, ~%, ~~).
             match bytes[pos] {
                 b'a' | b'A' => {
                     pos += 1;
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
-                        self.heap.princ_into(v, &mut out);
+                        self.format_into_with_print_vars(
+                            v,
+                            &mut out,
+                            Some(false),
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -12047,7 +13385,16 @@ impl Vm {
                     pos += 1;
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
-                        self.heap.prin1_into(v, &mut out);
+                        self.format_into_with_print_vars(
+                            v,
+                            &mut out,
+                            Some(true),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -12060,7 +13407,16 @@ impl Vm {
                         } else if let Some(n) = self.heap.get_bigint(v) {
                             let _ = write!(out, "{n}");
                         } else {
-                            self.heap.princ_into(v, &mut out);
+                            self.format_into_with_print_vars(
+                                v,
+                                &mut out,
+                                Some(false),
+                                Some(false),
+                                Some(10),
+                                Some(false),
+                                None,
+                                None,
+                            );
                         }
                     }
                     continue;
@@ -12090,15 +13446,25 @@ impl Vm {
                 |idx: usize| -> Option<char> { char_params.get(idx).copied().flatten() };
 
             match dir {
-                'a' | 'A' | 's' | 'S' => {
+                'a' | 'A' | 's' | 'S' | 'w' | 'W' => {
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
                         let rendered = if colon_mod && v.is_nil() {
                             "()".to_string()
                         } else if matches!(dir, 's' | 'S') {
-                            self.heap.prin1(v)
+                            self.format_with_print_vars(v, Some(true), None, None, None, None, None)
+                        } else if matches!(dir, 'w' | 'W') {
+                            self.format_with_print_vars(v, None, None, None, None, None, None)
                         } else {
-                            self.heap.princ(v)
+                            self.format_with_print_vars(
+                                v,
+                                Some(false),
+                                Some(false),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
                         };
                         let mincol = param_int(0).unwrap_or(0).max(0) as usize;
                         let colinc = param_int(1).unwrap_or(1).max(1) as usize;
@@ -12112,25 +13478,95 @@ impl Vm {
                 'd' | 'D' | 'x' | 'X' | 'b' | 'B' | 'o' | 'O' => {
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
+                        let radix = match dir {
+                            'x' | 'X' => 16,
+                            'b' | 'B' => 2,
+                            'o' | 'O' => 8,
+                            _ => 10,
+                        };
                         let mincol = param_int(0).unwrap_or(0).max(0) as usize;
                         let padchar = param_char(1).unwrap_or(' ');
+                        let commachar = param_char(2).unwrap_or(',');
+                        let comma_interval = param_int(3).unwrap_or(3).max(1) as usize;
                         let rendered = if let Some(n) = self.heap.get_bigint(v) {
-                            let mut s = String::new();
-                            if at_mod && !n.is_negative() {
-                                s.push('+');
-                            }
-                            let radix = match dir {
-                                'x' | 'X' => 16,
-                                'b' | 'B' => 2,
-                                'o' | 'O' => 8,
-                                _ => 10,
-                            };
-                            s.push_str(&n.to_radix_string(radix, true));
-                            s
+                            Self::format_integer_radix(
+                                &n,
+                                radix,
+                                colon_mod,
+                                at_mod,
+                                commachar,
+                                comma_interval,
+                            )
                         } else {
-                            self.heap.princ(v)
+                            self.format_with_print_vars(
+                                v,
+                                Some(false),
+                                Some(false),
+                                Some(radix),
+                                Some(false),
+                                None,
+                                None,
+                            )
                         };
                         Self::format_push_padded(&mut out, &rendered, mincol, 1, 0, padchar, true);
+                    }
+                }
+                'r' | 'R' => {
+                    if let Some(&v) = args.get(arg_idx) {
+                        arg_idx += 1;
+                        if let Some(radix_raw) = param_int(0) {
+                            let radix = radix_raw.clamp(2, 36) as u32;
+                            let mincol = param_int(1).unwrap_or(0).max(0) as usize;
+                            let padchar = param_char(2).unwrap_or(' ');
+                            let commachar = param_char(3).unwrap_or(',');
+                            let comma_interval = param_int(4).unwrap_or(3).max(1) as usize;
+                            let rendered = if let Some(n) = self.heap.get_bigint(v) {
+                                Self::format_integer_radix(
+                                    &n,
+                                    radix,
+                                    colon_mod,
+                                    at_mod,
+                                    commachar,
+                                    comma_interval,
+                                )
+                            } else {
+                                self.format_with_print_vars(
+                                    v,
+                                    Some(false),
+                                    Some(false),
+                                    Some(radix),
+                                    Some(false),
+                                    None,
+                                    None,
+                                )
+                            };
+                            Self::format_push_padded(
+                                &mut out, &rendered, mincol, 1, 0, padchar, true,
+                            );
+                        } else if let Some(n) = self.heap.get_bigint(v) {
+                            if at_mod {
+                                if let Some(rom) = Self::format_roman(&n, colon_mod) {
+                                    out.push_str(&rom);
+                                } else {
+                                    out.push_str(&Self::format_integer_radix(
+                                        &n, 10, colon_mod, false, ',', 3,
+                                    ));
+                                }
+                            } else {
+                                out.push_str(&Self::format_english_int(&n, colon_mod));
+                            }
+                        } else {
+                            self.format_into_with_print_vars(
+                                v,
+                                &mut out,
+                                Some(false),
+                                Some(false),
+                                Some(10),
+                                Some(false),
+                                None,
+                                None,
+                            );
+                        }
                     }
                 }
                 'f' | 'F' => {
@@ -12951,7 +14387,7 @@ impl Vm {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "EQUAL requires 2 arguments", Value::NIL));
             }
-            Ok(if vm.heap.prin1(args[0]) == vm.heap.prin1(args[1]) {
+            Ok(if vm.values_equal(args[0], args[1]) {
                 Value::T
             } else {
                 Value::NIL
@@ -14193,7 +15629,7 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let s = vm.format_with_print_vars(val, Some(false), None, None, None, None);
+            let s = vm.format_with_print_vars(val, Some(false), Some(false), None, None, None, None);
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
@@ -14206,7 +15642,7 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let s = vm.format_with_print_vars(val, Some(true), None, None, None, None);
+            let s = vm.format_with_print_vars(val, Some(true), None, None, None, None, None);
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
@@ -14219,7 +15655,7 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let formatted = vm.format_with_print_vars(val, Some(true), None, None, None, None);
+            let formatted = vm.format_with_print_vars(val, Some(true), None, None, None, None, None);
             let s = format!("\n{formatted} ");
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
@@ -14318,7 +15754,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars(args[0], Some(true), None, None, None, None);
+            let s = vm.format_with_print_vars(args[0], Some(true), None, None, None, None, None);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("PRINC-TO-STRING", |vm, args| {
@@ -14329,7 +15765,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars(args[0], Some(false), None, None, None, None);
+            let s = vm.format_with_print_vars(args[0], Some(false), Some(false), None, None, None, None);
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("WRITE-TO-STRING", |vm, args| {
@@ -14344,6 +15780,7 @@ impl Vm {
             let s = vm.format_with_print_vars(
                 args[0],
                 kw.escape,
+                kw.readably,
                 kw.base,
                 kw.radix,
                 kw.case.as_deref(),
@@ -14671,7 +16108,14 @@ impl Vm {
             Ok(if is_rt { Value::T } else { Value::NIL })
         });
         self.def_builtin("READTABLE-CASE", |vm, args| {
-            let rt = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "READTABLE-CASE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let rt = args[0];
             if let Some((0, idx)) = rt.as_vector()
                 && let SpecializedVector::General(v) = &vm.heap.vectors[idx as usize]
                 && v.len() >= 2
@@ -14867,7 +16311,7 @@ impl Vm {
             }
             if matches!(
                 elem_type.as_deref(),
-                Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" | "NIL")
             ) {
                 let chars = if let Some(target) = displaced_to {
                     if let Some(s) = vm.heap.get_str(target) {
@@ -15080,7 +16524,14 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("CONSTANTP", |vm, args| {
-            let form = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CONSTANTP requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let form = args[0];
             let is_const = if form.is_nil()
                 || form == Value::T
                 || form.is_fixnum()
@@ -15093,7 +16544,8 @@ impl Vm {
                 true
             } else if let Some(s_raw) = form.as_symbol_raw() {
                 let sym = SymbolId(s_raw);
-                vm.heap.symbols.get(sym).package == vm.heap.symbols.keyword_pkg
+                let entry = vm.heap.symbols.get(sym);
+                entry.package == vm.heap.symbols.keyword_pkg || entry.is_constant
             } else if let Some(cid) = form.as_cons() {
                 vm.heap
                     .conses
@@ -15271,7 +16723,8 @@ impl Vm {
             let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
             if resolved.exists() {
                 let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                Ok(vm.heap.alloc_str(&canon.to_string_lossy()))
+                let s = canon.to_string_lossy().into_owned();
+                Ok(vm.parse_pathname_str(&s))
             } else {
                 Ok(Value::NIL)
             }
@@ -15284,10 +16737,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let p = vm.resolve_pathspec_str(args[0])?;
             vm.load_file_with_context(std::path::Path::new(&p), None)?;
             Ok(Value::T)
         });
@@ -15299,22 +16749,20 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let p = vm.resolve_pathspec_str(args[0])?;
             let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
             let mut out = crate::fasl::default_fasl_pathname(&resolved);
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2
                     && let Some(sr) = pair[0].as_symbol_raw()
                     && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
-                    && let Some(op) = vm.heap.get_str(pair[1])
+                    && let Ok(op) = vm.resolve_pathspec_str(pair[1])
                 {
                     out = vm.resolve_default_pathname(std::path::Path::new(&op));
                 }
             }
-            Ok(vm.heap.alloc_str(&out.to_string_lossy()))
+            let s = out.to_string_lossy().into_owned();
+            Ok(vm.parse_pathname_str(&s))
         });
         self.def_builtin("COMPILE-FILE", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
@@ -15324,17 +16772,14 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm
-                .heap
-                .get_str(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", args[0]))?;
+            let p = vm.resolve_pathspec_str(args[0])?;
             let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
             let mut out_opt: Option<std::path::PathBuf> = None;
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2
                     && let Some(sr) = pair[0].as_symbol_raw()
                     && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
-                    && let Some(op) = vm.heap.get_str(pair[1])
+                    && let Ok(op) = vm.resolve_pathspec_str(pair[1])
                 {
                     out_opt = Some(vm.resolve_default_pathname(std::path::Path::new(&op)));
                 }
@@ -15344,7 +16789,8 @@ impl Vm {
                 &resolved,
                 out_opt.as_deref(),
             )?;
-            let out_val = vm.heap.alloc_str(&out_path.to_string_lossy());
+            let out_s = out_path.to_string_lossy().into_owned();
+            let out_val = vm.parse_pathname_str(&out_s);
             let w_val = if warnings_p { Value::T } else { Value::NIL };
             let f_val = if failure_p { Value::T } else { Value::NIL };
             vm.multiple_values = vec![out_val, w_val, f_val];
@@ -15626,6 +17072,15 @@ impl Vm {
         });
 
         // CLOS & `defstruct` Primitives (`RUCL::%MAKE-INSTANCE`, `SLOT-VALUE`, `RUCL-INSTANCE-OF-P`, `RUCL-SLOT-REF`)
+        self.def_builtin_in_pkg("RUCL", "%BUILTIN-MACRO-STUB", |_, args| {
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        {
+            let sym = self.heap.symbols.intern("RUCL::%BUILTIN-MACRO-STUB");
+            if let Some(sr) = sym.as_symbol_raw() {
+                self.builtin_macro_stub = self.heap.symbols.get(SymbolId(sr)).function;
+            }
+        }
         self.def_builtin_in_pkg("RUCL", "%MAKE-INSTANCE", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error(
@@ -15634,21 +17089,17 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(cls_raw) = args[0].as_symbol_raw() else {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "MAKE-INSTANCE expects a class symbol",
-                    args[0],
-                ));
-            };
-            let class_sym = SymbolId(cls_raw);
-            let Some(&class_id) = vm.class_by_name.get(&class_sym) else {
-                return Err(vm.make_error(
-                    "ERROR",
-                    "Unknown class in MAKE-INSTANCE",
-                    args[0],
-                ));
-            };
+            let class_id = vm.resolve_class_id(args[0]).ok_or_else(|| {
+                if args[0].as_symbol_raw().is_some() {
+                    vm.make_error("ERROR", "Unknown class in MAKE-INSTANCE", args[0])
+                } else {
+                    vm.make_error(
+                        "TYPE-ERROR",
+                        "MAKE-INSTANCE expects a class or class symbol",
+                        args[0],
+                    )
+                }
+            })?;
             let meta = vm.classes[class_id.0 as usize].clone();
             let std_obj_cid = vm
                 .heap
@@ -16020,17 +17471,17 @@ impl Vm {
             let (old_cid, inst_idx) = vm
                 .instance_class_and_idx(inst)
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", inst))?;
-            let Some(new_cls_raw) = new_cls_val.as_symbol_raw() else {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "CHANGE-CLASS expects a class symbol",
-                    new_cls_val,
-                ));
-            };
-            let new_cls_sym = SymbolId(new_cls_raw);
-            let Some(&new_cid) = vm.class_by_name.get(&new_cls_sym) else {
-                return Err(vm.make_error("ERROR", "Unknown class in CHANGE-CLASS", new_cls_val));
-            };
+            let new_cid = vm.resolve_class_id(new_cls_val).ok_or_else(|| {
+                if new_cls_val.as_symbol_raw().is_some() {
+                    vm.make_error("ERROR", "Unknown class in CHANGE-CLASS", new_cls_val)
+                } else {
+                    vm.make_error(
+                        "TYPE-ERROR",
+                        "CHANGE-CLASS expects a class or class symbol",
+                        new_cls_val,
+                    )
+                }
+            })?;
             let old_meta = vm.classes[old_cid.0 as usize].clone();
             let new_meta = vm.classes[new_cid.0 as usize].clone();
             let raw_old_slots = vm
@@ -16119,21 +17570,17 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(cls_raw) = args[0].as_symbol_raw() else {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "ALLOCATE-INSTANCE expects a class symbol",
-                    args[0],
-                ));
-            };
-            let class_sym = SymbolId(cls_raw);
-            let Some(&class_id) = vm.class_by_name.get(&class_sym) else {
-                return Err(vm.make_error(
-                    "ERROR",
-                    "Unknown class in ALLOCATE-INSTANCE",
-                    args[0],
-                ));
-            };
+            let class_id = vm.resolve_class_id(args[0]).ok_or_else(|| {
+                if args[0].as_symbol_raw().is_some() {
+                    vm.make_error("ERROR", "Unknown class in ALLOCATE-INSTANCE", args[0])
+                } else {
+                    vm.make_error(
+                        "TYPE-ERROR",
+                        "ALLOCATE-INSTANCE expects a class or class symbol",
+                        args[0],
+                    )
+                }
+            })?;
             let n_slots = vm.classes[class_id.0 as usize].slots.len();
             Ok(vm
                 .heap
@@ -17636,7 +19083,10 @@ impl Vm {
                                     | "THROW"
                                     | "UNWIND-PROTECT"
                             );
-                        if vm.heap.symbols.get(sym).is_macro || is_special_op {
+                        if vm.heap.symbols.get(sym).is_macro
+                            || vm.is_builtin_cl_macro(sym)
+                            || is_special_op
+                        {
                             return Err(vm.make_type_error_with_expected(
                                 val,
                                 raw_spec,
@@ -18383,8 +19833,8 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "FIND-CLASS expects a SYMBOL", sym_val));
             };
             let errorp = args.get(1).copied().unwrap_or(Value::T);
-            if vm.class_by_name.contains_key(&SymbolId(s_raw)) {
-                return Ok(sym_val);
+            if let Some(&cid) = vm.class_by_name.get(&SymbolId(s_raw)) {
+                return Ok(vm.classes[cid.0 as usize].class_object);
             }
             if errorp.is_nil() {
                 Ok(Value::NIL)
@@ -18441,12 +19891,12 @@ impl Vm {
             let mut target_cids: Vec<Option<rucl_core::ClassId>> = Vec::with_capacity(spec_list.len());
             let mut target_eqls: Vec<Option<Value>> = Vec::with_capacity(spec_list.len());
             for s in spec_list {
-                if let Some(sr) = s.as_symbol_raw() {
-                    let sym = SymbolId(sr);
-                    if vm.heap.symbols.name(sym) == "T" {
+                if let Some(cid) = vm.resolve_class_id(s) {
+                    let t_sym = vm.heap.symbols.find_in(vm.heap.symbols.cl_pkg, "T");
+                    if Some(vm.classes[cid.0 as usize].name) == t_sym {
                         target_cids.push(None);
                     } else {
-                        target_cids.push(vm.class_by_name.get(&sym).copied());
+                        target_cids.push(Some(cid));
                     }
                     target_eqls.push(None);
                 } else if s.is_cons() {
@@ -18502,10 +19952,10 @@ impl Vm {
         });
         self.def_builtin_in_pkg("RUCL", "%CLASS-NAME", |vm, args| {
             let cls = args.first().copied().unwrap_or(Value::NIL);
-            if let Some(s_raw) = cls.as_symbol_raw()
-                && vm.class_by_name.contains_key(&SymbolId(s_raw))
+            if let Some(cid) = vm.resolve_class_id(cls)
+                && let Some(meta) = vm.classes.get(cid.0 as usize)
             {
-                return Ok(cls);
+                return Ok(Value::from_symbol_raw(meta.name.0));
             }
             if let Some((cid, _)) = vm.instance_class_and_idx(cls)
                 && let Some(meta) = vm.classes.get(cid.0 as usize)
@@ -18519,14 +19969,18 @@ impl Vm {
             if let Some((cid, _)) = vm.instance_class_and_idx(val)
                 && let Some(meta) = vm.classes.get(cid.0 as usize)
             {
-                return Ok(Value::from_symbol_raw(meta.name.0));
+                return Ok(meta.class_object);
             }
             if let Some(cid) = vm.builtin_class_id(val)
                 && let Some(meta) = vm.classes.get(cid.0 as usize)
             {
-                return Ok(Value::from_symbol_raw(meta.name.0));
+                return Ok(meta.class_object);
             }
-            Ok(vm.heap.symbols.intern_cl("T"))
+            let t_sym = vm.heap.symbols.intern_cl("T");
+            if let Some(cid) = vm.resolve_class_id(t_sym) {
+                return Ok(vm.classes[cid.0 as usize].class_object);
+            }
+            Ok(Value::NIL)
         });
 
         self.def_builtin_in_pkg("SB-MOP", "CLASS-SLOTS", |vm, args| {
@@ -18898,12 +20352,10 @@ impl Vm {
     }
 
     fn resolve_class_meta(&self, val: Value) -> Option<ClassMeta> {
-        if let Some(s_raw) = val.as_symbol_raw()
-            && let Some(&cid) = self.class_by_name.get(&SymbolId(s_raw))
-        {
+        if let Some(cid) = self.resolve_class_id(val) {
             return self.classes.get(cid.0 as usize).cloned();
         }
-        if let Some((cid, _)) = val.as_instance() {
+        if let Some((cid, _)) = self.instance_class_and_idx(val) {
             return self.classes.get(cid.0 as usize).cloned();
         }
         None

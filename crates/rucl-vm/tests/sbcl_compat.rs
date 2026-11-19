@@ -82,8 +82,8 @@ fn ansi_pathname_and_package_helpers() {
                  (pathname-directory "/tmp/ansi-test/gclload1.lsp")
                  (pathname-name "/tmp/ansi-test/gclload1.lsp")
                  (pathname-type "/tmp/ansi-test/gclload1.lsp")
-                 (make-pathname :directory '(:absolute "tmp" "ansi-test") :name "rt" :type "lsp")
-                 (merge-pathnames "auxiliary/" "/tmp/ansi-test/"))"#,
+                 (namestring (make-pathname :directory '(:absolute "tmp" "ansi-test") :name "rt" :type "lsp"))
+                 (namestring (merge-pathnames "auxiliary/" "/tmp/ansi-test/")))"#,
         )
         .unwrap();
     assert_eq!(

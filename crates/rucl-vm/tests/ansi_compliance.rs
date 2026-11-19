@@ -653,7 +653,7 @@ fn ansi_compile_file_forces_compile_mode_and_restores_evaluator_mode() {
                     (comp-after (compiled-function-p #'cf-square))
                     (mode-after sb-ext:*evaluator-mode*)
                     (res (cf-square 9)))
-               (list (stringp out-path) tier-after comp-after mode-after res)))"#
+               (list (pathnamep out-path) tier-after comp-after mode-after res)))"#
     );
 
     let val = vm.eval_str(&code).unwrap();
@@ -766,10 +766,24 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
             entry.package, cl_pkg,
             "Symbol {sym_name} must belong to COMMON-LISP"
         );
-        assert!(
-            entry.function != rucl_core::Value::UNBOUND || entry.value != rucl_core::Value::UNBOUND,
-            "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
-        );
+        let ansi_unbound = sym_name.starts_with('&')
+            || matches!(
+                sym_name,
+                "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
+            );
+        if ansi_unbound {
+            assert!(
+                entry.value == rucl_core::Value::UNBOUND
+                    && entry.function == rucl_core::Value::UNBOUND,
+                "ANSI CL symbol {sym_name} must remain unbound and fbound-free per BOUNDP.5"
+            );
+        } else {
+            assert!(
+                entry.function != rucl_core::Value::UNBOUND
+                    || entry.value != rucl_core::Value::UNBOUND,
+                "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
+            );
+        }
     }
 }
 
@@ -4031,7 +4045,7 @@ deftest_ansi!(
               (_ (reinitialize-instance a1 :s 77))
               (after-reinit (slot-value a1 's))
               (_ (change-class a1 'batch3-b))
-              (changed-ok (list (eq (class-of a1) 'batch3-b)
+              (changed-ok (list (eq (class-of a1) (find-class 'batch3-b))
                                 (slot-value a1 'r)
                                 (slot-value a1 'extra)))
               (mv-setf (let ((sym (copy-symbol 'batch3-tmp nil)))
@@ -4099,4 +4113,71 @@ deftest_ansi!(
                mv-setf disjoint-ok coerce-res cond-ok probe-ok wild-ok
                puo-str puo-err big-gs rt-invert)))",
     "(:SECOND-ONLY :UPDATED-SHARED T 77 (T :FIRST :FRESH) ((10) (30) ((:X 1)) 1) (NIL NIL NIL NIL T READTABLE (T T) (T T)) (\"ab\" T (1 0 1 1) 7 T :TY-ERR :MAC-ERR) (:BAD INTEGER \"bad ~S\" + (1 2) (DATUM T)) T :WILD-ERR \"#<FIXNUM val>\" 123 \"B100000000000000000001\" \"foo FOO Foo\")"
+);
+
+deftest_ansi!(
+    ansi_batch1_symbols_files_pathnames_reader_printer,
+    "(progn
+       (defclass b1-clos () ((x :initarg :x :initform 1)))
+       (defstruct b1-st a (b 2))
+       (setf (logical-pathname-translations \"B1HOST\")
+             '((\"SRC;*.LISP\" \"/tmp/b1src/*.lisp\")
+               (\"BIN;**;*.*\" \"/tmp/b1bin/**/*.*\")))
+       (let ((c-clos (find-class 'b1-clos))
+             (c-fix (find-class 'fixnum))
+             (c-st (find-class 'b1-st))
+             (p1 (make-pathname :directory '(:absolute \"tmp\") :name \"foo\" :type \"lsp\"))
+             (p2 (parse-namestring \"/tmp/foo.lsp\"))
+             (lp (logical-pathname \"B1HOST:SRC;TEST.LISP\"))
+             (pkg-ext (or (find-package \"B1-TMP-PKG\") (make-package \"B1-TMP-PKG\" :use '()))))
+         (export (intern \"EXT\" pkg-ext) pkg-ext)
+         (intern \"INT\" pkg-ext)
+         (let ((st (read-from-string \"#S(B1-ST :A 42)\")))
+           (list
+             ;; 1. First-class CLASS objects & metaclasses
+             (class-name c-clos)
+             (eq (class-of (make-instance c-clos)) c-clos)
+             (typep c-clos 'standard-class)
+             (typep c-fix 'built-in-class)
+             (typep c-st 'structure-class)
+             ;; 2. Symbols: fboundp, macro-function, boundp, gentemp type-error, interactive vars
+             (not (null (fboundp 'defun)))
+             (not (null (macro-function 'cond)))
+             (boundp '&key)
+             (boundp 'single-float)
+             (boundp '*)
+             (handler-case (progn (gentemp 123) :ok) (type-error () :ty))
+             (handler-case (progn (coerce 'when 'function) :ok) (type-error () :mac))
+             ;; 3. Pathnames & logical pathnames
+             (pathnamep p1)
+             (equal p1 p2)
+             (equalp p1 p2)
+             (typep lp 'logical-pathname)
+             (namestring (translate-logical-pathname lp))
+             (equal #P\"/tmp/foo.lsp\" p1)
+             ;; 4. Reader: readtable-case, *read-base*, *read-suppress*
+             (let ((*readtable* (copy-readtable)))
+               (setf (readtable-case *readtable*) :invert)
+               (list (symbol-name (read-from-string \"zebr\\\\a\"))
+                     (symbol-name (read-from-string \"ZEBR\\\\a\"))))
+             (let ((*read-base* 16))
+               (list (read-from-string \"FF\")
+                     (read-from-string \"10.\")))
+             (let ((*read-suppress* t))
+               (list (read-from-string \"#99RXYZ\")
+                     (read-from-string \"#C(1 2 3)\")))
+             ;; 5. Printer & FORMAT ~R / commas / prefixes / #S / #P
+             (prin1-to-string st)
+             (prin1-to-string p1)
+             (princ-to-string p1)
+             (list (prin1-to-string (find-symbol \"EXT\" pkg-ext))
+                   (prin1-to-string (find-symbol \"INT\" pkg-ext)))
+             (list (format nil \"~:D\" -1234567)
+                   (format nil \"~2R\" 42)
+                   (format nil \"~16,4,'0R\" 255)
+                   (format nil \"~R\" 1234)
+                   (format nil \"~:R\" 21)
+                   (format nil \"~@R\" 1994)
+                   (format nil \"~:@R\" 4))))))",
+    "(B1-CLOS T T T T T T NIL NIL T :TY :MAC T T T T \"/tmp/b1src/test.lisp\" T (\"ZEBRa\" \"zebra\") (255 10) (NIL NIL) \"#S(B1-ST :A 42 :B 2)\" \"#P\\\"/tmp/foo.lsp\\\"\" \"/tmp/foo.lsp\" (\"B1-TMP-PKG:EXT\" \"B1-TMP-PKG::INT\") (\"-1,234,567\" \"101010\" \"00FF\" \"one thousand two hundred thirty-four\" \"twenty-first\" \"MCMXCIV\" \"IIII\"))"
 );
