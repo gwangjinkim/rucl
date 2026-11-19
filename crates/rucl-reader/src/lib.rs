@@ -66,6 +66,8 @@ pub struct Reader<'a> {
     pub features: Vec<String>,
     /// True when reading inside a skipped `#+`/`#-` branch (disables `#.` evaluation).
     read_suppress: bool,
+    /// Reader labels for `#n=` and `#n#` shared/circular structures.
+    labels: std::collections::HashMap<usize, Value>,
 }
 
 impl<'a> Reader<'a> {
@@ -89,6 +91,7 @@ impl<'a> Reader<'a> {
                 "THREAD-SUPPORT".to_string(),
             ],
             read_suppress: false,
+            labels: std::collections::HashMap::new(),
         }
     }
 
@@ -656,6 +659,54 @@ impl<'a> Reader<'a> {
                 Ok(Some(ctx.heap_mut().alloc_bit_vector(bits, None, false)))
             }
             b'p' | b'P' => self.read_form_opt_ctx(ctx),
+            b'=' => {
+                let n = infix.ok_or_else(|| ReadError {
+                    message: "Reader label '#=' requires an integer label (e.g. #1=...)".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if self.read_suppress {
+                    return self.read_form_opt_ctx(ctx);
+                }
+                let placeholder = ctx
+                    .heap_mut()
+                    .symbols
+                    .make_uninterned(&format!("__READER_LABEL_{n}_"));
+                let prev = self.labels.insert(n, placeholder);
+                let val = self.read_form_opt_ctx(ctx)?.ok_or_else(|| ReadError {
+                    message: format!("Unexpected EOF after '#{n}='"),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if val == placeholder {
+                    return Err(ReadError {
+                        message: format!("Circular self-reference '#{n}=#{n}#'"),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                }
+                let mut visited = std::collections::HashSet::new();
+                patch_reader_label(ctx.heap_mut(), val, placeholder, val, &mut visited);
+                self.labels.insert(n, val);
+                let _ = prev;
+                Ok(Some(val))
+            }
+            b'#' => {
+                let n = infix.ok_or_else(|| ReadError {
+                    message: "Reader backreference '##' requires an integer label (e.g. #1#)".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                let val = self.labels.get(&n).copied().ok_or_else(|| ReadError {
+                    message: format!("Undefined reader label '#{n}#'"),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                Ok(Some(val))
+            }
             b'a' | b'A' => {
                 let rank = infix.ok_or_else(|| ReadError {
                     message: "Array literal '#A' requires a rank (e.g. #2A(...))".to_string(),
@@ -857,6 +908,47 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(heap.symbols.intern(&raw_tok))
+    }
+}
+
+fn patch_reader_label(
+    heap: &mut Heap,
+    cur: Value,
+    placeholder: Value,
+    replacement: Value,
+    visited: &mut std::collections::HashSet<u64>,
+) {
+    if !visited.insert(cur.0) {
+        return;
+    }
+    if let Some(cid) = cur.as_cons() {
+        let a = heap.conses.car(cid);
+        let d = heap.conses.cdr(cid);
+        if a == placeholder {
+            heap.conses.set_car(cid, replacement);
+        } else {
+            patch_reader_label(heap, a, placeholder, replacement, visited);
+        }
+        if d == placeholder {
+            heap.conses.set_cdr(cid, replacement);
+        } else {
+            patch_reader_label(heap, d, placeholder, replacement, visited);
+        }
+    } else if let Some((_, v_idx)) = cur.as_vector()
+        && let Some(rucl_core::SpecializedVector::General(items)) =
+            heap.vectors.get_mut(v_idx as usize)
+    {
+        let mut nested = Vec::new();
+        for item in items.iter_mut() {
+            if *item == placeholder {
+                *item = replacement;
+            } else if item.is_cons() || item.as_vector().is_some() {
+                nested.push(*item);
+            }
+        }
+        for sub in nested {
+            patch_reader_label(heap, sub, placeholder, replacement, visited);
+        }
     }
 }
 

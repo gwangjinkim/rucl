@@ -13338,14 +13338,19 @@ impl Vm {
             Ok(vm.heap.alloc_hash_table_with(test, size))
         });
         self.def_builtin("HASH-TABLE-P", |vm, args| {
-            let v = args.first().copied().unwrap_or(Value::NIL);
-            Ok(if vm.heap.hash_table_id(v).is_some() {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "HASH-TABLE-P requires 1 argument", Value::NIL));
+            }
+            Ok(if vm.heap.hash_table_id(args[0]).is_some() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
         self.def_builtin("HASH-TABLE-TEST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "HASH-TABLE-TEST requires 1 argument", Value::NIL));
+            }
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
@@ -14188,6 +14193,12 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, ControlSignal> {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "String case function requires at least 1 argument", Value::NIL));
+            }
+            if !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "Odd number of keyword arguments", Value::NIL));
+            }
             let raw = vm.string_designator_exact(args[0])?;
             let chars: Vec<char> = raw.chars().collect();
             let mut start = 0usize;

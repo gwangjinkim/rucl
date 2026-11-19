@@ -121,3 +121,22 @@ fn sbcl_pure_tests_adapted_for_rucl_and_sb_c_rust() {
         "(THING 2 C (#\\a #\\b #\\c) 65 T T)"
     );
 }
+
+#[test]
+fn reader_shared_labels_and_array_literals() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(let ((shared '(#1=(a b) #1#))
+                     (circ '#2=(x . #2#))
+                     (mat #2A((1 2 3) (4 5 6))))
+                 (list (eq (first shared) (second shared))
+                       (car circ)
+                       (cadr circ)
+                       (eq circ (cdr circ))
+                       (array-dimensions mat)
+                       (aref mat 1 2)))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(T X X T (2 3) 6)");
+}
