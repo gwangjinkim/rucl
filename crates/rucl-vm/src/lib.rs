@@ -11226,16 +11226,26 @@ impl Vm {
             })
         });
         self.def_builtin("VECTORP", |vm, args| {
-            Ok(if vm.is_vector_or_str(args[0]) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VECTORP requires 1 argument", Value::NIL));
+            }
+            let v = args[0];
+            let is_vec = vm.is_vector_or_str(v)
+                && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1);
+            Ok(if is_vec { Value::T } else { Value::NIL })
         });
         self.def_builtin("SIMPLE-VECTOR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SIMPLE-VECTOR-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let v = args[0];
             Ok(
                 if v.as_vector().is_some_and(|(sub, _)| sub == 0)
+                    && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1)
                     && vm.heap.vector_fill_pointer(v).is_none()
                     && !vm.heap.vector_adjustable(v)
                 {
@@ -12725,6 +12735,13 @@ impl Vm {
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, arr))
         });
         self.def_builtin("ARRAY-ELEMENT-TYPE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ARRAY-ELEMENT-TYPE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             let arr = args[0];
             if arr.as_short_str_bytes().is_some() {
                 return Ok(vm.heap.symbols.intern_cl("CHARACTER"));
@@ -12750,6 +12767,13 @@ impl Vm {
             Err(vm.make_error("TYPE-ERROR", "Expected an array", arr))
         });
         self.def_builtin("UPGRADED-ARRAY-ELEMENT-TYPE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UPGRADED-ARRAY-ELEMENT-TYPE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let ty = args[0];
             if let Some(s) = ty.as_symbol_raw() {
                 match vm.heap.symbols.name(SymbolId(s)) {
@@ -13072,8 +13096,6 @@ impl Vm {
             let dot: f64 = xs.iter().zip(ys.iter()).map(|(a, b)| a * b).sum();
             Ok(vm.heap.alloc_f64(dot))
         });
-        let read_array_at: fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal> =
-            |vm, args| vm.read_array_elem(args[0], args[1], args[1]);
         self.def_builtin("AREF", |vm, args| {
             if args.len() == 2 && vm.heap.vector_dimensions(args[0]).is_none() {
                 vm.read_array_elem(args[0], args[1], args[1])
@@ -13116,9 +13138,30 @@ impl Vm {
                 .map_err(|m| vm.make_error("ERROR", &m, args[0]))?;
             Ok(Value::from_fixnum(flat as i64))
         });
-        self.def_builtin("ROW-MAJOR-AREF", read_array_at);
-        self.def_builtin("SVREF", read_array_at);
+        self.def_builtin("ROW-MAJOR-AREF", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ROW-MAJOR-AREF requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.read_array_elem(args[0], args[1], args[1])
+        });
+        self.def_builtin("SVREF", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SVREF requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.read_array_elem(args[0], args[1], args[1])
+        });
         self.def_builtin("ARRAY-DISPLACEMENT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-DISPLACEMENT requires 1 argument", Value::NIL));
+            }
             let _ = vm
                 .heap
                 .vector_total_size(args[0])
@@ -13128,6 +13171,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("FILL-POINTER", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FILL-POINTER requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .vector_fill_pointer(args[0])
                 .map(|fp| Value::from_fixnum(fp as i64))
@@ -13136,6 +13182,12 @@ impl Vm {
                 })
         });
         self.def_builtin("ARRAY-HAS-FILL-POINTER-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-HAS-FILL-POINTER-P requires 1 argument", Value::NIL));
+            }
+            if vm.heap.vector_total_size(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
+            }
             Ok(if vm.heap.vector_fill_pointer(args[0]).is_some() {
                 Value::T
             } else {
@@ -13143,6 +13195,12 @@ impl Vm {
             })
         });
         self.def_builtin("ADJUSTABLE-ARRAY-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ADJUSTABLE-ARRAY-P requires 1 argument", Value::NIL));
+            }
+            if vm.heap.vector_total_size(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
+            }
             Ok(if vm.heap.vector_adjustable(args[0]) {
                 Value::T
             } else {
@@ -13150,13 +13208,26 @@ impl Vm {
             })
         });
         self.def_builtin("ARRAY-TOTAL-SIZE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-TOTAL-SIZE requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .vector_total_size(args[0])
                 .map(|sz| Value::from_fixnum(sz as i64))
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
         });
         self.def_builtin("ARRAY-DIMENSION", |vm, args| {
-            let axis = args[1].as_fixnum().unwrap_or(0);
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-DIMENSION requires 2 arguments", Value::NIL));
+            }
+            let axis = args[1].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Axis must be a non-negative integer", args[1])
+            })? as usize;
+            if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
+                return dims.get(axis).map(|&d| Value::from_fixnum(d as i64)).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Axis out of bounds for array rank", args[1])
+                });
+            }
             if axis != 0 {
                 return Err(vm.make_error("TYPE-ERROR", "Invalid axis for 1D array", args[1]));
             }
@@ -13166,6 +13237,9 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))
         });
         self.def_builtin("ARRAY-DIMENSIONS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-DIMENSIONS requires 1 argument", Value::NIL));
+            }
             if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
                 let vals: Vec<Value> = dims.iter().map(|&d| Value::from_fixnum(d as i64)).collect();
                 return Ok(vm.heap.list(&vals));
@@ -13190,6 +13264,9 @@ impl Vm {
             }
         });
         self.def_builtin("VECTOR-PUSH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VECTOR-PUSH requires 2 arguments", Value::NIL));
+            }
             match vm.heap.vector_push(args[0], args[1], None) {
                 Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
                 Ok(None) => Ok(Value::NIL),
@@ -13197,9 +13274,15 @@ impl Vm {
             }
         });
         self.def_builtin("VECTOR-PUSH-EXTEND", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VECTOR-PUSH-EXTEND requires 2 or 3 arguments", Value::NIL));
+            }
             vm.fast_vector_push_extend(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("VECTOR-POP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VECTOR-POP requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .vector_pop(args[0])
                 .map_err(|m| vm.make_error("ERROR", &m, args[0]))

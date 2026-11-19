@@ -1435,6 +1435,111 @@ impl Vm {
                 Value::NIL
             })
         });
+        self.def_builtin("STANDARD-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STANDARD-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "STANDARD-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c == '\n' || (' '..='~').contains(&c) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("GRAPHIC-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GRAPHIC-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "GRAPHIC-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c >= ' ' && !c.is_control() {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("DIGIT-CHAR", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIGIT-CHAR requires 1 or 2 arguments", Value::NIL));
+            }
+            let weight = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DIGIT-CHAR weight must be a non-negative integer", args[0])
+            })?;
+            let radix = if let Some(&rv) = args.get(1) {
+                rv.as_fixnum()
+                    .filter(|&r| (2..=36).contains(&r))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Radix must be an integer 2..36", rv))?
+            } else {
+                10
+            };
+            if weight >= radix {
+                return Ok(Value::NIL);
+            }
+            Ok(char::from_digit(weight as u32, radix as u32)
+                .map_or(Value::NIL, |c| Value::from_char(c.to_ascii_uppercase())))
+        });
+        self.def_builtin("CHARACTER", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHARACTER requires 1 argument", Value::NIL));
+            }
+            if args[0].as_char().is_some() {
+                return Ok(args[0]);
+            }
+            let s = vm.string_designator_exact(args[0])?;
+            let mut chars = s.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                Ok(Value::from_char(c))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "Cannot coerce to CHARACTER", args[0]))
+            }
+        });
+        self.def_builtin("CHAR-NAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-NAME requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-NAME expects a CHARACTER", args[0])
+            })?;
+            let name = match c {
+                ' ' => Some("Space"),
+                '\n' => Some("Newline"),
+                '\t' => Some("Tab"),
+                '\r' => Some("Return"),
+                '\x08' => Some("Backspace"),
+                '\x0C' => Some("Page"),
+                '\x7F' => Some("Rubout"),
+                '\0' => Some("Nul"),
+                _ => None,
+            };
+            Ok(name.map_or(Value::NIL, |n| vm.heap.alloc_str(n)))
+        });
+        self.def_builtin("NAME-CHAR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NAME-CHAR requires 1 argument", Value::NIL));
+            }
+            let s = vm.string_designator_exact(args[0])?;
+            let ch = match s.to_ascii_uppercase().as_str() {
+                "SPACE" => Some(' '),
+                "NEWLINE" | "LINEFEED" => Some('\n'),
+                "TAB" => Some('\t'),
+                "RETURN" => Some('\r'),
+                "BACKSPACE" => Some('\x08'),
+                "PAGE" => Some('\x0C'),
+                "RUBOUT" => Some('\x7F'),
+                "NUL" | "NULL" => Some('\0'),
+                _ => {
+                    let mut it = s.chars();
+                    match (it.next(), it.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                }
+            };
+            Ok(ch.map_or(Value::NIL, Value::from_char))
+        });
         self.def_builtin("CHAR-INT", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "CHAR-INT requires 1 argument", Value::NIL));
@@ -2156,6 +2261,139 @@ impl Vm {
                 entry.is_macro = false;
             }
             Ok(spec)
+        });
+        self.def_builtin("MAKUNBOUND", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKUNBOUND requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "MAKUNBOUND expects SYMBOL", args[0]));
+            };
+            vm.heap.symbols.get_mut(SymbolId(sr)).value = Value::UNBOUND;
+            Ok(args[0])
+        });
+        self.def_builtin("SET", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SET requires 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SET expects SYMBOL", args[0]));
+            };
+            vm.heap.symbols.get_mut(SymbolId(sr)).value = args[1];
+            Ok(args[1])
+        });
+        self.def_builtin("COPY-SYMBOL", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COPY-SYMBOL requires 1 or 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "COPY-SYMBOL expects SYMBOL", args[0]));
+            };
+            let copy_props = args.get(1).is_some_and(|v| !v.is_nil());
+            let src = vm.heap.symbols.get(SymbolId(sr)).clone();
+            let new_id = vm.heap.symbols.make_symbol(&src.name);
+            if copy_props {
+                let dst = vm.heap.symbols.get_mut(new_id);
+                dst.value = src.value;
+                dst.function = src.function;
+                dst.is_macro = src.is_macro;
+                dst.plist = src.plist;
+            }
+            Ok(Value::from_symbol_raw(new_id.0))
+        });
+        self.def_builtin("REMPROP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REMPROP requires 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "REMPROP expects SYMBOL", args[0]));
+            };
+            let sym = SymbolId(sr);
+            let indicator = args[1];
+            let plist = vm.heap.symbols.get(sym).plist;
+            let items = vm.heap.list_to_vec(plist).unwrap_or_default();
+            let mut out = Vec::with_capacity(items.len());
+            let mut found = false;
+            for pair in items.chunks(2) {
+                if pair.len() == 2 && !found && pair[0] == indicator {
+                    found = true;
+                } else {
+                    out.extend_from_slice(pair);
+                }
+            }
+            if found {
+                let new_plist = vm.heap.list(&out);
+                vm.heap.symbols.get_mut(sym).plist = new_plist;
+                Ok(Value::T)
+            } else {
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin("GENTEMP", |vm, args| {
+            if args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GENTEMP takes at most 2 arguments", Value::NIL));
+            }
+            let prefix = if let Some(&p) = args.first() {
+                vm.heap
+                    .get_str(p)
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "GENTEMP prefix must be a STRING", p))?
+            } else {
+                "T".to_string()
+            };
+            let pkg = if let Some(&pk) = args.get(1) {
+                vm.resolve_package_id(pk).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", "Unknown package in GENTEMP", pk)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let mut n = 1usize;
+            loop {
+                let cand = format!("{prefix}{n}");
+                if vm.heap.symbols.find_symbol_with_status(pkg, &cand).is_none() {
+                    let id = vm.heap.symbols.intern_in(pkg, &cand);
+                    return Ok(Value::from_symbol_raw(id.0));
+                }
+                n += 1;
+            }
+        });
+        self.def_builtin("SPECIAL-OPERATOR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SPECIAL-OPERATOR-P requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SPECIAL-OPERATOR-P expects SYMBOL", args[0]));
+            };
+            let name = vm.heap.symbols.name(SymbolId(sr));
+            let is_special = matches!(
+                name,
+                "BLOCK"
+                    | "CATCH"
+                    | "EVAL-WHEN"
+                    | "FLET"
+                    | "FUNCTION"
+                    | "GO"
+                    | "IF"
+                    | "LABELS"
+                    | "LET"
+                    | "LET*"
+                    | "LOAD-TIME-VALUE"
+                    | "LOCALLY"
+                    | "MACROLET"
+                    | "MULTIPLE-VALUE-CALL"
+                    | "MULTIPLE-VALUE-PROG1"
+                    | "PROGN"
+                    | "PROGV"
+                    | "QUOTE"
+                    | "RETURN-FROM"
+                    | "SETQ"
+                    | "SYMBOL-MACROLET"
+                    | "TAGBODY"
+                    | "THE"
+                    | "THROW"
+                    | "UNWIND-PROTECT"
+            );
+            Ok(if is_special { Value::T } else { Value::NIL })
         });
         self.def_builtin("GENSYM", |vm, args| {
             let arg = args.first().copied();
