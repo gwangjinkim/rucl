@@ -1406,35 +1406,69 @@ impl Vm {
             let c = args[0].as_char().unwrap_or('\0') as i64;
             Ok(Value::from_fixnum(c))
         });
-        self.def_builtin("CHAR-INT", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0') as i64;
+        self.def_builtin("CHAR-INT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-INT requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-INT expects a CHARACTER", args[0])
+            })? as i64;
             Ok(Value::from_fixnum(c))
         });
-        self.def_builtin("CODE-CHAR", |_, args| {
-            let code = args[0].as_fixnum().unwrap_or(0) as u32;
+        self.def_builtin("CHAR-CODE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-CODE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-CODE expects a CHARACTER", args[0])
+            })? as i64;
+            Ok(Value::from_fixnum(c))
+        });
+        self.def_builtin("CODE-CHAR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CODE-CHAR requires 1 argument", Value::NIL));
+            }
+            let code = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CODE-CHAR expects a non-negative integer", args[0])
+            })? as u32;
             Ok(char::from_u32(code).map_or(Value::NIL, Value::from_char))
         });
         self.register_char_and_string_comparisons();
-        self.def_builtin("STRING-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_matches(|c| bag.contains(c));
+        fn string_trim_impl(vm: &mut Vm, args: &[Value], mode: u8) -> Result<Value, crate::ControlSignal> {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STRING-TRIM requires 2 arguments", Value::NIL));
+            }
+            let bag: String = if let Some(s) = vm.heap.get_str(args[0]) {
+                s
+            } else if args[0].is_list() {
+                let items = vm.heap.list_to_vec(args[0]).map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+                items.into_iter().filter_map(Value::as_char).collect()
+            } else if let Some((_, v_idx)) = args[0].as_vector() {
+                match &vm.heap.vectors[v_idx as usize] {
+                    SpecializedVector::General(items) => items.iter().copied().filter_map(Value::as_char).collect(),
+                    _ => String::new(),
+                }
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected sequence character-bag", args[0]));
+            };
+            let s = vm.string_designator_exact(args[1])?;
+            let trimmed = match mode {
+                0 => s.trim_matches(|c| bag.contains(c)),
+                1 => s.trim_start_matches(|c| bag.contains(c)),
+                _ => s.trim_end_matches(|c| bag.contains(c)),
+            };
             Ok(vm.heap.alloc_str(trimmed))
-        });
-        self.def_builtin("STRING-LEFT-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_start_matches(|c| bag.contains(c));
-            Ok(vm.heap.alloc_str(trimmed))
-        });
-        self.def_builtin("STRING-RIGHT-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_end_matches(|c| bag.contains(c));
-            Ok(vm.heap.alloc_str(trimmed))
-        });
+        }
+        self.def_builtin("STRING-TRIM", |vm, args| string_trim_impl(vm, args, 0));
+        self.def_builtin("STRING-LEFT-TRIM", |vm, args| string_trim_impl(vm, args, 1));
+        self.def_builtin("STRING-RIGHT-TRIM", |vm, args| string_trim_impl(vm, args, 2));
         self.def_builtin("MAKE-STRING", |vm, args| {
-            let len = args[0].as_fixnum().unwrap_or(0).max(0) as usize;
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to MAKE-STRING", Value::NIL));
+            }
+            let len = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "MAKE-STRING size must be a non-negative integer", args[0])
+            })? as usize;
             let mut ch = ' ';
             for pair in args[1..].as_chunks::<2>().0 {
                 if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
@@ -1620,6 +1654,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("CLRHASH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CLRHASH requires 1 argument", Value::NIL));
+            }
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
@@ -1627,6 +1664,9 @@ impl Vm {
             Ok(args[0])
         });
         self.def_builtin("SXHASH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SXHASH requires 1 argument", Value::NIL));
+            }
             let s = vm.heap.prin1(args[0]);
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for b in s.bytes() {
@@ -3234,6 +3274,15 @@ impl Vm {
 
             (defmacro nth-value (n form)
               `(nth ,n (multiple-value-list ,form)))
+
+            (defmacro push (item place)
+              `(setf ,place (cons ,item ,place)))
+
+            (defmacro pop (place)
+              (let ((head (gensym "POP")))
+                `(let ((,head (car ,place)))
+                   (setf ,place (cdr ,place))
+                   ,head)))
 
             (defmacro pushnew (item place &rest keys)
               `(setf ,place (adjoin ,item ,place ,@keys)))

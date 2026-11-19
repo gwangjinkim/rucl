@@ -140,3 +140,30 @@ fn reader_shared_labels_and_array_literals() {
         .unwrap();
     assert_eq!(vm.heap.prin1(res), "(T X X T (2 3) 6)");
 }
+
+#[test]
+fn sbcl_hash_table_string_and_cons_macro_compat() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(let ((ht (make-hash-table :test 'equal))
+                     (xs '(b c)))
+                 (setf (gethash "alpha" ht) 10)
+                 (push 'a xs)
+                 (let ((popped (pop xs)))
+                   (list (gethash "alpha" ht)
+                         (hash-table-test ht)
+                         (string-trim '(#\Space #\Tab) "  hi  ")
+                         (not (null (macro-function 'push)))
+                         (not (null (macro-function 'pop)))
+                         (not (null (macro-function 'pushnew)))
+                         (not (null (macro-function 'remf)))
+                         popped
+                         xs)))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(10 EQUAL \"hi\" T T T T A (B C))"
+    );
+}
