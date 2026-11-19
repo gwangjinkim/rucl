@@ -1615,6 +1615,13 @@ impl Vm {
 
         // 4. Sequences, Sets, Trees, Values, Hash-Tables & Pathnames
         self.def_builtin("SUBSTITUTE", |vm, args| {
+            if args.len() < 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SUBSTITUTE requires at least 3 arguments",
+                    Value::NIL,
+                ));
+            }
             let new_item = args[0];
             let old_item = args[1];
             let items = vm
@@ -1628,6 +1635,13 @@ impl Vm {
             Ok(vm.heap.list(&mapped))
         });
         let dedup_fn: crate::BuiltinFn = |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "REMOVE-DUPLICATES/DELETE-DUPLICATES requires a sequence",
+                    Value::NIL,
+                ));
+            }
             let items = vm
                 .heap
                 .list_to_vec(args[0])
@@ -1643,6 +1657,13 @@ impl Vm {
         self.def_builtin("REMOVE-DUPLICATES", dedup_fn);
         self.def_builtin("DELETE-DUPLICATES", dedup_fn);
         self.def_builtin("SEARCH", |vm, args| {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SEARCH requires 2 sequences and optional keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let mut from_end = false;
             let mut start1: Option<usize> = None;
             let mut end1: Option<usize> = None;
@@ -4371,6 +4392,73 @@ fn join_posix_path(dir: Option<&str>, name: Option<&str>, ty: Option<&str>) -> S
 }
 
 impl Vm {
+    pub(crate) fn flatten_initial_contents(
+        &mut self,
+        dims: &[usize],
+        val: Value,
+        out: &mut Vec<Value>,
+    ) -> Result<(), crate::ControlSignal> {
+        if dims.is_empty() {
+            out.push(val);
+            return Ok(());
+        }
+        let expected_len = dims[0];
+        let elems: Vec<Value> = if val.is_list() {
+            self.heap
+                .list_to_vec(val)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, val))?
+        } else if self.heap.is_str(val) {
+            self.heap
+                .get_str(val)
+                .unwrap_or_default()
+                .chars()
+                .map(Value::from_char)
+                .collect()
+        } else if let Some((_, v_idx)) = val.as_vector() {
+            let active = self.heap.vector_active_len(val).unwrap_or(0);
+            match self.heap.vectors[v_idx as usize].clone() {
+                rucl_core::SpecializedVector::General(v) => {
+                    v.into_iter().take(active).collect()
+                }
+                rucl_core::SpecializedVector::U8(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|b| Value::from_fixnum(i64::from(b)))
+                    .collect(),
+                rucl_core::SpecializedVector::I32(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|n| Value::from_fixnum(i64::from(n)))
+                    .collect(),
+                rucl_core::SpecializedVector::F64(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|f| self.heap.alloc_f64(f))
+                    .collect(),
+                rucl_core::SpecializedVector::String(s) => {
+                    s.chars().take(active).map(Value::from_char).collect()
+                }
+            }
+        } else {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "Expected sequence for :INITIAL-CONTENTS",
+                val,
+            ));
+        };
+        if elems.len() != expected_len {
+            return Err(self.make_error(
+                "ERROR",
+                "Initial contents length does not match array dimension",
+                val,
+            ));
+        }
+        for el in elems {
+            self.flatten_initial_contents(&dims[1..], el, out)?;
+        }
+        Ok(())
+    }
+
     fn bit_array_info(&mut self, val: Value) -> Result<(u32, Vec<usize>), crate::ControlSignal> {
         let Some((5, v_idx)) = val.as_vector() else {
             return Err(self.make_error("TYPE-ERROR", "Expected a BIT-ARRAY", val));

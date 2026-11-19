@@ -10579,6 +10579,13 @@ impl Vm {
         args: &[Value],
         by_predicate: bool,
     ) -> Result<Value, ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Sequence search requires item/predicate, sequence, and keyword pairs",
+                Value::NIL,
+            ));
+        }
         let mut from_end = false;
         let mut start_opt: Option<usize> = None;
         let mut end_opt: Option<usize> = None;
@@ -12525,6 +12532,7 @@ impl Vm {
                     _ => {}
                 }
             }
+            let full_dims: Vec<usize> = dims_vec.clone().unwrap_or_else(|| vec![total_len]);
             if is_bit_elem {
                 let bits = if let Some(target) = displaced_to {
                     (0..total_len)
@@ -12539,25 +12547,11 @@ impl Vm {
                         })
                         .collect()
                 } else if let Some(contents) = init_contents {
-                    if contents.is_list() {
-                        vm.heap
-                            .list_to_vec(contents)
-                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
-                            .into_iter()
-                            .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
-                            .collect()
-                    } else if let Some((_, v_idx)) = contents.as_vector() {
-                        match &vm.heap.vectors[v_idx as usize] {
-                            SpecializedVector::U8(v) => v.clone(),
-                            SpecializedVector::General(v) => v
-                                .iter()
-                                .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
-                                .collect(),
-                            _ => vec![0u8; total_len],
-                        }
-                    } else {
-                        vec![0u8; total_len]
-                    }
+                    let mut flat = Vec::with_capacity(total_len);
+                    vm.flatten_initial_contents(&full_dims, contents, &mut flat)?;
+                    flat.into_iter()
+                        .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
+                        .collect()
                 } else {
                     let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
                     vec![b; total_len]
@@ -12586,18 +12580,11 @@ impl Vm {
                         vec!['\0'; total_len]
                     }
                 } else if let Some(contents) = init_contents {
-                    if let Some(s) = vm.heap.get_str(contents) {
-                        s.chars().collect()
-                    } else if contents.is_list() {
-                        vm.heap
-                            .list_to_vec(contents)
-                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
-                            .into_iter()
-                            .map(|v| v.as_char().unwrap_or('\0'))
-                            .collect()
-                    } else {
-                        vec!['\0'; total_len]
-                    }
+                    let mut flat = Vec::with_capacity(total_len);
+                    vm.flatten_initial_contents(&full_dims, contents, &mut flat)?;
+                    flat.into_iter()
+                        .map(|v| v.as_char().unwrap_or('\0'))
+                        .collect()
                 } else {
                     let ch = init_elem.and_then(Value::as_char).unwrap_or('\0');
                     vec![ch; total_len]
@@ -12620,34 +12607,21 @@ impl Vm {
                 && displaced_to.is_none()
             {
                 let elems = if let Some(contents) = init_contents {
-                    if contents.is_list() {
-                        let list = vm
-                            .heap
-                            .list_to_vec(contents)
-                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?;
-                        let mut out = Vec::with_capacity(list.len());
-                        for v in list {
-                            out.push(vm.num_to_f64(v).unwrap_or(0.0));
-                        }
-                        out
-                    } else if let Some((_, v_idx)) = contents.as_vector() {
-                        match &vm.heap.vectors[v_idx as usize] {
-                            SpecializedVector::F64(v) => v.clone(),
-                            SpecializedVector::General(v) => v
-                                .iter()
-                                .map(|&v| vm.num_to_f64(v).unwrap_or(0.0))
-                                .collect(),
-                            _ => vec![0.0; total_len],
-                        }
-                    } else {
-                        vec![0.0; total_len]
-                    }
+                    let mut flat = Vec::with_capacity(total_len);
+                    vm.flatten_initial_contents(&full_dims, contents, &mut flat)?;
+                    flat.into_iter()
+                        .map(|v| vm.num_to_f64(v).unwrap_or(0.0))
+                        .collect()
                 } else {
                     let f = init_elem
                         .map_or(0.0, |v| vm.num_to_f64(v).unwrap_or(0.0));
                     vec![f; total_len]
                 };
-                return Ok(vm.heap.alloc_f64_vector(elems));
+                let res = vm.heap.alloc_f64_vector(elems);
+                if let Some(dims) = dims_vec {
+                    vm.heap.set_vector_dimensions(res, dims);
+                }
+                return Ok(res);
             }
             let elems = if let Some(target) = displaced_to {
                 (0..total_len)
@@ -12680,18 +12654,9 @@ impl Vm {
                     })
                     .collect()
             } else if let Some(contents) = init_contents {
-                if contents.is_list() {
-                    vm.heap
-                        .list_to_vec(contents)
-                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, contents))?
-                } else if let Some((_, v_idx)) = contents.as_vector() {
-                    match &vm.heap.vectors[v_idx as usize] {
-                        SpecializedVector::General(v) => v.clone(),
-                        _ => vec![init_elem.unwrap_or(Value::NIL); total_len],
-                    }
-                } else {
-                    vec![init_elem.unwrap_or(Value::NIL); total_len]
-                }
+                let mut flat = Vec::with_capacity(total_len);
+                vm.flatten_initial_contents(&full_dims, contents, &mut flat)?;
+                flat
             } else {
                 vec![init_elem.unwrap_or(Value::NIL); total_len]
             };
@@ -13862,6 +13827,13 @@ impl Vm {
             }
         });
         fn eval_sort_seq(vm: &mut Vm, args: &[Value]) -> Result<Value, ControlSignal> {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SORT/STABLE-SORT requires sequence, predicate, and optional :KEY",
+                    Value::NIL,
+                ));
+            }
             let seq = args[0];
             let pred = vm.resolve_callable(args[1])?;
             let mut key_fn: Option<Value> = None;
@@ -13977,6 +13949,9 @@ impl Vm {
             )
         });
         self.def_builtin("PLUSP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PLUSP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if let Some(n) = v.as_fixnum() {
                 return Ok(if n > 0 { Value::T } else { Value::NIL });
@@ -13992,6 +13967,9 @@ impl Vm {
             )
         });
         self.def_builtin("MINUSP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MINUSP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if let Some(n) = v.as_fixnum() {
                 return Ok(if n < 0 { Value::T } else { Value::NIL });
@@ -14281,7 +14259,10 @@ impl Vm {
         self.def_builtin("FORCE-OUTPUT", |_, _| Ok(Value::NIL));
         self.def_builtin("CLEAR-OUTPUT", |_, _| Ok(Value::NIL));
         self.def_builtin("COPY-SEQ", |vm, args| {
-            let seq = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COPY-SEQ requires 1 argument", Value::NIL));
+            }
+            let seq = args[0];
             let elems = vm.sequence_elements(seq)?;
             if seq.is_list() {
                 Ok(vm.heap.list(&elems))
