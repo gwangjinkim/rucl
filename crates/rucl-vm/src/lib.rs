@@ -13373,6 +13373,32 @@ impl Vm {
                 vm.heap.hash_tables[ht_id].capacity() as i64
             ))
         });
+        self.def_builtin("HASH-TABLE-REHASH-SIZE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "HASH-TABLE-REHASH-SIZE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if vm.heap.hash_table_id(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            }
+            Ok(Value::from_f32(1.5))
+        });
+        self.def_builtin("HASH-TABLE-REHASH-THRESHOLD", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "HASH-TABLE-REHASH-THRESHOLD requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if vm.heap.hash_table_id(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            }
+            Ok(Value::from_f32(0.8))
+        });
         self.def_builtin("GETHASH", |vm, args| {
             if args.len() < 2 || args.len() > 3 {
                 return Err(vm.make_error("PROGRAM-ERROR", "GETHASH requires 2 or 3 arguments", Value::NIL));

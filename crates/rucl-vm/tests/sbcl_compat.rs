@@ -167,3 +167,27 @@ fn sbcl_hash_table_string_and_cons_macro_compat() {
         "(10 EQUAL \"hi\" T T T T A (B C))"
     );
 }
+
+#[test]
+fn ansi_hash_table_iterator_and_rehash_params() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(let ((ht (make-hash-table :test 'eq))
+                     (sum 0))
+                 (setf (gethash 'a ht) 1)
+                 (setf (gethash 'b ht) 2)
+                 (setf (gethash 'c ht) 3)
+                 (with-hash-table-iterator (next ht)
+                   (loop
+                     (multiple-value-bind (more k v) (next)
+                       (unless more (return))
+                       (setf sum (+ sum v)))))
+                 (list sum
+                       (> (hash-table-rehash-size ht) 1.0)
+                       (and (> (hash-table-rehash-threshold ht) 0.0)
+                            (<= (hash-table-rehash-threshold ht) 1.0))))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(6 T T)");
+}

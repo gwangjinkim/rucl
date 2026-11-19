@@ -1629,6 +1629,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VALUES-LIST requires 1 argument", Value::NIL));
+            }
             let items = vm
                 .heap
                 .list_to_vec(args[0])
@@ -1638,6 +1641,9 @@ impl Vm {
             Ok(first)
         });
         self.def_builtin("MAPHASH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAPHASH requires 2 arguments", Value::NIL));
+            }
             let fn_val = args[0];
             let Some(ht_id) = vm.heap.hash_table_id(args[1]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[1]));
@@ -3287,6 +3293,23 @@ impl Vm {
             (defmacro pushnew (item place &rest keys)
               `(setf ,place (adjoin ,item ,place ,@keys)))
 
+            (defmacro with-hash-table-iterator ((name hash-table) &body body)
+              (let ((entries (gensym "HT-ENTRIES"))
+                    (ht (gensym "HT"))
+                    (pair (gensym "PAIR")))
+                `(let* ((,ht ,hash-table)
+                        (,entries nil))
+                   (maphash (lambda (ht-k ht-v) (push (cons ht-k ht-v) ,entries)) ,ht)
+                   (setq ,entries (nreverse ,entries))
+                   (flet ((,name ()
+                            (if (null ,entries)
+                                nil
+                                (let ((,pair (pop ,entries)))
+                                  (values t (car ,pair) (cdr ,pair))))))
+                     ,@body))))
+
+            (defun rationalize (x) (rational x))
+
             (defmacro return (&optional val)
               `(return-from nil ,val))
 
@@ -3492,6 +3515,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, crate::ControlSignal> {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "String comparison requires 2 string designators and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             if !CI && OP == CMP_EQ && args.len() == 2 {
                 return string_eq_values(vm, args[0], args[1]);
             }
