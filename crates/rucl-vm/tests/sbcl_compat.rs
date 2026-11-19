@@ -191,3 +191,23 @@ fn ansi_hash_table_iterator_and_rehash_params() {
         .unwrap();
     assert_eq!(vm.heap.prin1(res), "(6 T T)");
 }
+
+#[test]
+fn ansi_control_error_on_missing_throw_or_go_and_index_error_hierarchy() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(list
+                 (handler-case (throw 'no-such-tag 1)
+                   (control-error () :caught-throw))
+                 (handler-case (go no-such-label)
+                   (control-error () :caught-go))
+                 (handler-case (char "ab" 99)
+                   (error () :caught-index)))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(:CAUGHT-THROW :CAUGHT-GO :CAUGHT-INDEX)"
+    );
+}

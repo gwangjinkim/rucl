@@ -707,6 +707,10 @@ pub struct Vm {
     cached_thread_tag: Option<Value>,
     /// Recycled Tier-1 VM `(stack, frames)` pairs to eliminate `Vec` heap allocation per call.
     pub(crate) bc_stack_pool: Vec<BcStackPair>,
+    /// Active `CATCH` tags on the dynamic stack so `THROW` to a missing tag signals `CONTROL-ERROR`.
+    active_catch_tags: Vec<Value>,
+    /// Active `TAGBODY` tags on the dynamic stack so `GO` to a missing tag signals `CONTROL-ERROR`.
+    active_go_tags: Vec<Value>,
     /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
     pub(crate) jit_entries: Vec<usize>,
     /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
@@ -837,6 +841,8 @@ impl Vm {
             maphash_scratch: Vec::new(),
             struct_accessors: HashMap::new(),
             struct_predicates: HashMap::new(),
+            active_catch_tags: Vec::new(),
+            active_go_tags: Vec::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -2024,33 +2030,9 @@ impl Vm {
             Some(SpecialOp::Block) => self.eval_block(tail, env, form),
             Some(SpecialOp::ReturnFrom) => self.eval_return_from(tail, env, form),
             Some(SpecialOp::Tagbody) => self.eval_tagbody(tail, env, form),
-            Some(SpecialOp::Go) => {
-                let args = self
-                    .heap
-                    .list_to_vec(tail)
-                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                if args.len() != 1 {
-                    return Err(self.make_error("PROGRAM-ERROR", "GO requires 1 tag", form));
-                }
-                Err(ControlSignal::Go { tag: args[0] })
-            }
+            Some(SpecialOp::Go) => self.eval_go(tail, form),
             Some(SpecialOp::Catch) => self.eval_catch(tail, env, form),
-            Some(SpecialOp::Throw) => {
-                let args = self
-                    .heap
-                    .list_to_vec(tail)
-                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                if args.len() != 2 {
-                    return Err(self.make_error(
-                        "PROGRAM-ERROR",
-                        "THROW requires 2 arguments (tag value)",
-                        form,
-                    ));
-                }
-                let tag = self.eval(args[0], env)?;
-                let value = self.eval(args[1], env)?;
-                Err(ControlSignal::Throw { tag, value })
-            }
+            Some(SpecialOp::Throw) => self.eval_throw(tail, env, form),
             Some(SpecialOp::UnwindProtect) => self.eval_unwind_protect(tail, env, form),
             Some(SpecialOp::MultipleValueCall) => self.eval_multiple_value_call(tail, env, form),
             Some(SpecialOp::MultipleValueProg1) => self.eval_multiple_value_prog1(tail, env, form),
@@ -3386,8 +3368,15 @@ impl Vm {
                 tag_positions.insert(item, idx);
             }
         }
+        let saved_go_len = self.active_go_tags.len();
+        for &k in tag_positions.keys() {
+            self.active_go_tags.push(k);
+        }
         let mut pc = 0;
-        while pc < items.len() {
+        let res = loop {
+            if pc >= items.len() {
+                break Ok(Value::NIL);
+            }
             let item = items[pc];
             if item.is_cons() {
                 match self.eval(item, env) {
@@ -3396,16 +3385,17 @@ impl Vm {
                         if let Some(&target_pc) = tag_positions.get(&tag) {
                             pc = target_pc + 1;
                         } else {
-                            return Err(ControlSignal::Go { tag });
+                            break Err(ControlSignal::Go { tag });
                         }
                     }
-                    Err(other) => return Err(other),
+                    Err(other) => break Err(other),
                 }
             } else {
                 pc += 1;
             }
-        }
-        Ok(Value::NIL)
+        };
+        self.active_go_tags.truncate(saved_go_len);
+        res
     }
 
     fn eval_catch(
@@ -3422,11 +3412,63 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "CATCH requires a tag", form));
         }
         let catch_tag = self.eval(args[0], env)?;
-        match self.eval_body(&args[1..], env) {
+        self.active_catch_tags.push(catch_tag);
+        let res = match self.eval_body(&args[1..], env) {
             Ok(v) => Ok(v),
             Err(ControlSignal::Throw { tag, value }) if tag == catch_tag => Ok(value),
             Err(other) => Err(other),
+        };
+        self.active_catch_tags.pop();
+        res
+    }
+
+    #[inline(never)]
+    fn eval_go(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() != 1 {
+            return Err(self.make_error("PROGRAM-ERROR", "GO requires 1 tag", form));
         }
+        if !self.active_go_tags.contains(&args[0]) {
+            return Err(self.make_error(
+                "CONTROL-ERROR",
+                "Attempt to GO to a nonexistent tag",
+                args[0],
+            ));
+        }
+        Err(ControlSignal::Go { tag: args[0] })
+    }
+
+    #[inline(never)]
+    fn eval_throw(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() != 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "THROW requires 2 arguments (tag value)",
+                form,
+            ));
+        }
+        let tag = self.eval(args[0], env)?;
+        let value = self.eval(args[1], env)?;
+        if !self.active_catch_tags.contains(&tag) {
+            return Err(self.make_error(
+                "CONTROL-ERROR",
+                "Attempt to THROW to a nonexistent catch tag",
+                tag,
+            ));
+        }
+        Err(ControlSignal::Throw { tag, value })
     }
 
     fn eval_unwind_protect(
@@ -7889,6 +7931,10 @@ impl Vm {
                 "SERIOUS-CONDITION",
                 "CONDITION",
             ],
+        );
+        self.register_builtin_class_hierarchy(
+            "INDEX-ERROR",
+            &["TYPE-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
         );
         self.register_builtin_class_hierarchy(
             "STORAGE-CONDITION",
