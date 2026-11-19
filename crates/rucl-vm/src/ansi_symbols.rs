@@ -1258,26 +1258,47 @@ impl Vm {
         }
 
         // 2. Byte Specifier & Bit-Manipulation Primitives (`BYTE`, `BYTE-SIZE`, `BYTE-POSITION`, `LDB`, `LDB-TEST`, `DPB`, `BOOLE`, `LOGBITP`, `LOGCOUNT`, `INTEGER-LENGTH`, `ISQRT`)
-        self.def_builtin("BYTE", |vm, args| Ok(vm.heap.cons(args[0], args[1])));
+        self.def_builtin("BYTE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE requires 2 arguments", Value::NIL));
+            }
+            Ok(vm.heap.cons(args[0], args[1]))
+        });
         self.def_builtin("BYTE-SIZE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE-SIZE requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .car(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("BYTE-POSITION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE-POSITION requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .cdr(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("LDB", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LDB requires 2 arguments", Value::NIL));
+            }
             let (size, pos) = byte_spec_parts(vm, args[0]);
-            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let n = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LDB expects INTEGER", args[1])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             Ok(vm.heap.alloc_bigint(n.shr_bits(pos).bitand(&mask)))
         });
         self.def_builtin("LDB-TEST", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LDB-TEST requires 2 arguments", Value::NIL));
+            }
             let (size, pos) = byte_spec_parts(vm, args[0]);
-            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let n = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LDB-TEST expects INTEGER", args[1])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             Ok(if !n.shr_bits(pos).bitand(&mask).is_zero() {
                 Value::T
@@ -1286,9 +1307,16 @@ impl Vm {
             })
         });
         self.def_builtin("DPB", |vm, args| {
-            let newbyte = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DPB requires 3 arguments", Value::NIL));
+            }
+            let newbyte = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DPB expects INTEGER", args[0])
+            })?;
             let (size, pos) = byte_spec_parts(vm, args[1]);
-            let integer = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
+            let integer = vm.heap.get_bigint(args[2]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DPB expects INTEGER", args[2])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             let shifted_mask = mask.shl_bits(pos);
             let cleared = integer.bitand(&shifted_mask.bitnot());
@@ -1296,9 +1324,18 @@ impl Vm {
             Ok(vm.heap.alloc_bigint(inserted))
         });
         self.def_builtin("BOOLE", |vm, args| {
-            let op = args[0].as_fixnum().unwrap_or(0);
-            let a = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
-            let b = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOOLE requires 3 arguments", Value::NIL));
+            }
+            let op = args[0].as_fixnum().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects op code", args[0])
+            })?;
+            let a = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects INTEGER", args[1])
+            })?;
+            let b = vm.heap.get_bigint(args[2]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects INTEGER", args[2])
+            })?;
             let res = match op {
                 1 => BigInt::from_i64(-1),
                 2 => a,
@@ -1319,17 +1356,37 @@ impl Vm {
             };
             Ok(vm.heap.alloc_bigint(res))
         });
-        self.def_builtin("LOGBITP", |vm, args| vm.logbitp_fast(args[0], args[1]));
+        self.def_builtin("LOGBITP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGBITP requires 2 arguments", Value::NIL));
+            }
+            vm.logbitp_fast(args[0], args[1])
+        });
         self.def_builtin("LOGCOUNT", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGCOUNT requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LOGCOUNT expects INTEGER", args[0])
+            })?;
             Ok(Value::from_fixnum(i64::from(n.logcount())))
         });
         self.def_builtin("INTEGER-LENGTH", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INTEGER-LENGTH requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "INTEGER-LENGTH expects INTEGER", args[0])
+            })?;
             Ok(Value::from_fixnum(i64::from(n.bit_length())))
         });
         self.def_builtin("ISQRT", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ISQRT requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ISQRT requires non-negative integer", args[0])
+            })?;
             let root = n.isqrt().ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "ISQRT requires non-negative integer", args[0])
             })?;
@@ -3176,6 +3233,13 @@ impl Vm {
             }
         });
         self.def_builtin("PARSE-INTEGER", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARSE-INTEGER requires a string and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let mut start = 0usize;
             let mut end_arg: Option<usize> = None;
             let mut radix: u32 = 10;
@@ -3378,7 +3442,14 @@ impl Vm {
             }
         });
         self.def_builtin("MAKE-RANDOM-STATE", |_, _| Ok(Value::T));
-        self.def_builtin("RANDOM-STATE-P", |_, args| {
+        self.def_builtin("RANDOM-STATE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RANDOM-STATE-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             Ok(if args[0] == Value::T {
                 Value::T
             } else {
@@ -3386,6 +3457,13 @@ impl Vm {
             })
         });
         self.def_builtin("ROUND", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ROUND requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let a_val = args[0];
             let b_val = args.get(1).copied().unwrap_or(Value::from_fixnum(1));
             if let (Some((n1, d1)), Some((n2, d2))) = (
@@ -3487,6 +3565,282 @@ impl Vm {
                 return Ok(sv);
             }
             Err(vm.make_error("TYPE-ERROR", "INTEGER-DECODE-FLOAT expects a FLOAT", v))
+        });
+        self.def_builtin("FLOAT-RADIX", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-RADIX requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_f32().is_some() || vm.heap.get_double_f64(v).is_some() {
+                Ok(Value::from_fixnum(2))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "FLOAT-RADIX expects a FLOAT", v))
+            }
+        });
+        self.def_builtin("FLOAT-DIGITS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-DIGITS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_f32().is_some() {
+                Ok(Value::from_fixnum(24))
+            } else if vm.heap.get_double_f64(v).is_some() {
+                Ok(Value::from_fixnum(53))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "FLOAT-DIGITS expects a FLOAT", v))
+            }
+        });
+        self.def_builtin("FLOAT-PRECISION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-PRECISION requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let bits = f.to_bits();
+                let exp_bits = (bits >> 23) & 0xFF;
+                let frac = bits & 0x7F_FFFF;
+                let prec = if exp_bits == 0 {
+                    if frac == 0 {
+                        0
+                    } else {
+                        i64::from(32 - frac.leading_zeros())
+                    }
+                } else {
+                    24
+                };
+                return Ok(Value::from_fixnum(prec));
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let bits = d.to_bits();
+                let exp_bits = (bits >> 52) & 0x7FF;
+                let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+                let prec = if exp_bits == 0 {
+                    if frac == 0 {
+                        0
+                    } else {
+                        i64::from(64 - frac.leading_zeros())
+                    }
+                } else {
+                    53
+                };
+                return Ok(Value::from_fixnum(prec));
+            }
+            Err(vm.make_error("TYPE-ERROR", "FLOAT-PRECISION expects a FLOAT", v))
+        });
+        self.def_builtin("FLOAT-SIGN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-SIGN requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let neg = if let Some(f1) = args[0].as_f32() {
+                f1.is_sign_negative()
+            } else if let Some(d1) = vm.heap.get_double_f64(args[0]) {
+                d1.is_sign_negative()
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "FLOAT-SIGN expects a FLOAT", args[0]));
+            };
+            if let Some(&f2v) = args.get(1) {
+                if let Some(f2) = f2v.as_f32() {
+                    let mag = f2.abs();
+                    return Ok(Value::from_f32(if neg { -mag } else { mag }));
+                }
+                if let Some(d2) = vm.heap.get_double_f64(f2v) {
+                    let mag = d2.abs();
+                    return Ok(vm.heap.alloc_f64(if neg { -mag } else { mag }));
+                }
+                return Err(vm.make_error("TYPE-ERROR", "FLOAT-SIGN expects a FLOAT", f2v));
+            }
+            if args[0].as_f32().is_some() {
+                Ok(Value::from_f32(if neg { -1.0_f32 } else { 1.0_f32 }))
+            } else {
+                Ok(vm.heap.alloc_f64(if neg { -1.0_f64 } else { 1.0_f64 }))
+            }
+        });
+        self.def_builtin("DECODE-FLOAT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DECODE-FLOAT requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let sign = Value::from_f32(if f.is_sign_negative() { -1.0_f32 } else { 1.0_f32 });
+                if f == 0.0_f32 {
+                    let z = Value::from_f32(0.0_f32);
+                    let e = Value::from_fixnum(0);
+                    vm.multiple_values = vec![z, e, sign];
+                    return Ok(z);
+                }
+                let abs_f = f.abs();
+                let bits = abs_f.to_bits();
+                let exp_bits = ((bits >> 23) & 0xFF) as i32;
+                let (sig, exp) = if exp_bits == 0 {
+                    // Subnormal: normalize by multiplying by 2^24
+                    let scaled = abs_f * (1u32 << 24) as f32;
+                    let sbits = scaled.to_bits();
+                    let sexp = ((sbits >> 23) & 0xFF) as i32 - 126 - 24;
+                    let sig_bits = (sbits & 0x007F_FFFF) | (126u32 << 23);
+                    (f32::from_bits(sig_bits), i64::from(sexp))
+                } else {
+                    let sig_bits = (bits & 0x007F_FFFF) | (126u32 << 23);
+                    (f32::from_bits(sig_bits), i64::from(exp_bits - 126))
+                };
+                let sv = Value::from_f32(sig);
+                let ev = Value::from_fixnum(exp);
+                vm.multiple_values = vec![sv, ev, sign];
+                return Ok(sv);
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let sign = vm
+                    .heap
+                    .alloc_f64(if d.is_sign_negative() { -1.0_f64 } else { 1.0_f64 });
+                if d == 0.0_f64 {
+                    let z = vm.heap.alloc_f64(0.0_f64);
+                    let e = Value::from_fixnum(0);
+                    vm.multiple_values = vec![z, e, sign];
+                    return Ok(z);
+                }
+                let abs_d = d.abs();
+                let bits = abs_d.to_bits();
+                let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+                let (sig, exp) = if exp_bits == 0 {
+                    let scaled = abs_d * (1u64 << 54) as f64;
+                    let sbits = scaled.to_bits();
+                    let sexp = ((sbits >> 52) & 0x7FF) as i32 - 1022 - 54;
+                    let sig_bits = (sbits & 0x000F_FFFF_FFFF_FFFF) | (1022u64 << 52);
+                    (f64::from_bits(sig_bits), i64::from(sexp))
+                } else {
+                    let sig_bits = (bits & 0x000F_FFFF_FFFF_FFFF) | (1022u64 << 52);
+                    (f64::from_bits(sig_bits), i64::from(exp_bits - 1022))
+                };
+                let sv = vm.heap.alloc_f64(sig);
+                let ev = Value::from_fixnum(exp);
+                vm.multiple_values = vec![sv, ev, sign];
+                return Ok(sv);
+            }
+            Err(vm.make_error("TYPE-ERROR", "DECODE-FLOAT expects a FLOAT", v))
+        });
+        self.def_builtin("SCALE-FLOAT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SCALE-FLOAT requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some(k) = args[1].as_fixnum() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "SCALE-FLOAT expects an integer scale factor",
+                    args[1],
+                ));
+            };
+            if let Some(f) = args[0].as_f32() {
+                let res = f * (2.0_f64).powi(k.clamp(-2000, 2000) as i32) as f32;
+                return Ok(Value::from_f32(res));
+            }
+            if let Some(d) = vm.heap.get_double_f64(args[0]) {
+                let res = d * (2.0_f64).powi(k.clamp(-2000, 2000) as i32);
+                return Ok(vm.heap.alloc_f64(res));
+            }
+            Err(vm.make_error("TYPE-ERROR", "SCALE-FLOAT expects a FLOAT", args[0]))
+        });
+        self.def_builtin("RATIONAL", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RATIONAL requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_fixnum().is_some()
+                || vm.heap.get_bigint(v).is_some()
+                || vm.heap.get_ratio_big(v).is_some()
+            {
+                return Ok(v);
+            }
+            let decoded: Option<(i64, i64, i64)> = if let Some(f) = v.as_f32() {
+                if !f.is_finite() {
+                    return Err(vm.make_error(
+                        "ARITHMETIC-ERROR",
+                        "Cannot convert non-finite float to rational",
+                        v,
+                    ));
+                }
+                let bits = f.to_bits();
+                let sign = if (bits >> 31) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 23) & 0xFF) as i64;
+                let frac = i64::from(bits & 0x7F_FFFF);
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -149_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 23), exp_bits - 150)
+                };
+                Some((sig, exp, sign))
+            } else if let Some(d) = vm.heap.get_double_f64(v) {
+                if !d.is_finite() {
+                    return Err(vm.make_error(
+                        "ARITHMETIC-ERROR",
+                        "Cannot convert non-finite float to rational",
+                        v,
+                    ));
+                }
+                let bits = d.to_bits();
+                let sign = if (bits >> 63) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 52) & 0x7FF) as i64;
+                let frac = (bits & 0x000F_FFFF_FFFF_FFFF) as i64;
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -1074_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 52), exp_bits - 1075)
+                };
+                Some((sig, exp, sign))
+            } else {
+                None
+            };
+            let Some((sig, exp, sign)) = decoded else {
+                return Err(vm.make_error("TYPE-ERROR", "RATIONAL expects a REAL", v));
+            };
+            if sig == 0 {
+                return Ok(Value::from_fixnum(0));
+            }
+            let signed_sig = rucl_core::BigInt::from_i64(sig * sign);
+            if exp >= 0 {
+                let factor = rucl_core::BigInt::from_i64(2).pow_u32(exp as u32);
+                let num = signed_sig.mul(&factor);
+                Ok(vm.heap.alloc_bigint(num))
+            } else {
+                let den = rucl_core::BigInt::from_i64(2).pow_u32((-exp) as u32);
+                vm.heap
+                    .alloc_ratio_big(signed_sig, den)
+                    .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, v))
+            }
         });
         self.def_builtin("EQUALP", |vm, args| {
             if args.len() != 2 {

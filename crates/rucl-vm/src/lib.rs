@@ -11176,7 +11176,10 @@ impl Vm {
         self.def_builtin("SIMPLE-CONDITION-FORMAT-ARGUMENTS", |vm, args| {
             Ok(read_cond_slot(vm, args, "FORMAT-ARGUMENTS", Value::NIL))
         });
-        self.def_builtin("NUMBERP", |_, args| {
+        self.def_builtin("NUMBERP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NUMBERP requires 1 argument", Value::NIL));
+            }
             let is_num = matches!(
                 args[0].tag(),
                 Tag::Fixnum | Tag::SingleFloat | Tag::HeapNumber
@@ -11184,6 +11187,9 @@ impl Vm {
             Ok(if is_num { Value::T } else { Value::NIL })
         });
         self.def_builtin("INTEGERP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INTEGERP requires 1 argument", Value::NIL));
+            }
             Ok(if vm.heap.is_integer(args[0]) {
                 Value::T
             } else {
@@ -11191,6 +11197,9 @@ impl Vm {
             })
         });
         self.def_builtin("RATIONALP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "RATIONALP requires 1 argument", Value::NIL));
+            }
             Ok(if vm.heap.is_rational(args[0]) {
                 Value::T
             } else {
@@ -11198,6 +11207,9 @@ impl Vm {
             })
         });
         self.def_builtin("FLOATP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FLOATP requires 1 argument", Value::NIL));
+            }
             Ok(
                 if args[0].as_f32().is_some() || vm.heap.get_f64(args[0]).is_some() {
                     Value::T
@@ -11207,6 +11219,9 @@ impl Vm {
             )
         });
         self.def_builtin("REALP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REALP requires 1 argument", Value::NIL));
+            }
             let is_real = args[0].as_f32().is_some()
                 || vm.heap.is_rational(args[0])
                 || vm.heap.get_f64(args[0]).is_some();
@@ -11353,6 +11368,9 @@ impl Vm {
         });
 
         self.def_builtin("NUMERATOR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NUMERATOR requires 1 argument", Value::NIL));
+            }
             let (num, _) = vm
                 .heap
                 .get_rational_big(args[0])
@@ -11361,6 +11379,9 @@ impl Vm {
         });
 
         self.def_builtin("DENOMINATOR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DENOMINATOR requires 1 argument", Value::NIL));
+            }
             let (_, den) = vm
                 .heap
                 .get_rational_big(args[0])
@@ -11369,12 +11390,18 @@ impl Vm {
         });
 
         self.def_builtin("COMPLEX", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COMPLEX requires 1 or 2 arguments", Value::NIL));
+            }
             let real = args[0];
             let imag = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
             Ok(vm.heap.alloc_complex(real, imag))
         });
 
         self.def_builtin("REALPART", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REALPART requires 1 argument", Value::NIL));
+            }
             if let Some((r, _)) = vm.heap.get_complex(args[0]) {
                 Ok(r)
             } else {
@@ -11383,6 +11410,9 @@ impl Vm {
         });
 
         self.def_builtin("IMAGPART", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "IMAGPART requires 1 argument", Value::NIL));
+            }
             if let Some((_, i)) = vm.heap.get_complex(args[0]) {
                 Ok(i)
             } else {
@@ -11391,6 +11421,9 @@ impl Vm {
         });
 
         self.def_builtin("CONJUGATE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CONJUGATE requires 1 argument", Value::NIL));
+            }
             if let Some((r, i)) = vm.heap.get_complex(args[0]) {
                 let neg_i = vm.num_sub(Value::from_fixnum(0), i)?;
                 Ok(vm.heap.alloc_complex(r, neg_i))
@@ -11400,6 +11433,9 @@ impl Vm {
         });
 
         self.def_builtin("EXPT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EXPT requires 2 arguments", Value::NIL));
+            }
             let base = args[0];
             let power = args[1];
             if let (Some((bn, bd)), Some(p)) =
@@ -11437,22 +11473,37 @@ impl Vm {
         });
 
         self.def_builtin("SQRT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SQRT requires 1 argument", Value::NIL));
+            }
             let f = vm.num_to_f64(args[0])?;
             Ok(vm.heap.alloc_f64(f.sqrt()))
         });
         self.def_builtin("SIN", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SIN requires 1 argument", Value::NIL));
+            }
             let f = vm.num_to_f64(args[0])?;
             Ok(vm.heap.alloc_f64(f.sin()))
         });
         self.def_builtin("COS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COS requires 1 argument", Value::NIL));
+            }
             let f = vm.num_to_f64(args[0])?;
             Ok(vm.heap.alloc_f64(f.cos()))
         });
         self.def_builtin("EXP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EXP requires 1 argument", Value::NIL));
+            }
             let f = vm.num_to_f64(args[0])?;
             Ok(vm.heap.alloc_f64(f.exp()))
         });
         self.def_builtin("LOG", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOG requires 1 or 2 arguments", Value::NIL));
+            }
             let f = vm.num_to_f64(args[0])?;
             let res = if let Some(&base) = args.get(1) {
                 f.log(vm.num_to_f64(base)?)
@@ -11463,6 +11514,9 @@ impl Vm {
         });
 
         self.def_builtin("ABS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ABS requires 1 argument", Value::NIL));
+            }
             if let Some(n) = vm.heap.get_bigint(args[0]) {
                 return Ok(vm.heap.alloc_bigint(n.abs()));
             }
@@ -11547,6 +11601,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, ControlSignal> {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOOR/TRUNCATE/CEILING requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let b = args
                 .get(1)
                 .copied()
@@ -11563,11 +11624,17 @@ impl Vm {
         self.def_builtin("CEILING", eval_div_builtin::<2>);
 
         self.def_builtin("MOD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MOD requires 2 arguments", Value::NIL));
+            }
             let (_, rv) = real_div_rem::<0>(vm, args[0], args[1])?;
             Ok(rv)
         });
 
         self.def_builtin("REM", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REM requires 2 arguments", Value::NIL));
+            }
             let (_, rv) = real_div_rem::<1>(vm, args[0], args[1])?;
             Ok(rv)
         });
@@ -11576,7 +11643,9 @@ impl Vm {
         self.def_builtin("LOGAND", |vm, args| {
             let mut acc = BigInt::from_i64(-1);
             for &a in args {
-                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                let n = vm.heap.get_bigint(a).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "LOGAND expects INTEGER", a)
+                })?;
                 acc = acc.bitand(&n);
             }
             Ok(vm.heap.alloc_bigint(acc))
@@ -11584,7 +11653,9 @@ impl Vm {
         self.def_builtin("LOGIOR", |vm, args| {
             let mut acc = BigInt::ZERO;
             for &a in args {
-                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                let n = vm.heap.get_bigint(a).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "LOGIOR expects INTEGER", a)
+                })?;
                 acc = acc.bitor(&n);
             }
             Ok(vm.heap.alloc_bigint(acc))
@@ -11592,18 +11663,35 @@ impl Vm {
         self.def_builtin("LOGXOR", |vm, args| {
             let mut acc = BigInt::ZERO;
             for &a in args {
-                let n = vm.heap.get_bigint(a).unwrap_or(BigInt::ZERO);
+                let n = vm.heap.get_bigint(a).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "LOGXOR expects INTEGER", a)
+                })?;
                 acc = acc.bitxor(&n);
             }
             Ok(vm.heap.alloc_bigint(acc))
         });
         self.def_builtin("LOGNOT", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGNOT requires 1 argument", Value::NIL));
+            }
+            let n = vm
+                .heap
+                .get_bigint(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNOT expects INTEGER", args[0]))?;
             Ok(vm.heap.alloc_bigint(n.bitnot()))
         });
         self.def_builtin("ASH", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
-            let shift = vm.heap.get_int(args[1]).unwrap_or(0);
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ASH requires 2 arguments", Value::NIL));
+            }
+            let n = vm
+                .heap
+                .get_bigint(args[0])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "ASH expects INTEGER", args[0]))?;
+            let shift = vm
+                .heap
+                .get_int(args[1])
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "ASH shift expects INTEGER", args[1]))?;
             let res = if shift >= 0 {
                 let bits = u32::try_from(shift).map_err(|_| {
                     vm.make_error("ARITHMETIC-ERROR", "ASH shift count too large", args[1])
@@ -11616,8 +11704,18 @@ impl Vm {
             Ok(vm.heap.alloc_bigint(res))
         });
 
-        self.def_builtin("1+", |vm, args| vm.num_add(args[0], Value::from_fixnum(1)));
-        self.def_builtin("1-", |vm, args| vm.num_sub(args[0], Value::from_fixnum(1)));
+        self.def_builtin("1+", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "1+ requires 1 argument", Value::NIL));
+            }
+            vm.num_add(args[0], Value::from_fixnum(1))
+        });
+        self.def_builtin("1-", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "1- requires 1 argument", Value::NIL));
+            }
+            vm.num_sub(args[0], Value::from_fixnum(1))
+        });
 
         fn numbers_equal(vm: &mut Vm, a: Value, b: Value) -> Result<bool, ControlSignal> {
             if let (Some((r1, i1)), Some((r2, i2))) =
@@ -11636,6 +11734,9 @@ impl Vm {
 
         // Numeric Comparisons (`=`, `/=`, `<`, `<=`, `>`, `>=`) across the entire Numerical Tower!
         self.def_builtin("=", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "= requires at least 1 argument", Value::NIL));
+            }
             for w in args.windows(2) {
                 if !numbers_equal(vm, w[0], w[1])? {
                     return Ok(Value::NIL);
@@ -11644,6 +11745,9 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("/=", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "/= requires at least 1 argument", Value::NIL));
+            }
             for (i, &a) in args.iter().enumerate() {
                 for &b in &args[i + 1..] {
                     if numbers_equal(vm, a, b)? {
@@ -11675,6 +11779,9 @@ impl Vm {
             }
         });
         self.def_builtin("<", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "< requires at least 1 argument", Value::NIL));
+            }
             for w in args.windows(2) {
                 if vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Less) {
                     return Ok(Value::NIL);
@@ -11683,6 +11790,9 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("<=", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "<= requires at least 1 argument", Value::NIL));
+            }
             for w in args.windows(2) {
                 if !matches!(
                     vm.num_partial_cmp(w[0], w[1])?,
@@ -11694,6 +11804,9 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin(">", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "> requires at least 1 argument", Value::NIL));
+            }
             for w in args.windows(2) {
                 if vm.num_partial_cmp(w[0], w[1])? != Some(std::cmp::Ordering::Greater) {
                     return Ok(Value::NIL);
@@ -11702,6 +11815,9 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin(">=", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", ">= requires at least 1 argument", Value::NIL));
+            }
             for w in args.windows(2) {
                 if !matches!(
                     vm.num_partial_cmp(w[0], w[1])?,
@@ -13983,6 +14099,9 @@ impl Vm {
             )
         });
         self.def_builtin("EVENP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EVENP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if let Some(n) = v.as_fixnum() {
                 return Ok(if (n & 1) == 0 { Value::T } else { Value::NIL });
@@ -13993,6 +14112,9 @@ impl Vm {
             Err(vm.make_error("TYPE-ERROR", "EVENP requires an integer", v))
         });
         self.def_builtin("ODDP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ODDP requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             if let Some(n) = v.as_fixnum() {
                 return Ok(if (n & 1) != 0 { Value::T } else { Value::NIL });
