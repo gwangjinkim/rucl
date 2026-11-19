@@ -2849,7 +2849,61 @@ impl Vm {
             vm.multiple_values = vec![qv, rv];
             Ok(qv)
         });
+        self.def_builtin("INTEGER-DECODE-FLOAT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "INTEGER-DECODE-FLOAT requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let bits = f.to_bits();
+                let sign = if (bits >> 31) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 23) & 0xFF) as i64;
+                let frac = i64::from(bits & 0x7F_FFFF);
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -149_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 23), exp_bits - 150)
+                };
+                let sv = Value::from_fixnum(sig);
+                let ev = Value::from_fixnum(exp);
+                let sg = Value::from_fixnum(sign);
+                vm.multiple_values = vec![sv, ev, sg];
+                return Ok(sv);
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let bits = d.to_bits();
+                let sign = if (bits >> 63) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 52) & 0x7FF) as i64;
+                let frac = (bits & 0x000F_FFFF_FFFF_FFFF) as i64;
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -1074_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 52), exp_bits - 1075)
+                };
+                let sv = Value::from_fixnum(sig);
+                let ev = Value::from_fixnum(exp);
+                let sg = Value::from_fixnum(sign);
+                vm.multiple_values = vec![sv, ev, sg];
+                return Ok(sv);
+            }
+            Err(vm.make_error("TYPE-ERROR", "INTEGER-DECODE-FLOAT expects a FLOAT", v))
+        });
         self.def_builtin("EQUALP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EQUALP requires 2 arguments", Value::NIL));
+            }
             let a = args[0];
             let b = args[1];
             let eq = if a == b {
@@ -2864,6 +2918,9 @@ impl Vm {
             Ok(if eq { Value::T } else { Value::NIL })
         });
         self.def_builtin("ELT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ELT requires 2 arguments", Value::NIL));
+            }
             let seq = args[0];
             let idx = args[1].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected non-negative index", args[1])

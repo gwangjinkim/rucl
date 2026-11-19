@@ -6081,7 +6081,13 @@ impl Vm {
                         .compute_row_major_index(arr, &subscripts)
                         .map_err(|m| self.make_error("ERROR", &m, arr))?;
                     let new_val = self.eval(val_expr, env)?;
-                    self.write_elem_place(arr, Value::from_fixnum(flat as i64), new_val, 0, p_items[2])
+                    self.write_elem_place(
+                        arr,
+                        Value::from_fixnum(flat as i64),
+                        new_val,
+                        0,
+                        p_items.get(2).copied().unwrap_or(p_items[1]),
+                    )
                 }
             }
             "CHAR" | "SCHAR" => {
@@ -11239,7 +11245,10 @@ impl Vm {
                 },
             )
         });
-        self.def_builtin("FUNCTIONP", |_, args| {
+        self.def_builtin("FUNCTIONP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FUNCTIONP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].tag() == Tag::Function {
                 Value::T
             } else {
@@ -12437,6 +12446,9 @@ impl Vm {
             let mut adjustable = false;
             let mut displaced_to: Option<Value> = None;
             let mut displaced_offset: usize = 0;
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to MAKE-ARRAY", Value::NIL));
+            }
             for pair in args[1..].as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
                     "INITIAL-ELEMENT" => init_elem = Some(pair[1]),
@@ -12663,6 +12675,9 @@ impl Vm {
             Ok(res)
         });
         self.def_builtin("ADJUST-ARRAY", |vm, args| {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to ADJUST-ARRAY", Value::NIL));
+            }
             let arr = args[0];
             let dim_arg = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
             let new_len = if let Some(n) = dim_arg.as_fixnum() {
