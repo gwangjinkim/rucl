@@ -747,6 +747,10 @@ pub struct Vm {
     pub(crate) struct_accessors: HashMap<SymbolId, (rucl_core::ClassId, u16, bool)>,
     /// Direct struct predicate metadata: `pred_sym -> ClassId.0`.
     pub(crate) struct_predicates: HashMap<SymbolId, u32>,
+    /// Open/closed mode for string-backed streams (`1` = input, `2` = output, `3` = closed).
+    pub(crate) string_stream_modes: HashMap<u32, u8>,
+    /// Explicitly closed compound/other stream values (`Value.0`).
+    pub(crate) closed_streams: std::collections::HashSet<u64>,
 }
 
 impl Default for Vm {
@@ -843,6 +847,8 @@ impl Vm {
             struct_predicates: HashMap::new(),
             active_catch_tags: Vec::new(),
             active_go_tags: Vec::new(),
+            string_stream_modes: HashMap::new(),
+            closed_streams: std::collections::HashSet::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1218,11 +1224,171 @@ impl Vm {
         }
     }
 
+    pub(crate) fn stream_compound_kind(&self, v: Value) -> Option<&'static str> {
+        let (0, v_idx) = v.as_vector()? else {
+            return None;
+        };
+        let SpecializedVector::General(items) = self.heap.vectors.get(v_idx as usize)? else {
+            return None;
+        };
+        if items.len() < 2 {
+            return None;
+        }
+        let tag_sym = items[0].as_symbol_raw()?;
+        if !self.heap.symbols.is_keyword(SymbolId(tag_sym))
+            || self.heap.symbols.name(SymbolId(tag_sym)) != "RUCL-STREAM"
+        {
+            return None;
+        }
+        let kind_sym = items[1].as_symbol_raw()?;
+        match self.heap.symbols.name(SymbolId(kind_sym)) {
+            "BROADCAST" => Some("BROADCAST"),
+            "CONCATENATED" => Some("CONCATENATED"),
+            "TWO-WAY" => Some("TWO-WAY"),
+            "ECHO" => Some("ECHO"),
+            "SYNONYM" => Some("SYNONYM"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_stream_value(&self, v: Value) -> bool {
+        if self.stream_compound_kind(v).is_some() {
+            return true;
+        }
+        if let Some((1, idx)) = v.as_vector()
+            && self.string_stream_modes.contains_key(&idx)
+        {
+            return true;
+        }
+        if let Some((cid, _)) = v.as_instance() {
+            return self
+                .heap
+                .symbols
+                .find_package("COMMON-LISP")
+                .and_then(|pkg| self.heap.symbols.find_in(pkg, "STREAM"))
+                .and_then(|sym| self.class_by_name.get(&sym).copied())
+                .is_some_and(|stream_cid| {
+                    cid == stream_cid || self.classes[cid.0 as usize].cpl.contains(&stream_cid)
+                });
+        }
+        false
+    }
+
+    pub(crate) fn is_input_stream(&self, v: Value) -> bool {
+        if let Some((1, idx)) = v.as_vector()
+            && let Some(&mode) = self.string_stream_modes.get(&idx)
+        {
+            return mode == 1;
+        }
+        if let Some(kind) = self.stream_compound_kind(v) {
+            return match kind {
+                "CONCATENATED" | "TWO-WAY" | "ECHO" => true,
+                "SYNONYM" => {
+                    if let Some((_, v_idx)) = v.as_vector()
+                        && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
+                        && let Some(sr) = items.get(2).and_then(|s| s.as_symbol_raw())
+                    {
+                        let target = self.heap.symbols.get(SymbolId(sr)).value;
+                        return self.is_input_stream(target);
+                    }
+                    false
+                }
+                _ => false,
+            };
+        }
+        self.is_stream_value(v)
+    }
+
+    pub(crate) fn is_output_stream(&self, v: Value) -> bool {
+        if let Some((1, idx)) = v.as_vector()
+            && let Some(&mode) = self.string_stream_modes.get(&idx)
+        {
+            return mode == 2;
+        }
+        if let Some(kind) = self.stream_compound_kind(v) {
+            return match kind {
+                "BROADCAST" | "TWO-WAY" | "ECHO" => true,
+                "SYNONYM" => {
+                    if let Some((_, v_idx)) = v.as_vector()
+                        && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
+                        && let Some(sr) = items.get(2).and_then(|s| s.as_symbol_raw())
+                    {
+                        let target = self.heap.symbols.get(SymbolId(sr)).value;
+                        return self.is_output_stream(target);
+                    }
+                    false
+                }
+                _ => false,
+            };
+        }
+        self.is_stream_value(v)
+    }
+
+    pub(crate) fn write_str_to_stream(&mut self, stream_opt: Option<Value>, s: &str) {
+        let mut target = match stream_opt {
+            None | Some(Value::NIL) => self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+            Some(Value::T) => self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+            Some(v) => v,
+        };
+        for _ in 0..8 {
+            if let Some(kind) = self.stream_compound_kind(target) {
+                if let Some((_, v_idx)) = target.as_vector()
+                    && let SpecializedVector::General(items) =
+                        self.heap.vectors[v_idx as usize].clone()
+                {
+                    match kind {
+                        "SYNONYM" => {
+                            if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
+                                target = self.heap.symbols.get(SymbolId(sr)).value;
+                                continue;
+                            }
+                            return;
+                        }
+                        "TWO-WAY" | "ECHO" => {
+                            if let Some(&out_s) = items.get(3) {
+                                target = out_s;
+                                continue;
+                            }
+                            return;
+                        }
+                        "BROADCAST" => {
+                            if let Some(&list_v) = items.get(2)
+                                && let Ok(subs) = self.heap.list_to_vec(list_v)
+                            {
+                                for sub in subs {
+                                    self.write_str_to_stream(Some(sub), s);
+                                }
+                            }
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            }
+            break;
+        }
+        if let Some((1, s_idx)) = target.as_vector()
+            && let Some(SpecializedVector::String(buf)) = self.heap.vectors.get_mut(s_idx as usize)
+        {
+            buf.push_str(s);
+            return;
+        }
+        self.stdout_capture.push_str(s);
+    }
+
     pub(crate) fn resolve_input_stream_idx(
         &mut self,
         stream_arg: Value,
     ) -> Result<Option<usize>, ControlSignal> {
-        let resolved = if stream_arg.is_nil() {
+        let mut resolved = if stream_arg.is_nil() {
             self.heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*STANDARD-INPUT*")
@@ -1235,8 +1401,47 @@ impl Vm {
         } else {
             stream_arg
         };
-        if resolved == Value::T || resolved.is_nil() {
-            return Ok(None);
+        for _ in 0..8 {
+            if resolved == Value::T || resolved.is_nil() {
+                return Ok(None);
+            }
+            if let Some(kind) = self.stream_compound_kind(resolved)
+                && let Some((_, v_idx)) = resolved.as_vector()
+                && let SpecializedVector::General(items) =
+                    self.heap.vectors[v_idx as usize].clone()
+            {
+                match kind {
+                    "SYNONYM" => {
+                        if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
+                            resolved = self.heap.symbols.get(SymbolId(sr)).value;
+                            continue;
+                        }
+                    }
+                    "TWO-WAY" | "ECHO" => {
+                        if let Some(&in_s) = items.get(2) {
+                            resolved = in_s;
+                            continue;
+                        }
+                    }
+                    "CONCATENATED" => {
+                        if let Some(&list_v) = items.get(2)
+                            && let Ok(subs) = self.heap.list_to_vec(list_v)
+                        {
+                            for sub in subs {
+                                if let Some(idx) = self.resolve_input_stream_idx(sub)?
+                                    && let SpecializedVector::String(buf) = &self.heap.vectors[idx]
+                                    && !buf.is_empty()
+                                {
+                                    return Ok(Some(idx));
+                                }
+                            }
+                            return Ok(None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            break;
         }
         if let Some((1, s_idx)) = resolved.as_vector()
             && matches!(
@@ -1245,6 +1450,9 @@ impl Vm {
             )
         {
             return Ok(Some(s_idx as usize));
+        }
+        if self.is_stream_value(resolved) {
+            return Ok(None);
         }
         Err(self.make_error("TYPE-ERROR", "Expected an input STREAM", stream_arg))
     }
@@ -2111,6 +2319,7 @@ impl Vm {
                 let init_s = self.heap.get_str(str_val).unwrap_or_default();
                 let stream_idx = self.heap.vectors.len() as u32;
                 self.heap.vectors.push(SpecializedVector::String(init_s));
+                self.string_stream_modes.insert(stream_idx, 1);
                 let stream_val = Value::from_vector(1, stream_idx);
                 let mut sub_env = env.clone();
                 sub_env.bind_var(stream_sym, stream_val);
@@ -2130,6 +2339,7 @@ impl Vm {
                 self.heap
                     .vectors
                     .push(SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(stream_idx, 2);
                 let stream_val = Value::from_vector(1, stream_idx);
                 let mut sub_env = env.clone();
                 sub_env.bind_var(stream_sym, stream_val);
@@ -2170,6 +2380,8 @@ impl Vm {
                 self.heap
                     .vectors
                     .push(SpecializedVector::String(initial_buf));
+                self.string_stream_modes
+                    .insert(stream_idx, if is_output { 2 } else { 1 });
                 let stream_val = Value::from_vector(1, stream_idx);
                 let mut sub_env = env.clone();
                 sub_env.bind_var(stream_sym, stream_val);
@@ -4806,6 +5018,15 @@ impl Vm {
                 }
             }
         }
+        for root_name in ["STRUCTURE-OBJECT", "SLOT-OBJECT", "T"] {
+            let r_val = self.heap.symbols.intern_cl(root_name);
+            let r_sym = SymbolId(r_val.as_symbol_raw().unwrap());
+            if let Some(&rcid) = self.class_by_name.get(&r_sym)
+                && !cpl.contains(&rcid)
+            {
+                cpl.push(rcid);
+            }
+        }
 
         // Skip optional leading docstring before slot specifications
         let slot_start = if parts.len() > 1 && self.heap.get_str(parts[1]).is_some() {
@@ -4958,6 +5179,15 @@ impl Vm {
                         default_initargs.push((dk, dt));
                     }
                 }
+            }
+        }
+        for root_name in ["STANDARD-OBJECT", "SLOT-OBJECT", "T"] {
+            let r_val = self.heap.symbols.intern_cl(root_name);
+            let r_sym = SymbolId(r_val.as_symbol_raw().unwrap());
+            if let Some(&rcid) = self.class_by_name.get(&r_sym)
+                && !cpl.contains(&rcid)
+            {
+                cpl.push(rcid);
             }
         }
 
@@ -5275,7 +5505,12 @@ impl Vm {
                 {
                     clean_params.push(spec_pair[0]);
                     if let Some(cls_raw) = spec_pair[1].as_symbol_raw() {
-                        specializers.push(self.class_by_name.get(&SymbolId(cls_raw)).copied());
+                        let cls_sym = SymbolId(cls_raw);
+                        if self.heap.symbols.name(cls_sym) == "T" {
+                            specializers.push(None);
+                        } else {
+                            specializers.push(self.class_by_name.get(&cls_sym).copied());
+                        }
                         eql_specializers.push(None);
                     } else if let Ok(eql_parts) = self.heap.list_to_vec(spec_pair[1])
                         && eql_parts.len() == 2
@@ -7361,6 +7596,12 @@ impl Vm {
                         && !self.heap.vector_adjustable(val)
                 }
                 "HASH-TABLE" => self.heap.hash_table_id(val).is_some(),
+                "STREAM" | "STRING-STREAM" | "FILE-STREAM" => self.is_stream_value(val),
+                "BROADCAST-STREAM" => self.stream_compound_kind(val) == Some("BROADCAST"),
+                "CONCATENATED-STREAM" => self.stream_compound_kind(val) == Some("CONCATENATED"),
+                "TWO-WAY-STREAM" => self.stream_compound_kind(val) == Some("TWO-WAY"),
+                "ECHO-STREAM" => self.stream_compound_kind(val) == Some("ECHO"),
+                "SYNONYM-STREAM" => self.stream_compound_kind(val) == Some("SYNONYM"),
                 "FUNCTION" => val.tag() == Tag::Function,
                 "COMPILED-FUNCTION" => match val.as_function() {
                     Some((1 | 2 | 4, _)) => true,
@@ -11205,22 +11446,18 @@ impl Vm {
             )
         });
         self.def_builtin("STREAMP", |vm, args| {
-            let Some(v) = args.first().copied() else {
-                return Ok(Value::NIL);
-            };
-            if let Some((cid, _)) = v.as_instance() {
-                let is_stream = vm
-                    .heap
-                    .symbols
-                    .find_package("COMMON-LISP")
-                    .and_then(|pkg| vm.heap.symbols.find_in(pkg, "STREAM"))
-                    .and_then(|sym| vm.class_by_name.get(&sym).copied())
-                    .is_some_and(|stream_cid| {
-                        cid == stream_cid || vm.classes[cid.0 as usize].cpl.contains(&stream_cid)
-                    });
-                return Ok(if is_stream { Value::T } else { Value::NIL });
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "STREAMP requires 1 argument",
+                    Value::NIL,
+                ));
             }
-            Ok(Value::NIL)
+            Ok(if vm.is_stream_value(args[0]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
         self.def_builtin("STREAM-ERROR-STREAM", |vm, args| {
             let Some(c) = args.first().copied() else {
@@ -12185,6 +12422,38 @@ impl Vm {
                 ));
             }
             let dest = args[0];
+            if args[1].tag() == Tag::Function {
+                if dest.is_nil() {
+                    let s_idx = vm.heap.vectors.len() as u32;
+                    vm.heap
+                        .vectors
+                        .push(SpecializedVector::String(String::new()));
+                    vm.string_stream_modes.insert(s_idx, 2);
+                    let s_val = Value::from_vector(1, s_idx);
+                    let mut call_args = Vec::with_capacity(args.len() - 1);
+                    call_args.push(s_val);
+                    call_args.extend_from_slice(&args[2..]);
+                    vm.call_function_fast(args[1], &call_args)?;
+                    let out = match vm.heap.vectors.get_mut(s_idx as usize) {
+                        Some(SpecializedVector::String(s)) => std::mem::take(s),
+                        _ => String::new(),
+                    };
+                    return Ok(vm.heap.alloc_owned_str(out));
+                }
+                let out_stream = if dest == Value::T {
+                    vm.heap
+                        .symbols
+                        .find_in(vm.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
+                        .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value)
+                } else {
+                    dest
+                };
+                let mut call_args = Vec::with_capacity(args.len() - 1);
+                call_args.push(out_stream);
+                call_args.extend_from_slice(&args[2..]);
+                vm.call_function_fast(args[1], &call_args)?;
+                return Ok(Value::NIL);
+            }
             let Some((out, _, _)) = vm
                 .heap
                 .with_str(args[1], |fmt_str| vm.format_control(fmt_str, &args[2..]))
@@ -12197,27 +12466,16 @@ impl Vm {
             };
             if dest.is_nil() {
                 Ok(vm.heap.alloc_owned_str(out))
-            } else if let Some((1, s_idx)) = dest.as_vector() {
-                if let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx as usize] {
-                    buf.push_str(&out);
-                }
-                Ok(Value::NIL)
             } else {
-                vm.stdout_capture.push_str(&out);
+                let target = if dest == Value::T { None } else { Some(dest) };
+                vm.write_str_to_stream(target, &out);
                 Ok(Value::NIL)
             }
         });
 
         // Stream & String I/O (`PRINC`, `PRIN1`, `PRINT`, `TERPRI`, `WRITE-STRING`, `WRITE-CHAR`, `WRITE-LINE`, ...)
         fn write_to_stream(vm: &mut Vm, stream_opt: Option<Value>, s: &str) {
-            if let Some(stream) = stream_opt
-                && let Some((1, s_idx)) = stream.as_vector()
-                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx as usize]
-            {
-                buf.push_str(s);
-                return;
-            }
-            vm.stdout_capture.push_str(s);
+            vm.write_str_to_stream(stream_opt, s);
         }
         fn princ_value_str(vm: &Vm, val: Value) -> String {
             if let Some((cid, inst_idx)) = val.as_instance()
@@ -12569,6 +12827,7 @@ impl Vm {
             let slice: String = raw_s.chars().skip(start).take(end - start).collect();
             let idx = vm.heap.vectors.len() as u32;
             vm.heap.vectors.push(SpecializedVector::String(slice));
+            vm.string_stream_modes.insert(idx, 1);
             Ok(Value::from_vector(1, idx))
         });
         self.def_builtin("MAKE-STRING-OUTPUT-STREAM", |vm, _args| {
@@ -12576,6 +12835,7 @@ impl Vm {
             vm.heap
                 .vectors
                 .push(SpecializedVector::String(String::new()));
+            vm.string_stream_modes.insert(idx, 2);
             Ok(Value::from_vector(1, idx))
         });
         self.def_builtin("GET-OUTPUT-STREAM-STRING", |vm, args| {
@@ -13790,6 +14050,280 @@ impl Vm {
             } else {
                 Value::NIL
             })
+        });
+
+        self.def_builtin("SLOT-EXISTS-P", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SLOT-EXISTS-P requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some(slot_raw) = args[1].as_symbol_raw() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "SLOT-EXISTS-P expects a SYMBOL slot name",
+                    args[1],
+                ));
+            };
+            let slot_sym = SymbolId(slot_raw);
+            let exists = args[0].as_instance().is_some_and(|(class_id, _)| {
+                vm.classes
+                    .get(class_id.0 as usize)
+                    .is_some_and(|meta| meta.slots.iter().any(|(s, _, _)| *s == slot_sym))
+            });
+            Ok(if exists { Value::T } else { Value::NIL })
+        });
+
+        self.def_builtin("SLOT-MAKUNBOUND", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SLOT-MAKUNBOUND requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let (class_id, _) = args[0]
+                .as_instance()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", args[0]))?;
+            let Some(slot_raw) = args[1].as_symbol_raw() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "SLOT-MAKUNBOUND expects a SYMBOL slot name",
+                    args[1],
+                ));
+            };
+            let slot_sym = SymbolId(slot_raw);
+            let meta = &vm.classes[class_id.0 as usize];
+            let slot_idx = meta
+                .slots
+                .iter()
+                .position(|(s, _, _)| *s == slot_sym)
+                .ok_or_else(|| {
+                    vm.make_error("SLOT-MISSING", "Missing slot on instance", args[1])
+                })?;
+            vm.heap.set_instance_slot(args[0], slot_idx, Value::UNBOUND);
+            Ok(args[0])
+        });
+
+        self.def_builtin("ALLOCATE-INSTANCE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ALLOCATE-INSTANCE requires a class and initarg pairs",
+                    Value::NIL,
+                ));
+            }
+            let Some(cls_raw) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "ALLOCATE-INSTANCE expects a class symbol",
+                    args[0],
+                ));
+            };
+            let class_sym = SymbolId(cls_raw);
+            let Some(&class_id) = vm.class_by_name.get(&class_sym) else {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Unknown class in ALLOCATE-INSTANCE",
+                    args[0],
+                ));
+            };
+            let n_slots = vm.classes[class_id.0 as usize].slots.len();
+            Ok(vm
+                .heap
+                .alloc_instance(class_id, vec![Value::UNBOUND; n_slots]))
+        });
+
+        self.def_builtin("ENSURE-GENERIC-FUNCTION", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ENSURE-GENERIC-FUNCTION requires function-name and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let Some(fn_raw) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "ENSURE-GENERIC-FUNCTION expects a symbol function-name",
+                    args[0],
+                ));
+            };
+            let sym = SymbolId(fn_raw);
+            let gf_idx = vm.ensure_generic_function(sym);
+            let gf_val = Value::from_function(3, gf_idx);
+            vm.heap.symbols.get_mut(sym).function = gf_val;
+            Ok(gf_val)
+        });
+
+        self.def_builtin("COMPUTE-APPLICABLE-METHODS", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COMPUTE-APPLICABLE-METHODS requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some((3, gf_idx)) = args[0].as_function() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected a GENERIC-FUNCTION",
+                    args[0],
+                ));
+            };
+            let call_args = vm
+                .heap
+                .list_to_vec(args[1])
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
+            let arg_cids: Vec<Option<rucl_core::ClassId>> = call_args
+                .iter()
+                .map(|&v| {
+                    v.as_instance()
+                        .map(|(cid, _)| cid)
+                        .or_else(|| vm.builtin_class_id(v))
+                })
+                .collect();
+            let methods = vm.generics[gf_idx as usize].methods.clone();
+            let mut applicable: Vec<(Vec<usize>, Value)> = Vec::new();
+            for m in &methods {
+                let req_len = m.specializers.len();
+                if call_args.len() < req_len {
+                    continue;
+                }
+                let mut ranks = Vec::with_capacity(req_len);
+                let mut matches_all = true;
+                for i in 0..req_len {
+                    if let Some(eql_val) = m.eql_specializers[i] {
+                        if vm.values_eql(call_args[i], eql_val) {
+                            ranks.push(0);
+                        } else {
+                            matches_all = false;
+                            break;
+                        }
+                    } else if let Some(req_cid) = m.specializers[i] {
+                        let Some(arg_cid) = arg_cids[i] else {
+                            matches_all = false;
+                            break;
+                        };
+                        if let Some(pos) = vm.classes[arg_cid.0 as usize]
+                            .cpl
+                            .iter()
+                            .position(|&c| c == req_cid)
+                        {
+                            ranks.push(pos + 1);
+                        } else {
+                            matches_all = false;
+                            break;
+                        }
+                    } else {
+                        ranks.push(usize::MAX);
+                    }
+                }
+                if matches_all {
+                    applicable.push((ranks, m.closure));
+                }
+            }
+            applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let closures: Vec<Value> = applicable.into_iter().map(|(_, c)| c).collect();
+            Ok(vm.heap.list(&closures))
+        });
+
+        self.def_builtin("REMOVE-METHOD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "REMOVE-METHOD requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some((3, gf_idx)) = args[0].as_function() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected a GENERIC-FUNCTION",
+                    args[0],
+                ));
+            };
+            if let Some(g) = vm.generics.get_mut(gf_idx as usize) {
+                g.methods.retain(|m| m.closure != args[1]);
+                g.dispatch_cache.clear();
+                g.gf_epoch = g.gf_epoch.wrapping_add(1);
+            }
+            Ok(args[0])
+        });
+
+        self.def_builtin("ADD-METHOD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ADD-METHOD requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            if args[0].as_function().is_none_or(|(k, _)| k != 3) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected a GENERIC-FUNCTION",
+                    args[0],
+                ));
+            }
+            Ok(args[0])
+        });
+
+        self.def_builtin("METHOD-QUALIFIERS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "METHOD-QUALIFIERS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if let Some((0, v_idx)) = args[0].as_vector()
+                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
+                && vec.len() >= 3
+                && let Some(tag_raw) = vec[0].as_symbol_raw()
+                && vm.heap.symbols.is_keyword(SymbolId(tag_raw))
+                && vm.heap.symbols.name(SymbolId(tag_raw)) == "RUCL-METHOD"
+            {
+                if vec[2].is_nil() {
+                    return Ok(Value::NIL);
+                }
+                let q = vec[2];
+                return Ok(vm.heap.list(&[q]));
+            }
+            for g in &vm.generics {
+                if let Some(m) = g.methods.iter().find(|m| m.closure == args[0]) {
+                    return Ok(match m.qualifier {
+                        MethodQualifier::Primary => Value::NIL,
+                        MethodQualifier::Before => {
+                            let kw = vm.heap.symbols.intern(":BEFORE");
+                            vm.heap.list(&[kw])
+                        }
+                        MethodQualifier::After => {
+                            let kw = vm.heap.symbols.intern(":AFTER");
+                            vm.heap.list(&[kw])
+                        }
+                        MethodQualifier::Around => {
+                            let kw = vm.heap.symbols.intern(":AROUND");
+                            vm.heap.list(&[kw])
+                        }
+                    });
+                }
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a METHOD", args[0]))
+        });
+
+        self.def_builtin("MAKE-LOAD-FORM-SAVING-SLOTS", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-LOAD-FORM-SAVING-SLOTS requires object and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let quote_sym = vm.heap.symbols.intern_cl("QUOTE");
+            Ok(vm.heap.list(&[quote_sym, args[0]]))
         });
 
         self.def_builtin("NEXT-METHOD-P", |vm, _| {
@@ -15668,18 +16202,10 @@ impl Vm {
             }
             Ok(Value::NIL)
         });
-        self.def_builtin_in_pkg("SB-MOP", "METHOD-QUALIFIERS", |vm, args| {
-            let m = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = m.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-                && !vec[2].is_nil()
-            {
-                let q = vec[2];
-                return Ok(vm.heap.list(&[q]));
-            }
-            Ok(Value::NIL)
-        });
+        if let Some(pkg_id) = self.heap.symbols.find_package("SB-MOP") {
+            let sym = self.heap.symbols.intern_in(pkg_id, "METHOD-QUALIFIERS");
+            self.heap.symbols.export(pkg_id, sym);
+        }
 
         // Additional `SB-EXT`, `SB-SYS`, `SB-ALIEN`, and `CFFI` compatibility!
         self.def_builtin_in_pkg("SB-EXT", "RESTRICT-COMPILER-POLICY", |_, _| Ok(Value::NIL));

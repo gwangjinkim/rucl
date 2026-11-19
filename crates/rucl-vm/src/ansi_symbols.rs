@@ -2721,7 +2721,7 @@ impl Vm {
             vm.multiple_values = vec![d_list, v_list, s_list, writer, reader];
             Ok(d_list)
         });
-        self.def_builtin("DOCUMENTATION", |vm, args| {
+        let documentation_fn: crate::BuiltinFn = |vm, args| {
             if args.len() != 2 {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
@@ -2735,6 +2735,716 @@ impl Vm {
                 Some(s) => vm.heap.alloc_str(&s),
                 None => Value::NIL,
             })
+        };
+        self.def_builtin("DOCUMENTATION", documentation_fn);
+        self.def_builtin_in_pkg("RUCL", "%DOCUMENTATION", documentation_fn);
+        self.def_builtin_in_pkg("RUCL", "%FORMAT-TO-STREAM", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "%FORMAT-TO-STREAM requires stream, control, and arg-list",
+                    Value::NIL,
+                ));
+            }
+            let stream_val = args[0];
+            let ctrl_val = args[1];
+            let arg_list = args[2];
+            let items = vm
+                .heap
+                .list_to_vec(arg_list)
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, arg_list))?;
+            let Some((out, consumed, _)) = vm
+                .heap
+                .with_str(ctrl_val, |fmt_str| vm.format_control(fmt_str, &items))
+            else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "FORMATTER control must be a STRING",
+                    ctrl_val,
+                ));
+            };
+            let target = if stream_val == Value::T {
+                None
+            } else {
+                Some(stream_val)
+            };
+            vm.write_str_to_stream(target, &out);
+            let mut cur = arg_list;
+            for _ in 0..consumed {
+                if let Some(cid) = cur.as_cons() {
+                    cur = vm.heap.conses.cdr(cid);
+                } else {
+                    cur = Value::NIL;
+                    break;
+                }
+            }
+            Ok(cur)
+        });
+
+        // Printer & Pretty-Printer Builtins
+        self.def_builtin("WRITE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WRITE requires an object and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let mut stream_opt: Option<Value> = None;
+            let mut escape = true;
+            for pair in args[1..].as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "STREAM" => stream_opt = Some(pair[1]),
+                    "ESCAPE" => escape = !pair[1].is_nil(),
+                    _ => {}
+                }
+            }
+            let s = if escape {
+                vm.heap.prin1(obj)
+            } else {
+                vm.heap.princ(obj)
+            };
+            vm.write_str_to_stream(stream_opt, &s);
+            Ok(obj)
+        });
+        self.def_builtin("PPRINT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = format!("\n{}", vm.heap.prin1(args[0]));
+            vm.write_str_to_stream(args.get(1).copied(), &s);
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        let pprint_seq_fn: crate::BuiltinFn = |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-LINEAR/PPRINT-FILL requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.heap.prin1(args[1]);
+            vm.write_str_to_stream(Some(args[0]), &s);
+            Ok(Value::NIL)
+        };
+        self.def_builtin("PPRINT-LINEAR", pprint_seq_fn);
+        self.def_builtin("PPRINT-FILL", pprint_seq_fn);
+        self.def_builtin("PPRINT-TABULAR", |vm, args| {
+            if args.len() < 2 || args.len() > 5 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-TABULAR requires 2 to 5 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.heap.prin1(args[1]);
+            vm.write_str_to_stream(Some(args[0]), &s);
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-NEWLINE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-NEWLINE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let kind = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(
+                kind,
+                Some("LINEAR" | "FILL" | "MISER" | "MANDATORY")
+            ) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-NEWLINE kind must be :LINEAR, :FILL, :MISER, or :MANDATORY",
+                    args[0],
+                ));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-INDENT", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-INDENT requires 2 or 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let rel = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(rel, Some("BLOCK" | "CURRENT")) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-INDENT relative-to must be :BLOCK or :CURRENT",
+                    args[0],
+                ));
+            }
+            let _ = vm.num_to_f64(args[1])?;
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-TAB", |vm, args| {
+            if args.len() < 3 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-TAB requires 3 or 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            let kind = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(
+                kind,
+                Some("LINE" | "SECTION" | "LINE-RELATIVE" | "SECTION-RELATIVE")
+            ) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Invalid PPRINT-TAB kind",
+                    args[0],
+                ));
+            }
+            if args[1].as_fixnum().is_none_or(|n| n < 0)
+                || args[2].as_fixnum().is_none_or(|n| n < 0)
+            {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-TAB colnum and colinc must be non-negative integers",
+                    args[1],
+                ));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("COPY-PPRINT-DISPATCH", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COPY-PPRINT-DISPATCH takes 0 or 1 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("PPRINT-DISPATCH", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-DISPATCH requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.multiple_values = vec![Value::NIL, Value::NIL];
+            Ok(Value::NIL)
+        });
+        self.def_builtin("SET-PPRINT-DISPATCH", |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SET-PPRINT-DISPATCH requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(Value::NIL)
+        });
+
+        // Stream, File & Reader Builtins
+        self.def_builtin("CLOSE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CLOSE requires stream and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let s = args[0];
+            if !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", s));
+            }
+            if let Some((1, idx)) = s.as_vector() {
+                let prev = vm.string_stream_modes.insert(idx, 3);
+                return Ok(if prev == Some(3) { Value::NIL } else { Value::T });
+            }
+            let was_open = vm.closed_streams.insert(s.0);
+            Ok(if was_open { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("INPUT-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INPUT-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(if vm.is_input_stream(args[0]) { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("OUTPUT-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "OUTPUT-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(if vm.is_output_stream(args[0]) { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("INTERACTIVE-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INTERACTIVE-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("OPEN-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "OPEN-STREAM-P requires 1 argument", Value::NIL));
+            }
+            let s = args[0];
+            if !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", s));
+            }
+            if let Some((1, idx)) = s.as_vector()
+                && let Some(&mode) = vm.string_stream_modes.get(&idx)
+            {
+                return Ok(if mode != 3 { Value::T } else { Value::NIL });
+            }
+            Ok(if !vm.closed_streams.contains(&s.0) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("STREAM-ELEMENT-TYPE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STREAM-ELEMENT-TYPE requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(vm.heap.symbols.intern_cl("CHARACTER"))
+        });
+        self.def_builtin("CLEAR-INPUT", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CLEAR-INPUT takes at most 1 argument", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("MAKE-BROADCAST-STREAM", |vm, args| {
+            for &s in args {
+                if !vm.is_stream_value(s) || !vm.is_output_stream(s) {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", s));
+                }
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":BROADCAST");
+            let list = vm.heap.list(args);
+            Ok(vm.heap.alloc_vector(vec![tag, kind, list]))
+        });
+        self.def_builtin("BROADCAST-STREAM-STREAMS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BROADCAST-STREAM-STREAMS requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("BROADCAST")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a BROADCAST-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-CONCATENATED-STREAM", |vm, args| {
+            for &s in args {
+                if !vm.is_stream_value(s) || !vm.is_input_stream(s) {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", s));
+                }
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":CONCATENATED");
+            let list = vm.heap.list(args);
+            Ok(vm.heap.alloc_vector(vec![tag, kind, list]))
+        });
+        self.def_builtin("CONCATENATED-STREAM-STREAMS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CONCATENATED-STREAM-STREAMS requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("CONCATENATED")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a CONCATENATED-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-TWO-WAY-STREAM", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-TWO-WAY-STREAM requires 2 arguments", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_input_stream(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", args[1]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":TWO-WAY");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0], args[1]]))
+        });
+        self.def_builtin("TWO-WAY-STREAM-INPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TWO-WAY-STREAM-INPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("TWO-WAY")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a TWO-WAY-STREAM", args[0]))
+        });
+        self.def_builtin("TWO-WAY-STREAM-OUTPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TWO-WAY-STREAM-OUTPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("TWO-WAY")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[3]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a TWO-WAY-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-ECHO-STREAM", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-ECHO-STREAM requires 2 arguments", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_input_stream(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", args[1]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":ECHO");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0], args[1]]))
+        });
+        self.def_builtin("ECHO-STREAM-INPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ECHO-STREAM-INPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("ECHO")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected an ECHO-STREAM", args[0]))
+        });
+        self.def_builtin("ECHO-STREAM-OUTPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ECHO-STREAM-OUTPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("ECHO")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[3]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected an ECHO-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-SYNONYM-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-SYNONYM-STREAM requires 1 argument", Value::NIL));
+            }
+            if !args[0].is_symbol() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a SYMBOL", args[0]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":SYNONYM");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0]]))
+        });
+        self.def_builtin("SYNONYM-STREAM-SYMBOL", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYNONYM-STREAM-SYMBOL requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("SYNONYM")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a SYNONYM-STREAM", args[0]))
+        });
+        self.def_builtin("WRITE-SEQUENCE", Vm::eval_write_sequence);
+        self.def_builtin("READ-SEQUENCE", Vm::eval_read_sequence);
+        self.def_builtin("READ-BYTE", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "READ-BYTE requires 1 to 3 arguments", Value::NIL));
+            }
+            let stream_val = args[0];
+            let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+            let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+                && let rucl_core::SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
+                && let Some(ch) = buf.chars().next()
+            {
+                buf.drain(..ch.len_utf8());
+                return Ok(Value::from_fixnum(i64::from(ch as u32 & 0xFF)));
+            }
+            if eof_error_p {
+                Err(vm.make_error("END-OF-FILE", "End of file in READ-BYTE", stream_val))
+            } else {
+                Ok(eof_value)
+            }
+        });
+        self.def_builtin("WRITE-BYTE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "WRITE-BYTE requires 2 arguments", Value::NIL));
+            }
+            if !vm.heap.is_integer(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected INTEGER in WRITE-BYTE", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected output STREAM in WRITE-BYTE", args[1]));
+            }
+            Ok(args[0])
+        });
+        self.def_builtin("DIRECTORY", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIRECTORY requires pathspec and keyword pairs", Value::NIL));
+            }
+            let p = vm.heap.get_str(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pathname designator in DIRECTORY", args[0])
+            })?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            if p.contains('*') || p.contains('?') {
+                let dir = resolved
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let mut out = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        if let Ok(canon) = std::fs::canonicalize(entry.path()) {
+                            out.push(vm.heap.alloc_str(&canon.to_string_lossy()));
+                        }
+                    }
+                }
+                return Ok(vm.heap.list(&out));
+            }
+            if resolved.exists()
+                && let Ok(canon) = std::fs::canonicalize(&resolved)
+            {
+                let v = vm.heap.alloc_str(&canon.to_string_lossy());
+                return Ok(vm.heap.list(&[v]));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("READ-DELIMITED-LIST", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "READ-DELIMITED-LIST requires 1 to 3 arguments", Value::NIL));
+            }
+            let delim = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER delimiter", args[0]))?;
+            let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let mut items = Vec::new();
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)? {
+                loop {
+                    let snapshot = match &vm.heap.vectors[s_idx] {
+                        rucl_core::SpecializedVector::String(s) => s.clone(),
+                        _ => String::new(),
+                    };
+                    let trimmed = snapshot.trim_start();
+                    let ws_bytes = snapshot.len() - trimmed.len();
+                    if let Some(first) = trimmed.chars().next() {
+                        if first == delim {
+                            if let rucl_core::SpecializedVector::String(buf) =
+                                &mut vm.heap.vectors[s_idx]
+                            {
+                                buf.drain(..ws_bytes + first.len_utf8());
+                            }
+                            break;
+                        }
+                        if let Some((val, consumed)) = vm.read_one_from_str(trimmed, false)? {
+                            if let rucl_core::SpecializedVector::String(buf) =
+                                &mut vm.heap.vectors[s_idx]
+                            {
+                                let total = (ws_bytes + consumed).min(buf.len());
+                                buf.drain(..total);
+                            }
+                            items.push(val);
+                            continue;
+                        }
+                    }
+                    return Err(vm.make_error(
+                        "END-OF-FILE",
+                        "Unexpected EOF in READ-DELIMITED-LIST",
+                        stream_val,
+                    ));
+                }
+            }
+            Ok(vm.heap.list(&items))
+        });
+
+        // Environment & Time Builtins
+        self.def_builtin("SLEEP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SLEEP requires 1 argument", Value::NIL));
+            }
+            let secs = vm.num_to_f64(args[0])?;
+            if secs < 0.0 || secs.is_nan() {
+                return Err(vm.make_error("TYPE-ERROR", "SLEEP expects non-negative REAL", args[0]));
+            }
+            if secs > 0.0 && secs < 0.05 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("APROPOS-LIST", |vm, args| {
+            vm.eval_apropos(args, true)
+        });
+        self.def_builtin("APROPOS", |vm, args| {
+            let _ = vm.eval_apropos(args, false)?;
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        self.def_builtin("USER-HOMEDIR-PATHNAME", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "USER-HOMEDIR-PATHNAME takes at most 1 argument", Value::NIL));
+            }
+            let mut home = std::env::var("HOME").unwrap_or_else(|_| "/tmp/".to_string());
+            if !home.ends_with('/') {
+                home.push('/');
+            }
+            Ok(vm.heap.alloc_str(&home))
+        });
+        self.def_builtin("ROOM", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ROOM takes at most 1 argument", Value::NIL));
+            }
+            if let Some(&arg) = args.first()
+                && !arg.is_nil()
+                && arg != Value::T
+                && vm.designator_str(arg) != "DEFAULT"
+            {
+                return Err(vm.make_error("TYPE-ERROR", "ROOM expects NIL, T, or :DEFAULT", arg));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("INSPECT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INSPECT requires 1 argument", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("DESCRIBE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DESCRIBE requires 1 or 2 arguments", Value::NIL));
+            }
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LISP-IMPLEMENTATION-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LISP-IMPLEMENTATION-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("RUCL"))
+        });
+        self.def_builtin("LISP-IMPLEMENTATION-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LISP-IMPLEMENTATION-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("0.1.0"))
+        });
+        self.def_builtin("SOFTWARE-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SOFTWARE-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::OS))
+        });
+        self.def_builtin("SOFTWARE-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SOFTWARE-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("24.0"))
+        });
+        self.def_builtin("MACHINE-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::ARCH))
+        });
+        self.def_builtin("MACHINE-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::ARCH))
+        });
+        self.def_builtin("MACHINE-INSTANCE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-INSTANCE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("localhost"))
+        });
+        self.def_builtin("SHORT-SITE-NAME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SHORT-SITE-NAME takes 0 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LONG-SITE-NAME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LONG-SITE-NAME takes 0 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("GET-UNIVERSAL-TIME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-UNIVERSAL-TIME takes 0 arguments", Value::NIL));
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                + 2_208_988_800;
+            Ok(Value::from_fixnum(secs as i64))
+        });
+        let internal_time_fn: crate::BuiltinFn = |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-INTERNAL-*-TIME takes 0 arguments", Value::NIL));
+            }
+            let us = vm.start_instant.elapsed().as_micros() as i64;
+            Ok(Value::from_fixnum(us))
+        };
+        self.def_builtin("GET-INTERNAL-REAL-TIME", internal_time_fn);
+        self.def_builtin("GET-INTERNAL-RUN-TIME", internal_time_fn);
+        self.def_builtin("DECODE-UNIVERSAL-TIME", Vm::eval_decode_universal_time);
+        self.def_builtin("ENCODE-UNIVERSAL-TIME", Vm::eval_encode_universal_time);
+        self.def_builtin("GET-DECODED-TIME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-DECODED-TIME takes 0 arguments", Value::NIL));
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                + 2_208_988_800;
+            vm.eval_decode_universal_time(&[Value::from_fixnum(secs as i64)])
         });
         self.def_builtin("CONSTANTLY", |vm, args| {
             let val = args.first().copied().unwrap_or(Value::NIL);
@@ -4779,6 +5489,34 @@ impl Vm {
                  (setf (gethash ',name *method-combinations*) ',args)
                  ',name))
 
+            (defmacro with-open-stream ((var stream) &body body)
+              `(let ((,var ,stream))
+                 (unwind-protect (progn ,@body)
+                   (close ,var))))
+
+            (defmacro formatter (control-string)
+              (let ((stream (gensym "STREAM"))
+                    (args (gensym "ARGS")))
+                `(lambda (,stream &rest ,args)
+                   (rucl::%format-to-stream ,stream ,control-string ,args))))
+
+            (defmacro with-accessors (slot-entries instance-form &body body)
+              (let ((inst (gensym "INST")))
+                `(let ((,inst ,instance-form))
+                   (symbol-macrolet
+                       ,(mapcar (lambda (entry)
+                                  (list (car entry) (list (cadr entry) inst)))
+                                slot-entries)
+                     ,@body))))
+
+            (defmacro time (form) form)
+
+            (defmacro loop-finish () '(return nil))
+
+            (defgeneric documentation (x doc-type))
+            (defmethod documentation ((x t) (doc-type t))
+              (rucl::%documentation x doc-type))
+
             (let ((s (make-instance 'stream)))
               (setq *standard-input* s
                     *standard-output* s
@@ -6017,5 +6755,250 @@ impl Vm {
         };
         self.multiple_values = vec![qv, rv];
         Ok(qv)
+    }
+
+    fn eval_write_sequence(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WRITE-SEQUENCE requires sequence, stream, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let stream = args[1];
+        if !self.is_stream_value(stream) || !self.is_output_stream(stream) {
+            return Err(self.make_error("TYPE-ERROR", "Expected output STREAM", stream));
+        }
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let elems = self.sequence_elements(seq)?;
+        let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let mut out = String::new();
+        for &v in &elems[start..end] {
+            if let Some(ch) = v.as_char() {
+                out.push(ch);
+            } else {
+                out.push_str(&self.heap.princ(v));
+            }
+        }
+        self.write_str_to_stream(Some(stream), &out);
+        Ok(seq)
+    }
+
+    fn eval_read_sequence(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "READ-SEQUENCE requires sequence, stream, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let stream = args[1];
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let len = self.sequence_elements(seq)?.len();
+        let (start, end) = self.parse_seq_bounds(len, start_val, end_val, seq)?;
+        let s_idx = self.resolve_input_stream_idx(stream)?;
+        let Some(s_idx) = s_idx else {
+            return Ok(Value::from_fixnum(start as i64));
+        };
+        let mut read_chars = Vec::new();
+        if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+            let need = end - start;
+            let mut drain_bytes = 0usize;
+            for ch in buf.chars().take(need) {
+                read_chars.push(ch);
+                drain_bytes += ch.len_utf8();
+            }
+            buf.drain(..drain_bytes);
+        }
+        let count = read_chars.len();
+        if seq.is_list() {
+            let mut cur = seq;
+            let mut idx = 0usize;
+            while idx < start + count
+                && let Some(cid) = cur.as_cons()
+            {
+                if idx >= start {
+                    self.heap
+                        .conses
+                        .set_car(cid, Value::from_char(read_chars[idx - start]));
+                }
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+        } else {
+            for (offset, ch) in read_chars.into_iter().enumerate() {
+                let _ = self.write_array_elem(seq, start + offset, Value::from_char(ch), seq);
+            }
+        }
+        Ok(Value::from_fixnum((start + count) as i64))
+    }
+
+    fn eval_apropos(
+        &mut self,
+        args: &[Value],
+        want_list: bool,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "APROPOS/APROPOS-LIST requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let needle = self.string_designator_exact(args[0])?;
+        let pkg_filter = match args.get(1) {
+            None | Some(&Value::NIL) => None,
+            Some(&p) => {
+                let Some(pid) = self.resolve_package_id(p) else {
+                    return Err(self.make_error(
+                        "PACKAGE-ERROR",
+                        &format!("Package {} not found", self.heap.prin1(p)),
+                        p,
+                    ));
+                };
+                Some(pid)
+            }
+        };
+        let ids = if let Some(pid) = pkg_filter {
+            self.heap.symbols.package_symbols(pid)
+        } else {
+            self.heap.symbols.all_interned_symbols()
+        };
+        let mut matched = Vec::new();
+        for sid in ids {
+            if self.heap.symbols.name(sid).contains(&needle) {
+                matched.push(Value::from_symbol_raw(sid.0));
+            }
+        }
+        if want_list {
+            Ok(self.heap.list(&matched))
+        } else {
+            Ok(Value::NIL)
+        }
+    }
+
+    fn eval_decode_universal_time(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DECODE-UNIVERSAL-TIME requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let ut = args[0]
+            .as_fixnum()
+            .or_else(|| self.heap.get_bigint(args[0]).and_then(|b| b.to_i64()))
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| {
+                self.make_error("TYPE-ERROR", "Expected non-negative universal time", args[0])
+            })?;
+        let (tz_val, tz_secs) = match args.get(1) {
+            None | Some(&Value::NIL) => (Value::from_fixnum(0), 0_i64),
+            Some(&tv) => {
+                let f = self.num_to_f64(tv)?;
+                (tv, (f * 3600.0).round() as i64)
+            }
+        };
+        let local_ut = ut - tz_secs;
+        let unix_secs = local_ut - 2_208_988_800;
+        let days_since_unix = unix_secs.div_euclid(86_400);
+        let rem_secs = unix_secs.rem_euclid(86_400);
+        let hour = rem_secs / 3600;
+        let minute = (rem_secs % 3600) / 60;
+        let second = rem_secs % 60;
+        let dow = (days_since_unix + 3).rem_euclid(7);
+        let z = days_since_unix + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = mp + if mp < 10 { 3 } else { -9 };
+        let year = y + i64::from(month <= 2);
+        let sec_v = Value::from_fixnum(second);
+        let min_v = Value::from_fixnum(minute);
+        let hr_v = Value::from_fixnum(hour);
+        let d_v = Value::from_fixnum(day);
+        let m_v = Value::from_fixnum(month);
+        let y_v = Value::from_fixnum(year);
+        let dow_v = Value::from_fixnum(dow);
+        let dst_v = Value::NIL;
+        self.multiple_values = vec![sec_v, min_v, hr_v, d_v, m_v, y_v, dow_v, dst_v, tz_val];
+        Ok(sec_v)
+    }
+
+    fn eval_encode_universal_time(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 6 || args.len() > 7 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "ENCODE-UNIVERSAL-TIME requires 6 or 7 arguments",
+                Value::NIL,
+            ));
+        }
+        let sec = args[0]
+            .as_fixnum()
+            .filter(|&n| (0..=59).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid second", args[0]))?;
+        let min = args[1]
+            .as_fixnum()
+            .filter(|&n| (0..=59).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid minute", args[1]))?;
+        let hour = args[2]
+            .as_fixnum()
+            .filter(|&n| (0..=23).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid hour", args[2]))?;
+        let day = args[3]
+            .as_fixnum()
+            .filter(|&n| (1..=31).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid date", args[3]))?;
+        let month = args[4]
+            .as_fixnum()
+            .filter(|&n| (1..=12).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid month", args[4]))?;
+        let raw_year = args[5]
+            .as_fixnum()
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid year", args[5]))?;
+        let year = if (0..100).contains(&raw_year) {
+            if raw_year < 77 {
+                raw_year + 2000
+            } else {
+                raw_year + 1900
+            }
+        } else {
+            raw_year
+        };
+        let tz_secs = match args.get(6) {
+            None | Some(&Value::NIL) => 0_i64,
+            Some(&tv) => (self.num_to_f64(tv)? * 3600.0).round() as i64,
+        };
+        let y = year - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let local_ut = days * 86_400 + hour * 3600 + min * 60 + sec + 2_208_988_800;
+        let ut = local_ut + tz_secs;
+        Ok(self.heap.alloc_int(i128::from(ut)))
     }
 }

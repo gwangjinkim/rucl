@@ -1421,7 +1421,7 @@ line2\")
                (ct-err (let ((n 42))
                          (handler-case (progn (check-type n cons) :bad)
                            (type-error () :caught))))
-               (unimpl-err (handler-case (broadcast-stream-streams 123)
+               (unimpl-err (handler-case (load-logical-pathname-translations \"UNIMPL\")
                              (undefined-function () :signaled))))
            (list (nreverse s1-forms)
                  ch-seq
@@ -3867,3 +3867,85 @@ fn ansi_p33_conditions_handler_bind_and_restarts() {
         "(246 (:BEFORE-ERR :HANDLED :RESTARTED))"
     );
 }
+
+deftest_ansi!(
+    ansi_clos_streams_printer_and_env_batch,
+    "(progn
+       (defclass batch-box ()
+         ((x :initarg :x :accessor batch-box-x)
+          (y :initarg :y :initform 10)))
+       (defstruct batch-pt px py)
+       (defgeneric batch-tag (obj))
+       (defmethod batch-tag ((obj t)) :any)
+       (defmethod batch-tag :before ((obj batch-box)) :prep)
+       (defun batch-doc-fn () \"hello doc\" 1)
+       (setf (documentation 'batch-doc-fn 'function) \"updated doc\")
+       (let* ((box (make-instance 'batch-box :x 7))
+              (pt (make-batch-pt :px 1 :py 2))
+              (alloc (allocate-instance 'batch-box))
+              (methods (compute-applicable-methods #'batch-tag (list box)))
+              (quals (mapcar #'method-qualifiers methods))
+              (acc-res (with-accessors ((bx batch-box-x)) box
+                         (setf bx (+ bx 5))
+                         bx))
+              (doc-res (documentation 'batch-doc-fn 'function))
+              (out1 (make-string-output-stream))
+              (out2 (make-string-output-stream))
+              (bstream (make-broadcast-stream out1 out2))
+              (fmt-fn (formatter \"~A=~D\"))
+              (_ (funcall fmt-fn bstream 'v 42))
+              (_ (write \"hi\" :stream out1 :escape nil))
+              (_ (write-sequence \"!\" out1))
+              (in1 (make-string-input-stream \"10 20)rest\"))
+              (in2 (make-string-input-stream \"Z\"))
+              (concat (make-concatenated-stream in1 in2))
+              (rd-list (read-delimited-list #\\) in1))
+              (seq-buf (make-string 3 :initial-element #\\_))
+              (seq-end (read-sequence seq-buf concat))
+              (two-way (make-two-way-stream (make-string-input-stream \"a\") out2))
+              (echo (make-echo-stream (make-string-input-stream \"b\") out2))
+              (syn (make-synonym-stream '*standard-output*))
+              (wos-closed nil)
+              (wos-res (with-open-stream (tmp (make-string-output-stream))
+                         (write-sequence \"ok\" tmp)
+                         (prog1 (open-stream-p tmp)
+                           (setq wos-closed tmp))))
+              (ut (encode-universal-time 15 30 14 19 11 2026 0))
+              (decoded (multiple-value-list (decode-universal-time ut 0))))
+         (list
+           (typep box 'standard-object)
+           (typep box 'slot-object)
+           (typep box t)
+           (typep pt 'structure-object)
+           (typep pt 'slot-object)
+           (typep pt t)
+           (batch-tag 123)
+           (batch-tag box)
+           (slot-exists-p box 'y)
+           (slot-exists-p box 'missing)
+           (progn (slot-makunbound box 'y) (slot-boundp box 'y))
+           (slot-boundp alloc 'x)
+           acc-res
+           (length methods)
+           quals
+           doc-res
+           (length (broadcast-stream-streams bstream))
+           (get-output-stream-string out1)
+           (get-output-stream-string out2)
+           (input-stream-p two-way)
+           (output-stream-p two-way)
+           (input-stream-p echo)
+           (output-stream-p echo)
+           (eq (synonym-stream-symbol syn) '*standard-output*)
+           (open-stream-p bstream)
+           (progn (close bstream) (open-stream-p bstream))
+           wos-res
+           (open-stream-p wos-closed)
+           rd-list
+           seq-buf
+           seq-end
+           (subseq decoded 0 6)
+           (integerp (get-universal-time))
+           (not (null (member 'apropos-list (apropos-list \"APROPOS\")))))))",
+    "(T T T T T T :ANY :ANY T NIL NIL NIL 12 2 ((:BEFORE) NIL) \"updated doc\" 2 \"V=42hi!\" \"V=42\" T T T T T T NIL T NIL (10 20) \"res\" 3 (15 30 14 19 11 2026) T T)"
+);
