@@ -2518,7 +2518,7 @@ impl Vm {
                                             return Err(vm.make_error(
                                                 "FILE-ERROR",
                                                 "Invalid :UP/:BACK in MAKE-PATHNAME :DIRECTORY",
-                                                dr,
+                                                def_pn,
                                             ));
                                         }
                                         out_items.push(vm.heap.symbols.intern(":UP"));
@@ -2534,7 +2534,7 @@ impl Vm {
                                         return Err(vm.make_error(
                                             "FILE-ERROR",
                                             "Invalid symbol in MAKE-PATHNAME :DIRECTORY",
-                                            dr,
+                                            def_pn,
                                         ));
                                     }
                                 }
@@ -2816,8 +2816,11 @@ impl Vm {
                 }
                 Tag::Instance => {
                     if let Some((cid, _)) = vm.instance_class_and_idx(v) {
-                        let c_sym = vm.classes[cid.0 as usize].name;
-                        return Ok(Value::from_symbol_raw(c_sym.0));
+                        let meta = &vm.classes[cid.0 as usize];
+                        if meta.name.0 != 0 && vm.class_by_name.get(&meta.name) == Some(&cid) {
+                            return Ok(Value::from_symbol_raw(meta.name.0));
+                        }
+                        return Ok(meta.class_object);
                     }
                     "STANDARD-OBJECT"
                 }
@@ -3243,16 +3246,14 @@ impl Vm {
                 .heap
                 .list_to_vec(arg_list)
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, arg_list))?;
-            let Some((out, consumed, _)) = vm
-                .heap
-                .with_str(ctrl_val, |fmt_str| vm.format_control(fmt_str, &items))
-            else {
+            let Some(fmt_str) = vm.heap.get_str(ctrl_val) else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
                     "FORMATTER control must be a STRING",
                     ctrl_val,
                 ));
             };
+            let (out, consumed, _) = vm.format_control(&fmt_str, &items)?;
             let target = if stream_val == Value::T {
                 None
             } else {
@@ -3282,7 +3283,7 @@ impl Vm {
             }
             let obj = args[0];
             let kw = vm.parse_write_kwargs(&args[1..]);
-            let s = vm.format_with_print_vars(
+            let s = vm.format_with_print_vars_checked(
                 obj,
                 kw.escape,
                 kw.readably,
@@ -3290,7 +3291,11 @@ impl Vm {
                 kw.radix,
                 kw.case.as_deref(),
                 kw.gensym,
-            );
+                kw.level,
+                kw.length,
+                kw.circle,
+                kw.array,
+            )?;
             vm.write_str_to_stream(kw.stream, &s);
             Ok(obj)
         });
@@ -3302,7 +3307,20 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = format!("\n{}", vm.heap.prin1(args[0]));
+            let s = vm.format_with_print_vars_checked(
+                args[0],
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
+            let s = format!("\n{s}");
             vm.write_str_to_stream(args.get(1).copied(), &s);
             vm.multiple_values.clear();
             Ok(Value::NIL)
@@ -3315,7 +3333,19 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.heap.prin1(args[1]);
+            let s = vm.format_with_print_vars_checked(
+                args[1],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
             vm.write_str_to_stream(Some(args[0]), &s);
             Ok(Value::NIL)
         };
@@ -3329,7 +3359,19 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.heap.prin1(args[1]);
+            let s = vm.format_with_print_vars_checked(
+                args[1],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
             vm.write_str_to_stream(Some(args[0]), &s);
             Ok(Value::NIL)
         });
@@ -3776,13 +3818,81 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let p = vm.resolve_pathspec_str(args[0])?;
-            let w = vm.resolve_pathspec_str(args[1])?;
-            Ok(if Vm::wildcard_match(&w, &p) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+            fn is_kw_sym(vm: &Vm, v: Value, name: &str) -> bool {
+                v.as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == name)
+            }
+            fn comp_matches(vm: &Vm, a: Value, wild: Value, logical: bool) -> bool {
+                if wild.is_nil() || is_kw_sym(vm, wild, "WILD") {
+                    return true;
+                }
+                if a.is_nil() {
+                    return wild.is_nil();
+                }
+                if let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(wild)) {
+                    return if logical {
+                        Vm::wildcard_match(&sb.to_ascii_uppercase(), &sa.to_ascii_uppercase())
+                    } else {
+                        Vm::wildcard_match(&sb, &sa)
+                    };
+                }
+                vm.values_equal(a, wild)
+            }
+            fn segs_match(vm: &Vm, a: &[Value], w: &[Value], logical: bool) -> bool {
+                if w.is_empty() {
+                    return a.is_empty();
+                }
+                if is_kw_sym(vm, w[0], "WILD-INFERIORS") {
+                    for skip in 0..=a.len() {
+                        if segs_match(vm, &a[skip..], &w[1..], logical) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if a.is_empty() {
+                    return false;
+                }
+                if is_kw_sym(vm, w[0], "WILD") || comp_matches(vm, a[0], w[0], logical) {
+                    return segs_match(vm, &a[1..], &w[1..], logical);
+                }
+                false
+            }
+            fn dir_matches(vm: &Vm, d1: Value, d2: Value, logical: bool) -> bool {
+                if d2.is_nil() || is_kw_sym(vm, d2, "WILD") {
+                    return true;
+                }
+                if is_kw_sym(vm, d2, "UNSPECIFIC") {
+                    return is_kw_sym(vm, d1, "UNSPECIFIC");
+                }
+                let Ok(s2) = vm.heap.list_to_vec(d2) else {
+                    return vm.values_equal(d1, d2);
+                };
+                if d1.is_nil() {
+                    return !s2.is_empty()
+                        && is_kw_sym(vm, s2[0], "RELATIVE")
+                        && s2[1..].iter().all(|&x| is_kw_sym(vm, x, "WILD-INFERIORS"));
+                }
+                let Ok(s1) = vm.heap.list_to_vec(d1) else {
+                    return false;
+                };
+                if s1.is_empty() || s2.is_empty() || !vm.values_equal(s1[0], s2[0]) {
+                    return false;
+                }
+                segs_match(vm, &s1[1..], &s2[1..], logical)
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let wild = vm.pathname_from_designator(args[1])?;
+            let s1 = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let s2 = vm.pathname_slots(wild).unwrap_or([Value::NIL; 6]);
+            let logical = vm.is_logical_pathname_val(pn) || vm.is_logical_pathname_val(wild);
+            let ok = comp_matches(vm, s1[0], s2[0], true)
+                && comp_matches(vm, s1[1], s2[1], logical)
+                && dir_matches(vm, s1[2], s2[2], logical)
+                && comp_matches(vm, s1[3], s2[3], logical)
+                && comp_matches(vm, s1[4], s2[4], logical)
+                && comp_matches(vm, s1[5], s2[5], logical);
+            Ok(if ok { Value::T } else { Value::NIL })
         });
         self.def_builtin("LOGICAL-PATHNAME", |vm, args| {
             if args.len() != 1 {
@@ -6118,17 +6228,25 @@ impl Vm {
 
             (defmacro with-standard-io-syntax (&body body)
               `(let ((*package* (find-package :common-lisp-user))
-                     (*print-base* 10)
-                     (*print-escape* t)
-                     (*print-readably* nil)
-                     (*print-radix* nil)
-                     (*print-circle* nil)
-                     (*print-pretty* nil)
-                     (*print-gensym* t)
                      (*print-array* t)
+                     (*print-base* 10)
+                     (*print-case* :upcase)
+                     (*print-circle* nil)
+                     (*print-escape* t)
+                     (*print-gensym* t)
+                     (*print-length* nil)
+                     (*print-level* nil)
+                     (*print-lines* nil)
+                     (*print-miser-width* nil)
+                     (*print-pretty* nil)
+                     (*print-radix* nil)
+                     (*print-readably* t)
+                     (*print-right-margin* nil)
                      (*read-base* 10)
+                     (*read-default-float-format* 'single-float)
                      (*read-eval* t)
-                     (*read-suppress* nil))
+                     (*read-suppress* nil)
+                     (*readtable* (copy-readtable nil)))
                  ,@body))
 
             (defmacro nth-value (n form)
@@ -7974,12 +8092,13 @@ impl Vm {
                 Value::NIL,
             ));
         }
-        let path_str = self.resolve_pathspec_str(args[0])?;
+        let orig_pn = self.pathname_from_designator(args[0])?;
+        let path_str = self.resolve_pathspec_str(orig_pn)?;
         if path_str.contains('*') || path_str.contains('?') {
             return Err(self.make_error(
                 "FILE-ERROR",
                 "Wildcard pathnames are not allowed in OPEN",
-                args[0],
+                orig_pn,
             ));
         }
         let resolved = self.resolve_default_pathname(std::path::Path::new(&path_str));
@@ -8040,11 +8159,12 @@ impl Vm {
                     .push(rucl_core::SpecializedVector::String(String::new()));
                 self.string_stream_modes.insert(idx, 3);
                 self.file_streams.insert(idx, (resolved, false));
+                self.file_stream_pathnames.insert(idx, orig_pn);
                 return Ok(Value::from_vector(1, idx));
             }
             if eff_dne == "CREATE" {
                 std::fs::write(&resolved, b"").map_err(|e| {
-                    self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                    self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
                 })?;
                 let idx = self.heap.vectors.len() as u32;
                 self.heap
@@ -8052,10 +8172,11 @@ impl Vm {
                     .push(rucl_core::SpecializedVector::String(String::new()));
                 self.string_stream_modes.insert(idx, 3);
                 self.file_streams.insert(idx, (resolved, false));
+                self.file_stream_pathnames.insert(idx, orig_pn);
                 return Ok(Value::from_vector(1, idx));
             }
             if eff_dne == "ERROR" {
-                return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+                return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
             }
             return Ok(Value::NIL);
         }
@@ -8066,16 +8187,16 @@ impl Vm {
                     "NIL" => return Ok(Value::NIL),
                     "CREATE" => {
                         std::fs::write(&resolved, b"").map_err(|e| {
-                            self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                            self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
                         })?;
                     }
                     _ => {
-                        return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+                        return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
                     }
                 }
             }
             let bytes = std::fs::read(&resolved)
-                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
             let content = decode_bytes(bytes);
             let idx = self.heap.vectors.len() as u32;
             self.heap
@@ -8083,6 +8204,7 @@ impl Vm {
                 .push(rucl_core::SpecializedVector::String(content));
             self.string_stream_modes.insert(idx, 1);
             self.file_streams.insert(idx, (resolved, false));
+            self.file_stream_pathnames.insert(idx, orig_pn);
             return Ok(Value::from_vector(1, idx));
         }
 
@@ -8091,13 +8213,13 @@ impl Vm {
         if exists {
             match eff_exists.as_str() {
                 "NIL" => return Ok(Value::NIL),
-                "ERROR" => return Err(self.make_error("FILE-ERROR", "File already exists", args[0])),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File already exists", orig_pn)),
                 _ => {}
             }
         } else {
             match eff_dne.as_str() {
                 "NIL" => return Ok(Value::NIL),
-                "ERROR" => return Err(self.make_error("FILE-ERROR", "File does not exist", args[0])),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn)),
                 _ => {}
             }
         }
@@ -8106,12 +8228,12 @@ impl Vm {
             decode_bytes(bytes)
         } else if !exists {
             std::fs::write(&resolved, b"").map_err(|e| {
-                self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
             })?;
             String::new()
         } else if direction == "OUTPUT" {
             std::fs::write(&resolved, b"").map_err(|e| {
-                self.make_error("FILE-ERROR", &e.to_string(), args[0])
+                self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
             })?;
             String::new()
         } else {
@@ -8125,6 +8247,7 @@ impl Vm {
             .push(rucl_core::SpecializedVector::String(initial_buf));
         self.string_stream_modes.insert(idx, mode);
         self.file_streams.insert(idx, (resolved, true));
+        self.file_stream_pathnames.insert(idx, orig_pn);
         Ok(Value::from_vector(1, idx))
     }
 

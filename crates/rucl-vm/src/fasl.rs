@@ -44,6 +44,8 @@ enum FaslVal {
     Complex(Box<Self>, Box<Self>),
     F64Vector(Vec<u64>),
     I32Vector(Vec<i32>),
+    Pathname(bool, Box<[Self; 6]>),
+    Package(String),
 }
 
 #[derive(Clone, Debug)]
@@ -378,6 +380,35 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
     if let Some(bi) = vm.heap.get_bigint(val) {
         return Ok(FaslVal::BigInt(bi.to_string()));
     }
+    if let Some(slots) = vm.pathname_slots(val) {
+        let mut encoded = [
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+        ];
+        for (dst, &slot) in encoded.iter_mut().zip(slots.iter()) {
+            *dst = encode_val(vm, interner, slot)?;
+        }
+        return Ok(FaslVal::Pathname(
+            vm.is_logical_pathname_val(val),
+            Box::new(encoded),
+        ));
+    }
+    if let Some((cid, _)) = val.as_instance()
+        && cid == vm.package_class_id
+        && let Some(id_val) = vm.heap.instance_slot(val, 1)
+        && let Some(raw_id) = id_val.as_fixnum()
+    {
+        let pkg_name = vm
+            .heap
+            .symbols
+            .package_name(rucl_core::PackageId(raw_id as u32))
+            .to_string();
+        return Ok(FaslVal::Package(pkg_name));
+    }
     Err("Unsupported constant in FASL".to_string())
 }
 
@@ -437,6 +468,25 @@ fn decode_val(vm: &mut Vm, syms: &[SymbolId], val: &FaslVal) -> Result<Value, St
                 .map(|&n| Value::from_fixnum(i64::from(n)))
                 .collect(),
         )),
+        FaslVal::Pathname(logical, slots) => {
+            let decoded = [
+                decode_val(vm, syms, &slots[0])?,
+                decode_val(vm, syms, &slots[1])?,
+                decode_val(vm, syms, &slots[2])?,
+                decode_val(vm, syms, &slots[3])?,
+                decode_val(vm, syms, &slots[4])?,
+                decode_val(vm, syms, &slots[5])?,
+            ];
+            Ok(vm.alloc_pathname(*logical, decoded))
+        }
+        FaslVal::Package(name) => {
+            let pid = vm
+                .heap
+                .symbols
+                .find_package(name)
+                .unwrap_or(vm.heap.symbols.cl_user_pkg);
+            Ok(vm.package_value(pid))
+        }
     }
 }
 
@@ -1301,6 +1351,17 @@ fn write_val(w: &mut BinW, v: &FaslVal) {
                 w.u32(n as u32);
             }
         }
+        FaslVal::Pathname(logical, slots) => {
+            w.u8(17);
+            w.bool(*logical);
+            for s in &**slots {
+                write_val(w, s);
+            }
+        }
+        FaslVal::Package(name) => {
+            w.u8(18);
+            w.str(name);
+        }
     }
 }
 
@@ -1363,6 +1424,17 @@ fn read_val(r: &mut BinR<'_>) -> Result<FaslVal, String> {
             }
             FaslVal::I32Vector(vals)
         }
+        17 => {
+            let logical = r.bool()?;
+            let s0 = read_val(r)?;
+            let s1 = read_val(r)?;
+            let s2 = read_val(r)?;
+            let s3 = read_val(r)?;
+            let s4 = read_val(r)?;
+            let s5 = read_val(r)?;
+            FaslVal::Pathname(logical, Box::new([s0, s1, s2, s3, s4, s5]))
+        }
+        18 => FaslVal::Package(r.str()?),
         t => return Err(format!("Unknown FaslVal tag {t}")),
     })
 }
@@ -2376,7 +2448,8 @@ fn compile_fasl_form(
                 }
                 "DEFPACKAGE" | "IN-PACKAGE" | "DEFMACRO" | "DEFVAR" | "DEFPARAMETER"
                 | "DEFCONSTANT" | "DEFSTRUCT" | "DEFCLASS" | "DEFGENERIC" | "DEFMETHOD"
-                | "EXPORT" => {
+                | "EXPORT" | "DECLAIM" | "DEFTYPE" | "DEFINE-SETF-EXPANDER"
+                | "DEFSETF" | "DEFINE-MODIFY-MACRO" | "DEFINE-COMPILER-MACRO" => {
                     vm.eval_toplevel(form)?;
                     if let Ok(fv) = encode_val(vm, interner, form) {
                         records.push(FaslRecord::EvalForm(fv));
@@ -2479,6 +2552,7 @@ pub fn compile_file_to_fasl(
     let out_path = output_path.map_or_else(|| default_fasl_pathname(input_path), Path::to_path_buf);
 
     let saved_pkg_id = vm.current_package_id();
+    vm.heap.symbols.current_pkg = saved_pkg_id;
     let prev_mode = vm.evaluator_mode();
     vm.set_evaluator_mode(EvaluatorMode::Compile);
 
@@ -2501,6 +2575,10 @@ pub fn compile_file_to_fasl(
         failure_p = true;
         warnings_p = true;
         vm.heap.symbols.current_pkg = saved_pkg_id;
+        if let Some(sp_sym) = vm.star_package_sym {
+            let pkg_val = vm.package_value(saved_pkg_id);
+            vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+        }
         vm.set_evaluator_mode(prev_mode);
         let _ = sig;
         return Ok((out_path, warnings_p, failure_p));
