@@ -4329,3 +4329,48 @@ deftest_ansi!(
            (ignore-errors (delete-file lp)))))",
     "(\"ok\" (T \"lp\") :WILD-ERR T :NEWEST T NIL T T (10 T :UPCASE \"16\") \"1,2,3\" \"1,23\" \"Hello World\" \"A|B|C\" \"(1.2)(3.4)\" (\"x=5\" \"\") \"other\" (\"1 item\" \"2 items\" \"1 puppy\" \"2 puppies\") \"(7)\" \"1.25e+1\" \"12.5    \" \"3.50\" \"Space\" \"a    b\" (\"Hi!\" (MORE)) \"Hi\" \"(1 (2 #))\" \"(1 2 ...)\" \"#1=(1 2 . #1#)\" T 42 (\"#2A((1 2) (3 4))\" \"#0A9\") (B2-CLS-RENAMED T B2-CLS-RENAMED T) ((T T) (T T) (T T) (T T) (T T) (NIL T) (T T) (T T)) (77 \"rucl-b2-lit\") :B2-KW (T 123))"
 );
+
+deftest_ansi!(
+    ansi_bootstrap_macros_hygienic_nested_expansions,
+    "(labels ((expand-all (form)
+               (if (atom form)
+                   form
+                   (let ((exp (macroexpand form)))
+                     (if (atom exp)
+                         exp
+                         (cons (car exp) (mapcar #'expand-all (cdr exp))))))))
+       (list
+         ;; Nested PROG1 via macroexpansion must preserve outer first-form value
+         (eval (expand-all '(prog1 10 (prog1 20 30))))
+         ;; Nested OR via macroexpansion must not clobber outer temp
+         (eval (expand-all '(or (or nil 42) 99)))
+         (eval (expand-all '(let ((hit 0))
+                              (list (or (progn (incf hit) nil)
+                                        (or nil (progn (incf hit) 7))
+                                        99)
+                                    hit))))
+         ;; Nested DOLIST via macroexpansion must not clobber outer cursor or go tags,
+         ;; and must bind var to NIL for result-form
+         (eval (expand-all '(let ((pairs nil))
+                              (dolist (x '(1 2) (list x (nreverse pairs)))
+                                (dolist (y '(a b))
+                                  (push (list x y) pairs))))))
+         ;; Nested DOTIMES via macroexpansion must not clobber outer limit or go tags,
+         ;; and must bind var to count for result-form
+         (eval (expand-all '(let ((sum 0))
+                              (dotimes (i 3 (list i sum))
+                                (dotimes (j 4)
+                                  (incf sum (+ (* i 10) j)))))))
+         ;; Negative count DOTIMES returns 0 for var in result-form
+         (eval (expand-all '(dotimes (i -3 i))))
+         ;; Expansion temp bindings must be uninterned gensyms
+         (let ((or-var (caar (cadr (macroexpand-1 '(or a b)))))
+               (p1-var (caar (cadr (macroexpand-1 '(prog1 a b)))))
+               (dl-var (caar (cadr (caddr (macroexpand-1 '(dolist (x xs) x))))))
+               (dt-var (caar (cadr (caddr (macroexpand-1 '(dotimes (i 5) i)))))))
+           (list (null (symbol-package or-var))
+                 (null (symbol-package p1-var))
+                 (null (symbol-package dl-var))
+                 (null (symbol-package dt-var))))))",
+    "(10 42 (7 2) (NIL ((1 A) (1 B) (2 A) (2 B))) (3 138) 0 (T T T T))"
+);

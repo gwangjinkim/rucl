@@ -23037,14 +23037,15 @@ impl Vm {
                   nil
                   (if (null (cdr forms))
                       (car forms)
-                      (let ((tmp 'RUCL::__OR_TMP))
+                      (let ((tmp (gensym "OR")))
                         `(let ((,tmp ,(car forms)))
                            (if ,tmp ,tmp (or ,@(cdr forms))))))))
 
             (defmacro prog1 (first-form &rest body)
-              `(let ((RUCL::__PROG1_VAL ,first-form))
-                 ,@body
-                 RUCL::__PROG1_VAL))
+              (let ((val (gensym "PROG1")))
+                `(let ((,val ,first-form))
+                   ,@body
+                   ,val)))
 
             (defmacro with-compilation-unit (options &rest body)
               `(unwind-protect
@@ -23055,36 +23056,43 @@ impl Vm {
             (defmacro dolist (spec &rest body)
               (let ((var (car spec))
                     (list-form (car (cdr spec)))
-                    (result-form (car (cdr (cdr spec)))))
+                    (result-form (car (cdr (cdr spec))))
+                    (cur (gensym "DOLIST-CUR"))
+                    (loop-start (gensym "DOLIST-START"))
+                    (loop-end (gensym "DOLIST-END")))
                 `(block nil
-                   (let ((RUCL::__DOLIST_CUR ,list-form)
+                   (let ((,cur ,list-form)
                          (,var nil))
                      (tagbody
-                       RUCL::__LOOP_START
-                       (if (null RUCL::__DOLIST_CUR)
-                           (go RUCL::__LOOP_END))
-                       (setq ,var (car RUCL::__DOLIST_CUR))
-                       (setq RUCL::__DOLIST_CUR (cdr RUCL::__DOLIST_CUR))
+                       ,loop-start
+                       (if (null ,cur)
+                           (go ,loop-end))
+                       (setq ,var (car ,cur))
+                       (setq ,cur (cdr ,cur))
                        ,@body
-                       (go RUCL::__LOOP_START)
-                       RUCL::__LOOP_END)
+                       (go ,loop-start)
+                       ,loop-end)
+                     (setq ,var nil)
                      ,result-form))))
 
             (defmacro dotimes (spec &rest body)
               (let ((var (car spec))
                     (count-form (car (cdr spec)))
-                    (result-form (car (cdr (cdr spec)))))
+                    (result-form (car (cdr (cdr spec))))
+                    (limit (gensym "DOTIMES-LIMIT"))
+                    (loop-start (gensym "DOTIMES-START"))
+                    (loop-end (gensym "DOTIMES-END")))
                 `(block nil
-                   (let ((RUCL::__DOTIMES_LIMIT ,count-form)
+                   (let ((,limit ,count-form)
                          (,var 0))
                      (tagbody
-                       RUCL::__DOTIMES_START
-                       (if (>= ,var RUCL::__DOTIMES_LIMIT)
-                           (go RUCL::__DOTIMES_END))
+                       ,loop-start
+                       (if (>= ,var ,limit)
+                           (go ,loop-end))
                        ,@body
                        (setq ,var (1+ ,var))
-                       (go RUCL::__DOTIMES_START)
-                       RUCL::__DOTIMES_END)
+                       (go ,loop-start)
+                       ,loop-end)
                      ,result-form))))
         "#;
         self.eval_str(boot_src)
