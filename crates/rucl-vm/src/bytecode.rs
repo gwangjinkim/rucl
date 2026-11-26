@@ -4,6 +4,7 @@
 //! `setq`, `tagbody`, `go`, `block`, `return-from`, `defun`, arithmetic, and function calls)
 //! into a flat `Vec<Op>` instruction stream with constant pool & fast fixnum intrinsics.
 
+use crate::debug_info::{DebugInfo, LocalVarDebug, SourceSpan};
 use crate::{Closure, ControlSignal, LambdaList, LexicalEnv, ParamPattern, Vm};
 use rucl_core::{BigInt, Heap, SymbolId, Tag, Value};
 use rucl_jit::{
@@ -446,6 +447,8 @@ pub struct BytecodeChunk {
     /// Compile-time static type errors detected in `(the ...)` or `(declare (type ...))`.
     #[allow(clippy::box_collection)]
     pub static_type_errors: Option<Box<Vec<String>>>,
+    /// Source-span map, local-variable debug metadata, full arglist, and xref info.
+    pub debug_info: Option<Box<DebugInfo>>,
 }
 
 impl BytecodeChunk {
@@ -521,6 +524,16 @@ struct CompilerScope {
     var_types: Option<Box<Vec<(SymbolId, StaticType)>>>,
     /// When `false` (top-level expression thunk compilation), `DEFUN` bails out cleanly to Tier-0.
     allow_defun: bool,
+    /// Collected RLE `(pc, SourceSpan)` entries for `DebugInfo`.
+    debug_pc_spans: Vec<(u32, SourceSpan)>,
+    /// Collected lexical local variable lifetimes for `DebugInfo`.
+    debug_locals: Vec<LocalVarDebug>,
+    /// Indices into `debug_locals` aligned with active `locals`.
+    active_debug_locals: Vec<usize>,
+    /// Macros expanded while compiling this scope.
+    debug_macros: Vec<SymbolId>,
+    /// Active source span stack during `compile_expr`.
+    span_stack: Vec<SourceSpan>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -614,6 +627,11 @@ impl CompilerScope {
             var_shadows: Vec::new(),
             var_types: None,
             allow_defun: true,
+            debug_pc_spans: Vec::new(),
+            debug_locals: Vec::new(),
+            active_debug_locals: Vec::new(),
+            debug_macros: Vec::new(),
+            span_stack: Vec::new(),
         }
     }
 
@@ -628,9 +646,30 @@ impl CompilerScope {
             .and_then(|parent| parent.lookup_var_type(sym))
     }
 
-    fn bind_local(&mut self, sym: SymbolId, slot: u16, boxed: bool) {
+    fn bind_local_at(&mut self, sym: SymbolId, slot: u16, boxed: bool, start_pc: u32) {
         self.locals.push((sym, slot, boxed));
         self.var_shadows.push((sym, false));
+        let dbg_idx = self.debug_locals.len();
+        self.debug_locals.push(LocalVarDebug {
+            slot,
+            name: sym,
+            is_boxed: boxed,
+            start_pc,
+            end_pc: u32::MAX,
+        });
+        self.active_debug_locals.push(dbg_idx);
+    }
+
+    fn truncate_locals(&mut self, saved_locals_len: usize, end_pc: u32) {
+        self.locals.truncate(saved_locals_len);
+        while self.active_debug_locals.len() > saved_locals_len {
+            if let Some(idx) = self.active_debug_locals.pop()
+                && let Some(entry) = self.debug_locals.get_mut(idx)
+                && entry.end_pc == u32::MAX
+            {
+                entry.end_pc = end_pc;
+            }
+        }
     }
 
     fn mark_special(&mut self, sym: SymbolId) {
@@ -1950,6 +1989,14 @@ fn unbox_unreferenced_local_cells(chunk: &mut BytecodeChunk) {
         op.remap_target(&old_to_new);
     }
     remap_block_exits(&mut chunk.block_exits, &old_to_new);
+    if let Some(ref mut info) = chunk.debug_info {
+        info.remap_pcs(&old_to_new);
+        for lv in &mut info.local_vars {
+            if !captured_slots.contains(&lv.slot) {
+                lv.is_boxed = false;
+            }
+        }
+    }
     chunk.code = out;
     chunk.has_prologue_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
 }
@@ -2502,6 +2549,7 @@ impl Vm {
         for (idx, &sym) in seeded_upvals.iter().enumerate() {
             fn_scope.upvalues.push((sym, false, idx as u16));
         }
+        let is_top_level_scope = outer_scope.is_none();
         if let Some(outer_ref) = outer_scope {
             let moved_outer = std::mem::replace(outer_ref, CompilerScope::new());
             fn_scope.parent = Some(Box::new(moved_outer));
@@ -2535,6 +2583,16 @@ impl Vm {
         }
 
         let bc_idx = self.bytecode_chunks.len() as u32;
+        if let Some(fn_sym) = name
+            && let Some(ref mut info) = fn_chunk.debug_info
+        {
+            if info.source_span.is_none() {
+                info.source_span = self.xref.def_spans.get(&(0, fn_sym)).copied();
+            }
+            if is_top_level_scope {
+                self.xref.record_function_debug(fn_sym, info);
+            }
+        }
         self.bytecode_chunks.push(fn_chunk);
         Ok(CompiledLambda {
             bc_idx,
@@ -2605,7 +2663,7 @@ impl Vm {
                 fn_chunk.emit(Op::BoxLocal(slot));
                 fn_chunk.has_prologue_box = true;
             }
-            fn_scope.bind_local(sym, slot, boxed);
+            fn_scope.bind_local_at(sym, slot, boxed, 0);
         }
     }
 
@@ -2755,7 +2813,7 @@ impl Vm {
                     fn_chunk.emit(Op::BoxLocal(slot));
                     fn_chunk.has_prologue_box = true;
                 }
-                fn_scope.bind_local(aux_sym, slot, boxed);
+                fn_scope.bind_local_at(aux_sym, slot, boxed, fn_chunk.code.len() as u32);
             }
         }
 
@@ -2785,8 +2843,77 @@ impl Vm {
             fn_chunk.emit(Op::TrimLocals(total_param_slots));
         }
         fn_chunk.emit(Op::Return);
+        let pre_opt_end_pc = fn_chunk.code.len() as u32;
+        for lv in &mut fn_scope.debug_locals {
+            if lv.end_pc == u32::MAX {
+                lv.end_pc = pre_opt_end_pc;
+            }
+        }
+        fn_chunk.debug_info = Some(Box::new(DebugInfo {
+            source_span: fn_scope.span_stack.first().copied(),
+            pc_spans: std::mem::take(&mut fn_scope.debug_pc_spans),
+            local_vars: std::mem::take(&mut fn_scope.debug_locals),
+            arglist: Some(params.clone()),
+            calls: Vec::new(),
+            special_reads: Vec::new(),
+            special_writes: Vec::new(),
+            macro_uses: std::mem::take(&mut fn_scope.debug_macros),
+        }));
         unbox_unreferenced_local_cells(fn_chunk);
         optimize_chunk_with(fn_chunk, allow_self_call);
+        let mut calls = Vec::new();
+        let mut special_reads = Vec::new();
+        let mut special_writes = Vec::new();
+        let mut macro_uses = fn_chunk
+            .debug_info
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.macro_uses.clone());
+        fn collect_chunk_xref(
+            c: &BytecodeChunk,
+            calls: &mut Vec<SymbolId>,
+            special_reads: &mut Vec<SymbolId>,
+            special_writes: &mut Vec<SymbolId>,
+            macro_uses: &mut Vec<SymbolId>,
+        ) {
+            for &op in &c.code {
+                match op {
+                    Op::CallGlobal { sym, .. } | Op::GetGlobalFn(sym) => calls.push(sym),
+                    Op::GetGlobal(sym) => special_reads.push(sym),
+                    Op::SetGlobal(sym) => special_writes.push(sym),
+                    _ => {}
+                }
+            }
+            if let Some(ref d) = c.debug_info {
+                calls.extend_from_slice(&d.calls);
+                special_reads.extend_from_slice(&d.special_reads);
+                special_writes.extend_from_slice(&d.special_writes);
+                macro_uses.extend_from_slice(&d.macro_uses);
+            }
+        }
+        collect_chunk_xref(
+            fn_chunk,
+            &mut calls,
+            &mut special_reads,
+            &mut special_writes,
+            &mut macro_uses,
+        );
+        for proto in &fn_chunk.closure_protos {
+            if let Some(sub) = self.bytecode_chunks.get(proto.bc_idx as usize) {
+                collect_chunk_xref(
+                    sub,
+                    &mut calls,
+                    &mut special_reads,
+                    &mut special_writes,
+                    &mut macro_uses,
+                );
+            }
+        }
+        if let Some(ref mut info) = fn_chunk.debug_info {
+            info.calls = calls;
+            info.special_reads = special_reads;
+            info.special_writes = special_writes;
+            info.macro_uses = macro_uses;
+        }
         let cnm_sym = self
             .heap
             .symbols
@@ -3982,6 +4109,48 @@ impl Vm {
         scope: &mut CompilerScope,
         macro_env: &mut LexicalEnv,
     ) -> Result<(), ControlSignal> {
+        let span_opt = self
+            .source_table
+            .span_of(raw_form)
+            .or_else(|| scope.span_stack.last().copied());
+        if let Some(sp) = span_opt {
+            scope.span_stack.push(sp);
+            DebugInfo::record_pc_span(&mut scope.debug_pc_spans, chunk.code.len() as u32, sp);
+        }
+        if let Some(cid) = raw_form.as_cons()
+            && let Some(h_raw) = self.heap.conses.car(cid).as_symbol_raw()
+        {
+            let h_sym = SymbolId(h_raw);
+            let entry = self.heap.symbols.get(h_sym);
+            if (entry.is_macro && entry.function != Value::UNBOUND)
+                || (entry.package == self.heap.symbols.cl_pkg
+                    && self.heap.symbols.name(h_sym) == "LOOP"
+                    && scope.resolve_local_fn(h_sym).is_none())
+            {
+                scope.debug_macros.push(h_sym);
+            }
+        }
+        let res = self.compile_expr_inner(raw_form, chunk, scope, macro_env);
+        if span_opt.is_some() {
+            scope.span_stack.pop();
+            if let Some(&parent_sp) = scope.span_stack.last() {
+                DebugInfo::record_pc_span(
+                    &mut scope.debug_pc_spans,
+                    chunk.code.len() as u32,
+                    parent_sp,
+                );
+            }
+        }
+        res
+    }
+
+    fn compile_expr_inner(
+        &mut self,
+        raw_form: Value,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
         // Respect lexical variable shadowing over outer `symbol-macrolet` bindings.
         let mut form = if let Some(sr) = raw_form.as_symbol_raw()
             && scope
@@ -4015,6 +4184,25 @@ impl Vm {
             }
             form = self.macroexpand(next, macro_env)?;
         }
+        if form != raw_form
+            && let Some(exp_sp) = self.source_table.span_of(form)
+        {
+            scope.span_stack.push(exp_sp);
+            DebugInfo::record_pc_span(&mut scope.debug_pc_spans, chunk.code.len() as u32, exp_sp);
+            let res = self.compile_expr_expanded(form, chunk, scope, macro_env);
+            scope.span_stack.pop();
+            return res;
+        }
+        self.compile_expr_expanded(form, chunk, scope, macro_env)
+    }
+
+    fn compile_expr_expanded(
+        &mut self,
+        form: Value,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
 
         match form.tag() {
             Tag::Fixnum
@@ -4681,7 +4869,7 @@ impl Vm {
                                     if boxed {
                                         chunk.emit(Op::BoxLocal(slot));
                                     }
-                                    scope.bind_local(var_sym, slot, boxed);
+                                    scope.bind_local_at(var_sym, slot, boxed, chunk.code.len() as u32);
                                 }
                             }
                             for &sp in &body_specials {
@@ -4714,7 +4902,7 @@ impl Vm {
                                         if boxed {
                                             chunk.emit(Op::BoxLocal(slot));
                                         }
-                                        scope.bind_local(sym, slot, boxed);
+                                        scope.bind_local_at(sym, slot, boxed, chunk.code.len() as u32);
                                     }
                                     LetSlot::Dyn(sym, tmp_slot) => {
                                         chunk.emit(Op::GetLocal(tmp_slot));
@@ -4730,7 +4918,7 @@ impl Vm {
                         Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
                         scope.dyn_depth = saved_dyn;
                         scope.var_shadows.truncate(saved_shadows_len);
-                        scope.locals.truncate(saved_locals_len);
+                        scope.truncate_locals(saved_locals_len, chunk.code.len() as u32);
                         if scope.stack_depth > saved_depth + 1 {
                             chunk.emit(Op::TrimLocals(saved_depth));
                         }
@@ -4845,7 +5033,7 @@ impl Vm {
                                     if boxed {
                                         chunk.emit(Op::BoxLocal(slot));
                                     }
-                                    scope.bind_local(var_sym, slot, boxed);
+                                    scope.bind_local_at(var_sym, slot, boxed, chunk.code.len() as u32);
                                     bound_slots.push(DoTarget::Lex(slot, boxed, step_opt));
                                 }
                             }
@@ -4880,7 +5068,7 @@ impl Vm {
                                         if boxed {
                                             chunk.emit(Op::BoxLocal(slot));
                                         }
-                                        scope.bind_local(sym, slot, boxed);
+                                        scope.bind_local_at(sym, slot, boxed, chunk.code.len() as u32);
                                         bound_slots.push(DoTarget::Lex(slot, boxed, step_opt));
                                     }
                                     DoPending::Dyn(sym, tmp_slot, step_opt) => {
@@ -4985,7 +5173,7 @@ impl Vm {
                             dyn_depth: block_dyn,
                         });
                         scope.var_shadows.truncate(saved_shadows_len);
-                        scope.locals.truncate(saved_locals_len);
+                        scope.truncate_locals(saved_locals_len, end_pc);
                         scope.stack_depth = saved_depth + 1;
                     }
                     CompileOp::Loop => {
@@ -5072,7 +5260,7 @@ impl Vm {
                                 scope.mark_special(vs);
                             } else {
                                 let boxed = cap_vars.contains(&vs);
-                                scope.bind_local(vs, slot, boxed);
+                                scope.bind_local_at(vs, slot, boxed, chunk.code.len() as u32);
                                 if boxed {
                                     chunk.emit(Op::BoxLocal(slot));
                                 }
@@ -5082,7 +5270,7 @@ impl Vm {
                         Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
                         scope.dyn_depth = saved_dyn;
                         scope.var_shadows.truncate(saved_shadows_len);
-                        scope.locals.truncate(saved_locals_len);
+                        scope.truncate_locals(saved_locals_len, chunk.code.len() as u32);
                         chunk.emit(Op::TrimLocals(saved_depth));
                         scope.stack_depth = saved_depth + 1;
                     }
@@ -6240,7 +6428,7 @@ impl Vm {
             scope.dyn_depth += 1;
             scope.mark_special(sym);
         } else {
-            scope.bind_local(sym, slot, false);
+            scope.bind_local_at(sym, slot, false, chunk.code.len() as u32);
         }
     }
 
@@ -6259,6 +6447,7 @@ impl Vm {
 
         scope.inline_call_depth += 1;
         let orig_locals = std::mem::replace(&mut scope.locals, inline_fn.env_locals);
+        let orig_active_dbg = std::mem::take(&mut scope.active_debug_locals);
         let orig_var_shadows = std::mem::replace(&mut scope.var_shadows, inline_fn.env_var_shadows);
         let orig_local_fns = std::mem::replace(&mut scope.local_fns, inline_fn.env_local_fns);
         let orig_self_fn = scope.self_fn_sym.take();
@@ -6318,6 +6507,14 @@ impl Vm {
 
         scope.dyn_depth = saved_dyn;
         scope.stack_depth = saved_depth + 1;
+        for dbg_idx in scope.active_debug_locals.drain(..) {
+            if let Some(entry) = scope.debug_locals.get_mut(dbg_idx)
+                && entry.end_pc == u32::MAX
+            {
+                entry.end_pc = end_pc;
+            }
+        }
+        scope.active_debug_locals = orig_active_dbg;
         scope.locals = orig_locals;
         scope.var_shadows = orig_var_shadows;
         scope.local_fns = orig_local_fns;
@@ -11116,6 +11313,11 @@ impl Vm {
         ) {
             Ok(compiled) => {
                 let bc_idx = compiled.bc_idx;
+                if let Some(&sp) = self.source_table.closure_spans.get(&(c_idx as u32))
+                    && let Some(ref mut info) = self.bytecode_chunks[bc_idx as usize].debug_info
+                {
+                    info.source_span = Some(sp);
+                }
                 self.closures[c_idx].upval_cells = seeded_cids;
                 self.closures[c_idx].compiled_bc = Some(bc_idx);
                 if c_idx < self.jit_closure_bcs.len() {
@@ -13294,7 +13496,11 @@ fn remap_block_exits(exits: &mut [BlockExit], old_to_new: &[u32]) {
     }
 }
 
-fn strip_unreachable(code: &mut Vec<Op>, block_exits: &mut [BlockExit]) -> bool {
+fn strip_unreachable(
+    code: &mut Vec<Op>,
+    block_exits: &mut [BlockExit],
+    debug_info: Option<&mut DebugInfo>,
+) -> bool {
     let len = code.len();
     if len == 0 {
         return false;
@@ -13353,6 +13559,9 @@ fn strip_unreachable(code: &mut Vec<Op>, block_exits: &mut [BlockExit]) -> bool 
         op.remap_target(&old_to_new);
     }
     remap_block_exits(block_exits, &old_to_new);
+    if let Some(info) = debug_info {
+        info.remap_pcs(&old_to_new);
+    }
     *code = out;
     true
 }
@@ -13492,7 +13701,11 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
             }
         }
 
-        if strip_unreachable(&mut chunk.code, &mut chunk.block_exits) {
+        if strip_unreachable(
+            &mut chunk.code,
+            &mut chunk.block_exits,
+            chunk.debug_info.as_deref_mut(),
+        ) {
             changed = true;
         }
 
@@ -13787,6 +14000,9 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
             op.remap_target(&old_to_new);
         }
         remap_block_exits(&mut chunk.block_exits, &old_to_new);
+        if let Some(ref mut info) = chunk.debug_info {
+            info.remap_pcs(&old_to_new);
+        }
         chunk.code = out;
         if !changed {
             break;

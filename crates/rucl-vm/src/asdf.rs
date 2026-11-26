@@ -405,7 +405,7 @@ impl Vm {
                 let p_val = self.heap.alloc_str(&path.display().to_string());
                 self.make_error("FILE-ERROR", &e.to_string(), p_val)
             })?;
-            self.eval_str(&src)
+            self.eval_str_in_source(&path.display().to_string(), &src)
         };
 
         self.asdf_current_dir = saved_asdf_dir;
