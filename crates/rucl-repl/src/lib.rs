@@ -2,6 +2,7 @@
 //! and Live Object Inspector for RUCL.
 
 pub mod editor;
+pub mod slynk;
 
 use editor::{BalanceStatus, CompletionSnapshot, RuclHelper, is_balanced_sexp};
 use rucl_core::{SymbolId, Value};
