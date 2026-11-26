@@ -16,6 +16,7 @@ rucll = { path = "../rucll" }
 ruclo = { path = "../ruclo" }
 rucl-mcp = { path = "../rucl-mcp" }
 rucl-jit = { path = "../rucl-jit" }
+rucl-repl = { path = "../rucl-repl" }
 
 [lints]
 workspace = true
