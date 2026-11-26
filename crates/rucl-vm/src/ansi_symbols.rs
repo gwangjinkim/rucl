@@ -1235,6 +1235,12 @@ impl Vm {
             ("*PRINT-PRETTY*", Value::NIL),
             ("*PRINT-GENSYM*", Value::T),
             ("*PRINT-ARRAY*", Value::T),
+            ("*PRINT-CASE*", self.heap.symbols.intern(":UPCASE")),
+            ("*PRINT-LEVEL*", Value::NIL),
+            ("*PRINT-LENGTH*", Value::NIL),
+            ("*PRINT-LINES*", Value::NIL),
+            ("*PRINT-MISER-WIDTH*", Value::NIL),
+            ("*PRINT-RIGHT-MARGIN*", Value::NIL),
             ("*READ-EVAL*", Value::T),
             ("*READ-SUPPRESS*", Value::NIL),
             ("*STANDARD-INPUT*", Value::T),
@@ -1245,6 +1251,16 @@ impl Vm {
             ("*DEBUG-IO*", Value::T),
             ("*TERMINAL-IO*", Value::T),
             ("*MODULES*", Value::NIL),
+            ("*", Value::NIL),
+            ("**", Value::NIL),
+            ("***", Value::NIL),
+            ("+", Value::NIL),
+            ("++", Value::NIL),
+            ("+++", Value::NIL),
+            ("-", Value::NIL),
+            ("/", Value::NIL),
+            ("//", Value::NIL),
+            ("///", Value::NIL),
             (
                 "*READ-DEFAULT-FLOAT-FORMAT*",
                 self.heap.symbols.intern_cl("SINGLE-FLOAT"),
@@ -1258,26 +1274,47 @@ impl Vm {
         }
 
         // 2. Byte Specifier & Bit-Manipulation Primitives (`BYTE`, `BYTE-SIZE`, `BYTE-POSITION`, `LDB`, `LDB-TEST`, `DPB`, `BOOLE`, `LOGBITP`, `LOGCOUNT`, `INTEGER-LENGTH`, `ISQRT`)
-        self.def_builtin("BYTE", |vm, args| Ok(vm.heap.cons(args[0], args[1])));
+        self.def_builtin("BYTE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE requires 2 arguments", Value::NIL));
+            }
+            Ok(vm.heap.cons(args[0], args[1]))
+        });
         self.def_builtin("BYTE-SIZE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE-SIZE requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .car(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("BYTE-POSITION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BYTE-POSITION requires 1 argument", Value::NIL));
+            }
             vm.heap
                 .cdr(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
         self.def_builtin("LDB", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LDB requires 2 arguments", Value::NIL));
+            }
             let (size, pos) = byte_spec_parts(vm, args[0]);
-            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let n = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LDB expects INTEGER", args[1])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             Ok(vm.heap.alloc_bigint(n.shr_bits(pos).bitand(&mask)))
         });
         self.def_builtin("LDB-TEST", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LDB-TEST requires 2 arguments", Value::NIL));
+            }
             let (size, pos) = byte_spec_parts(vm, args[0]);
-            let n = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
+            let n = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LDB-TEST expects INTEGER", args[1])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             Ok(if !n.shr_bits(pos).bitand(&mask).is_zero() {
                 Value::T
@@ -1286,9 +1323,16 @@ impl Vm {
             })
         });
         self.def_builtin("DPB", |vm, args| {
-            let newbyte = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DPB requires 3 arguments", Value::NIL));
+            }
+            let newbyte = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DPB expects INTEGER", args[0])
+            })?;
             let (size, pos) = byte_spec_parts(vm, args[1]);
-            let integer = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
+            let integer = vm.heap.get_bigint(args[2]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DPB expects INTEGER", args[2])
+            })?;
             let mask = BigInt::one().shl_bits(size).sub(&BigInt::one());
             let shifted_mask = mask.shl_bits(pos);
             let cleared = integer.bitand(&shifted_mask.bitnot());
@@ -1296,9 +1340,18 @@ impl Vm {
             Ok(vm.heap.alloc_bigint(inserted))
         });
         self.def_builtin("BOOLE", |vm, args| {
-            let op = args[0].as_fixnum().unwrap_or(0);
-            let a = vm.heap.get_bigint(args[1]).unwrap_or(BigInt::ZERO);
-            let b = vm.heap.get_bigint(args[2]).unwrap_or(BigInt::ZERO);
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOOLE requires 3 arguments", Value::NIL));
+            }
+            let op = args[0].as_fixnum().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects op code", args[0])
+            })?;
+            let a = vm.heap.get_bigint(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects INTEGER", args[1])
+            })?;
+            let b = vm.heap.get_bigint(args[2]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOOLE expects INTEGER", args[2])
+            })?;
             let res = match op {
                 1 => BigInt::from_i64(-1),
                 2 => a,
@@ -1319,17 +1372,37 @@ impl Vm {
             };
             Ok(vm.heap.alloc_bigint(res))
         });
-        self.def_builtin("LOGBITP", |vm, args| vm.logbitp_fast(args[0], args[1]));
+        self.def_builtin("LOGBITP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGBITP requires 2 arguments", Value::NIL));
+            }
+            vm.logbitp_fast(args[0], args[1])
+        });
         self.def_builtin("LOGCOUNT", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGCOUNT requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LOGCOUNT expects INTEGER", args[0])
+            })?;
             Ok(Value::from_fixnum(i64::from(n.logcount())))
         });
         self.def_builtin("INTEGER-LENGTH", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INTEGER-LENGTH requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "INTEGER-LENGTH expects INTEGER", args[0])
+            })?;
             Ok(Value::from_fixnum(i64::from(n.bit_length())))
         });
         self.def_builtin("ISQRT", |vm, args| {
-            let n = vm.heap.get_bigint(args[0]).unwrap_or(BigInt::ZERO);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ISQRT requires 1 argument", Value::NIL));
+            }
+            let n = vm.heap.get_bigint(args[0]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ISQRT requires non-negative integer", args[0])
+            })?;
             let root = n.isqrt().ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "ISQRT requires non-negative integer", args[0])
             })?;
@@ -1337,104 +1410,272 @@ impl Vm {
         });
 
         // 3. Character & String Suite (`ALPHA-CHAR-P`, `DIGIT-CHAR-P`, `CHAR-UPCASE`, `CHAR-DOWNCASE`, `CHAR-CODE`, `CODE-CHAR`, `CHAR=`, `CHAR-EQUAL`, `STRING-TRIM`, `STRING-CAPITALIZE`, `MAKE-STRING`)
-        self.def_builtin("CHARACTERP", |_, args| {
+        self.def_builtin("CHARACTERP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHARACTERP requires 1 argument", Value::NIL));
+            }
             Ok(if args[0].as_char().is_some() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("ALPHA-CHAR-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_alphabetic) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+        self.def_builtin("ALPHA-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ALPHA-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ALPHA-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_alphabetic() { Value::T } else { Value::NIL })
         });
-        self.def_builtin("ALPHANUMERICP", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_alphanumeric) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+        self.def_builtin("ALPHANUMERICP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ALPHANUMERICP requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "ALPHANUMERICP expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_alphanumeric() { Value::T } else { Value::NIL })
         });
-        self.def_builtin("DIGIT-CHAR-P", |_, args| {
-            let radix = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(10) as u32;
-            if let Some(c) = args[0].as_char()
-                && let Some(d) = c.to_digit(radix)
-            {
+        self.def_builtin("DIGIT-CHAR-P", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIGIT-CHAR-P requires 1 or 2 arguments", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DIGIT-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            let radix = if let Some(&rv) = args.get(1) {
+                rv.as_fixnum()
+                    .filter(|&r| (2..=36).contains(&r))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Radix must be an integer 2..36", rv))?
+                    as u32
+            } else {
+                10
+            };
+            if let Some(d) = c.to_digit(radix) {
                 Ok(Value::from_fixnum(d as i64))
             } else {
                 Ok(Value::NIL)
             }
         });
-        self.def_builtin("CHAR-UPCASE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0').to_ascii_uppercase();
-            Ok(Value::from_char(c))
+        self.def_builtin("CHAR-UPCASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-UPCASE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-UPCASE expects a CHARACTER", args[0])
+            })?;
+            Ok(Value::from_char(c.to_ascii_uppercase()))
         });
-        self.def_builtin("CHAR-DOWNCASE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0').to_ascii_lowercase();
-            Ok(Value::from_char(c))
+        self.def_builtin("CHAR-DOWNCASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-DOWNCASE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-DOWNCASE expects a CHARACTER", args[0])
+            })?;
+            Ok(Value::from_char(c.to_ascii_lowercase()))
         });
-        self.def_builtin("UPPER-CASE-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_uppercase) {
+        self.def_builtin("UPPER-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "UPPER-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "UPPER-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_uppercase() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("LOWER-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOWER-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "LOWER-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_lowercase() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("BOTH-CASE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOTH-CASE-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "BOTH-CASE-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c.is_uppercase() || c.is_lowercase() {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("LOWER-CASE-P", |_, args| {
-            Ok(if args[0].as_char().is_some_and(char::is_lowercase) {
+        self.def_builtin("STANDARD-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STANDARD-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "STANDARD-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c == '\n' || (' '..='~').contains(&c) {
                 Value::T
             } else {
                 Value::NIL
             })
         });
-        self.def_builtin("BOTH-CASE-P", |_, args| {
-            Ok(
-                if args[0]
-                    .as_char()
-                    .is_some_and(|c| c.is_uppercase() || c.is_lowercase())
-                {
-                    Value::T
-                } else {
-                    Value::NIL
-                },
-            )
+        self.def_builtin("GRAPHIC-CHAR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GRAPHIC-CHAR-P requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "GRAPHIC-CHAR-P expects a CHARACTER", args[0])
+            })?;
+            Ok(if c >= ' ' && !c.is_control() {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
-        self.def_builtin("CHAR-CODE", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0') as i64;
+        self.def_builtin("DIGIT-CHAR", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIGIT-CHAR requires 1 or 2 arguments", Value::NIL));
+            }
+            let weight = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "DIGIT-CHAR weight must be a non-negative integer", args[0])
+            })?;
+            let radix = if let Some(&rv) = args.get(1) {
+                rv.as_fixnum()
+                    .filter(|&r| (2..=36).contains(&r))
+                    .ok_or_else(|| vm.make_error("TYPE-ERROR", "Radix must be an integer 2..36", rv))?
+            } else {
+                10
+            };
+            if weight >= radix {
+                return Ok(Value::NIL);
+            }
+            Ok(char::from_digit(weight as u32, radix as u32)
+                .map_or(Value::NIL, |c| Value::from_char(c.to_ascii_uppercase())))
+        });
+        self.def_builtin("CHARACTER", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHARACTER requires 1 argument", Value::NIL));
+            }
+            if args[0].as_char().is_some() {
+                return Ok(args[0]);
+            }
+            let s = vm.string_designator_exact(args[0])?;
+            let mut chars = s.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                Ok(Value::from_char(c))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "Cannot coerce to CHARACTER", args[0]))
+            }
+        });
+        self.def_builtin("CHAR-NAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-NAME requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-NAME expects a CHARACTER", args[0])
+            })?;
+            let name = match c {
+                ' ' => Some("Space"),
+                '\n' => Some("Newline"),
+                '\t' => Some("Tab"),
+                '\r' => Some("Return"),
+                '\x08' => Some("Backspace"),
+                '\x0C' => Some("Page"),
+                '\x7F' => Some("Rubout"),
+                '\0' => Some("Nul"),
+                _ => None,
+            };
+            Ok(name.map_or(Value::NIL, |n| vm.heap.alloc_str(n)))
+        });
+        self.def_builtin("NAME-CHAR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "NAME-CHAR requires 1 argument", Value::NIL));
+            }
+            let s = vm.string_designator_exact(args[0])?;
+            let ch = match s.to_ascii_uppercase().as_str() {
+                "SPACE" => Some(' '),
+                "NEWLINE" | "LINEFEED" => Some('\n'),
+                "TAB" => Some('\t'),
+                "RETURN" => Some('\r'),
+                "BACKSPACE" => Some('\x08'),
+                "PAGE" => Some('\x0C'),
+                "RUBOUT" => Some('\x7F'),
+                "NUL" | "NULL" => Some('\0'),
+                _ => {
+                    let mut it = s.chars();
+                    match (it.next(), it.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => None,
+                    }
+                }
+            };
+            Ok(ch.map_or(Value::NIL, Value::from_char))
+        });
+        self.def_builtin("CHAR-INT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-INT requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-INT expects a CHARACTER", args[0])
+            })? as i64;
             Ok(Value::from_fixnum(c))
         });
-        self.def_builtin("CHAR-INT", |_, args| {
-            let c = args[0].as_char().unwrap_or('\0') as i64;
+        self.def_builtin("CHAR-CODE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CHAR-CODE requires 1 argument", Value::NIL));
+            }
+            let c = args[0].as_char().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CHAR-CODE expects a CHARACTER", args[0])
+            })? as i64;
             Ok(Value::from_fixnum(c))
         });
-        self.def_builtin("CODE-CHAR", |_, args| {
-            let code = args[0].as_fixnum().unwrap_or(0) as u32;
+        self.def_builtin("CODE-CHAR", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CODE-CHAR requires 1 argument", Value::NIL));
+            }
+            let code = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "CODE-CHAR expects a non-negative integer", args[0])
+            })? as u32;
             Ok(char::from_u32(code).map_or(Value::NIL, Value::from_char))
         });
         self.register_char_and_string_comparisons();
-        self.def_builtin("STRING-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_matches(|c| bag.contains(c));
+        fn string_trim_impl(vm: &mut Vm, args: &[Value], mode: u8) -> Result<Value, crate::ControlSignal> {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STRING-TRIM requires 2 arguments", Value::NIL));
+            }
+            let bag: String = if let Some(s) = vm.heap.get_str(args[0]) {
+                s
+            } else if args[0].is_list() {
+                let items = vm.heap.list_to_vec(args[0]).map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
+                items.into_iter().filter_map(Value::as_char).collect()
+            } else if let Some((_, v_idx)) = args[0].as_vector() {
+                match &vm.heap.vectors[v_idx as usize] {
+                    SpecializedVector::General(items) => items.iter().copied().filter_map(Value::as_char).collect(),
+                    _ => String::new(),
+                }
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected sequence character-bag", args[0]));
+            };
+            let s = vm.string_designator_exact(args[1])?;
+            let trimmed = match mode {
+                0 => s.trim_matches(|c| bag.contains(c)),
+                1 => s.trim_start_matches(|c| bag.contains(c)),
+                _ => s.trim_end_matches(|c| bag.contains(c)),
+            };
             Ok(vm.heap.alloc_str(trimmed))
-        });
-        self.def_builtin("STRING-LEFT-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_start_matches(|c| bag.contains(c));
-            Ok(vm.heap.alloc_str(trimmed))
-        });
-        self.def_builtin("STRING-RIGHT-TRIM", |vm, args| {
-            let bag = vm.heap.get_str(args[0]).unwrap_or_default();
-            let s = vm.heap.get_str(args[1]).unwrap_or_default();
-            let trimmed = s.trim_end_matches(|c| bag.contains(c));
-            Ok(vm.heap.alloc_str(trimmed))
-        });
+        }
+        self.def_builtin("STRING-TRIM", |vm, args| string_trim_impl(vm, args, 0));
+        self.def_builtin("STRING-LEFT-TRIM", |vm, args| string_trim_impl(vm, args, 1));
+        self.def_builtin("STRING-RIGHT-TRIM", |vm, args| string_trim_impl(vm, args, 2));
         self.def_builtin("MAKE-STRING", |vm, args| {
-            let len = args[0].as_fixnum().unwrap_or(0).max(0) as usize;
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to MAKE-STRING", Value::NIL));
+            }
+            let len = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "MAKE-STRING size must be a non-negative integer", args[0])
+            })? as usize;
             let mut ch = ' ';
             for pair in args[1..].as_chunks::<2>().0 {
                 if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
@@ -1447,19 +1688,35 @@ impl Vm {
 
         // 4. Sequences, Sets, Trees, Values, Hash-Tables & Pathnames
         self.def_builtin("SUBSTITUTE", |vm, args| {
-            let new_item = args[0];
-            let old_item = args[1];
-            let items = vm
-                .heap
-                .list_to_vec(args[2])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[2]))?;
-            let mapped: Vec<Value> = items
-                .into_iter()
-                .map(|x| if x == old_item { new_item } else { x })
-                .collect();
-            Ok(vm.heap.list(&mapped))
+            vm.eval_seq_substitute_common(args, false, false, false)
         });
+        self.def_builtin("SUBSTITUTE-IF", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, false, false)
+        });
+        self.def_builtin("SUBSTITUTE-IF-NOT", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, true, false)
+        });
+        self.def_builtin("NSUBSTITUTE", |vm, args| {
+            vm.eval_seq_substitute_common(args, false, false, true)
+        });
+        self.def_builtin("NSUBSTITUTE-IF", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, false, true)
+        });
+        self.def_builtin("NSUBSTITUTE-IF-NOT", |vm, args| {
+            vm.eval_seq_substitute_common(args, true, true, true)
+        });
+        self.def_builtin("FILL", Vm::eval_seq_fill);
+        self.def_builtin("MISMATCH", Vm::eval_seq_mismatch);
+        self.def_builtin("MERGE", Vm::eval_seq_merge);
+        self.def_builtin("MAP-INTO", Vm::eval_seq_map_into);
         let dedup_fn: crate::BuiltinFn = |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "REMOVE-DUPLICATES/DELETE-DUPLICATES requires a sequence",
+                    Value::NIL,
+                ));
+            }
             let items = vm
                 .heap
                 .list_to_vec(args[0])
@@ -1475,6 +1732,13 @@ impl Vm {
         self.def_builtin("REMOVE-DUPLICATES", dedup_fn);
         self.def_builtin("DELETE-DUPLICATES", dedup_fn);
         self.def_builtin("SEARCH", |vm, args| {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SEARCH requires 2 sequences and optional keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let mut from_end = false;
             let mut start1: Option<usize> = None;
             let mut end1: Option<usize> = None;
@@ -1595,6 +1859,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "VALUES-LIST requires 1 argument", Value::NIL));
+            }
             let items = vm
                 .heap
                 .list_to_vec(args[0])
@@ -1604,6 +1871,9 @@ impl Vm {
             Ok(first)
         });
         self.def_builtin("MAPHASH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAPHASH requires 2 arguments", Value::NIL));
+            }
             let fn_val = args[0];
             let Some(ht_id) = vm.heap.hash_table_id(args[1]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[1]));
@@ -1620,6 +1890,9 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("CLRHASH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CLRHASH requires 1 argument", Value::NIL));
+            }
             let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
@@ -1627,6 +1900,9 @@ impl Vm {
             Ok(args[0])
         });
         self.def_builtin("SXHASH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SXHASH requires 1 argument", Value::NIL));
+            }
             let s = vm.heap.prin1(args[0]);
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for b in s.bytes() {
@@ -1654,24 +1930,802 @@ impl Vm {
                 Ok(f)
             }
         });
+        fn validate_kwargs(
+            vm: &Vm,
+            kw_args: &[Value],
+            allowed: &[&str],
+        ) -> Result<(), crate::ControlSignal> {
+            if !kw_args.len().is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Odd number of keyword arguments",
+                    Value::NIL,
+                ));
+            }
+            let aok = kw_args
+                .chunks(2)
+                .find(|p| {
+                    p[0].as_symbol_raw().is_some_and(|sr| {
+                        let s = SymbolId(sr);
+                        vm.heap.symbols.is_keyword(s)
+                            && vm.heap.symbols.name(s) == "ALLOW-OTHER-KEYS"
+                    })
+                })
+                .is_some_and(|p| !p[1].is_nil());
+            for pair in kw_args.chunks(2) {
+                if aok {
+                    continue;
+                }
+                let k = pair[0];
+                let Some(sr) = k.as_symbol_raw() else {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Keyword argument name must be a symbol",
+                        k,
+                    ));
+                };
+                let s = SymbolId(sr);
+                let name = vm.heap.symbols.name(s);
+                if !vm.heap.symbols.is_keyword(s) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Expected keyword argument, got {name}"),
+                        k,
+                    ));
+                }
+                if name != "ALLOW-OTHER-KEYS" && !allowed.contains(&name) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unknown keyword argument :{name}"),
+                        k,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        fn apply_pathname_case(
+            vm: &mut Vm,
+            v: Value,
+            to_common: bool,
+            is_logical: bool,
+        ) -> Value {
+            if !to_common || is_logical {
+                return v;
+            }
+            if let Some(s) = vm.is_real_str(v).then(|| vm.heap.get_str(v)).flatten() {
+                let has_up = s.bytes().any(|b| b.is_ascii_uppercase());
+                let has_lo = s.bytes().any(|b| b.is_ascii_lowercase());
+                if has_lo && !has_up {
+                    return vm.heap.alloc_str(&s.to_ascii_uppercase());
+                } else if has_up && !has_lo {
+                    return vm.heap.alloc_str(&s.to_ascii_lowercase());
+                }
+            } else if v.is_cons()
+                && let Ok(items) = vm.heap.list_to_vec(v)
+            {
+                let conv: Vec<Value> = items
+                    .into_iter()
+                    .map(|it| apply_pathname_case(vm, it, to_common, is_logical))
+                    .collect();
+                return vm.heap.list(&conv);
+            }
+            v
+        }
+        fn pathname_comp_is_wild(vm: &Vm, v: Value) -> bool {
+            if let Some(sr) = v.as_symbol_raw() {
+                let name = vm.heap.symbols.name(SymbolId(sr));
+                return matches!(name, "WILD" | "WILD-INFERIORS");
+            }
+            if vm.is_real_str(v)
+                && let Some(s) = vm.heap.get_str(v)
+            {
+                return s.contains('*') || s.contains('?');
+            }
+            if let Ok(items) = vm.heap.list_to_vec(v) {
+                return items.into_iter().any(|it| pathname_comp_is_wild(vm, it));
+            }
+            false
+        }
+        fn validate_pathname_case_arg(
+            vm: &mut Vm,
+            kw_args: &[Value],
+        ) -> Result<bool, crate::ControlSignal> {
+            for pair in kw_args.chunks(2) {
+                if pair[0].as_symbol_raw().is_some_and(|sr| {
+                    let s = SymbolId(sr);
+                    vm.heap.symbols.is_keyword(s) && vm.heap.symbols.name(s) == "CASE"
+                }) {
+                    return match pair[1]
+                        .as_symbol_raw()
+                        .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                        .map(|sr| vm.heap.symbols.name(SymbolId(sr)))
+                    {
+                        Some("LOCAL") => Ok(false),
+                        Some("COMMON") => Ok(true),
+                        _ => {
+                            let exp = vm.heap.symbols.intern_cl("SYMBOL");
+                            Err(vm.make_type_error_with_expected(
+                                pair[1],
+                                exp,
+                                ":CASE must be :LOCAL or :COMMON",
+                            ))
+                        }
+                    };
+                }
+            }
+            Ok(false)
+        }
         self.def_builtin("NAMESTRING", |vm, args| {
-            let s = vm.heap.princ(args[0]);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let s = vm.pathname_to_namestring(pn).unwrap_or_default();
             Ok(vm.heap.alloc_str(&s))
         });
+        self.def_builtin("HOST-NAMESTRING", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "HOST-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let host = vm
+                .pathname_slots(pn)
+                .and_then(|s| vm.heap.get_str(s[0]))
+                .unwrap_or_default();
+            Ok(vm.heap.alloc_str(&host))
+        });
+        self.def_builtin("ENOUGH-NAMESTRING", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ENOUGH-NAMESTRING requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let p_pn = vm.pathname_from_designator(args[0])?;
+            let p = vm.pathname_to_namestring(p_pn).unwrap_or_default();
+            let def_pn = match args.get(1).copied() {
+                Some(d) => vm.pathname_from_designator(d)?,
+                None => vm.resolve_dpd_pathname(),
+            };
+            let def = vm.pathname_to_namestring(def_pn).unwrap_or_default();
+            let enough = if !def.is_empty() && p.starts_with(&def) {
+                &p[def.len()..]
+            } else if let Some((ddir, _, _)) = (!def.is_empty()).then(|| split_posix_path(&def))
+                && let Some(dir) = ddir
+                && p.starts_with(&dir)
+            {
+                &p[dir.len()..]
+            } else {
+                &p
+            };
+            Ok(vm.heap.alloc_str(enough))
+        });
+        self.def_builtin("WILD-PATHNAME-P", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WILD-PATHNAME-P requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let wild = match args.get(1).copied() {
+                None | Some(Value::NIL) => slots.iter().any(|&v| pathname_comp_is_wild(vm, v)),
+                Some(fk) => match vm.designator_str(fk).as_str() {
+                    "HOST" => pathname_comp_is_wild(vm, slots[0]),
+                    "DEVICE" => pathname_comp_is_wild(vm, slots[1]),
+                    "DIRECTORY" => pathname_comp_is_wild(vm, slots[2]),
+                    "NAME" => pathname_comp_is_wild(vm, slots[3]),
+                    "TYPE" => pathname_comp_is_wild(vm, slots[4]),
+                    "VERSION" => pathname_comp_is_wild(vm, slots[5]),
+                    _ => {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Invalid field-key in WILD-PATHNAME-P",
+                            fk,
+                        ));
+                    }
+                },
+            };
+            Ok(if wild { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("PARSE-NAMESTRING", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARSE-NAMESTRING requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if args.len() > 3 {
+                validate_kwargs(vm, &args[3..], &["START", "END", "JUNK-ALLOWED"])?;
+            }
+            let thing = args[0];
+            if !vm.is_real_str(thing) {
+                let pn = vm.pathname_from_designator(thing)?;
+                let pos = Value::from_fixnum(0);
+                vm.multiple_values = vec![pn, pos];
+                return Ok(pn);
+            }
+            let s = vm.heap.get_str(thing).unwrap_or_default();
+            let chars: Vec<char> = s.chars().collect();
+            let mut start_val: Option<Value> = None;
+            let mut end_val: Option<Value> = None;
+            if args.len() > 3 {
+                for pair in args[3..].as_chunks::<2>().0 {
+                    match vm.designator_str(pair[0]).as_str() {
+                        "START" => start_val = Some(pair[1]),
+                        "END" => end_val = Some(pair[1]),
+                        _ => {}
+                    }
+                }
+            }
+            let (start, end) = vm.parse_seq_bounds(chars.len(), start_val, end_val, thing)?;
+            let sub: String = chars[start..end].iter().collect();
+            let pval = vm.parse_pathname_str(&sub);
+            if let Some(&host_arg) = args.get(1)
+                && !host_arg.is_nil()
+            {
+                let pn_host = vm.pathname_slots(pval).map_or(Value::NIL, |sl| sl[0]);
+                if !vm.values_equal(pn_host, host_arg) {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Host does not match parsed namestring in PARSE-NAMESTRING",
+                        thing,
+                    ));
+                }
+            }
+            let pos = Value::from_fixnum(end as i64);
+            vm.multiple_values = vec![pval, pos];
+            Ok(pval)
+        });
         self.def_builtin("FILE-NAMESTRING", |vm, args| {
-            let s = vm.heap.get_str(args[0]).unwrap_or_default();
-            let fname = s.rsplit('/').next().unwrap_or(&s);
-            Ok(vm.heap.alloc_str(fname))
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FILE-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let logical = vm.is_logical_pathname_val(pn);
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let mut out = String::new();
+            if let Some(n) = vm.pathname_comp_to_str(slots[3], logical) {
+                out.push_str(&n);
+            }
+            if let Some(t) = vm.pathname_comp_to_str(slots[4], logical) {
+                out.push('.');
+                out.push_str(&t);
+            }
+            Ok(vm.heap.alloc_str(&out))
         });
         self.def_builtin("DIRECTORY-NAMESTRING", |vm, args| {
-            let s = vm.heap.get_str(args[0]).unwrap_or_default();
-            let dir = match s.rfind('/') {
-                Some(idx) => &s[..=idx],
-                None => "",
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DIRECTORY-NAMESTRING requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let logical = vm.is_logical_pathname_val(pn);
+            let slots = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let mut out = String::new();
+            if let Ok(segs) = vm.heap.list_to_vec(slots[2])
+                && !segs.is_empty()
+            {
+                let is_abs = segs[0]
+                    .as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "ABSOLUTE");
+                if logical {
+                    if !is_abs {
+                        out.push(';');
+                    }
+                    for &seg in &segs[1..] {
+                        if let Some(s) = vm.pathname_comp_to_str(seg, true) {
+                            out.push_str(&s);
+                            out.push(';');
+                        }
+                    }
+                } else {
+                    if is_abs {
+                        out.push('/');
+                    }
+                    for &seg in &segs[1..] {
+                        if let Some(s) = vm.pathname_comp_to_str(seg, false) {
+                            out.push_str(&s);
+                            out.push('/');
+                        }
+                    }
+                }
+            }
+            Ok(vm.heap.alloc_str(&out))
+        });
+        {
+            let default_dir = std::env::current_dir().map_or_else(
+                |_| "/".to_string(),
+                |p| {
+                    let mut s = p.to_string_lossy().into_owned();
+                    if !s.ends_with('/') {
+                        s.push('/');
+                    }
+                    s
+                },
+            );
+            let dpd = self.parse_pathname_str(&default_dir);
+            let dpd_sym = self.heap.symbols.intern_cl("*DEFAULT-PATHNAME-DEFAULTS*");
+            if let Some(sid) = dpd_sym.as_symbol_raw() {
+                let s = SymbolId(sid);
+                self.heap.symbols.get_mut(s).value = dpd;
+                self.heap.symbols.get_mut(s).is_special = true;
+            }
+            for var in [
+                "*LOAD-PATHNAME*",
+                "*LOAD-TRUENAME*",
+                "*LOAD-VERBOSE*",
+                "*LOAD-PRINT*",
+                "*COMPILE-VERBOSE*",
+                "*COMPILE-PRINT*",
+                "*COMPILE-FILE-PATHNAME*",
+                "*COMPILE-FILE-TRUENAME*",
+            ] {
+                let sym = self.heap.symbols.intern_cl(var);
+                if let Some(sid) = sym.as_symbol_raw() {
+                    let s = SymbolId(sid);
+                    self.heap.symbols.get_mut(s).value = Value::NIL;
+                    self.heap.symbols.get_mut(s).is_special = true;
+                }
+            }
+        }
+        self.def_builtin("PATHNAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME requires 1 argument", Value::NIL));
+            }
+            vm.pathname_from_designator(args[0])
+        });
+        self.def_builtin("PATHNAMEP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAMEP requires 1 argument", Value::NIL));
+            }
+            Ok(if vm.is_pathname_val(args[0]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("PATHNAME-HOST", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-HOST requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[0]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
+        });
+        self.def_builtin("PATHNAME-DEVICE", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DEVICE requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[1]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
+        });
+        self.def_builtin("PATHNAME-VERSION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-VERSION requires 1 argument", Value::NIL));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            Ok(vm.pathname_slots(pn).map_or(Value::NIL, |s| s[5]))
+        });
+        self.def_builtin("PATHNAME-DIRECTORY", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-DIRECTORY requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[2]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
+        });
+        self.def_builtin("PATHNAME-NAME", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-NAME requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[3]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
+        });
+        self.def_builtin("PATHNAME-TYPE", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "PATHNAME-TYPE requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["CASE"])?;
+            let to_common = validate_pathname_case_arg(vm, &args[1..])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let is_log = vm.is_logical_pathname_val(pn);
+            let v = vm.pathname_slots(pn).map_or(Value::NIL, |s| s[4]);
+            Ok(apply_pathname_case(vm, v, to_common, is_log))
+        });
+        self.def_builtin("MAKE-PATHNAME", |vm, args| {
+            validate_kwargs(
+                vm,
+                args,
+                &[
+                    "HOST",
+                    "DEVICE",
+                    "DIRECTORY",
+                    "NAME",
+                    "TYPE",
+                    "VERSION",
+                    "DEFAULTS",
+                    "CASE",
+                ],
+            )?;
+            let from_common = validate_pathname_case_arg(vm, args)?;
+            let normalize_make_str = |vm: &mut Vm, s: &str, is_log: bool| -> Value {
+                if is_log {
+                    vm.heap.alloc_str(&s.to_ascii_uppercase())
+                } else if from_common {
+                    let has_up = s.bytes().any(|b| b.is_ascii_uppercase());
+                    let has_lo = s.bytes().any(|b| b.is_ascii_lowercase());
+                    if has_up && !has_lo {
+                        vm.heap.alloc_str(&s.to_ascii_lowercase())
+                    } else if has_lo && !has_up {
+                        vm.heap.alloc_str(&s.to_ascii_uppercase())
+                    } else {
+                        vm.heap.alloc_str(s)
+                    }
+                } else {
+                    vm.heap.alloc_str(s)
+                }
             };
-            Ok(vm.heap.alloc_str(dir))
+            let mut def_opt: Option<Value> = None;
+            let mut host_arg: Option<Value> = None;
+            let mut dev_arg: Option<Value> = None;
+            let mut dir_arg: Option<Value> = None;
+            let mut name_arg: Option<Value> = None;
+            let mut type_arg: Option<Value> = None;
+            let mut ver_arg: Option<Value> = None;
+            for pair in args.as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "DEFAULTS" if def_opt.is_none() => def_opt = Some(pair[1]),
+                    "HOST" if host_arg.is_none() => host_arg = Some(pair[1]),
+                    "DEVICE" if dev_arg.is_none() => dev_arg = Some(pair[1]),
+                    "DIRECTORY" if dir_arg.is_none() => dir_arg = Some(pair[1]),
+                    "NAME" if name_arg.is_none() => name_arg = Some(pair[1]),
+                    "TYPE" if type_arg.is_none() => type_arg = Some(pair[1]),
+                    "VERSION" if ver_arg.is_none() => ver_arg = Some(pair[1]),
+                    _ => {}
+                }
+            }
+            let def_pn = if let Some(d) = def_opt {
+                vm.pathname_from_designator(d)?
+            } else {
+                let dpd = vm.resolve_dpd_pathname();
+                let dhost = vm.pathname_slots(dpd).map_or(Value::NIL, |s| s[0]);
+                let log = vm.is_logical_pathname_val(dpd);
+                vm.alloc_pathname(log, [dhost, Value::NIL, Value::NIL, Value::NIL, Value::NIL, Value::NIL])
+            };
+            let [mut host, mut dev, mut dir, mut name, mut ty, mut ver] =
+                vm.pathname_slots(def_pn).unwrap_or([Value::NIL; 6]);
+            if let Some(h) = host_arg {
+                host = if h.is_nil() {
+                    Value::NIL
+                } else if vm.is_real_str(h)
+                    && let Some(hs) = vm.heap.get_str(h)
+                {
+                    let up = hs.to_ascii_uppercase();
+                    if vm.logical_hosts.contains_key(&up) {
+                        vm.heap.alloc_str(&up)
+                    } else {
+                        vm.heap.alloc_str(&hs)
+                    }
+                } else if h.as_symbol_raw().is_some() && vm.designator_str(h) == "UNSPECIFIC" {
+                    vm.heap.symbols.intern(":UNSPECIFIC")
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :HOST in MAKE-PATHNAME", h));
+                };
+            }
+            let is_logical = vm
+                .heap
+                .get_str(host)
+                .is_some_and(|hs| vm.logical_hosts.contains_key(&hs.to_ascii_uppercase()));
+            if let Some(dv) = dev_arg {
+                dev = if dv.is_nil() {
+                    Value::NIL
+                } else if dv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(dv).as_str(), "UNSPECIFIC" | "WILD")
+                {
+                    dv
+                } else if vm.is_real_str(dv)
+                    && let Some(s) = vm.heap.get_str(dv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :DEVICE in MAKE-PATHNAME", dv));
+                };
+            }
+            if let Some(dr) = dir_arg {
+                dir = if dr.is_nil() {
+                    Value::NIL
+                } else if vm.is_real_str(dr)
+                    && let Some(s) = vm.heap.get_str(dr)
+                {
+                    let abs = vm.heap.symbols.intern(":ABSOLUTE");
+                    let seg = normalize_make_str(vm, &s, is_logical);
+                    vm.heap.list(&[abs, seg])
+                } else if dr.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(dr).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    if vm.designator_str(dr) == "WILD" {
+                        let abs = vm.heap.symbols.intern(":ABSOLUTE");
+                        let wi = vm.heap.symbols.intern(":WILD-INFERIORS");
+                        vm.heap.list(&[abs, wi])
+                    } else {
+                        vm.heap.symbols.intern(":UNSPECIFIC")
+                    }
+                } else if dr.is_cons() {
+                    let parts = vm
+                        .heap
+                        .list_to_vec(dr)
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, dr))?;
+                    if parts.is_empty() {
+                        Value::NIL
+                    } else {
+                        let head_name = parts[0]
+                            .as_symbol_raw()
+                            .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                            .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+                        let is_abs = match head_name {
+                            Some("ABSOLUTE") => true,
+                            Some("RELATIVE") => false,
+                            _ => {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    "Directory list must start with :ABSOLUTE or :RELATIVE",
+                                    dr,
+                                ));
+                            }
+                        };
+                        let mut out_items = vec![parts[0]];
+                        let mut seen_wi = false;
+                        for (i, &seg) in parts[1..].iter().enumerate() {
+                            if let Some(sr) = seg.as_symbol_raw() {
+                                let k = vm.heap.symbols.name(SymbolId(sr));
+                                match k {
+                                    "UP" | "BACK" => {
+                                        if (is_abs && i == 0) || seen_wi {
+                                            return Err(vm.make_error(
+                                                "FILE-ERROR",
+                                                "Invalid :UP/:BACK in MAKE-PATHNAME :DIRECTORY",
+                                                def_pn,
+                                            ));
+                                        }
+                                        out_items.push(vm.heap.symbols.intern(":UP"));
+                                    }
+                                    "WILD" => {
+                                        out_items.push(vm.heap.symbols.intern(":WILD"));
+                                    }
+                                    "WILD-INFERIORS" => {
+                                        seen_wi = true;
+                                        out_items.push(vm.heap.symbols.intern(":WILD-INFERIORS"));
+                                    }
+                                    _ => {
+                                        return Err(vm.make_error(
+                                            "FILE-ERROR",
+                                            "Invalid symbol in MAKE-PATHNAME :DIRECTORY",
+                                            def_pn,
+                                        ));
+                                    }
+                                }
+                            } else if vm.is_real_str(seg)
+                                && let Some(ss) = vm.heap.get_str(seg)
+                            {
+                                out_items.push(normalize_make_str(vm, &ss, is_logical));
+                            } else {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    "Invalid directory component in MAKE-PATHNAME",
+                                    seg,
+                                ));
+                            }
+                        }
+                        vm.heap.list(&out_items)
+                    }
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Invalid :DIRECTORY in MAKE-PATHNAME",
+                        dr,
+                    ));
+                };
+            }
+            if let Some(nv) = name_arg {
+                name = if nv.is_nil() {
+                    Value::NIL
+                } else if nv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(nv).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    nv
+                } else if vm.is_real_str(nv)
+                    && let Some(s) = vm.heap.get_str(nv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :NAME in MAKE-PATHNAME", nv));
+                };
+            }
+            if let Some(tv) = type_arg {
+                ty = if tv.is_nil() {
+                    Value::NIL
+                } else if tv.as_symbol_raw().is_some()
+                    && matches!(vm.designator_str(tv).as_str(), "WILD" | "UNSPECIFIC")
+                {
+                    tv
+                } else if vm.is_real_str(tv)
+                    && let Some(s) = vm.heap.get_str(tv)
+                {
+                    normalize_make_str(vm, &s, is_logical)
+                } else {
+                    return Err(vm.make_error("TYPE-ERROR", "Invalid :TYPE in MAKE-PATHNAME", tv));
+                };
+            }
+            if let Some(vv) = ver_arg {
+                ver = if vv.is_nil() {
+                    Value::NIL
+                } else if vv.as_symbol_raw().is_some()
+                    && matches!(
+                        vm.designator_str(vv).as_str(),
+                        "WILD" | "NEWEST" | "UNSPECIFIC"
+                    )
+                {
+                    vv
+                } else if let Some(n) = vm.heap.get_int(vv)
+                    && n > 0
+                {
+                    vv
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Invalid :VERSION in MAKE-PATHNAME",
+                        vv,
+                    ));
+                };
+            }
+            Ok(vm.alloc_pathname(is_logical, [host, dev, dir, name, ty, ver]))
+        });
+        self.def_builtin("MERGE-PATHNAMES", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MERGE-PATHNAMES requires 1 to 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.merge_pathnames_val(args[0], args.get(1).copied(), args.get(2).copied())
+        });
+        self.def_builtin("TRUENAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TRUENAME requires 1 argument", Value::NIL));
+            }
+            let p = vm.resolve_pathspec_str(args[0])?;
+            if p.contains('*') || p.contains('?') {
+                return Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Wildcard pathnames are not allowed in TRUENAME",
+                    args[0],
+                ));
+            }
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let canon = std::fs::canonicalize(&resolved).map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            let cs = canon.to_string_lossy().into_owned();
+            Ok(vm.parse_pathname_str(&cs))
+        });
+        self.def_builtin("FILE-WRITE-DATE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FILE-WRITE-DATE requires 1 argument", Value::NIL));
+            }
+            let p = vm.resolve_pathspec_str(args[0])?;
+            if p.contains('*') || p.contains('?') {
+                return Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Wildcard pathnames are not allowed in FILE-WRITE-DATE",
+                    args[0],
+                ));
+            }
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let meta = std::fs::metadata(&resolved).map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            let mtime = meta.modified().map_err(|e| {
+                vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+            })?;
+            let unix_secs = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            // CL universal time epoch is 1900-01-01 (2_208_988_800s before 1970-01-01).
+            Ok(Value::from_fixnum((unix_secs + 2_208_988_800) as i64))
+        });
+        self.def_builtin("DELETE-FILE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DELETE-FILE requires 1 argument", Value::NIL));
+            }
+            let p = vm.resolve_pathspec_str(args[0])?;
+            if p.contains('*') || p.contains('?') {
+                return Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Wildcard pathnames are not allowed in DELETE-FILE",
+                    args[0],
+                ));
+            }
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let rm_res = if resolved.is_dir() {
+                std::fs::remove_dir(&resolved)
+            } else {
+                std::fs::remove_file(&resolved)
+            };
+            rm_res.map_err(|e| vm.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+            Ok(Value::T)
+        });
+        self.def_builtin("ENSURE-DIRECTORIES-EXIST", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "ENSURE-DIRECTORIES-EXIST requires at least 1 argument", Value::NIL));
+            }
+            validate_kwargs(vm, &args[1..], &["VERBOSE"])?;
+            let pn = vm.pathname_from_designator(args[0])?;
+            let p = vm.resolve_pathspec_str(pn)?;
+            if p.contains('*') || p.contains('?') {
+                return Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Wildcard pathnames are not allowed in ENSURE-DIRECTORIES-EXIST",
+                    args[0],
+                ));
+            }
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            let dir = if p.ends_with('/') {
+                Some(resolved.as_path())
+            } else {
+                resolved.parent()
+            };
+            let mut created = Value::NIL;
+            if let Some(d) = dir
+                && !d.as_os_str().is_empty()
+                && !d.exists()
+            {
+                std::fs::create_dir_all(d).map_err(|e| {
+                    vm.make_error("FILE-ERROR", &e.to_string(), args[0])
+                })?;
+                created = Value::T;
+            }
+            vm.multiple_values = vec![pn, created];
+            Ok(pn)
         });
         self.def_builtin("TYPE-OF", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TYPE-OF requires 1 argument", Value::NIL));
+            }
             let v = args[0];
             let name = match v.tag() {
                 Tag::Fixnum => "FIXNUM",
@@ -1689,27 +2743,100 @@ impl Vm {
                 }
                 Tag::Cons => "CONS",
                 Tag::Vector => {
-                    if let Some((_, idx)) = v.as_vector() {
-                        match &vm.heap.vectors[idx as usize] {
-                            SpecializedVector::String(_) => "SIMPLE-STRING",
-                            SpecializedVector::General(_) => "SIMPLE-VECTOR",
-                            SpecializedVector::F64(_)
-                            | SpecializedVector::I32(_)
-                            | SpecializedVector::U8(_) => "SIMPLE-ARRAY",
+                    if vm.is_readtable_val(v) {
+                        "READTABLE"
+                    } else if let Some(kind) = vm.stream_compound_kind(v) {
+                        match kind {
+                            "BROADCAST" => "BROADCAST-STREAM",
+                            "CONCATENATED" => "CONCATENATED-STREAM",
+                            "TWO-WAY" => "TWO-WAY-STREAM",
+                            "ECHO" => "ECHO-STREAM",
+                            "SYNONYM" => "SYNONYM-STREAM",
+                            _ => "STREAM",
+                        }
+                    } else if let Some((sub, idx)) = v.as_vector() {
+                        if sub == 1 && vm.file_streams.contains_key(&idx) {
+                            "FILE-STREAM"
+                        } else if sub == 1 && vm.string_stream_modes.contains_key(&idx) {
+                            "STRING-STREAM"
+                        } else if vm.heap.hash_table_id(v).is_some() {
+                            "HASH-TABLE"
+                        } else if vm.heap.vector_dimensions(v).is_some_and(|d| d.len() != 1) {
+                            if vm.heap.vector_adjustable(v) {
+                                "ARRAY"
+                            } else {
+                                "SIMPLE-ARRAY"
+                            }
+                        } else {
+                            let is_simple = vm.heap.vector_fill_pointer(v).is_none()
+                                && !vm.heap.vector_adjustable(v);
+                            match &vm.heap.vectors[idx as usize] {
+                                SpecializedVector::String(_) => {
+                                    if is_simple {
+                                        "SIMPLE-STRING"
+                                    } else {
+                                        "STRING"
+                                    }
+                                }
+                                SpecializedVector::General(_) => {
+                                    if is_simple {
+                                        "SIMPLE-VECTOR"
+                                    } else {
+                                        "VECTOR"
+                                    }
+                                }
+                                SpecializedVector::U8(_) if sub == 5 => {
+                                    if is_simple {
+                                        "SIMPLE-BIT-VECTOR"
+                                    } else {
+                                        "BIT-VECTOR"
+                                    }
+                                }
+                                SpecializedVector::F64(_)
+                                | SpecializedVector::I32(_)
+                                | SpecializedVector::U8(_) => {
+                                    if is_simple {
+                                        "SIMPLE-ARRAY"
+                                    } else {
+                                        "ARRAY"
+                                    }
+                                }
+                            }
                         }
                     } else {
                         "VECTOR"
                     }
                 }
-                Tag::Function => "FUNCTION",
+                Tag::Function => {
+                    if matches!(v.as_function(), Some((3, _))) {
+                        "STANDARD-GENERIC-FUNCTION"
+                    } else {
+                        "FUNCTION"
+                    }
+                }
                 Tag::Instance => {
-                    if let Some((cid, _)) = v.as_instance() {
-                        let c_sym = vm.classes[cid.0 as usize].name;
-                        return Ok(Value::from_symbol_raw(c_sym.0));
+                    if let Some((cid, _)) = vm.instance_class_and_idx(v) {
+                        let meta = &vm.classes[cid.0 as usize];
+                        if meta.name.0 != 0 && vm.class_by_name.get(&meta.name) == Some(&cid) {
+                            return Ok(Value::from_symbol_raw(meta.name.0));
+                        }
+                        return Ok(meta.class_object);
                     }
                     "STANDARD-OBJECT"
                 }
-                Tag::HeapNumber => "NUMBER",
+                Tag::HeapNumber => {
+                    if vm.heap.is_integer(v) {
+                        "BIGNUM"
+                    } else if vm.heap.is_rational(v) {
+                        "RATIO"
+                    } else if vm.heap.get_double_f64(v).is_some() {
+                        "DOUBLE-FLOAT"
+                    } else if vm.heap.get_complex(v).is_some() {
+                        "COMPLEX"
+                    } else {
+                        "NUMBER"
+                    }
+                }
                 Tag::Unbound => "T",
             };
             Ok(vm.heap.symbols.intern_cl(name))
@@ -1722,13 +2849,23 @@ impl Vm {
         });
 
         self.def_builtin("SYMBOL-NAME", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let name = vm.heap.symbols.name(sym).to_string();
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-NAME requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-NAME expects SYMBOL", args[0]));
+            };
+            let name = vm.heap.symbols.name(SymbolId(sr)).to_string();
             Ok(vm.heap.alloc_str(&name))
         });
         self.def_builtin("SYMBOL-VALUE", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let v = vm.heap.symbols.get(sym).value;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-VALUE requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-VALUE expects SYMBOL", args[0]));
+            };
+            let v = vm.heap.symbols.get(SymbolId(sr)).value;
             if v == Value::UNBOUND {
                 Err(vm.make_error("UNBOUND-VARIABLE", "Unbound symbol value", args[0]))
             } else {
@@ -1736,8 +2873,13 @@ impl Vm {
             }
         });
         self.def_builtin("SYMBOL-FUNCTION", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let f = vm.heap.symbols.get(sym).function;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-FUNCTION requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-FUNCTION expects SYMBOL", args[0]));
+            };
+            let f = vm.heap.symbols.get(SymbolId(sr)).function;
             if f == Value::UNBOUND {
                 Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", args[0]))
             } else {
@@ -1745,25 +2887,45 @@ impl Vm {
             }
         });
         self.def_builtin("SYMBOL-PLIST", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            Ok(vm.heap.symbols.get(sym).plist)
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYMBOL-PLIST requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SYMBOL-PLIST expects SYMBOL", args[0]));
+            };
+            Ok(vm.heap.symbols.get(SymbolId(sr)).plist)
         });
         self.def_builtin("BOUNDP", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
-            let bound = vm.heap.symbols.get(sym).value != Value::UNBOUND;
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BOUNDP requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "BOUNDP expects SYMBOL", args[0]));
+            };
+            let bound = vm.heap.symbols.get(SymbolId(sr)).value != Value::UNBOUND;
             Ok(if bound { Value::T } else { Value::NIL })
         });
         self.def_builtin("FBOUNDP", |vm, args| {
-            let spec = args.first().copied().unwrap_or(Value::NIL);
-            let fbound = match vm.parse_fn_specifier(spec) {
-                Some((true, base_sym)) => vm.setf_functions.contains_key(&base_sym),
-                Some((false, sym)) => vm.heap.symbols.get(sym).function != Value::UNBOUND,
-                None => false,
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FBOUNDP requires 1 argument", Value::NIL));
+            }
+            let spec = args[0];
+            let Some((is_setf, base_sym)) = vm.parse_fn_specifier(spec) else {
+                return Err(vm.make_error("TYPE-ERROR", "Invalid function name", spec));
+            };
+            let fbound = if is_setf {
+                vm.setf_functions.contains_key(&base_sym)
+            } else {
+                vm.heap.symbols.get(base_sym).function != Value::UNBOUND
+                    || vm.is_builtin_cl_macro(base_sym)
             };
             Ok(if fbound { Value::T } else { Value::NIL })
         });
         self.def_builtin("FMAKUNBOUND", |vm, args| {
-            let spec = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "FMAKUNBOUND requires 1 argument", Value::NIL));
+            }
+            let spec = args[0];
             let Some((is_setf, base_sym)) = vm.parse_fn_specifier(spec) else {
                 return Err(vm.make_error("TYPE-ERROR", "Invalid function name", spec));
             };
@@ -1776,40 +2938,240 @@ impl Vm {
             }
             Ok(spec)
         });
+        self.def_builtin("MAKUNBOUND", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKUNBOUND requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "MAKUNBOUND expects SYMBOL", args[0]));
+            };
+            vm.heap.symbols.get_mut(SymbolId(sr)).value = Value::UNBOUND;
+            Ok(args[0])
+        });
+        self.def_builtin("SET", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SET requires 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SET expects SYMBOL", args[0]));
+            };
+            vm.heap.symbols.get_mut(SymbolId(sr)).value = args[1];
+            Ok(args[1])
+        });
+        self.def_builtin("COPY-SYMBOL", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COPY-SYMBOL requires 1 or 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "COPY-SYMBOL expects SYMBOL", args[0]));
+            };
+            let copy_props = args.get(1).is_some_and(|v| !v.is_nil());
+            let src = vm.heap.symbols.get(SymbolId(sr)).clone();
+            let new_id = vm.heap.symbols.make_symbol(&src.name);
+            if copy_props {
+                let cloned_plist = if src.plist.is_cons() {
+                    if let Ok(elems) = vm.heap.list_to_vec(src.plist) {
+                        vm.heap.list(&elems)
+                    } else {
+                        src.plist
+                    }
+                } else {
+                    src.plist
+                };
+                let dst = vm.heap.symbols.get_mut(new_id);
+                dst.value = src.value;
+                dst.function = src.function;
+                dst.is_macro = src.is_macro;
+                dst.plist = cloned_plist;
+            }
+            Ok(Value::from_symbol_raw(new_id.0))
+        });
+        self.def_builtin("REMPROP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "REMPROP requires 2 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "REMPROP expects SYMBOL", args[0]));
+            };
+            let sym = SymbolId(sr);
+            let indicator = args[1];
+            let plist = vm.heap.symbols.get(sym).plist;
+            let items = vm.heap.list_to_vec(plist).unwrap_or_default();
+            let mut out = Vec::with_capacity(items.len());
+            let mut found = false;
+            for pair in items.chunks(2) {
+                if pair.len() == 2 && !found && pair[0] == indicator {
+                    found = true;
+                } else {
+                    out.extend_from_slice(pair);
+                }
+            }
+            if found {
+                let new_plist = vm.heap.list(&out);
+                vm.heap.symbols.get_mut(sym).plist = new_plist;
+                Ok(Value::T)
+            } else {
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin("GENTEMP", |vm, args| {
+            if args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GENTEMP takes at most 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let prefix = if let Some(&p) = args.first() {
+                vm.is_real_str(p)
+                    .then(|| vm.heap.get_str(p))
+                    .flatten()
+                    .ok_or_else(|| {
+                        let exp = vm.heap.symbols.intern_cl("STRING");
+                        vm.make_type_error_with_expected(p, exp, "GENTEMP prefix must be a STRING")
+                    })?
+            } else {
+                "T".to_string()
+            };
+            let pkg = if let Some(&pk) = args.get(1) {
+                let is_pkg = pk
+                    .as_instance()
+                    .is_some_and(|(cid, _)| cid == vm.package_class_id);
+                let is_str_desig =
+                    vm.is_real_str(pk) || pk.as_symbol_raw().is_some() || pk.as_char().is_some();
+                if !is_pkg && !is_str_desig {
+                    let exp = vm.heap.symbols.intern_cl("PACKAGE");
+                    return Err(vm.make_type_error_with_expected(
+                        pk,
+                        exp,
+                        "GENTEMP package must be a PACKAGE or string designator",
+                    ));
+                }
+                vm.resolve_package_id(pk).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", "Unknown package in GENTEMP", pk)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let mut n = 1usize;
+            loop {
+                let cand = format!("{prefix}{n}");
+                if vm.heap.symbols.find_symbol_with_status(pkg, &cand).is_none() {
+                    let id = vm.heap.symbols.intern_in(pkg, &cand);
+                    return Ok(Value::from_symbol_raw(id.0));
+                }
+                n += 1;
+            }
+        });
+        self.def_builtin("SPECIAL-OPERATOR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SPECIAL-OPERATOR-P requires 1 argument", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "SPECIAL-OPERATOR-P expects SYMBOL", args[0]));
+            };
+            let name = vm.heap.symbols.name(SymbolId(sr));
+            let is_special = matches!(
+                name,
+                "BLOCK"
+                    | "CATCH"
+                    | "EVAL-WHEN"
+                    | "FLET"
+                    | "FUNCTION"
+                    | "GO"
+                    | "IF"
+                    | "LABELS"
+                    | "LET"
+                    | "LET*"
+                    | "LOAD-TIME-VALUE"
+                    | "LOCALLY"
+                    | "MACROLET"
+                    | "MULTIPLE-VALUE-CALL"
+                    | "MULTIPLE-VALUE-PROG1"
+                    | "PROGN"
+                    | "PROGV"
+                    | "QUOTE"
+                    | "RETURN-FROM"
+                    | "SETQ"
+                    | "SYMBOL-MACROLET"
+                    | "TAGBODY"
+                    | "THE"
+                    | "THROW"
+                    | "UNWIND-PROTECT"
+            );
+            Ok(if is_special { Value::T } else { Value::NIL })
+        });
         self.def_builtin("GENSYM", |vm, args| {
-            let arg = args.first().copied();
-            match arg {
-                Some(v) if v.as_fixnum().is_some() => {
-                    let n = v.as_fixnum().unwrap_or(0);
-                    let id = vm.heap.symbols.make_symbol(&format!("G{n}"));
-                    Ok(Value::from_symbol_raw(id.0))
-                }
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GENSYM accepts at most 1 argument",
+                    Value::NIL,
+                ));
+            }
+            match args.first().copied() {
                 Some(v) => {
-                    let prefix = vm.heap.get_str(v).ok_or_else(|| {
-                        vm.make_error("TYPE-ERROR", "Expected string or integer", v)
-                    })?;
-                    Ok(vm.gensym_val(&prefix))
+                    if let Some(n) = vm.heap.get_bigint(v) {
+                        if n.is_negative() {
+                            return Err(vm.make_error(
+                                "TYPE-ERROR",
+                                "GENSYM integer suffix must be non-negative",
+                                v,
+                            ));
+                        }
+                        let id = vm.heap.symbols.make_symbol(&format!("G{n}"));
+                        return Ok(Value::from_symbol_raw(id.0));
+                    }
+                    if vm.is_real_str(v)
+                        && let Some(prefix) = vm.heap.get_str(v)
+                    {
+                        return vm.gensym_val_checked(&prefix);
+                    }
+                    Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "GENSYM expects a string or non-negative integer",
+                        v,
+                    ))
                 }
-                None => Ok(vm.gensym_val("G")),
+                None => vm.gensym_val_checked("G"),
             }
         });
         self.def_builtin("MAKE-SYMBOL", |vm, args| {
-            let s_val = args.first().copied().unwrap_or(Value::NIL);
-            let name = vm
-                .heap
-                .get_str(s_val)
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "MAKE-SYMBOL expects STRING", s_val))?;
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-SYMBOL requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let s_val = args[0];
+            let name = if vm.is_real_str(s_val) {
+                vm.heap.get_str(s_val)
+            } else {
+                None
+            }
+            .ok_or_else(|| vm.make_error("TYPE-ERROR", "MAKE-SYMBOL expects STRING", s_val))?;
             let id = vm.heap.symbols.make_symbol(&name);
             Ok(Value::from_symbol_raw(id.0))
         });
         self.def_builtin("MACRO-FUNCTION", |vm, args| {
-            let sym_val = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MACRO-FUNCTION requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let sym_val = args[0];
             let Some(sym_raw) = sym_val.as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "MACRO-FUNCTION expects SYMBOL", sym_val));
             };
-            let entry = vm.heap.symbols.get(SymbolId(sym_raw));
+            let sym = SymbolId(sym_raw);
+            let entry = vm.heap.symbols.get(sym);
             if entry.is_macro && entry.function != Value::UNBOUND {
                 Ok(entry.function)
+            } else if vm.is_builtin_cl_macro(sym) {
+                Ok(vm.builtin_macro_stub)
             } else {
                 Ok(Value::NIL)
             }
@@ -1853,13 +3215,998 @@ impl Vm {
             vm.multiple_values = vec![d_list, v_list, s_list, writer, reader];
             Ok(d_list)
         });
-        self.def_builtin("DOCUMENTATION", |vm, args| {
-            let obj = args.first().copied().unwrap_or(Value::NIL);
-            let doc_ty = args.get(1).copied().unwrap_or(Value::NIL);
+        let documentation_fn: crate::BuiltinFn = |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DOCUMENTATION requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let doc_ty = args[1];
             Ok(match vm.get_documentation(obj, doc_ty) {
                 Some(s) => vm.heap.alloc_str(&s),
                 None => Value::NIL,
             })
+        };
+        self.def_builtin_in_pkg("RUCL", "%DOCUMENTATION", documentation_fn);
+        self.def_builtin_in_pkg("RUCL", "%FORMAT-TO-STREAM", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "%FORMAT-TO-STREAM requires stream, control, and arg-list",
+                    Value::NIL,
+                ));
+            }
+            let stream_val = args[0];
+            let ctrl_val = args[1];
+            let arg_list = args[2];
+            let items = vm
+                .heap
+                .list_to_vec(arg_list)
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, arg_list))?;
+            let Some(fmt_str) = vm.heap.get_str(ctrl_val) else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "FORMATTER control must be a STRING",
+                    ctrl_val,
+                ));
+            };
+            let (out, consumed, _) = vm.format_control(&fmt_str, &items)?;
+            let target = if stream_val == Value::T {
+                None
+            } else {
+                Some(stream_val)
+            };
+            vm.write_str_to_stream(target, &out);
+            let mut cur = arg_list;
+            for _ in 0..consumed {
+                if let Some(cid) = cur.as_cons() {
+                    cur = vm.heap.conses.cdr(cid);
+                } else {
+                    cur = Value::NIL;
+                    break;
+                }
+            }
+            Ok(cur)
+        });
+
+        // Printer & Pretty-Printer Builtins
+        self.def_builtin("WRITE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WRITE requires an object and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let kw = vm.parse_write_kwargs(&args[1..]);
+            let s = vm.format_with_print_vars_checked(
+                obj,
+                kw.escape,
+                kw.readably,
+                kw.base,
+                kw.radix,
+                kw.case.as_deref(),
+                kw.gensym,
+                kw.level,
+                kw.length,
+                kw.circle,
+                kw.array,
+            )?;
+            vm.write_str_to_stream(kw.stream, &s);
+            Ok(obj)
+        });
+        self.def_builtin("PPRINT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.format_with_print_vars_checked(
+                args[0],
+                Some(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
+            let s = format!("\n{s}");
+            vm.write_str_to_stream(args.get(1).copied(), &s);
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        let pprint_seq_fn: crate::BuiltinFn = |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-LINEAR/PPRINT-FILL requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.format_with_print_vars_checked(
+                args[1],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
+            vm.write_str_to_stream(Some(args[0]), &s);
+            Ok(Value::NIL)
+        };
+        self.def_builtin("PPRINT-LINEAR", pprint_seq_fn);
+        self.def_builtin("PPRINT-FILL", pprint_seq_fn);
+        self.def_builtin("PPRINT-TABULAR", |vm, args| {
+            if args.len() < 2 || args.len() > 5 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-TABULAR requires 2 to 5 arguments",
+                    Value::NIL,
+                ));
+            }
+            let s = vm.format_with_print_vars_checked(
+                args[1],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::PrintLimitOverride::Inherit,
+                crate::PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
+            vm.write_str_to_stream(Some(args[0]), &s);
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-NEWLINE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-NEWLINE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let kind = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(
+                kind,
+                Some("LINEAR" | "FILL" | "MISER" | "MANDATORY")
+            ) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-NEWLINE kind must be :LINEAR, :FILL, :MISER, or :MANDATORY",
+                    args[0],
+                ));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-INDENT", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-INDENT requires 2 or 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let rel = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(rel, Some("BLOCK" | "CURRENT")) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-INDENT relative-to must be :BLOCK or :CURRENT",
+                    args[0],
+                ));
+            }
+            let _ = vm.num_to_f64(args[1])?;
+            Ok(Value::NIL)
+        });
+        self.def_builtin("PPRINT-TAB", |vm, args| {
+            if args.len() < 3 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-TAB requires 3 or 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            let kind = args[0]
+                .as_symbol_raw()
+                .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
+            if !matches!(
+                kind,
+                Some("LINE" | "SECTION" | "LINE-RELATIVE" | "SECTION-RELATIVE")
+            ) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Invalid PPRINT-TAB kind",
+                    args[0],
+                ));
+            }
+            if args[1].as_fixnum().is_none_or(|n| n < 0)
+                || args[2].as_fixnum().is_none_or(|n| n < 0)
+            {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-TAB colnum and colinc must be non-negative integers",
+                    args[1],
+                ));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("COPY-PPRINT-DISPATCH", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COPY-PPRINT-DISPATCH takes 0 or 1 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("PPRINT-DISPATCH", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PPRINT-DISPATCH requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.multiple_values = vec![Value::NIL, Value::NIL];
+            Ok(Value::NIL)
+        });
+        self.def_builtin("SET-PPRINT-DISPATCH", |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SET-PPRINT-DISPATCH requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(Value::NIL)
+        });
+
+        // Stream, File & Reader Builtins
+        self.def_builtin("CLOSE", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CLOSE requires stream and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            let s = args[0];
+            if !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", s));
+            }
+            if let Some((1, idx)) = s.as_vector() {
+                let prev = vm.string_stream_modes.insert(idx, 3);
+                if prev != Some(3)
+                    && let Some((path, write_on_close)) = vm.file_streams.get(&idx).cloned()
+                    && write_on_close
+                    && let Some(rucl_core::SpecializedVector::String(content)) =
+                        vm.heap.vectors.get(idx as usize)
+                {
+                    let _ = std::fs::write(&path, content);
+                }
+                return Ok(if prev == Some(3) { Value::NIL } else { Value::T });
+            }
+            let was_open = vm.closed_streams.insert(s.0);
+            Ok(if was_open { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("INPUT-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INPUT-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(if vm.is_input_stream(args[0]) { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("OUTPUT-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "OUTPUT-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(if vm.is_output_stream(args[0]) { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("INTERACTIVE-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INTERACTIVE-STREAM-P requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("OPEN-STREAM-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "OPEN-STREAM-P requires 1 argument", Value::NIL));
+            }
+            let s = args[0];
+            if !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", s));
+            }
+            if let Some((1, idx)) = s.as_vector()
+                && let Some(&mode) = vm.string_stream_modes.get(&idx)
+            {
+                return Ok(if mode != 3 { Value::T } else { Value::NIL });
+            }
+            Ok(if !vm.closed_streams.contains(&s.0) {
+                Value::T
+            } else {
+                Value::NIL
+            })
+        });
+        self.def_builtin("STREAM-ELEMENT-TYPE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "STREAM-ELEMENT-TYPE requires 1 argument", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
+            }
+            Ok(vm.heap.symbols.intern_cl("CHARACTER"))
+        });
+        self.def_builtin("CLEAR-INPUT", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CLEAR-INPUT takes at most 1 argument", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("MAKE-BROADCAST-STREAM", |vm, args| {
+            for &s in args {
+                if !vm.is_stream_value(s) || !vm.is_output_stream(s) {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", s));
+                }
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":BROADCAST");
+            let list = vm.heap.list(args);
+            Ok(vm.heap.alloc_vector(vec![tag, kind, list]))
+        });
+        self.def_builtin("BROADCAST-STREAM-STREAMS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "BROADCAST-STREAM-STREAMS requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("BROADCAST")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a BROADCAST-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-CONCATENATED-STREAM", |vm, args| {
+            for &s in args {
+                if !vm.is_stream_value(s) || !vm.is_input_stream(s) {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", s));
+                }
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":CONCATENATED");
+            let list = vm.heap.list(args);
+            Ok(vm.heap.alloc_vector(vec![tag, kind, list]))
+        });
+        self.def_builtin("CONCATENATED-STREAM-STREAMS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CONCATENATED-STREAM-STREAMS requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("CONCATENATED")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a CONCATENATED-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-TWO-WAY-STREAM", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-TWO-WAY-STREAM requires 2 arguments", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_input_stream(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", args[1]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":TWO-WAY");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0], args[1]]))
+        });
+        self.def_builtin("TWO-WAY-STREAM-INPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TWO-WAY-STREAM-INPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("TWO-WAY")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a TWO-WAY-STREAM", args[0]))
+        });
+        self.def_builtin("TWO-WAY-STREAM-OUTPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TWO-WAY-STREAM-OUTPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("TWO-WAY")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[3]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a TWO-WAY-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-ECHO-STREAM", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-ECHO-STREAM requires 2 arguments", Value::NIL));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_input_stream(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an input STREAM", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an output STREAM", args[1]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":ECHO");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0], args[1]]))
+        });
+        self.def_builtin("ECHO-STREAM-INPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ECHO-STREAM-INPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("ECHO")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected an ECHO-STREAM", args[0]))
+        });
+        self.def_builtin("ECHO-STREAM-OUTPUT-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ECHO-STREAM-OUTPUT-STREAM requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("ECHO")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[3]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected an ECHO-STREAM", args[0]))
+        });
+        self.def_builtin("MAKE-SYNONYM-STREAM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-SYNONYM-STREAM requires 1 argument", Value::NIL));
+            }
+            if !args[0].is_symbol() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a SYMBOL", args[0]));
+            }
+            let tag = vm.heap.symbols.intern(":RUCL-STREAM");
+            let kind = vm.heap.symbols.intern(":SYNONYM");
+            Ok(vm.heap.alloc_vector(vec![tag, kind, args[0]]))
+        });
+        self.def_builtin("SYNONYM-STREAM-SYMBOL", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SYNONYM-STREAM-SYMBOL requires 1 argument", Value::NIL));
+            }
+            if vm.stream_compound_kind(args[0]) == Some("SYNONYM")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                return Ok(items[2]);
+            }
+            Err(vm.make_error("TYPE-ERROR", "Expected a SYNONYM-STREAM", args[0]))
+        });
+        self.def_builtin("WRITE-SEQUENCE", Vm::eval_write_sequence);
+        self.def_builtin("READ-SEQUENCE", Vm::eval_read_sequence);
+        self.def_builtin("READ-BYTE", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "READ-BYTE requires 1 to 3 arguments", Value::NIL));
+            }
+            let stream_val = args[0];
+            let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+            let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+                && let rucl_core::SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
+                && let Some(ch) = buf.chars().next()
+            {
+                buf.drain(..ch.len_utf8());
+                return Ok(Value::from_fixnum(i64::from(ch as u32 & 0xFF)));
+            }
+            if eof_error_p {
+                Err(vm.make_error("END-OF-FILE", "End of file in READ-BYTE", stream_val))
+            } else {
+                Ok(eof_value)
+            }
+        });
+        self.def_builtin("WRITE-BYTE", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "WRITE-BYTE requires 2 arguments", Value::NIL));
+            }
+            if !vm.heap.is_integer(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected INTEGER in WRITE-BYTE", args[0]));
+            }
+            if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected output STREAM in WRITE-BYTE", args[1]));
+            }
+            Ok(args[0])
+        });
+        self.def_builtin("FRESH-LINE", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FRESH-LINE takes at most 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let stream_opt = args.first().copied();
+            if vm.output_stream_at_line_start(stream_opt) {
+                Ok(Value::NIL)
+            } else {
+                vm.write_str_to_stream(stream_opt, "\n");
+                Ok(Value::T)
+            }
+        });
+        self.def_builtin("FILE-STRING-LENGTH", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FILE-STRING-LENGTH requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            if !vm.is_stream_value(args[0]) || !vm.is_output_stream(args[0]) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected output STREAM in FILE-STRING-LENGTH",
+                    args[0],
+                ));
+            }
+            if let Some(ch) = args[1].as_char() {
+                let mut buf = [0u8; 4];
+                return Ok(Value::from_fixnum(ch.encode_utf8(&mut buf).len() as i64));
+            }
+            if let Some(s) = vm.heap.get_str(args[1]) {
+                return Ok(Value::from_fixnum(s.len() as i64));
+            }
+            Err(vm.make_error(
+                "TYPE-ERROR",
+                "Expected STRING or CHARACTER in FILE-STRING-LENGTH",
+                args[1],
+            ))
+        });
+        self.def_builtin("OPEN", Vm::eval_open);
+        self.def_builtin("FILE-POSITION", Vm::eval_file_position);
+        self.def_builtin("FILE-LENGTH", Vm::eval_file_length);
+        self.def_builtin("RENAME-FILE", Vm::eval_rename_file);
+        self.def_builtin("FILE-AUTHOR", Vm::eval_file_author);
+        self.def_builtin("PATHNAME-MATCH-P", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PATHNAME-MATCH-P requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            fn is_kw_sym(vm: &Vm, v: Value, name: &str) -> bool {
+                v.as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == name)
+            }
+            fn comp_matches(vm: &Vm, a: Value, wild: Value, logical: bool) -> bool {
+                if wild.is_nil() || is_kw_sym(vm, wild, "WILD") {
+                    return true;
+                }
+                if a.is_nil() {
+                    return wild.is_nil();
+                }
+                if let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(wild)) {
+                    return if logical {
+                        Vm::wildcard_match(&sb.to_ascii_uppercase(), &sa.to_ascii_uppercase())
+                    } else {
+                        Vm::wildcard_match(&sb, &sa)
+                    };
+                }
+                vm.values_equal(a, wild)
+            }
+            fn segs_match(vm: &Vm, a: &[Value], w: &[Value], logical: bool) -> bool {
+                if w.is_empty() {
+                    return a.is_empty();
+                }
+                if is_kw_sym(vm, w[0], "WILD-INFERIORS") {
+                    for skip in 0..=a.len() {
+                        if segs_match(vm, &a[skip..], &w[1..], logical) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if a.is_empty() {
+                    return false;
+                }
+                if is_kw_sym(vm, w[0], "WILD") || comp_matches(vm, a[0], w[0], logical) {
+                    return segs_match(vm, &a[1..], &w[1..], logical);
+                }
+                false
+            }
+            fn dir_matches(vm: &Vm, d1: Value, d2: Value, logical: bool) -> bool {
+                if d2.is_nil() || is_kw_sym(vm, d2, "WILD") {
+                    return true;
+                }
+                if is_kw_sym(vm, d2, "UNSPECIFIC") {
+                    return is_kw_sym(vm, d1, "UNSPECIFIC");
+                }
+                let Ok(s2) = vm.heap.list_to_vec(d2) else {
+                    return vm.values_equal(d1, d2);
+                };
+                if d1.is_nil() {
+                    return !s2.is_empty()
+                        && is_kw_sym(vm, s2[0], "RELATIVE")
+                        && s2[1..].iter().all(|&x| is_kw_sym(vm, x, "WILD-INFERIORS"));
+                }
+                let Ok(s1) = vm.heap.list_to_vec(d1) else {
+                    return false;
+                };
+                if s1.is_empty() || s2.is_empty() || !vm.values_equal(s1[0], s2[0]) {
+                    return false;
+                }
+                segs_match(vm, &s1[1..], &s2[1..], logical)
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            let wild = vm.pathname_from_designator(args[1])?;
+            let s1 = vm.pathname_slots(pn).unwrap_or([Value::NIL; 6]);
+            let s2 = vm.pathname_slots(wild).unwrap_or([Value::NIL; 6]);
+            let logical = vm.is_logical_pathname_val(pn) || vm.is_logical_pathname_val(wild);
+            let ok = comp_matches(vm, s1[0], s2[0], true)
+                && comp_matches(vm, s1[1], s2[1], logical)
+                && dir_matches(vm, s1[2], s2[2], logical)
+                && comp_matches(vm, s1[3], s2[3], logical)
+                && comp_matches(vm, s1[4], s2[4], logical)
+                && comp_matches(vm, s1[5], s2[5], logical);
+            Ok(if ok { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("LOGICAL-PATHNAME", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOGICAL-PATHNAME requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let pn = vm.pathname_from_designator(args[0])?;
+            if !vm.is_logical_pathname_val(pn) {
+                let exp = vm.heap.symbols.intern_cl("LOGICAL-PATHNAME");
+                return Err(vm.make_type_error_with_expected(
+                    args[0],
+                    exp,
+                    "Expected a LOGICAL-PATHNAME or logical namestring",
+                ));
+            }
+            Ok(pn)
+        });
+        self.def_builtin("TRANSLATE-LOGICAL-PATHNAME", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "TRANSLATE-LOGICAL-PATHNAME requires pathspec and keyword pairs",
+                    Value::NIL,
+                ));
+            }
+            vm.translate_logical_pathname_val(args[0])
+        });
+        self.def_builtin("LOAD-LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOAD-LOGICAL-PATHNAME-TRANSLATIONS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let Some(host_s) = vm.is_real_str(args[0]).then(|| vm.heap.get_str(args[0])).flatten() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected host STRING",
+                    args[0],
+                ));
+            };
+            if vm.logical_hosts.contains_key(&host_s.to_ascii_uppercase()) {
+                Ok(Value::NIL)
+            } else {
+                Err(vm.make_error(
+                    "FILE-ERROR",
+                    "Unknown logical pathname host",
+                    args[0],
+                ))
+            }
+        });
+        self.def_builtin("LOGICAL-PATHNAME-TRANSLATIONS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LOGICAL-PATHNAME-TRANSLATIONS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let Some(host_s) = vm.is_real_str(args[0]).then(|| vm.heap.get_str(args[0])).flatten() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected host STRING",
+                    args[0],
+                ));
+            };
+            let Some(pairs) = vm.logical_hosts.get(&host_s.to_ascii_uppercase()).cloned() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Host is not a defined logical pathname host",
+                    args[0],
+                ));
+            };
+            let items: Vec<Value> = pairs
+                .into_iter()
+                .map(|(f, t)| {
+                    let fv = vm.parse_pathname_str(&f);
+                    let tv = vm.parse_pathname_str(&t);
+                    vm.heap.list(&[fv, tv])
+                })
+                .collect();
+            Ok(vm.heap.list(&items))
+        });
+        self.def_builtin("DIRECTORY", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "DIRECTORY requires pathspec and keyword pairs", Value::NIL));
+            }
+            let p = vm.resolve_pathspec_str(args[0])?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            if p.contains('*') || p.contains('?') {
+                let dir = resolved
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let pat = resolved
+                    .file_name()
+                    .map_or_else(|| "*".to_string(), |s| s.to_string_lossy().into_owned());
+                let mut out = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if !Vm::wildcard_match(&pat, &fname) {
+                            continue;
+                        }
+                        if let Ok(canon) = std::fs::canonicalize(entry.path()) {
+                            let s = canon.to_string_lossy().into_owned();
+                            out.push(vm.parse_pathname_str(&s));
+                        }
+                    }
+                }
+                return Ok(vm.heap.list(&out));
+            }
+            if resolved.exists()
+                && let Ok(canon) = std::fs::canonicalize(&resolved)
+            {
+                let s = canon.to_string_lossy().into_owned();
+                let v = vm.parse_pathname_str(&s);
+                return Ok(vm.heap.list(&[v]));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("READ-DELIMITED-LIST", |vm, args| {
+            if args.is_empty() || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "READ-DELIMITED-LIST requires 1 to 3 arguments", Value::NIL));
+            }
+            let delim = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER delimiter", args[0]))?;
+            let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let mut items = Vec::new();
+            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)? {
+                loop {
+                    let snapshot = match &vm.heap.vectors[s_idx] {
+                        rucl_core::SpecializedVector::String(s) => s.clone(),
+                        _ => String::new(),
+                    };
+                    let trimmed = snapshot.trim_start();
+                    let ws_bytes = snapshot.len() - trimmed.len();
+                    if let Some(first) = trimmed.chars().next() {
+                        if first == delim {
+                            if let rucl_core::SpecializedVector::String(buf) =
+                                &mut vm.heap.vectors[s_idx]
+                            {
+                                buf.drain(..ws_bytes + first.len_utf8());
+                            }
+                            break;
+                        }
+                        if let Some((val, consumed)) = vm.read_one_from_str(trimmed, false)? {
+                            if let rucl_core::SpecializedVector::String(buf) =
+                                &mut vm.heap.vectors[s_idx]
+                            {
+                                let total = (ws_bytes + consumed).min(buf.len());
+                                buf.drain(..total);
+                            }
+                            items.push(val);
+                            continue;
+                        }
+                    }
+                    return Err(vm.make_error(
+                        "END-OF-FILE",
+                        "Unexpected EOF in READ-DELIMITED-LIST",
+                        stream_val,
+                    ));
+                }
+            }
+            Ok(vm.heap.list(&items))
+        });
+
+        // Environment & Time Builtins
+        self.def_builtin("SLEEP", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SLEEP requires 1 argument", Value::NIL));
+            }
+            let secs = vm.num_to_f64(args[0])?;
+            if secs < 0.0 || secs.is_nan() {
+                return Err(vm.make_error("TYPE-ERROR", "SLEEP expects non-negative REAL", args[0]));
+            }
+            if secs > 0.0 && secs < 0.05 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("APROPOS-LIST", |vm, args| {
+            vm.eval_apropos(args, true)
+        });
+        self.def_builtin("APROPOS", |vm, args| {
+            let _ = vm.eval_apropos(args, false)?;
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        self.def_builtin("USER-HOMEDIR-PATHNAME", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "USER-HOMEDIR-PATHNAME takes at most 1 argument", Value::NIL));
+            }
+            let mut home = std::env::var("HOME").unwrap_or_else(|_| "/tmp/".to_string());
+            if !home.ends_with('/') {
+                home.push('/');
+            }
+            Ok(vm.heap.alloc_str(&home))
+        });
+        self.def_builtin("ROOM", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ROOM takes at most 1 argument", Value::NIL));
+            }
+            if let Some(&arg) = args.first()
+                && !arg.is_nil()
+                && arg != Value::T
+                && vm.designator_str(arg) != "DEFAULT"
+            {
+                return Err(vm.make_error("TYPE-ERROR", "ROOM expects NIL, T, or :DEFAULT", arg));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("INSPECT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "INSPECT requires 1 argument", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("DESCRIBE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DESCRIBE requires 1 or 2 arguments", Value::NIL));
+            }
+            vm.multiple_values.clear();
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LISP-IMPLEMENTATION-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LISP-IMPLEMENTATION-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("RUCL"))
+        });
+        self.def_builtin("LISP-IMPLEMENTATION-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LISP-IMPLEMENTATION-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("0.1.0"))
+        });
+        self.def_builtin("SOFTWARE-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SOFTWARE-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::OS))
+        });
+        self.def_builtin("SOFTWARE-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SOFTWARE-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("24.0"))
+        });
+        self.def_builtin("MACHINE-TYPE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-TYPE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::ARCH))
+        });
+        self.def_builtin("MACHINE-VERSION", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-VERSION takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str(std::env::consts::ARCH))
+        });
+        self.def_builtin("MACHINE-INSTANCE", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "MACHINE-INSTANCE takes 0 arguments", Value::NIL));
+            }
+            Ok(vm.heap.alloc_str("localhost"))
+        });
+        self.def_builtin("SHORT-SITE-NAME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "SHORT-SITE-NAME takes 0 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("LONG-SITE-NAME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "LONG-SITE-NAME takes 0 arguments", Value::NIL));
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("GET-UNIVERSAL-TIME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-UNIVERSAL-TIME takes 0 arguments", Value::NIL));
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                + 2_208_988_800;
+            Ok(Value::from_fixnum(secs as i64))
+        });
+        let internal_time_fn: crate::BuiltinFn = |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-INTERNAL-*-TIME takes 0 arguments", Value::NIL));
+            }
+            let us = vm.start_instant.elapsed().as_micros() as i64;
+            Ok(Value::from_fixnum(us))
+        };
+        self.def_builtin("GET-INTERNAL-REAL-TIME", internal_time_fn);
+        self.def_builtin("GET-INTERNAL-RUN-TIME", internal_time_fn);
+        self.def_builtin("DECODE-UNIVERSAL-TIME", Vm::eval_decode_universal_time);
+        self.def_builtin("ENCODE-UNIVERSAL-TIME", Vm::eval_encode_universal_time);
+        self.def_builtin("GET-DECODED-TIME", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET-DECODED-TIME takes 0 arguments", Value::NIL));
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                + 2_208_988_800;
+            vm.eval_decode_universal_time(&[Value::from_fixnum(secs as i64)])
         });
         self.def_builtin("CONSTANTLY", |vm, args| {
             let val = args.first().copied().unwrap_or(Value::NIL);
@@ -1885,14 +4232,71 @@ impl Vm {
                 None => Value::NIL,
             })
         });
+        self.def_builtin("USE-PACKAGE", |vm, args| {
+            let Some(&to_use) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "USE-PACKAGE requires 1-2 args", Value::NIL));
+            };
+            let target_pkg = if let Some(&p) = args.get(1) {
+                vm.resolve_package_id(p).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(p)), p)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let items = if to_use.is_nil() {
+                Vec::new()
+            } else if to_use.is_cons() {
+                vm.heap
+                    .list_to_vec(to_use)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, to_use))?
+            } else {
+                vec![to_use]
+            };
+            for item in items {
+                let uid = vm.resolve_package_id(item).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(item)), item)
+                })?;
+                vm.heap.symbols.use_package(target_pkg, uid);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("UNUSE-PACKAGE", |vm, args| {
+            let Some(&to_unuse) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "UNUSE-PACKAGE requires 1-2 args", Value::NIL));
+            };
+            let target_pkg = if let Some(&p) = args.get(1) {
+                vm.resolve_package_id(p).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(p)), p)
+                })?
+            } else {
+                vm.current_package_id()
+            };
+            let items = if to_unuse.is_nil() {
+                Vec::new()
+            } else if to_unuse.is_cons() {
+                vm.heap
+                    .list_to_vec(to_unuse)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, to_unuse))?
+            } else {
+                vec![to_unuse]
+            };
+            for item in items {
+                let uid = vm.resolve_package_id(item).ok_or_else(|| {
+                    vm.make_error("PACKAGE-ERROR", &format!("Package {} not found", vm.heap.prin1(item)), item)
+                })?;
+                vm.heap.symbols.unuse_package(target_pkg, uid);
+            }
+            Ok(Value::T)
+        });
         self.def_builtin("PACKAGE-NAME", |vm, args| {
-            let Some(&arg) = args.first() else {
+            if args.len() != 1 {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
                     "PACKAGE-NAME requires 1 arg",
                     Value::NIL,
                 ));
-            };
+            }
+            let arg = args[0];
             let Some(pid) = vm.resolve_package_id(arg) else {
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
@@ -1900,8 +4304,184 @@ impl Vm {
                     arg,
                 ));
             };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
             let pkg_name = vm.heap.symbols.package_name(pid).to_string();
             Ok(vm.heap.alloc_str(&pkg_name))
+        });
+        self.def_builtin("PACKAGE-NICKNAMES", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-NICKNAMES requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let nicks: Vec<String> = vm.heap.symbols.package_nicknames(pid).to_vec();
+            let vals: Vec<Value> = nicks.iter().map(|s| vm.heap.alloc_str(s)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-USE-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-USE-LIST requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let uses = vm.heap.symbols.package_use_list(pid).to_vec();
+            let vals: Vec<Value> = uses.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-USED-BY-LIST", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-USED-BY-LIST requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let used_by = vm.heap.symbols.package_used_by_list(pid);
+            let vals: Vec<Value> = used_by.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("PACKAGE-SHADOWING-SYMBOLS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PACKAGE-SHADOWING-SYMBOLS requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            if vm.heap.symbols.is_package_deleted(pid) {
+                return Ok(Value::NIL);
+            }
+            let syms: Vec<Value> = vm
+                .heap
+                .symbols
+                .package_shadowing_symbols(pid)
+                .iter()
+                .map(|&id| Value::from_symbol_raw(id.0))
+                .collect();
+            Ok(vm.heap.list(&syms))
+        });
+        self.def_builtin("LIST-ALL-PACKAGES", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LIST-ALL-PACKAGES takes 0 args",
+                    Value::NIL,
+                ));
+            }
+            let pkgs = vm.heap.symbols.list_all_packages();
+            let vals: Vec<Value> = pkgs.into_iter().map(|p| vm.package_value(p)).collect();
+            Ok(vm.heap.list(&vals))
+        });
+        self.def_builtin("FIND-ALL-SYMBOLS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FIND-ALL-SYMBOLS requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let name = vm.string_designator_exact(args[0])?;
+            let syms: Vec<Value> = vm
+                .heap
+                .symbols
+                .find_all_symbols(&name)
+                .into_iter()
+                .map(|id| Value::from_symbol_raw(id.0))
+                .collect();
+            Ok(vm.heap.list(&syms))
+        });
+        self.def_builtin("DELETE-PACKAGE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DELETE-PACKAGE requires 1 arg",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            let deleted = vm.heap.symbols.delete_package(pid);
+            Ok(if deleted { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("RENAME-PACKAGE", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RENAME-PACKAGE requires 2 or 3 args",
+                    Value::NIL,
+                ));
+            }
+            let Some(pid) = vm.resolve_package_id(args[0]) else {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {} not found", vm.heap.prin1(args[0])),
+                    args[0],
+                ));
+            };
+            let new_name = vm.string_designator_exact(args[1])?;
+            let mut nicks = Vec::new();
+            if let Some(&nick_arg) = args.get(2) {
+                let items = vm
+                    .heap
+                    .list_to_vec(nick_arg)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, nick_arg))?;
+                for it in items {
+                    nicks.push(vm.string_designator_exact(it)?);
+                }
+            }
+            vm.heap
+                .symbols
+                .rename_package(pid, &new_name, &nicks)
+                .map_err(|m| vm.make_error("PACKAGE-ERROR", &m, args[0]))?;
+            Ok(vm.package_value(pid))
         });
         self.def_builtin("MAKE-PACKAGE", |vm, args| {
             if args.is_empty() {
@@ -1950,7 +4530,14 @@ impl Vm {
             Ok(vm.package_value(pid))
         });
         self.def_builtin("SYMBOL-PACKAGE", |vm, args| {
-            let sym_arg = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SYMBOL-PACKAGE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let sym_arg = args[0];
             let sym_raw = sym_arg.as_symbol_raw().ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "SYMBOL-PACKAGE expects a SYMBOL", sym_arg)
             })?;
@@ -2009,11 +4596,66 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("SHADOW", |vm, args| {
-            let syms_arg = args.first().copied().unwrap_or(Value::NIL);
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SHADOW requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
             let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
             let names = vm.collect_designator_names(syms_arg)?;
             for name in names {
                 vm.heap.symbols.shadow_in(pkg_id, &name);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("SHADOWING-IMPORT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SHADOWING-IMPORT requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
+            let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
+            let sym_ids = vm.collect_symbol_ids(syms_arg)?;
+            for sym_id in sym_ids {
+                vm.heap.symbols.shadowing_import_in(pkg_id, sym_id);
+            }
+            Ok(Value::T)
+        });
+        self.def_builtin("UNINTERN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UNINTERN requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let sym_arg = args[0];
+            let sym_raw = sym_arg.as_symbol_raw().ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "UNINTERN requires a SYMBOL", sym_arg)
+            })?;
+            let pkg_id = vm.resolve_opt_package(args.get(1), sym_arg)?;
+            let removed = vm.heap.symbols.unintern(pkg_id, SymbolId(sym_raw));
+            Ok(if removed { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("UNEXPORT", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UNEXPORT requires 1 or 2 args",
+                    Value::NIL,
+                ));
+            }
+            let syms_arg = args[0];
+            let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
+            let sym_ids = vm.collect_symbol_ids(syms_arg)?;
+            for sym_id in sym_ids {
+                vm.heap.symbols.unexport(pkg_id, sym_id);
             }
             Ok(Value::T)
         });
@@ -2036,52 +4678,153 @@ impl Vm {
                 x,
             ))
         });
-        self.def_builtin("BIT-VECTOR-P", |_, args| {
-            let ok = args
-                .first()
-                .and_then(|v| v.as_vector())
-                .is_some_and(|(sub, _)| sub == 5);
+        self.def_builtin("BIT-VECTOR-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BIT-VECTOR-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            let ok = v.as_vector().is_some_and(|(sub, _)| sub == 5)
+                && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1);
             Ok(if ok { Value::T } else { Value::NIL })
         });
         self.def_builtin("SIMPLE-BIT-VECTOR-P", |vm, args| {
-            let ok = args.first().is_some_and(|&v| {
-                v.as_vector().is_some_and(|(sub, _)| {
-                    sub == 5
-                        && vm.heap.vector_fill_pointer(v).is_none()
-                        && !vm.heap.vector_adjustable(v)
-                })
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SIMPLE-BIT-VECTOR-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            let ok = v.as_vector().is_some_and(|(sub, _)| {
+                sub == 5
+                    && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1)
+                    && vm.heap.vector_fill_pointer(v).is_none()
+                    && !vm.heap.vector_adjustable(v)
             });
             Ok(if ok { Value::T } else { Value::NIL })
         });
         let read_bit_fn: crate::BuiltinFn = |vm, args| {
-            let bv = args.first().copied().unwrap_or(Value::NIL);
-            let Some((5, v_idx)) = bv.as_vector() else {
-                return Err(vm.make_error("TYPE-ERROR", "Expected BIT-VECTOR", bv));
-            };
-            let idx = args
-                .get(1)
-                .and_then(|v| v.as_fixnum())
-                .filter(|&n| n >= 0)
-                .ok_or_else(|| {
-                    vm.make_error(
-                        "TYPE-ERROR",
-                        "Expected non-negative bit index",
-                        args.get(1).copied().unwrap_or(Value::NIL),
-                    )
-                })? as usize;
-            let active = vm.heap.vector_active_len(bv).unwrap_or(0);
-            if idx >= active {
-                return Err(vm.make_error("INDEX-ERROR", "Bit index out of bounds", args[1]));
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "BIT/SBIT requires a bit-array",
+                    Value::NIL,
+                ));
             }
+            let bv = args[0];
+            let Some((5, v_idx)) = bv.as_vector() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected BIT-ARRAY", bv));
+            };
+            let flat = if args.len() == 2 && vm.heap.vector_dimensions(bv).is_none() {
+                let idx = args[1]
+                    .as_fixnum()
+                    .filter(|&n| n >= 0)
+                    .ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected non-negative bit index", args[1])
+                    })? as usize;
+                let total = vm.heap.vector_total_size(bv).unwrap_or(0);
+                if idx >= total {
+                    return Err(vm.make_error("INDEX-ERROR", "Bit index out of bounds", args[1]));
+                }
+                idx
+            } else {
+                let mut subscripts = Vec::with_capacity(args.len().saturating_sub(1));
+                for &sv in &args[1..] {
+                    let s = sv.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Expected non-negative fixnum subscript", sv)
+                    })? as usize;
+                    subscripts.push(s);
+                }
+                vm.heap
+                    .compute_row_major_index(bv, &subscripts)
+                    .map_err(|m| vm.make_error("ERROR", &m, bv))?
+            };
             let rucl_core::SpecializedVector::U8(bits) = &vm.heap.vectors[v_idx as usize] else {
                 return Ok(Value::from_fixnum(0));
             };
-            Ok(Value::from_fixnum(i64::from(bits[idx])))
+            Ok(Value::from_fixnum(i64::from(bits[flat])))
         };
         self.def_builtin("BIT", read_bit_fn);
         self.def_builtin("SBIT", read_bit_fn);
+        self.def_builtin("ARRAY-IN-BOUNDS-P", |vm, args| {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ARRAY-IN-BOUNDS-P requires an array",
+                    Value::NIL,
+                ));
+            }
+            let arr = args[0];
+            let Some(total) = vm.heap.vector_total_size(arr) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", arr));
+            };
+            let dims: Vec<usize> = vm
+                .heap
+                .vector_dimensions(arr)
+                .map_or_else(|| vec![total], <[usize]>::to_vec);
+            if args.len() - 1 != dims.len() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Wrong number of subscripts for ARRAY-IN-BOUNDS-P",
+                    arr,
+                ));
+            }
+            let mut in_bounds = true;
+            for (&sv, &dim) in args[1..].iter().zip(&dims) {
+                if let Some(n) = sv.as_fixnum() {
+                    if n < 0 || (n as usize) >= dim {
+                        in_bounds = false;
+                    }
+                } else if vm.heap.get_bigint(sv).is_some() {
+                    in_bounds = false;
+                } else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "ARRAY-IN-BOUNDS-P subscript must be an integer",
+                        sv,
+                    ));
+                }
+            }
+            Ok(if in_bounds { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("BIT-AND", |vm, args| vm.eval_bit_binary(args, |a, b| a & b));
+        self.def_builtin("BIT-IOR", |vm, args| vm.eval_bit_binary(args, |a, b| a | b));
+        self.def_builtin("BIT-XOR", |vm, args| vm.eval_bit_binary(args, |a, b| a ^ b));
+        self.def_builtin("BIT-EQV", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a ^ b)) & 1)
+        });
+        self.def_builtin("BIT-NAND", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a & b)) & 1)
+        });
+        self.def_builtin("BIT-NOR", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (!(a | b)) & 1)
+        });
+        self.def_builtin("BIT-ANDC1", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| ((!a) & b) & 1)
+        });
+        self.def_builtin("BIT-ANDC2", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (a & (!b)) & 1)
+        });
+        self.def_builtin("BIT-ORC1", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| ((!a) | b) & 1)
+        });
+        self.def_builtin("BIT-ORC2", |vm, args| {
+            vm.eval_bit_binary(args, |a, b| (a | (!b)) & 1)
+        });
+        self.def_builtin("BIT-NOT", Vm::eval_bit_not);
         self.def_builtin("GET", |vm, args| {
-            let sym = SymbolId(args[0].as_symbol_raw().unwrap_or(0));
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GET requires 2 or 3 arguments", Value::NIL));
+            }
+            let Some(sr) = args[0].as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "GET expects SYMBOL", args[0]));
+            };
+            let sym = SymbolId(sr);
             let indicator = args[1];
             let default_val = args.get(2).copied().unwrap_or(Value::NIL);
             let plist = vm.heap.symbols.get(sym).plist;
@@ -2094,6 +4837,9 @@ impl Vm {
             Ok(default_val)
         });
         self.def_builtin("GETF", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "GETF requires 2 or 3 arguments", Value::NIL));
+            }
             let items = vm.heap.list_to_vec(args[0]).unwrap_or_default();
             let indicator = args[1];
             let default_val = args.get(2).copied().unwrap_or(Value::NIL);
@@ -2142,6 +4888,13 @@ impl Vm {
             }
         });
         self.def_builtin("PARSE-INTEGER", |vm, args| {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PARSE-INTEGER requires a string and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             let mut start = 0usize;
             let mut end_arg: Option<usize> = None;
             let mut radix: u32 = 10;
@@ -2344,7 +5097,14 @@ impl Vm {
             }
         });
         self.def_builtin("MAKE-RANDOM-STATE", |_, _| Ok(Value::T));
-        self.def_builtin("RANDOM-STATE-P", |_, args| {
+        self.def_builtin("RANDOM-STATE-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RANDOM-STATE-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
             Ok(if args[0] == Value::T {
                 Value::T
             } else {
@@ -2352,6 +5112,13 @@ impl Vm {
             })
         });
         self.def_builtin("ROUND", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ROUND requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let a_val = args[0];
             let b_val = args.get(1).copied().unwrap_or(Value::from_fixnum(1));
             if let (Some((n1, d1)), Some((n2, d2))) = (
@@ -2403,21 +5170,595 @@ impl Vm {
             vm.multiple_values = vec![qv, rv];
             Ok(qv)
         });
-        self.def_builtin("EQUALP", |vm, args| {
-            let a = args[0];
-            let b = args[1];
-            let eq = if a == b {
-                true
-            } else if let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b)) {
-                sa.eq_ignore_ascii_case(&sb)
-            } else if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
-                ca.eq_ignore_ascii_case(&cb)
+        self.def_builtin("INTEGER-DECODE-FLOAT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "INTEGER-DECODE-FLOAT requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let bits = f.to_bits();
+                let sign = if (bits >> 31) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 23) & 0xFF) as i64;
+                let frac = i64::from(bits & 0x7F_FFFF);
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -149_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 23), exp_bits - 150)
+                };
+                let sv = Value::from_fixnum(sig);
+                let ev = Value::from_fixnum(exp);
+                let sg = Value::from_fixnum(sign);
+                vm.multiple_values = vec![sv, ev, sg];
+                return Ok(sv);
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let bits = d.to_bits();
+                let sign = if (bits >> 63) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 52) & 0x7FF) as i64;
+                let frac = (bits & 0x000F_FFFF_FFFF_FFFF) as i64;
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -1074_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 52), exp_bits - 1075)
+                };
+                let sv = Value::from_fixnum(sig);
+                let ev = Value::from_fixnum(exp);
+                let sg = Value::from_fixnum(sign);
+                vm.multiple_values = vec![sv, ev, sg];
+                return Ok(sv);
+            }
+            Err(vm.make_error("TYPE-ERROR", "INTEGER-DECODE-FLOAT expects a FLOAT", v))
+        });
+        self.def_builtin("FLOAT-RADIX", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-RADIX requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_f32().is_some() || vm.heap.get_double_f64(v).is_some() {
+                Ok(Value::from_fixnum(2))
             } else {
-                vm.heap.prin1(a).eq_ignore_ascii_case(&vm.heap.prin1(b))
+                Err(vm.make_error("TYPE-ERROR", "FLOAT-RADIX expects a FLOAT", v))
+            }
+        });
+        self.def_builtin("FLOAT-DIGITS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-DIGITS requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_f32().is_some() {
+                Ok(Value::from_fixnum(24))
+            } else if vm.heap.get_double_f64(v).is_some() {
+                Ok(Value::from_fixnum(53))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "FLOAT-DIGITS expects a FLOAT", v))
+            }
+        });
+        self.def_builtin("FLOAT-PRECISION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-PRECISION requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let bits = f.to_bits();
+                let exp_bits = (bits >> 23) & 0xFF;
+                let frac = bits & 0x7F_FFFF;
+                let prec = if exp_bits == 0 {
+                    if frac == 0 {
+                        0
+                    } else {
+                        i64::from(32 - frac.leading_zeros())
+                    }
+                } else {
+                    24
+                };
+                return Ok(Value::from_fixnum(prec));
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let bits = d.to_bits();
+                let exp_bits = (bits >> 52) & 0x7FF;
+                let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+                let prec = if exp_bits == 0 {
+                    if frac == 0 {
+                        0
+                    } else {
+                        i64::from(64 - frac.leading_zeros())
+                    }
+                } else {
+                    53
+                };
+                return Ok(Value::from_fixnum(prec));
+            }
+            Err(vm.make_error("TYPE-ERROR", "FLOAT-PRECISION expects a FLOAT", v))
+        });
+        self.def_builtin("FLOAT-SIGN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FLOAT-SIGN requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let neg = if let Some(f1) = args[0].as_f32() {
+                f1.is_sign_negative()
+            } else if let Some(d1) = vm.heap.get_double_f64(args[0]) {
+                d1.is_sign_negative()
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "FLOAT-SIGN expects a FLOAT", args[0]));
             };
-            Ok(if eq { Value::T } else { Value::NIL })
+            if let Some(&f2v) = args.get(1) {
+                if let Some(f2) = f2v.as_f32() {
+                    let mag = f2.abs();
+                    return Ok(Value::from_f32(if neg { -mag } else { mag }));
+                }
+                if let Some(d2) = vm.heap.get_double_f64(f2v) {
+                    let mag = d2.abs();
+                    return Ok(vm.heap.alloc_f64(if neg { -mag } else { mag }));
+                }
+                return Err(vm.make_error("TYPE-ERROR", "FLOAT-SIGN expects a FLOAT", f2v));
+            }
+            if args[0].as_f32().is_some() {
+                Ok(Value::from_f32(if neg { -1.0_f32 } else { 1.0_f32 }))
+            } else {
+                Ok(vm.heap.alloc_f64(if neg { -1.0_f64 } else { 1.0_f64 }))
+            }
+        });
+        self.def_builtin("DECODE-FLOAT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DECODE-FLOAT requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if let Some(f) = v.as_f32() {
+                let sign = Value::from_f32(if f.is_sign_negative() { -1.0_f32 } else { 1.0_f32 });
+                if f == 0.0_f32 {
+                    let z = Value::from_f32(0.0_f32);
+                    let e = Value::from_fixnum(0);
+                    vm.multiple_values = vec![z, e, sign];
+                    return Ok(z);
+                }
+                let abs_f = f.abs();
+                let bits = abs_f.to_bits();
+                let exp_bits = ((bits >> 23) & 0xFF) as i32;
+                let (sig, exp) = if exp_bits == 0 {
+                    // Subnormal: normalize by multiplying by 2^24
+                    let scaled = abs_f * (1u32 << 24) as f32;
+                    let sbits = scaled.to_bits();
+                    let sexp = ((sbits >> 23) & 0xFF) as i32 - 126 - 24;
+                    let sig_bits = (sbits & 0x007F_FFFF) | (126u32 << 23);
+                    (f32::from_bits(sig_bits), i64::from(sexp))
+                } else {
+                    let sig_bits = (bits & 0x007F_FFFF) | (126u32 << 23);
+                    (f32::from_bits(sig_bits), i64::from(exp_bits - 126))
+                };
+                let sv = Value::from_f32(sig);
+                let ev = Value::from_fixnum(exp);
+                vm.multiple_values = vec![sv, ev, sign];
+                return Ok(sv);
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let sign = vm
+                    .heap
+                    .alloc_f64(if d.is_sign_negative() { -1.0_f64 } else { 1.0_f64 });
+                if d == 0.0_f64 {
+                    let z = vm.heap.alloc_f64(0.0_f64);
+                    let e = Value::from_fixnum(0);
+                    vm.multiple_values = vec![z, e, sign];
+                    return Ok(z);
+                }
+                let abs_d = d.abs();
+                let bits = abs_d.to_bits();
+                let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+                let (sig, exp) = if exp_bits == 0 {
+                    let scaled = abs_d * (1u64 << 54) as f64;
+                    let sbits = scaled.to_bits();
+                    let sexp = ((sbits >> 52) & 0x7FF) as i32 - 1022 - 54;
+                    let sig_bits = (sbits & 0x000F_FFFF_FFFF_FFFF) | (1022u64 << 52);
+                    (f64::from_bits(sig_bits), i64::from(sexp))
+                } else {
+                    let sig_bits = (bits & 0x000F_FFFF_FFFF_FFFF) | (1022u64 << 52);
+                    (f64::from_bits(sig_bits), i64::from(exp_bits - 1022))
+                };
+                let sv = vm.heap.alloc_f64(sig);
+                let ev = Value::from_fixnum(exp);
+                vm.multiple_values = vec![sv, ev, sign];
+                return Ok(sv);
+            }
+            Err(vm.make_error("TYPE-ERROR", "DECODE-FLOAT expects a FLOAT", v))
+        });
+        self.def_builtin("SCALE-FLOAT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SCALE-FLOAT requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some(k) = args[1].as_fixnum() else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "SCALE-FLOAT expects an integer scale factor",
+                    args[1],
+                ));
+            };
+            if let Some(f) = args[0].as_f32() {
+                let res = f * (2.0_f64).powi(k.clamp(-2000, 2000) as i32) as f32;
+                return Ok(Value::from_f32(res));
+            }
+            if let Some(d) = vm.heap.get_double_f64(args[0]) {
+                let res = d * (2.0_f64).powi(k.clamp(-2000, 2000) as i32);
+                return Ok(vm.heap.alloc_f64(res));
+            }
+            Err(vm.make_error("TYPE-ERROR", "SCALE-FLOAT expects a FLOAT", args[0]))
+        });
+        self.def_builtin("RATIONAL", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RATIONAL requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let v = args[0];
+            if v.as_fixnum().is_some()
+                || vm.heap.get_bigint(v).is_some()
+                || vm.heap.get_ratio_big(v).is_some()
+            {
+                return Ok(v);
+            }
+            let decoded: Option<(i64, i64, i64)> = if let Some(f) = v.as_f32() {
+                if !f.is_finite() {
+                    return Err(vm.make_error(
+                        "ARITHMETIC-ERROR",
+                        "Cannot convert non-finite float to rational",
+                        v,
+                    ));
+                }
+                let bits = f.to_bits();
+                let sign = if (bits >> 31) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 23) & 0xFF) as i64;
+                let frac = i64::from(bits & 0x7F_FFFF);
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -149_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 23), exp_bits - 150)
+                };
+                Some((sig, exp, sign))
+            } else if let Some(d) = vm.heap.get_double_f64(v) {
+                if !d.is_finite() {
+                    return Err(vm.make_error(
+                        "ARITHMETIC-ERROR",
+                        "Cannot convert non-finite float to rational",
+                        v,
+                    ));
+                }
+                let bits = d.to_bits();
+                let sign = if (bits >> 63) != 0 { -1_i64 } else { 1_i64 };
+                let exp_bits = ((bits >> 52) & 0x7FF) as i64;
+                let frac = (bits & 0x000F_FFFF_FFFF_FFFF) as i64;
+                let (sig, exp) = if exp_bits == 0 {
+                    if frac == 0 {
+                        (0_i64, 0_i64)
+                    } else {
+                        (frac, -1074_i64)
+                    }
+                } else {
+                    (frac | (1_i64 << 52), exp_bits - 1075)
+                };
+                Some((sig, exp, sign))
+            } else {
+                None
+            };
+            let Some((sig, exp, sign)) = decoded else {
+                return Err(vm.make_error("TYPE-ERROR", "RATIONAL expects a REAL", v));
+            };
+            if sig == 0 {
+                return Ok(Value::from_fixnum(0));
+            }
+            let signed_sig = rucl_core::BigInt::from_i64(sig * sign);
+            if exp >= 0 {
+                let factor = rucl_core::BigInt::from_i64(2).pow_u32(exp as u32);
+                let num = signed_sig.mul(&factor);
+                Ok(vm.heap.alloc_bigint(num))
+            } else {
+                let den = rucl_core::BigInt::from_i64(2).pow_u32((-exp) as u32);
+                vm.heap
+                    .alloc_ratio_big(signed_sig, den)
+                    .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, v))
+            }
+        });
+        // Trigonometric, Hyperbolic, Bitwise, Complex, and Float-Rounding Math Builtins
+        self.def_builtin("TAN", |vm, args| vm.eval_unary_float_math(args, "TAN", f64::tan));
+        self.def_builtin("ASIN", |vm, args| vm.eval_unary_float_math(args, "ASIN", f64::asin));
+        self.def_builtin("ACOS", |vm, args| vm.eval_unary_float_math(args, "ACOS", f64::acos));
+        self.def_builtin("SINH", |vm, args| vm.eval_unary_float_math(args, "SINH", f64::sinh));
+        self.def_builtin("COSH", |vm, args| vm.eval_unary_float_math(args, "COSH", f64::cosh));
+        self.def_builtin("TANH", |vm, args| vm.eval_unary_float_math(args, "TANH", f64::tanh));
+        self.def_builtin("ASINH", |vm, args| vm.eval_unary_float_math(args, "ASINH", f64::asinh));
+        self.def_builtin("ACOSH", |vm, args| vm.eval_unary_float_math(args, "ACOSH", f64::acosh));
+        self.def_builtin("ATANH", |vm, args| vm.eval_unary_float_math(args, "ATANH", f64::atanh));
+        self.def_builtin("ATAN", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ATAN requires 1 or 2 arguments", Value::NIL));
+            }
+            let y = vm.num_to_f64(args[0])?;
+            let is_double = vm.heap.get_double_f64(args[0]).is_some()
+                || args.get(1).is_some_and(|&x| vm.heap.get_double_f64(x).is_some());
+            let res = if let Some(&xv) = args.get(1) {
+                let x = vm.num_to_f64(xv)?;
+                y.atan2(x)
+            } else {
+                y.atan()
+            };
+            Ok(if is_double {
+                vm.heap.alloc_f64(res)
+            } else {
+                Value::from_f32(res as f32)
+            })
+        });
+        self.def_builtin("SIGNUM", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SIGNUM requires 1 argument", Value::NIL));
+            }
+            let v = args[0];
+            if let Some(n) = vm.heap.get_bigint(v) {
+                return Ok(Value::from_fixnum(i64::from(n.signum())));
+            }
+            if let Some((num, _)) = vm.heap.get_ratio_big(v) {
+                return Ok(Value::from_fixnum(i64::from(num.signum())));
+            }
+            if let Some(f) = v.as_f32() {
+                let s = if f == 0.0 { f } else if f > 0.0 { 1.0 } else { -1.0 };
+                return Ok(Value::from_f32(s));
+            }
+            if let Some(d) = vm.heap.get_double_f64(v) {
+                let s = if d == 0.0 { d } else if d > 0.0 { 1.0 } else { -1.0 };
+                return Ok(vm.heap.alloc_f64(s));
+            }
+            if let Some((r, i)) = vm.heap.get_complex(v) {
+                let rf = vm.num_to_f64(r)?;
+                let if_ = vm.num_to_f64(i)?;
+                let mag = rf.hypot(if_);
+                if mag == 0.0 {
+                    return Ok(v);
+                }
+                let nr = vm.heap.alloc_f64(rf / mag);
+                let ni = vm.heap.alloc_f64(if_ / mag);
+                return Ok(vm.heap.alloc_complex(nr, ni));
+            }
+            Err(vm.make_error("TYPE-ERROR", "SIGNUM expects a NUMBER", v))
+        });
+        self.def_builtin("PHASE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PHASE requires 1 argument", Value::NIL));
+            }
+            let v = args[0];
+            if let Some((r, i)) = vm.heap.get_complex(v) {
+                let rf = vm.num_to_f64(r)?;
+                let if_ = vm.num_to_f64(i)?;
+                let is_double = vm.heap.get_double_f64(r).is_some()
+                    || vm.heap.get_double_f64(i).is_some();
+                let res = if_.atan2(rf);
+                return Ok(if is_double {
+                    vm.heap.alloc_f64(res)
+                } else {
+                    Value::from_f32(res as f32)
+                });
+            }
+            let x = vm.num_to_f64(v)?;
+            let is_double = vm.heap.get_double_f64(v).is_some();
+            let res = if x < 0.0 || (x == 0.0 && x.is_sign_negative()) {
+                std::f64::consts::PI
+            } else {
+                0.0
+            };
+            Ok(if is_double {
+                vm.heap.alloc_f64(res)
+            } else {
+                Value::from_f32(res as f32)
+            })
+        });
+        self.def_builtin("CIS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "CIS requires 1 argument", Value::NIL));
+            }
+            let x = vm.num_to_f64(args[0])?;
+            let is_double = vm.heap.get_double_f64(args[0]).is_some();
+            let (re, im) = if is_double {
+                (vm.heap.alloc_f64(x.cos()), vm.heap.alloc_f64(x.sin()))
+            } else {
+                (Value::from_f32(x.cos() as f32), Value::from_f32(x.sin() as f32))
+            };
+            Ok(vm.heap.alloc_complex(re, im))
+        });
+        self.def_builtin("UPGRADED-COMPLEX-PART-TYPE", |vm, args| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "UPGRADED-COMPLEX-PART-TYPE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            Ok(vm.heap.symbols.intern_cl("REAL"))
+        });
+        self.def_builtin("LOGEQV", |vm, args| {
+            let mut acc = BigInt::from_i64(-1);
+            for &a in args {
+                let n = vm.heap.get_bigint(a).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "LOGEQV expects INTEGER", a)
+                })?;
+                acc = acc.bitxor(&n).bitnot();
+            }
+            Ok(vm.heap.alloc_bigint(acc))
+        });
+        self.def_builtin("LOGNAND", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGNAND requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNAND expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNAND expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitand(&b).bitnot()))
+        });
+        self.def_builtin("LOGNOR", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGNOR requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNOR expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGNOR expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitor(&b).bitnot()))
+        });
+        self.def_builtin("LOGANDC1", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGANDC1 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC1 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC1 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitnot().bitand(&b)))
+        });
+        self.def_builtin("LOGANDC2", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGANDC2 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC2 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGANDC2 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitand(&b.bitnot())))
+        });
+        self.def_builtin("LOGORC1", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGORC1 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC1 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC1 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitnot().bitor(&b)))
+        });
+        self.def_builtin("LOGORC2", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGORC2 requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC2 expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGORC2 expects INTEGER", args[1]))?;
+            Ok(vm.heap.alloc_bigint(a.bitor(&b.bitnot())))
+        });
+        self.def_builtin("LOGTEST", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "LOGTEST requires 2 arguments", Value::NIL));
+            }
+            let a = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGTEST expects INTEGER", args[0]))?;
+            let b = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "LOGTEST expects INTEGER", args[1]))?;
+            Ok(if !a.bitand(&b).is_zero() { Value::T } else { Value::NIL })
+        });
+        self.def_builtin("MASK-FIELD", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "MASK-FIELD requires 2 arguments", Value::NIL));
+            }
+            let (size, pos) = byte_spec_parts(vm, args[0]);
+            let integer = vm.heap.get_bigint(args[1]).ok_or_else(|| vm.make_error("TYPE-ERROR", "MASK-FIELD expects INTEGER", args[1]))?;
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one()).shl_bits(pos);
+            Ok(vm.heap.alloc_bigint(integer.bitand(&mask)))
+        });
+        self.def_builtin("DEPOSIT-FIELD", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "DEPOSIT-FIELD requires 3 arguments", Value::NIL));
+            }
+            let newbyte = vm.heap.get_bigint(args[0]).ok_or_else(|| vm.make_error("TYPE-ERROR", "DEPOSIT-FIELD expects INTEGER", args[0]))?;
+            let (size, pos) = byte_spec_parts(vm, args[1]);
+            let integer = vm.heap.get_bigint(args[2]).ok_or_else(|| vm.make_error("TYPE-ERROR", "DEPOSIT-FIELD expects INTEGER", args[2]))?;
+            let mask = BigInt::one().shl_bits(size).sub(&BigInt::one()).shl_bits(pos);
+            let res = integer.bitand(&mask.bitnot()).bitor(&newbyte.bitand(&mask));
+            Ok(vm.heap.alloc_bigint(res))
+        });
+        self.def_builtin("FFLOOR", |vm, args| vm.eval_float_round(args, 0));
+        self.def_builtin("FTRUNCATE", |vm, args| vm.eval_float_round(args, 1));
+        self.def_builtin("FCEILING", |vm, args| vm.eval_float_round(args, 2));
+        self.def_builtin("FROUND", |vm, args| vm.eval_float_round(args, 3));
+        self.def_builtin("EQUALP", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "EQUALP requires 2 arguments", Value::NIL));
+            }
+            fn equalp_vals(vm: &Vm, a: Value, b: Value) -> bool {
+                if a == b || vm.values_eql(a, b) {
+                    return true;
+                }
+                if let (Some(ca), Some(cb)) = (a.as_cons(), b.as_cons()) {
+                    return equalp_vals(vm, vm.heap.conses.car(ca), vm.heap.conses.car(cb))
+                        && equalp_vals(vm, vm.heap.conses.cdr(ca), vm.heap.conses.cdr(cb));
+                }
+                if vm.is_real_str(a)
+                    && vm.is_real_str(b)
+                    && let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b))
+                {
+                    return sa.eq_ignore_ascii_case(&sb);
+                }
+                if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
+                    return ca.eq_ignore_ascii_case(&cb);
+                }
+                if let (Some((ca, ia)), Some((cb, ib))) =
+                    (vm.instance_class_and_idx(a), vm.instance_class_and_idx(b))
+                    && ca == cb
+                    && (ca == vm.pathname_cid || ca == vm.logical_pathname_cid)
+                    && let (Some(sa), Some(sb)) = (
+                        vm.heap.instances.get(ia as usize),
+                        vm.heap.instances.get(ib as usize),
+                    )
+                {
+                    return sa.len() == sb.len()
+                        && sa
+                            .iter()
+                            .zip(sb.iter())
+                            .all(|(&va, &vb)| equalp_vals(vm, va, vb));
+                }
+                if let (Some((5, idx_a)), Some((5, idx_b))) = (a.as_vector(), b.as_vector()) {
+                    let len_a = vm.heap.vector_active_len(a).unwrap_or(0);
+                    let len_b = vm.heap.vector_active_len(b).unwrap_or(0);
+                    if len_a == len_b
+                        && let (Some(SpecializedVector::U8(va)), Some(SpecializedVector::U8(vb))) =
+                            (vm.heap.vectors.get(idx_a as usize), vm.heap.vectors.get(idx_b as usize))
+                    {
+                        return va.get(..len_a) == vb.get(..len_b);
+                    }
+                }
+                vm.heap.prin1(a).eq_ignore_ascii_case(&vm.heap.prin1(b))
+            }
+            Ok(if equalp_vals(vm, args[0], args[1]) {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
         self.def_builtin("ELT", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ELT requires 2 arguments", Value::NIL));
+            }
             let seq = args[0];
             let idx = args[1].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "Expected non-negative index", args[1])
@@ -2465,10 +5806,16 @@ impl Vm {
             }
         });
         self.def_builtin("ACONS", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ACONS requires 3 arguments", Value::NIL));
+            }
             let pair = vm.heap.cons(args[0], args[1]);
             Ok(vm.heap.cons(pair, args[2]))
         });
         self.def_builtin("PAIRLIS", |vm, args| {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(vm.make_error("PROGRAM-ERROR", "PAIRLIS requires 2 or 3 arguments", Value::NIL));
+            }
             let keys = vm
                 .heap
                 .list_to_vec(args[0])
@@ -2485,10 +5832,18 @@ impl Vm {
             Ok(cur)
         });
         self.def_builtin("MAKE-LIST", |vm, args| {
-            let len = args[0].as_fixnum().unwrap_or(0).max(0) as usize;
+            let Some(&len_val) = args.first() else {
+                return Err(vm.make_error("PROGRAM-ERROR", "MAKE-LIST requires at least 1 argument", Value::NIL));
+            };
+            let len = len_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "MAKE-LIST length must be a non-negative integer", len_val)
+            })? as usize;
+            if (args.len() - 1) % 2 != 0 {
+                return Err(vm.make_error("PROGRAM-ERROR", "Odd number of keyword arguments to MAKE-LIST", Value::NIL));
+            }
             let mut init_elem = Value::NIL;
-            for pair in args[1..].chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+            for pair in args[1..].as_chunks::<2>().0 {
+                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
                     init_elem = pair[1];
                 }
             }
@@ -2643,26 +5998,56 @@ impl Vm {
                     list
                     (cons item list))))
 
+            (defun %extract-key (keys)
+              (let ((ktail (member :key keys)))
+                (if (and ktail (cdr ktail)) (cadr ktail) nil)))
+
             (defun union (list1 list2 &rest keys)
-              (let ((res list2))
+              (let ((res list2)
+                    (kf (%extract-key keys)))
                 (dolist (x (reverse list1) res)
-                  (unless (apply #'member x res keys)
-                    (push x res)))))
+                  (let ((probe (if kf (funcall kf x) x)))
+                    (unless (apply #'member probe res keys)
+                      (push x res))))))
 
             (defun intersection (list1 list2 &rest keys)
-              (let ((acc nil))
+              (let ((acc nil)
+                    (kf (%extract-key keys)))
                 (dolist (x list1 (reverse acc))
-                  (when (apply #'member x list2 keys)
-                    (push x acc)))))
+                  (let ((probe (if kf (funcall kf x) x)))
+                    (when (apply #'member probe list2 keys)
+                      (push x acc))))))
 
             (defun set-difference (list1 list2 &rest keys)
-              (let ((acc nil))
+              (let ((acc nil)
+                    (kf (%extract-key keys)))
                 (dolist (x list1 (reverse acc))
-                  (unless (apply #'member x list2 keys)
-                    (push x acc)))))
+                  (let ((probe (if kf (funcall kf x) x)))
+                    (unless (apply #'member probe list2 keys)
+                      (push x acc))))))
+
+            (defun set-exclusive-or (list1 list2 &rest keys)
+              (let ((acc nil)
+                    (kf (%extract-key keys)))
+                (dolist (x list1)
+                  (let ((probe (if kf (funcall kf x) x)))
+                    (unless (apply #'member probe list2 keys)
+                      (push x acc))))
+                (dolist (y list2)
+                  (let ((probe (if kf (funcall kf y) y)))
+                    (unless (apply #'member probe list1 keys)
+                      (push y acc))))
+                (reverse acc)))
+
+            (defun nset-exclusive-or (list1 list2 &rest keys)
+              (apply #'set-exclusive-or list1 list2 keys))
 
             (defun subsetp (list1 list2 &rest keys)
-              (every (lambda (x) (apply #'member x list2 keys)) list1))
+              (let ((kf (%extract-key keys)))
+                (every (lambda (x)
+                         (let ((probe (if kf (funcall kf x) x)))
+                           (apply #'member probe list2 keys)))
+                       list1)))
 
             (defun notany (pred list)
               (not (some pred list)))
@@ -2670,14 +6055,171 @@ impl Vm {
             (defun notevery (pred list)
               (not (every pred list)))
 
-            (defun nsubst (new old tree) (subst new old tree))
-            (defun nsubstitute (new old seq) (substitute new old seq))
+            (defun nsubst (new old tree &rest keys) (apply #'subst new old tree keys))
+            (defun subst-if (new pred tree &key key)
+              (labels ((walk (node)
+                         (let ((probe (if key (funcall key node) node)))
+                           (cond ((funcall pred probe) new)
+                                 ((consp node) (cons (walk (car node)) (walk (cdr node))))
+                                 (t node)))))
+                (walk tree)))
+            (defun subst-if-not (new pred tree &key key)
+              (subst-if new (lambda (x) (not (funcall pred x))) tree :key key))
+            (defun nsubst-if (new pred tree &key key)
+              (subst-if new pred tree :key key))
+            (defun nsubst-if-not (new pred tree &key key)
+              (subst-if-not new pred tree :key key))
+            (defun nsublis (alist tree &rest keys)
+              (sublis alist tree))
+
+            (defun rassoc (item alist &key (test #'eql) test-not key)
+              (dolist (entry alist nil)
+                (when entry
+                  (unless (consp entry)
+                    (error 'type-error :datum entry :expected-type 'cons))
+                  (let* ((raw (cdr entry))
+                         (val (if key (funcall key raw) raw))
+                         (ok (if test-not
+                                 (not (funcall test-not item val))
+                                 (funcall test item val))))
+                    (when ok (return entry))))))
+
+            (defun rassoc-if (pred alist &key key)
+              (dolist (entry alist nil)
+                (when entry
+                  (unless (consp entry)
+                    (error 'type-error :datum entry :expected-type 'cons))
+                  (let ((val (if key (funcall key (cdr entry)) (cdr entry))))
+                    (when (funcall pred val) (return entry))))))
+
+            (defun rassoc-if-not (pred alist &key key)
+              (rassoc-if (lambda (x) (not (funcall pred x))) alist :key key))
+
+            (defun assoc-if (pred alist &key key)
+              (dolist (entry alist nil)
+                (when entry
+                  (unless (consp entry)
+                    (error 'type-error :datum entry :expected-type 'cons))
+                  (let ((val (if key (funcall key (car entry)) (car entry))))
+                    (when (funcall pred val) (return entry))))))
+
+            (defun assoc-if-not (pred alist &key key)
+              (assoc-if (lambda (x) (not (funcall pred x))) alist :key key))
+
+            (defun member-if (pred list &key key)
+              (do ((cur list (cdr cur)))
+                  ((null cur) nil)
+                (let ((val (if key (funcall key (car cur)) (car cur))))
+                  (when (funcall pred val) (return cur)))))
+
+            (defun member-if-not (pred list &key key)
+              (member-if (lambda (x) (not (funcall pred x))) list :key key))
+
+            (defun maplist (fn list &rest more-lists)
+              (let ((lists (cons list more-lists))
+                    (acc nil))
+                (loop
+                  (when (some #'null lists)
+                    (return (nreverse acc)))
+                  (push (apply fn lists) acc)
+                  (setq lists (mapcar #'cdr lists)))))
+
+            (defun mapl (fn list &rest more-lists)
+              (let ((lists (cons list more-lists)))
+                (loop
+                  (when (some #'null lists)
+                    (return list))
+                  (apply fn lists)
+                  (setq lists (mapcar #'cdr lists)))))
+
+            (defun mapcon (fn list &rest more-lists)
+              (apply #'nconc (apply #'maplist fn list more-lists)))
+
+            (defun ldiff (list object)
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
+              (do ((cur list (cdr cur))
+                   (acc nil))
+                  ((or (atom cur) (eql cur object))
+                   (nreverse acc))
+                (push (car cur) acc)))
+
+            (defun tailp (object list)
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
+              (do ((cur list (cdr cur)))
+                  ((atom cur) (eql cur object))
+                (when (eql cur object) (return t))))
+
+            (defun get-properties (plist indicator-list)
+              (do ((cur plist (cddr cur)))
+                  ((null cur) (values nil nil nil))
+                (when (member (car cur) indicator-list)
+                  (return (values (car cur) (cadr cur) cur)))))
+
+            (defun list-length (list)
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
+              (do ((n 0 (+ n 2))
+                   (fast list (cddr fast))
+                   (slow list (cdr slow)))
+                  (nil)
+                (when (endp fast) (return n))
+                (when (endp (cdr fast)) (return (+ n 1)))
+                (when (and (eq fast slow) (> n 0)) (return nil))))
+
+            (defun revappend (list tail)
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
+              (let ((res tail))
+                (dolist (x list res)
+                  (push x res))))
+
+            (defun nreconc (list tail)
+              (revappend list tail))
+
+            (defun copy-alist (alist)
+              (unless (listp alist)
+                (error 'type-error :datum alist :expected-type 'list))
+              (mapcar (lambda (entry)
+                        (if (consp entry) (cons (car entry) (cdr entry)) entry))
+                      alist))
+
+            (defun %remf-plist (plist indicator)
+              (cond ((null plist) (values nil nil))
+                    ((eq (car plist) indicator)
+                     (values (cddr plist) t))
+                    (t (do ((prev (cdr plist) (cddr prev))
+                            (cur (cddr plist) (cddr cur)))
+                           ((null cur) (values plist nil))
+                         (when (eq (car cur) indicator)
+                           (rplacd prev (cddr cur))
+                           (return (values plist t)))))))
+
+            (defmacro remf (place indicator)
+              (let ((new-plist (gensym "PLIST"))
+                    (found (gensym "FOUND")))
+                `(multiple-value-bind (,new-plist ,found)
+                     (%remf-plist ,place ,indicator)
+                   (when ,found (setf ,place ,new-plist))
+                   ,found)))
+
             (defun nunion (l1 l2 &rest keys) (apply #'union l1 l2 keys))
             (defun nintersection (l1 l2 &rest keys) (apply #'intersection l1 l2 keys))
             (defun nset-difference (l1 l2 &rest keys) (apply #'set-difference l1 l2 keys))
             (defun nbutlast (list &optional (n 1)) (butlast list n))
             (defun nstring-upcase (s) (string-upcase s))
             (defun nstring-downcase (s) (string-downcase s))
+
+            (defun replace (seq1 seq2 &key (start1 0) end1 (start2 0) end2)
+              (let* ((e1 (or end1 (length seq1)))
+                     (e2 (or end2 (length seq2)))
+                     (n (min (- e1 start1) (- e2 start2)))
+                     (buf (make-array n)))
+                (dotimes (i n)
+                  (setf (aref buf i) (elt seq2 (+ start2 i))))
+                (dotimes (i n seq1)
+                  (setf (elt seq1 (+ start1 i)) (aref buf i)))))
             (defun nstring-capitalize (s) (string-capitalize s))
 
             (defun complement (fn)
@@ -2686,24 +6228,58 @@ impl Vm {
 
             (defmacro with-standard-io-syntax (&body body)
               `(let ((*package* (find-package :common-lisp-user))
-                     (*print-base* 10)
-                     (*print-escape* t)
-                     (*print-readably* nil)
-                     (*print-radix* nil)
-                     (*print-circle* nil)
-                     (*print-pretty* nil)
-                     (*print-gensym* t)
                      (*print-array* t)
+                     (*print-base* 10)
+                     (*print-case* :upcase)
+                     (*print-circle* nil)
+                     (*print-escape* t)
+                     (*print-gensym* t)
+                     (*print-length* nil)
+                     (*print-level* nil)
+                     (*print-lines* nil)
+                     (*print-miser-width* nil)
+                     (*print-pretty* nil)
+                     (*print-radix* nil)
+                     (*print-readably* t)
+                     (*print-right-margin* nil)
                      (*read-base* 10)
+                     (*read-default-float-format* 'single-float)
                      (*read-eval* t)
-                     (*read-suppress* nil))
+                     (*read-suppress* nil)
+                     (*readtable* (copy-readtable nil)))
                  ,@body))
 
             (defmacro nth-value (n form)
               `(nth ,n (multiple-value-list ,form)))
 
+            (defmacro push (item place)
+              `(setf ,place (cons ,item ,place)))
+
+            (defmacro pop (place)
+              (let ((head (gensym "POP")))
+                `(let ((,head (car ,place)))
+                   (setf ,place (cdr ,place))
+                   ,head)))
+
             (defmacro pushnew (item place &rest keys)
               `(setf ,place (adjoin ,item ,place ,@keys)))
+
+            (defmacro with-hash-table-iterator ((name hash-table) &body body)
+              (let ((entries (gensym "HT-ENTRIES"))
+                    (ht (gensym "HT"))
+                    (pair (gensym "PAIR")))
+                `(let* ((,ht ,hash-table)
+                        (,entries nil))
+                   (maphash (lambda (ht-k ht-v) (push (cons ht-k ht-v) ,entries)) ,ht)
+                   (setq ,entries (nreverse ,entries))
+                   (flet ((,name ()
+                            (if (null ,entries)
+                                nil
+                                (let ((,pair (pop ,entries)))
+                                  (values t (car ,pair) (cdr ,pair))))))
+                     ,@body))))
+
+            (defun rationalize (x) (rational x))
 
             (defmacro return (&optional val)
               `(return-from nil ,val))
@@ -2720,6 +6296,244 @@ impl Vm {
                    (unless (typep ,val ',typespec)
                      (error 'type-error :datum ,val :expected-type ',typespec))
                    nil)))
+
+            (defvar *method-combinations* (make-hash-table :test 'eq))
+            (defmacro define-method-combination (name &rest args)
+              `(progn
+                 (setf (gethash ',name *method-combinations*) ',args)
+                 ',name))
+
+            (defmacro with-open-stream ((var stream) &body body)
+              `(let ((,var ,stream))
+                 (unwind-protect (progn ,@body)
+                   (close ,var))))
+
+            (defmacro formatter (control-string)
+              (let ((stream (gensym "STREAM"))
+                    (args (gensym "ARGS")))
+                `(lambda (,stream &rest ,args)
+                   (rucl::%format-to-stream ,stream ,control-string ,args))))
+
+            (defmacro with-accessors (slot-entries instance-form &body body)
+              (let ((inst (gensym "INST")))
+                `(let ((,inst ,instance-form))
+                   (symbol-macrolet
+                       ,(mapcar (lambda (entry)
+                                  (list (car entry) (list (cadr entry) inst)))
+                                slot-entries)
+                     ,@body))))
+
+            (defmacro time (form) form)
+
+            (defmacro loop-finish () '(return nil))
+
+            (defmacro pprint-logical-block (header &body body)
+              (let ((stream-sym (car header))
+                    (obj-form (cadr header))
+                    (kw-args (cddr header))
+                    (blk (gensym "PPBLK"))
+                    (list-var (gensym "PPLIST"))
+                    (strm-var (gensym "PPSTRM"))
+                    (pfx-var (gensym "PPFX"))
+                    (ppfx-var (gensym "PPPPFX"))
+                    (sfx-var (gensym "PPSFX"))
+                    (cnt-var (gensym "PPCNT"))
+                    (seen-var (gensym "PPSEEN"))
+                    (init-nil-var (gensym "PPNIL")))
+                (let ((prefix-form (getf kw-args :prefix))
+                      (per-line-form (getf kw-args :per-line-prefix))
+                      (suffix-form (getf kw-args :suffix))
+                      (stream-expr (cond ((null stream-sym) '*standard-output*)
+                                         ((eq stream-sym t) '*terminal-io*)
+                                         (t stream-sym))))
+                  `(let* ((,strm-var ,stream-expr)
+                          (,list-var ,obj-form)
+                          (,init-nil-var (null ,list-var))
+                          (,pfx-var ,prefix-form)
+                          (,ppfx-var ,per-line-form)
+                          (,sfx-var ,suffix-form)
+                          (,cnt-var 0)
+                          (,seen-var nil))
+                     (if (not (listp ,list-var))
+                         (progn (write ,list-var :stream ,strm-var) nil)
+                         (let ((,pfx-var (or ,pfx-var ,ppfx-var)))
+                           (when ,pfx-var (write-string ,pfx-var ,strm-var))
+                           (unwind-protect
+                               (block ,blk
+                                 (macrolet
+                                     ((pprint-exit-if-list-exhausted ()
+                                        ,(list 'quote (list 'when (list 'null list-var) (list 'return-from blk nil))))
+                                      (pprint-pop ()
+                                        ,(list 'quote
+                                               (list 'cond
+                                                     (list (list 'and (list '> cnt-var 0) list-var (list 'not (list 'consp list-var)))
+                                                           (list 'write-string ". " strm-var)
+                                                           (list 'write list-var :stream strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list 'not '*print-readably*) (list 'integerp '*print-length*) (list '>= cnt-var '*print-length*))
+                                                           (list 'write-string "..." strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list '> cnt-var 0) (list 'consp list-var) (list 'member list-var seen-var :test '#'eq))
+                                                           (list 'write-string ". " strm-var)
+                                                           (list 'write list-var :stream strm-var)
+                                                           (list 'return-from blk nil))
+                                                     (list (list 'and (list 'null list-var) (list 'not init-nil-var))
+                                                           (list 'return-from blk nil))
+                                                     (list t
+                                                           (list 'incf cnt-var)
+                                                           (list 'when (list 'consp list-var) (list 'push list-var seen-var))
+                                                           (list 'prog1 (list 'car list-var)
+                                                                 (list 'setq list-var (list 'cdr list-var))))))))
+                                   ,@body))
+                             (when ,sfx-var (write-string ,sfx-var ,strm-var)))
+                           nil))))))
+
+            (defmacro print-unreadable-object ((object stream &key type identity) &body body)
+              (let ((obj-var (gensym "OBJ"))
+                    (strm-var (gensym "STRM"))
+                    (type-var (gensym "TYPE"))
+                    (id-var (gensym "ID")))
+                `(let ((,obj-var ,object)
+                       (,strm-var (let ((s ,stream))
+                                    (cond ((null s) *standard-output*)
+                                          ((eq s t) *terminal-io*)
+                                          (t s))))
+                       (,type-var ,type)
+                       (,id-var ,identity))
+                   (when *print-readably*
+                     (error 'print-not-readable :object ,obj-var))
+                   (write-char #\# ,strm-var)
+                   (write-char #\< ,strm-var)
+                   (when ,type-var
+                     (princ (type-of ,obj-var) ,strm-var)
+                     ,@(when body
+                         `((write-char #\Space ,strm-var))))
+                   ,@body
+                   (when ,id-var
+                     (when ,(if body t type-var)
+                       (write-char #\Space ,strm-var))
+                     (write-char #\{ ,strm-var)
+                     (princ (sxhash ,obj-var) ,strm-var)
+                     (write-char #\} ,strm-var))
+                   (write-char #\> ,strm-var)
+                   nil)))
+
+            (defgeneric documentation (x doc-type))
+            (defmethod documentation ((x t) (doc-type t))
+              (rucl::%documentation x doc-type))
+
+            (defgeneric make-instance (class &rest initargs))
+            (defmethod make-instance ((class symbol) &rest initargs)
+              (apply #'make-instance (find-class class) initargs))
+            (defmethod make-instance ((class t) &rest initargs)
+              (apply #'rucl::%make-instance class initargs))
+
+            (defgeneric allocate-instance (class &rest initargs))
+            (defmethod allocate-instance ((class symbol) &rest initargs)
+              (apply #'allocate-instance (find-class class) initargs))
+            (defmethod allocate-instance ((class t) &rest initargs)
+              (apply #'rucl::%allocate-instance class initargs))
+
+            (defgeneric initialize-instance (instance &rest initargs))
+            (defmethod initialize-instance ((instance t) &rest initargs)
+              (apply #'shared-initialize instance t initargs))
+
+            (defgeneric reinitialize-instance (instance &rest initargs))
+            (defmethod reinitialize-instance ((instance t) &rest initargs)
+              (apply #'shared-initialize instance nil initargs))
+
+            (defgeneric shared-initialize (instance slot-names &rest initargs))
+            (defmethod shared-initialize ((instance t) slot-names &rest initargs)
+              (apply #'rucl::%shared-initialize instance slot-names initargs))
+
+            (defgeneric change-class (instance new-class &rest initargs))
+            (defmethod change-class ((instance t) new-class &rest initargs)
+              (let ((previous (rucl::%change-class instance new-class)))
+                (apply #'update-instance-for-different-class previous instance initargs)
+                instance))
+
+            (defgeneric update-instance-for-different-class (previous current &rest initargs))
+            (defmethod update-instance-for-different-class ((previous t) (current t) &rest initargs)
+              (apply #'shared-initialize current (rucl::%added-slot-names previous current) initargs))
+
+            (defgeneric update-instance-for-redefined-class (instance added-slots discarded-slots property-list &rest initargs))
+            (defmethod update-instance-for-redefined-class ((instance t) added discarded plist &rest initargs)
+              (declare (ignore added discarded plist initargs))
+              instance)
+
+            (defgeneric make-instances-obsolete (class))
+            (defmethod make-instances-obsolete ((class t))
+              class)
+
+            (defgeneric make-load-form (object &optional environment))
+            (defmethod make-load-form ((object t) &optional environment)
+              (declare (ignore environment))
+              (error "No MAKE-LOAD-FORM method for ~S" object))
+
+            (defgeneric print-object (object stream))
+            (defmethod print-object ((object t) stream)
+              (prin1 object stream)
+              object)
+
+            (defgeneric describe-object (object stream))
+            (defmethod describe-object ((object t) stream)
+              (format stream "~S~%" object)
+              (values))
+
+            (defgeneric slot-missing (class object slot-name operation &optional new-value))
+            (defmethod slot-missing ((class t) object slot-name operation &optional new-value)
+              (declare (ignore class new-value))
+              (error "Missing slot ~S on ~S in ~S" slot-name object operation))
+
+            (defgeneric slot-unbound (class instance slot-name))
+            (defmethod slot-unbound ((class t) instance slot-name)
+              (declare (ignore class instance))
+              (error 'unbound-slot :name slot-name))
+
+            (defgeneric no-applicable-method (generic-function &rest function-arguments))
+            (defmethod no-applicable-method ((generic-function t) &rest function-arguments)
+              (error "No applicable method for ~S with ~S" generic-function function-arguments))
+
+            (defgeneric no-next-method (generic-function method &rest args))
+            (defmethod no-next-method ((generic-function t) method &rest args)
+              (error "No next method for ~S method ~S with ~S" generic-function method args))
+
+            (defgeneric find-method (generic-function method-qualifiers specializers &optional errorp))
+            (defmethod find-method ((generic-function t) qualifiers specializers &optional (errorp t))
+              (rucl::%find-method generic-function qualifiers specializers errorp))
+
+            (defgeneric add-method (generic-function method))
+            (defmethod add-method ((generic-function t) method)
+              (rucl::%add-method generic-function method))
+
+            (defgeneric remove-method (generic-function method))
+            (defmethod remove-method ((generic-function t) method)
+              (rucl::%remove-method generic-function method))
+
+            (defgeneric compute-applicable-methods (generic-function function-arguments))
+            (defmethod compute-applicable-methods ((generic-function t) function-arguments)
+              (rucl::%compute-applicable-methods generic-function function-arguments))
+
+            (defgeneric method-qualifiers (method))
+            (defmethod method-qualifiers ((method t))
+              (rucl::%method-qualifiers method))
+
+            (defgeneric function-keywords (method))
+            (defmethod function-keywords ((method t))
+              (values nil nil))
+
+            (defgeneric class-name (class))
+            (defmethod class-name ((class t))
+              (rucl::%class-name class))
+
+            (let ((s (make-instance 'stream)))
+              (setq *standard-input* s
+                    *standard-output* s
+                    *error-output* s
+                    *trace-output* s
+                    *query-io* s
+                    *debug-io* s
+                    *terminal-io* s))
         "#;
         self.eval_str(extra_boot)
             .expect("ANSI 978 extended stdlib must compile and load cleanly");
@@ -2728,11 +6542,18 @@ impl Vm {
         //    so `fboundp`/`boundp` reflect the catalog, while failing loudly with the
         //    exact operator name on accidental calls instead of silently returning `args[0]`.
         for &sym_name in &ANSI_CL_978_SYMBOLS {
+            if sym_name.starts_with('&')
+                || matches!(
+                    sym_name,
+                    "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
+                )
+            {
+                continue;
+            }
             let sym_id = self.heap.symbols.intern_in(cl_pkg, sym_name);
             let entry = self.heap.symbols.get(sym_id);
             if entry.value == Value::UNBOUND && entry.function == Value::UNBOUND {
-                if sym_name.starts_with('&')
-                    || sym_name.starts_with('*')
+                if sym_name.starts_with('*')
                     || sym_name.contains("-FLOAT")
                     || sym_name.contains("-EPSILON")
                     || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///")
@@ -2760,6 +6581,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, crate::ControlSignal> {
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Character comparison requires at least 1 argument",
+                    Value::NIL,
+                ));
+            }
             let mut chars = Vec::with_capacity(args.len());
             for &arg in args {
                 let ch = arg
@@ -2895,6 +6723,13 @@ impl Vm {
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, crate::ControlSignal> {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "String comparison requires 2 string designators and keyword pairs",
+                    Value::NIL,
+                ));
+            }
             if !CI && OP == CMP_EQ && args.len() == 2 {
                 return string_eq_values(vm, args[0], args[1]);
             }
@@ -3005,4 +6840,1598 @@ pub(crate) fn string_eq_values(
     let s1 = vm.string_designator_exact(a)?;
     let s2 = vm.string_designator_exact(b)?;
     Ok(if s1 == s2 { Value::T } else { Value::NIL })
+}
+
+fn split_posix_path(path: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let (dir, fname) = match path.rfind('/') {
+        Some(idx) => (Some(path[..=idx].to_string()), &path[idx + 1..]),
+        None => (None, path),
+    };
+    if fname.is_empty() {
+        return (dir, None, None);
+    }
+    match fname.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < fname.len() => (
+            dir,
+            Some(fname[..dot].to_string()),
+            Some(fname[dot + 1..].to_string()),
+        ),
+        _ => (dir, Some(fname.to_string()), None),
+    }
+}
+
+impl Vm {
+    pub(crate) fn flatten_initial_contents(
+        &mut self,
+        dims: &[usize],
+        val: Value,
+        out: &mut Vec<Value>,
+    ) -> Result<(), crate::ControlSignal> {
+        if dims.is_empty() {
+            out.push(val);
+            return Ok(());
+        }
+        let expected_len = dims[0];
+        let elems: Vec<Value> = if val.is_list() {
+            self.heap
+                .list_to_vec(val)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, val))?
+        } else if self.heap.is_str(val) {
+            self.heap
+                .get_str(val)
+                .unwrap_or_default()
+                .chars()
+                .map(Value::from_char)
+                .collect()
+        } else if let Some((_, v_idx)) = val.as_vector() {
+            let active = self.heap.vector_active_len(val).unwrap_or(0);
+            match self.heap.vectors[v_idx as usize].clone() {
+                rucl_core::SpecializedVector::General(v) => {
+                    v.into_iter().take(active).collect()
+                }
+                rucl_core::SpecializedVector::U8(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|b| Value::from_fixnum(i64::from(b)))
+                    .collect(),
+                rucl_core::SpecializedVector::I32(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|n| Value::from_fixnum(i64::from(n)))
+                    .collect(),
+                rucl_core::SpecializedVector::F64(v) => v
+                    .into_iter()
+                    .take(active)
+                    .map(|f| self.heap.alloc_f64(f))
+                    .collect(),
+                rucl_core::SpecializedVector::String(s) => {
+                    s.chars().take(active).map(Value::from_char).collect()
+                }
+            }
+        } else {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "Expected sequence for :INITIAL-CONTENTS",
+                val,
+            ));
+        };
+        if elems.len() != expected_len {
+            return Err(self.make_error(
+                "ERROR",
+                "Initial contents length does not match array dimension",
+                val,
+            ));
+        }
+        for el in elems {
+            self.flatten_initial_contents(&dims[1..], el, out)?;
+        }
+        Ok(())
+    }
+
+    fn bit_array_info(&mut self, val: Value) -> Result<(u32, Vec<usize>), crate::ControlSignal> {
+        let Some((5, v_idx)) = val.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a BIT-ARRAY", val));
+        };
+        let dims = self.heap.vector_dimensions(val).map_or_else(
+            || vec![self.heap.vector_total_size(val).unwrap_or(0)],
+            <[usize]>::to_vec,
+        );
+        Ok((v_idx, dims))
+    }
+
+    fn eval_bit_binary(
+        &mut self,
+        args: &[Value],
+        op: fn(u8, u8) -> u8,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || args.len() > 3 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Bit-array logical operation requires 2 or 3 arguments",
+                Value::NIL,
+            ));
+        }
+        let (idx1, dims1) = self.bit_array_info(args[0])?;
+        let (idx2, dims2) = self.bit_array_info(args[1])?;
+        if dims1 != dims2 {
+            return Err(self.make_error(
+                "ERROR",
+                "Bit arrays must have identical dimensions",
+                args[1],
+            ));
+        }
+        let total: usize = dims1.iter().product();
+        let out_bits: Vec<u8> = match (
+            &self.heap.vectors[idx1 as usize],
+            &self.heap.vectors[idx2 as usize],
+        ) {
+            (
+                rucl_core::SpecializedVector::U8(b1),
+                rucl_core::SpecializedVector::U8(b2),
+            ) => (0..total)
+                .map(|i| {
+                    let a = b1.get(i).copied().unwrap_or(0) & 1;
+                    let b = b2.get(i).copied().unwrap_or(0) & 1;
+                    op(a, b) & 1
+                })
+                .collect(),
+            _ => {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "Expected BIT-ARRAY storage",
+                    args[0],
+                ));
+            }
+        };
+        self.write_bit_result(args[0], idx1, dims1, args.get(2).copied(), out_bits)
+    }
+
+    fn eval_bit_not(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "BIT-NOT requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let (idx1, dims1) = self.bit_array_info(args[0])?;
+        let total: usize = dims1.iter().product();
+        let out_bits: Vec<u8> = match &self.heap.vectors[idx1 as usize] {
+            rucl_core::SpecializedVector::U8(b1) => (0..total)
+                .map(|i| (!b1.get(i).copied().unwrap_or(0)) & 1)
+                .collect(),
+            _ => {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "Expected BIT-ARRAY storage",
+                    args[0],
+                ));
+            }
+        };
+        self.write_bit_result(args[0], idx1, dims1, args.get(1).copied(), out_bits)
+    }
+
+    fn write_bit_result(
+        &mut self,
+        first_arr: Value,
+        idx1: u32,
+        dims1: Vec<usize>,
+        opt_arg: Option<Value>,
+        out_bits: Vec<u8>,
+    ) -> Result<Value, crate::ControlSignal> {
+        match opt_arg {
+            None | Some(Value::NIL) => {
+                let res = self.heap.alloc_bit_vector(out_bits, None, false);
+                if dims1.len() != 1 {
+                    self.heap.set_vector_dimensions(res, dims1);
+                }
+                Ok(res)
+            }
+            Some(Value::T) => {
+                if let rucl_core::SpecializedVector::U8(dst) =
+                    &mut self.heap.vectors[idx1 as usize]
+                {
+                    if dst.len() < out_bits.len() {
+                        dst.resize(out_bits.len(), 0);
+                    }
+                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                }
+                Ok(first_arr)
+            }
+            Some(dest) => {
+                let (dest_idx, dest_dims) = self.bit_array_info(dest)?;
+                if dest_dims != dims1 {
+                    return Err(self.make_error(
+                        "ERROR",
+                        "Result bit array must have identical dimensions",
+                        dest,
+                    ));
+                }
+                if let rucl_core::SpecializedVector::U8(dst) =
+                    &mut self.heap.vectors[dest_idx as usize]
+                {
+                    if dst.len() < out_bits.len() {
+                        dst.resize(out_bits.len(), 0);
+                    }
+                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                }
+                Ok(dest)
+            }
+        }
+    }
+
+    fn parse_seq_bounds(
+        &mut self,
+        len: usize,
+        start_val: Option<Value>,
+        end_val: Option<Value>,
+        site: Value,
+    ) -> Result<(usize, usize), crate::ControlSignal> {
+        let start = match start_val {
+            None => 0,
+            Some(v) => v
+                .as_fixnum()
+                .filter(|&n| n >= 0 && (n as usize) <= len)
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Invalid :START bounding index", v)
+                })? as usize,
+        };
+        let end = match end_val {
+            None | Some(Value::NIL) => len,
+            Some(v) => v
+                .as_fixnum()
+                .filter(|&n| n >= 0 && (n as usize) <= len)
+                .ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Invalid :END bounding index", v)
+                })? as usize,
+        };
+        if start > end {
+            return Err(self.make_error(
+                "ERROR",
+                ":START bounding index exceeds :END bounding index",
+                site,
+            ));
+        }
+        Ok((start, end))
+    }
+
+    fn build_seq_like(
+        &mut self,
+        template: Value,
+        elems: Vec<Value>,
+    ) -> Result<Value, crate::ControlSignal> {
+        if template.is_list() {
+            return Ok(self.heap.list(&elems));
+        }
+        if self.heap.is_str(template) {
+            let mut s = String::with_capacity(elems.len());
+            for v in elems {
+                let ch = v.as_char().ok_or_else(|| {
+                    self.make_error("TYPE-ERROR", "Expected CHARACTER for string sequence", v)
+                })?;
+                s.push(ch);
+            }
+            return Ok(self.heap.alloc_mutable_string(s));
+        }
+        if let Some((5, _)) = template.as_vector() {
+            let mut bits = Vec::with_capacity(elems.len());
+            for v in elems {
+                let b = match v.as_fixnum() {
+                    Some(0) => 0u8,
+                    Some(1) => 1u8,
+                    _ => {
+                        return Err(self.make_error(
+                            "TYPE-ERROR",
+                            "Expected BIT (0 or 1) for bit-vector",
+                            v,
+                        ));
+                    }
+                };
+                bits.push(b);
+            }
+            return Ok(self.heap.alloc_bit_vector(bits, None, false));
+        }
+        if let Some((_, v_idx)) = template.as_vector()
+            && matches!(
+                self.heap.vectors.get(v_idx as usize),
+                Some(rucl_core::SpecializedVector::F64(_))
+            )
+        {
+            let mut fs = Vec::with_capacity(elems.len());
+            for v in elems {
+                let f = self.num_to_f64(v)?;
+                fs.push(f);
+            }
+            return Ok(self.heap.alloc_f64_vector(fs));
+        }
+        Ok(self.heap.alloc_vector(elems))
+    }
+
+    fn build_seq_of_type(
+        &mut self,
+        result_type: Value,
+        elems: Vec<Value>,
+    ) -> Result<Value, crate::ControlSignal> {
+        let (head_name, elem_ty, req_len) = if let Some(sr) = result_type.as_symbol_raw() {
+            (self.heap.symbols.name(SymbolId(sr)).to_string(), None, None)
+        } else if result_type.is_cons() {
+            let parts = self
+                .heap
+                .list_to_vec(result_type)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, result_type))?;
+            let head = parts
+                .first()
+                .and_then(|v| v.as_symbol_raw())
+                .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+                .unwrap_or_default();
+            let (et, rl) = match head.as_str() {
+                "VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => {
+                    let et = parts
+                        .get(1)
+                        .and_then(|v| v.as_symbol_raw())
+                        .map(|s| self.heap.symbols.name(SymbolId(s)).to_string());
+                    let rl = parts.get(2).and_then(|v| {
+                        v.as_fixnum().map(|n| n as usize).or_else(|| {
+                            if v.is_cons() {
+                                self.heap
+                                    .list_to_vec(*v)
+                                    .ok()
+                                    .filter(|d| d.len() == 1)
+                                    .and_then(|d| d[0].as_fixnum().map(|n| n as usize))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    (et, rl)
+                }
+                "SIMPLE-VECTOR" | "STRING" | "SIMPLE-STRING" | "BASE-STRING"
+                | "SIMPLE-BASE-STRING" | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                    let rl = parts.get(1).and_then(|v| v.as_fixnum().map(|n| n as usize));
+                    (None, rl)
+                }
+                _ => (None, None),
+            };
+            (head, et, rl)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "Invalid sequence result-type", result_type));
+        };
+        if let Some(expected) = req_len
+            && expected != elems.len()
+        {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "Result sequence length does not match specified type",
+                result_type,
+            ));
+        }
+        match head_name.as_str() {
+            "LIST" => Ok(self.heap.list(&elems)),
+            "CONS" => {
+                if elems.is_empty() {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Cannot create empty CONS sequence",
+                        result_type,
+                    ));
+                }
+                Ok(self.heap.list(&elems))
+            }
+            "NULL" => {
+                if !elems.is_empty() {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Cannot create non-empty NULL sequence",
+                        result_type,
+                    ));
+                }
+                Ok(Value::NIL)
+            }
+            "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
+                let mut s = String::with_capacity(elems.len());
+                for v in elems {
+                    let ch = v.as_char().ok_or_else(|| {
+                        self.make_error("TYPE-ERROR", "Expected CHARACTER for STRING", v)
+                    })?;
+                    s.push(ch);
+                }
+                Ok(self.heap.alloc_mutable_string(s))
+            }
+            "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                let mut bits = Vec::with_capacity(elems.len());
+                for v in elems {
+                    let b = match v.as_fixnum() {
+                        Some(0) => 0u8,
+                        Some(1) => 1u8,
+                        _ => {
+                            return Err(self.make_error(
+                                "TYPE-ERROR",
+                                "Expected BIT (0 or 1) for BIT-VECTOR",
+                                v,
+                            ));
+                        }
+                    };
+                    bits.push(b);
+                }
+                Ok(self.heap.alloc_bit_vector(bits, None, false))
+            }
+            "VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" | "SEQUENCE" => {
+                if matches!(
+                    elem_ty.as_deref(),
+                    Some("CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                ) {
+                    let mut s = String::with_capacity(elems.len());
+                    for v in elems {
+                        let ch = v.as_char().ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "Expected CHARACTER", v)
+                        })?;
+                        s.push(ch);
+                    }
+                    return Ok(self.heap.alloc_mutable_string(s));
+                }
+                if elem_ty.as_deref() == Some("BIT") {
+                    let mut bits = Vec::with_capacity(elems.len());
+                    for v in elems {
+                        let b = match v.as_fixnum() {
+                            Some(0) => 0u8,
+                            Some(1) => 1u8,
+                            _ => {
+                                return Err(self.make_error("TYPE-ERROR", "Expected BIT", v));
+                            }
+                        };
+                        bits.push(b);
+                    }
+                    return Ok(self.heap.alloc_bit_vector(bits, None, false));
+                }
+                Ok(self.heap.alloc_vector(elems))
+            }
+            _ => Err(self.make_error("TYPE-ERROR", "Invalid sequence result-type", result_type)),
+        }
+    }
+
+    fn eval_seq_substitute_common(
+        &mut self,
+        args: &[Value],
+        by_predicate: bool,
+        invert_pred: bool,
+        in_place: bool,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 3 || !(args.len() - 3).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "SUBSTITUTE/NSUBSTITUTE requires newitem, olditem/pred, sequence, and keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let new_item = args[0];
+        let old_or_pred = args[1];
+        let seq = args[2];
+        let mut from_end = false;
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        let mut count_limit: usize = usize::MAX;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[3..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                "COUNT" => {
+                    if pair[1].is_nil() {
+                        count_limit = usize::MAX;
+                    } else if let Some(n) = pair[1].as_fixnum() {
+                        count_limit = if n <= 0 { 0 } else { n as usize };
+                    } else if let Some(bi) = self.heap.get_bigint(pair[1]) {
+                        count_limit = if bi.is_negative() { 0 } else { usize::MAX };
+                    } else {
+                        return Err(self.make_error(
+                            "TYPE-ERROR",
+                            ":COUNT must be an integer or NIL",
+                            pair[1],
+                        ));
+                    }
+                }
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pred = if by_predicate {
+            Some(self.resolve_callable(old_or_pred)?)
+        } else {
+            None
+        };
+        let mut elems = self.sequence_elements(seq)?;
+        let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let mut replaced_indices = Vec::new();
+        let mut remaining = count_limit;
+        if remaining > 0 && start < end {
+            let indices: Box<dyn Iterator<Item = usize>> = if from_end {
+                Box::new((start..end).rev())
+            } else {
+                Box::new(start..end)
+            };
+            for i in indices {
+                if remaining == 0 {
+                    break;
+                }
+                let item = elems[i];
+                let target = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[item])?
+                } else {
+                    item
+                };
+                let matched = if let Some(p) = pred {
+                    let m = self.call_function_fast(p, &[target])?.is_truthy();
+                    if invert_pred { !m } else { m }
+                } else if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[old_or_pred, target])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(old_or_pred, target)
+                };
+                if matched {
+                    elems[i] = new_item;
+                    replaced_indices.push(i);
+                    remaining -= 1;
+                }
+            }
+        }
+        if in_place {
+            if seq.is_list() {
+                let mut cur = seq;
+                let mut idx = 0usize;
+                while let Some(cid) = cur.as_cons() {
+                    if idx < elems.len() {
+                        self.heap.conses.set_car(cid, elems[idx]);
+                    }
+                    cur = self.heap.conses.cdr(cid);
+                    idx += 1;
+                }
+                return Ok(seq);
+            }
+            for i in replaced_indices {
+                self.write_array_elem(seq, i, new_item, seq)?;
+            }
+            Ok(seq)
+        } else {
+            self.build_seq_like(seq, elems)
+        }
+    }
+
+    fn eval_seq_fill(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILL requires sequence, item, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let item = args[1];
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let len = if seq.is_list() {
+            self.heap
+                .list_to_vec(seq)
+                .map_err(|m| self.make_error("TYPE-ERROR", &m, seq))?
+                .len()
+        } else if self.heap.is_str(seq) {
+            self.heap
+                .vector_active_len(seq)
+                .or_else(|| self.heap.with_str(seq, |s| s.chars().count()))
+                .unwrap_or(0)
+        } else if seq.as_vector().is_some()
+            && self.heap.vector_dimensions(seq).is_none_or(|d| d.len() == 1)
+        {
+            self.heap.vector_active_len(seq).unwrap_or(0)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "FILL expects a SEQUENCE", seq));
+        };
+        let (start, end) = self.parse_seq_bounds(len, start_val, end_val, seq)?;
+        if seq.is_list() {
+            let mut cur = seq;
+            let mut idx = 0usize;
+            while idx < end
+                && let Some(cid) = cur.as_cons()
+            {
+                if idx >= start {
+                    self.heap.conses.set_car(cid, item);
+                }
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+            return Ok(seq);
+        }
+        for i in start..end {
+            self.write_array_elem(seq, i, item, seq)?;
+        }
+        Ok(seq)
+    }
+
+    fn eval_seq_mismatch(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MISMATCH requires 2 sequences and optional keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let seq1 = args[0];
+        let seq2 = args[1];
+        let mut from_end = false;
+        let mut start1_val: Option<Value> = None;
+        let mut end1_val: Option<Value> = None;
+        let mut start2_val: Option<Value> = None;
+        let mut end2_val: Option<Value> = None;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" => from_end = pair[1].is_truthy(),
+                "START1" => start1_val = Some(pair[1]),
+                "END1" => end1_val = Some(pair[1]),
+                "START2" => start2_val = Some(pair[1]),
+                "END2" => end2_val = Some(pair[1]),
+                "KEY" => {
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let elems1 = self.sequence_elements(seq1)?;
+        let elems2 = self.sequence_elements(seq2)?;
+        let (s1, e1) = self.parse_seq_bounds(elems1.len(), start1_val, end1_val, seq1)?;
+        let (s2, e2) = self.parse_seq_bounds(elems2.len(), start2_val, end2_val, seq2)?;
+        let len1 = e1 - s1;
+        let len2 = e2 - s2;
+        let min_len = len1.min(len2);
+        if !from_end {
+            for i in 0..min_len {
+                let a = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems1[s1 + i]])?
+                } else {
+                    elems1[s1 + i]
+                };
+                let b = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems2[s2 + i]])?
+                } else {
+                    elems2[s2 + i]
+                };
+                let eq = if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[a, b])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(a, b)
+                };
+                if !eq {
+                    return Ok(Value::from_fixnum((s1 + i) as i64));
+                }
+            }
+            if len1 != len2 {
+                Ok(Value::from_fixnum((s1 + min_len) as i64))
+            } else {
+                Ok(Value::NIL)
+            }
+        } else {
+            for i in 0..min_len {
+                let a = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems1[e1 - 1 - i]])?
+                } else {
+                    elems1[e1 - 1 - i]
+                };
+                let b = if let Some(kf) = key_fn {
+                    self.call_function_fast(kf, &[elems2[e2 - 1 - i]])?
+                } else {
+                    elems2[e2 - 1 - i]
+                };
+                let eq = if let Some((tf, inv)) = test_fn {
+                    let m = self.call_function_fast(tf, &[a, b])?.is_truthy();
+                    if inv { !m } else { m }
+                } else {
+                    self.values_eql(a, b)
+                };
+                if !eq {
+                    return Ok(Value::from_fixnum((e1 - i) as i64));
+                }
+            }
+            if len1 != len2 {
+                Ok(Value::from_fixnum((e1 - min_len) as i64))
+            } else {
+                Ok(Value::NIL)
+            }
+        }
+    }
+
+    fn eval_seq_merge(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 4 || !(args.len() - 4).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MERGE requires result-type, seq1, seq2, predicate, and optional :KEY",
+                Value::NIL,
+            ));
+        }
+        let result_type = args[0];
+        let elems1 = self.sequence_elements(args[1])?;
+        let elems2 = self.sequence_elements(args[2])?;
+        let pred = self.resolve_callable(args[3])?;
+        let mut key_fn: Option<Value> = None;
+        for pair in args[4..].as_chunks::<2>().0 {
+            if self.designator_str(pair[0]) == "KEY" && !pair[1].is_nil() {
+                key_fn = Some(self.resolve_callable(pair[1])?);
+            }
+        }
+        let mut out = Vec::with_capacity(elems1.len() + elems2.len());
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < elems1.len() && j < elems2.len() {
+            let ka = if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[elems1[i]])?
+            } else {
+                elems1[i]
+            };
+            let kb = if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[elems2[j]])?
+            } else {
+                elems2[j]
+            };
+            if self.call_function_fast(pred, &[kb, ka])?.is_truthy() {
+                out.push(elems2[j]);
+                j += 1;
+            } else {
+                out.push(elems1[i]);
+                i += 1;
+            }
+        }
+        out.extend_from_slice(&elems1[i..]);
+        out.extend_from_slice(&elems2[j..]);
+        self.build_seq_of_type(result_type, out)
+    }
+
+    fn eval_seq_map_into(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "MAP-INTO requires result-sequence and function",
+                Value::NIL,
+            ));
+        }
+        let res = args[0];
+        let func = self.resolve_callable(args[1])?;
+        let inputs: Vec<Vec<Value>> = args[2..]
+            .iter()
+            .map(|&s| self.sequence_elements(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let min_in = if inputs.is_empty() {
+            usize::MAX
+        } else {
+            inputs.iter().map(Vec::len).min().unwrap_or(0)
+        };
+        if res.is_list() {
+            let mut cur = res;
+            let mut idx = 0usize;
+            let mut call_args = Vec::with_capacity(inputs.len());
+            while idx < min_in
+                && let Some(cid) = cur.as_cons()
+            {
+                call_args.clear();
+                for seq in &inputs {
+                    call_args.push(seq[idx]);
+                }
+                let val = self.call_function_fast(func, &call_args)?;
+                self.heap.conses.set_car(cid, val);
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+            return Ok(res);
+        }
+        let has_fp = self.heap.vector_fill_pointer(res).is_some();
+        let cap = if has_fp {
+            self.heap.vector_total_size(res).unwrap_or(0)
+        } else if self.heap.is_str(res) {
+            self.heap
+                .vector_active_len(res)
+                .or_else(|| self.heap.with_str(res, |s| s.chars().count()))
+                .unwrap_or(0)
+        } else if res.as_vector().is_some()
+            && self.heap.vector_dimensions(res).is_none_or(|d| d.len() == 1)
+        {
+            self.heap.vector_total_size(res).unwrap_or(0)
+        } else {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "MAP-INTO expects a SEQUENCE result",
+                res,
+            ));
+        };
+        let count = cap.min(min_in);
+        if has_fp {
+            let _ = self.heap.set_vector_fill_pointer(res, count);
+        }
+        let mut call_args = Vec::with_capacity(inputs.len());
+        for i in 0..count {
+            call_args.clear();
+            for seq in &inputs {
+                call_args.push(seq[i]);
+            }
+            let val = self.call_function_fast(func, &call_args)?;
+            self.write_array_elem(res, i, val, res)?;
+        }
+        Ok(res)
+    }
+
+    fn eval_unary_float_math(
+        &mut self,
+        args: &[Value],
+        name: &str,
+        op: fn(f64) -> f64,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("{name} requires 1 argument"),
+                Value::NIL,
+            ));
+        }
+        let v = args[0];
+        let x = self.num_to_f64(v)?;
+        let res = op(x);
+        if self.heap.get_double_f64(v).is_some() {
+            Ok(self.heap.alloc_f64(res))
+        } else {
+            Ok(Value::from_f32(res as f32))
+        }
+    }
+
+    fn eval_float_round(
+        &mut self,
+        args: &[Value],
+        mode: u8,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FFLOOR/FCEILING/FTRUNCATE/FROUND requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let a_val = args[0];
+        let b_val = args.get(1).copied().unwrap_or_else(|| Value::from_fixnum(1));
+        let x = self.num_to_f64(a_val)?;
+        let d = self.num_to_f64(b_val)?;
+        if d == 0.0 {
+            return Err(self.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
+        }
+        let q = match mode {
+            0 => (x / d).floor(),
+            1 => (x / d).trunc(),
+            2 => (x / d).ceil(),
+            _ => (x / d).round_ties_even(),
+        };
+        let r = x - q * d;
+        let is_double = self.heap.get_double_f64(a_val).is_some()
+            || self.heap.get_double_f64(b_val).is_some();
+        let (qv, rv) = if is_double {
+            (self.heap.alloc_f64(q), self.heap.alloc_f64(r))
+        } else {
+            (Value::from_f32(q as f32), Value::from_f32(r as f32))
+        };
+        self.multiple_values = vec![qv, rv];
+        Ok(qv)
+    }
+
+    fn eval_write_sequence(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WRITE-SEQUENCE requires sequence, stream, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let stream = args[1];
+        if !self.is_stream_value(stream) || !self.is_output_stream(stream) {
+            return Err(self.make_error("TYPE-ERROR", "Expected output STREAM", stream));
+        }
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let elems = self.sequence_elements(seq)?;
+        let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let mut out = String::new();
+        for &v in &elems[start..end] {
+            if let Some(ch) = v.as_char() {
+                out.push(ch);
+            } else {
+                out.push_str(&self.heap.princ(v));
+            }
+        }
+        self.write_str_to_stream(Some(stream), &out);
+        Ok(seq)
+    }
+
+    fn eval_read_sequence(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "READ-SEQUENCE requires sequence, stream, and optional :START/:END",
+                Value::NIL,
+            ));
+        }
+        let seq = args[0];
+        let stream = args[1];
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "START" => start_val = Some(pair[1]),
+                "END" => end_val = Some(pair[1]),
+                _ => {}
+            }
+        }
+        let len = self.sequence_elements(seq)?.len();
+        let (start, end) = self.parse_seq_bounds(len, start_val, end_val, seq)?;
+        let s_idx = self.resolve_input_stream_idx(stream)?;
+        let Some(s_idx) = s_idx else {
+            return Ok(Value::from_fixnum(start as i64));
+        };
+        let mut read_chars = Vec::new();
+        if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+            let need = end - start;
+            let mut drain_bytes = 0usize;
+            for ch in buf.chars().take(need) {
+                read_chars.push(ch);
+                drain_bytes += ch.len_utf8();
+            }
+            buf.drain(..drain_bytes);
+        }
+        let count = read_chars.len();
+        if seq.is_list() {
+            let mut cur = seq;
+            let mut idx = 0usize;
+            while idx < start + count
+                && let Some(cid) = cur.as_cons()
+            {
+                if idx >= start {
+                    self.heap
+                        .conses
+                        .set_car(cid, Value::from_char(read_chars[idx - start]));
+                }
+                cur = self.heap.conses.cdr(cid);
+                idx += 1;
+            }
+        } else {
+            for (offset, ch) in read_chars.into_iter().enumerate() {
+                let _ = self.write_array_elem(seq, start + offset, Value::from_char(ch), seq);
+            }
+        }
+        Ok(Value::from_fixnum((start + count) as i64))
+    }
+
+    fn eval_apropos(
+        &mut self,
+        args: &[Value],
+        want_list: bool,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "APROPOS/APROPOS-LIST requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let needle = self.string_designator_exact(args[0])?;
+        let pkg_filter = match args.get(1) {
+            None | Some(&Value::NIL) => None,
+            Some(&p) => {
+                let Some(pid) = self.resolve_package_id(p) else {
+                    return Err(self.make_error(
+                        "PACKAGE-ERROR",
+                        &format!("Package {} not found", self.heap.prin1(p)),
+                        p,
+                    ));
+                };
+                Some(pid)
+            }
+        };
+        let ids = if let Some(pid) = pkg_filter {
+            self.heap.symbols.package_symbols(pid)
+        } else {
+            self.heap.symbols.all_interned_symbols()
+        };
+        let mut matched = Vec::new();
+        for sid in ids {
+            if self.heap.symbols.name(sid).contains(&needle) {
+                matched.push(Value::from_symbol_raw(sid.0));
+            }
+        }
+        if want_list {
+            Ok(self.heap.list(&matched))
+        } else {
+            Ok(Value::NIL)
+        }
+    }
+
+    fn eval_decode_universal_time(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DECODE-UNIVERSAL-TIME requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let ut = args[0]
+            .as_fixnum()
+            .or_else(|| self.heap.get_bigint(args[0]).and_then(|b| b.to_i64()))
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| {
+                self.make_error("TYPE-ERROR", "Expected non-negative universal time", args[0])
+            })?;
+        let (tz_val, tz_secs) = match args.get(1) {
+            None | Some(&Value::NIL) => (Value::from_fixnum(0), 0_i64),
+            Some(&tv) => {
+                let f = self.num_to_f64(tv)?;
+                (tv, (f * 3600.0).round() as i64)
+            }
+        };
+        let local_ut = ut - tz_secs;
+        let unix_secs = local_ut - 2_208_988_800;
+        let days_since_unix = unix_secs.div_euclid(86_400);
+        let rem_secs = unix_secs.rem_euclid(86_400);
+        let hour = rem_secs / 3600;
+        let minute = (rem_secs % 3600) / 60;
+        let second = rem_secs % 60;
+        let dow = (days_since_unix + 3).rem_euclid(7);
+        let z = days_since_unix + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = mp + if mp < 10 { 3 } else { -9 };
+        let year = y + i64::from(month <= 2);
+        let sec_v = Value::from_fixnum(second);
+        let min_v = Value::from_fixnum(minute);
+        let hr_v = Value::from_fixnum(hour);
+        let d_v = Value::from_fixnum(day);
+        let m_v = Value::from_fixnum(month);
+        let y_v = Value::from_fixnum(year);
+        let dow_v = Value::from_fixnum(dow);
+        let dst_v = Value::NIL;
+        self.multiple_values = vec![sec_v, min_v, hr_v, d_v, m_v, y_v, dow_v, dst_v, tz_val];
+        Ok(sec_v)
+    }
+
+    fn eval_encode_universal_time(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 6 || args.len() > 7 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "ENCODE-UNIVERSAL-TIME requires 6 or 7 arguments",
+                Value::NIL,
+            ));
+        }
+        let sec = args[0]
+            .as_fixnum()
+            .filter(|&n| (0..=59).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid second", args[0]))?;
+        let min = args[1]
+            .as_fixnum()
+            .filter(|&n| (0..=59).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid minute", args[1]))?;
+        let hour = args[2]
+            .as_fixnum()
+            .filter(|&n| (0..=23).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid hour", args[2]))?;
+        let day = args[3]
+            .as_fixnum()
+            .filter(|&n| (1..=31).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid date", args[3]))?;
+        let month = args[4]
+            .as_fixnum()
+            .filter(|&n| (1..=12).contains(&n))
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid month", args[4]))?;
+        let raw_year = args[5]
+            .as_fixnum()
+            .ok_or_else(|| self.make_error("TYPE-ERROR", "Invalid year", args[5]))?;
+        let year = if (0..100).contains(&raw_year) {
+            if raw_year < 77 {
+                raw_year + 2000
+            } else {
+                raw_year + 1900
+            }
+        } else {
+            raw_year
+        };
+        let tz_secs = match args.get(6) {
+            None | Some(&Value::NIL) => 0_i64,
+            Some(&tv) => (self.num_to_f64(tv)? * 3600.0).round() as i64,
+        };
+        let y = year - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let local_ut = days * 86_400 + hour * 3600 + min * 60 + sec + 2_208_988_800;
+        let ut = local_ut + tz_secs;
+        Ok(self.heap.alloc_int(i128::from(ut)))
+    }
+
+    pub(crate) fn prune_cl_exports(&mut self) {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let allowed: std::collections::HashSet<&'static str> =
+            ANSI_CL_978_SYMBOLS.iter().copied().collect();
+        let ext_syms = self.heap.symbols.package_external_symbols(cl_pkg);
+        let cl_user_pkg = self.heap.symbols.cl_user_pkg;
+        for sym_id in ext_syms {
+            let name = self.heap.symbols.name(sym_id).to_string();
+            if !allowed.contains(name.as_str()) {
+                let is_defined_ext = {
+                    let entry = self.heap.symbols.get(sym_id);
+                    entry.function != Value::UNBOUND
+                        || entry.value != Value::UNBOUND
+                        || entry.is_macro
+                        || entry.is_special
+                        || self.class_by_name.contains_key(&sym_id)
+                        || self.deftypes.contains_key(&sym_id)
+                };
+                self.heap.symbols.unexport(cl_pkg, sym_id);
+                if is_defined_ext
+                    && !name.starts_with("RUCL-")
+                    && !name.starts_with('%')
+                    && name != "*METHOD-COMBINATIONS*"
+                    && name != "ENTRY"
+                {
+                    self.heap.symbols.import_in(cl_user_pkg, sym_id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn wildcard_match(pat: &str, text: &str) -> bool {
+        let p: Vec<char> = pat.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ti = ti;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    pub(crate) fn pathspec_raw_str(&self, val: Value) -> Result<String, crate::ControlSignal> {
+        if let Some(s) = self.pathname_to_namestring(val) {
+            return Ok(s);
+        }
+        if self.is_real_str(val)
+            && let Some(s) = self.heap.get_str(val)
+        {
+            return Ok(s);
+        }
+        if let Some((1, idx)) = val.as_vector()
+            && let Some((path, _)) = self.file_streams.get(&idx)
+        {
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected pathname designator", val))
+    }
+
+    pub(crate) fn resolve_pathspec_str(&mut self, val: Value) -> Result<String, crate::ControlSignal> {
+        let pn = self.pathname_from_designator(val)?;
+        let phys = if self.is_logical_pathname_val(pn) {
+            self.translate_logical_pathname_val(pn)?
+        } else {
+            pn
+        };
+        Ok(self.pathname_to_namestring(phys).unwrap_or_default())
+    }
+
+    fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "OPEN requires filespec and keyword pairs",
+                Value::NIL,
+            ));
+        }
+        let orig_pn = self.pathname_from_designator(args[0])?;
+        let path_str = self.resolve_pathspec_str(orig_pn)?;
+        if path_str.contains('*') || path_str.contains('?') {
+            return Err(self.make_error(
+                "FILE-ERROR",
+                "Wildcard pathnames are not allowed in OPEN",
+                orig_pn,
+            ));
+        }
+        let resolved = self.resolve_default_pathname(std::path::Path::new(&path_str));
+        let mut direction = "INPUT".to_string();
+        let mut if_exists: Option<String> = None;
+        let mut if_dne: Option<String> = None;
+        let mut is_binary = false;
+        for pair in args[1..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "DIRECTION" => direction = self.designator_str(pair[1]),
+                "IF-EXISTS" => {
+                    if pair[1].is_nil() {
+                        if_exists = Some("NIL".to_string());
+                    } else {
+                        if_exists = Some(self.designator_str(pair[1]));
+                    }
+                }
+                "IF-DOES-NOT-EXIST" => {
+                    if pair[1].is_nil() {
+                        if_dne = Some("NIL".to_string());
+                    } else {
+                        if_dne = Some(self.designator_str(pair[1]));
+                    }
+                }
+                "ELEMENT-TYPE" => {
+                    let s = self.heap.prin1(pair[1]);
+                    if s.contains("UNSIGNED-BYTE") || s.contains("SIGNED-BYTE") || s.contains("BIT") {
+                        is_binary = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !matches!(direction.as_str(), "INPUT" | "OUTPUT" | "IO" | "PROBE") {
+            return Err(self.make_error("TYPE-ERROR", "Invalid :DIRECTION in OPEN", args[0]));
+        }
+        let eff_dne = if_dne.unwrap_or_else(|| match direction.as_str() {
+            "PROBE" => "NIL".to_string(),
+            "OUTPUT" | "IO" if if_exists.as_deref() != Some("OVERWRITE") && if_exists.as_deref() != Some("APPEND") => "CREATE".to_string(),
+            _ => "ERROR".to_string(),
+        });
+        let eff_exists = if_exists.unwrap_or_else(|| "NEW-VERSION".to_string());
+
+        let decode_bytes = |bytes: Vec<u8>| -> String {
+            if !is_binary
+                && let Ok(text) = String::from_utf8(bytes.clone())
+            {
+                return text;
+            }
+            bytes.into_iter().map(char::from).collect()
+        };
+
+        if direction == "PROBE" {
+            if resolved.exists() {
+                let idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(rucl_core::SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(idx, 3);
+                self.file_streams.insert(idx, (resolved, false));
+                self.file_stream_pathnames.insert(idx, orig_pn);
+                return Ok(Value::from_vector(1, idx));
+            }
+            if eff_dne == "CREATE" {
+                std::fs::write(&resolved, b"").map_err(|e| {
+                    self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
+                })?;
+                let idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(rucl_core::SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(idx, 3);
+                self.file_streams.insert(idx, (resolved, false));
+                self.file_stream_pathnames.insert(idx, orig_pn);
+                return Ok(Value::from_vector(1, idx));
+            }
+            if eff_dne == "ERROR" {
+                return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
+            }
+            return Ok(Value::NIL);
+        }
+
+        if direction == "INPUT" {
+            if !resolved.exists() {
+                match eff_dne.as_str() {
+                    "NIL" => return Ok(Value::NIL),
+                    "CREATE" => {
+                        std::fs::write(&resolved, b"").map_err(|e| {
+                            self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
+                        })?;
+                    }
+                    _ => {
+                        return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
+                    }
+                }
+            }
+            let bytes = std::fs::read(&resolved)
+                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
+            let content = decode_bytes(bytes);
+            let idx = self.heap.vectors.len() as u32;
+            self.heap
+                .vectors
+                .push(rucl_core::SpecializedVector::String(content));
+            self.string_stream_modes.insert(idx, 1);
+            self.file_streams.insert(idx, (resolved, false));
+            self.file_stream_pathnames.insert(idx, orig_pn);
+            return Ok(Value::from_vector(1, idx));
+        }
+
+        // `OUTPUT` or `IO`
+        let exists = resolved.exists();
+        if exists {
+            match eff_exists.as_str() {
+                "NIL" => return Ok(Value::NIL),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File already exists", orig_pn)),
+                _ => {}
+            }
+        } else {
+            match eff_dne.as_str() {
+                "NIL" => return Ok(Value::NIL),
+                "ERROR" => return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn)),
+                _ => {}
+            }
+        }
+        let initial_buf = if exists && eff_exists == "APPEND" {
+            let bytes = std::fs::read(&resolved).unwrap_or_default();
+            decode_bytes(bytes)
+        } else if !exists {
+            std::fs::write(&resolved, b"").map_err(|e| {
+                self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
+            })?;
+            String::new()
+        } else if direction == "OUTPUT" {
+            std::fs::write(&resolved, b"").map_err(|e| {
+                self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
+            })?;
+            String::new()
+        } else {
+            let bytes = std::fs::read(&resolved).unwrap_or_default();
+            decode_bytes(bytes)
+        };
+        let mode = if direction == "IO" { 4 } else { 2 };
+        let idx = self.heap.vectors.len() as u32;
+        self.heap
+            .vectors
+            .push(rucl_core::SpecializedVector::String(initial_buf));
+        self.string_stream_modes.insert(idx, mode);
+        self.file_streams.insert(idx, (resolved, true));
+        self.file_stream_pathnames.insert(idx, orig_pn);
+        Ok(Value::from_vector(1, idx))
+    }
+
+    fn eval_file_position(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-POSITION requires 1 or 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let stream = args[0];
+        let Some((1, idx)) = stream.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
+        };
+        let Some(&mode) = self.string_stream_modes.get(&idx) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
+        };
+        let file_meta = self.file_streams.get(&idx).cloned();
+        let buf_len = match self.heap.vectors.get(idx as usize) {
+            Some(rucl_core::SpecializedVector::String(s)) => s.len(),
+            _ => 0,
+        };
+        if args.len() == 1 {
+            let pos = if let Some((ref path, _)) = file_meta {
+                if mode == 2 {
+                    buf_len
+                } else if mode == 1 || mode == 4 {
+                    let disk_len = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+                    disk_len.saturating_sub(buf_len)
+                } else {
+                    0
+                }
+            } else if mode == 2 {
+                buf_len
+            } else {
+                0
+            };
+            return Ok(Value::from_fixnum(pos as i64));
+        }
+        let spec = args[1];
+        let target_opt: Option<usize> = if spec.is_nil() {
+            return Err(self.make_error("TYPE-ERROR", "Invalid position-spec", spec));
+        } else if let Some(sr) = spec.as_symbol_raw() {
+            match self.heap.symbols.name(SymbolId(sr)) {
+                "START" => Some(0),
+                "END" => None,
+                _ => return Err(self.make_error("TYPE-ERROR", "Invalid position-spec", spec)),
+            }
+        } else if let Some(k) = spec.as_fixnum().filter(|&n| n >= 0) {
+            Some(k as usize)
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "Expected position-spec", spec));
+        };
+
+        if let Some((ref path, _)) = file_meta
+            && (mode == 1 || mode == 4)
+        {
+            let bytes = std::fs::read(path)
+                .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), stream))?;
+            let full = match String::from_utf8(bytes.clone()) {
+                Ok(t) => t,
+                Err(_) => bytes.into_iter().map(char::from).collect(),
+            };
+            let rem = match target_opt {
+                None => String::new(),
+                Some(k) if k > full.len() => return Ok(Value::NIL),
+                Some(k) => {
+                    let safe_k = (0..=k)
+                        .rev()
+                        .find(|&pos| full.is_char_boundary(pos))
+                        .unwrap_or(0);
+                    full[safe_k..].to_string()
+                }
+            };
+            if let Some(rucl_core::SpecializedVector::String(buf)) =
+                self.heap.vectors.get_mut(idx as usize)
+            {
+                *buf = rem;
+            }
+            return Ok(Value::T);
+        }
+        if mode == 2 {
+            if let Some(rucl_core::SpecializedVector::String(buf)) =
+                self.heap.vectors.get_mut(idx as usize)
+            {
+                match target_opt {
+                    None => {}
+                    Some(0) => buf.clear(),
+                    Some(k) if k <= buf.len() => buf.truncate(k),
+                    Some(k) => buf.extend(std::iter::repeat_n('\0', k - buf.len())),
+                }
+            }
+            return Ok(Value::T);
+        }
+        Ok(Value::NIL)
+    }
+
+    fn eval_file_length(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-LENGTH requires 1 argument",
+                Value::NIL,
+            ));
+        }
+        let stream = args[0];
+        let Some((1, idx)) = stream.as_vector() else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
+        };
+        let Some((path, _)) = self.file_streams.get(&idx) else {
+            return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
+        };
+        let buf_len = match self.heap.vectors.get(idx as usize) {
+            Some(rucl_core::SpecializedVector::String(s)) => s.len() as u64,
+            _ => 0,
+        };
+        let disk_len = std::fs::metadata(path).map_or(0, |m| m.len());
+        Ok(Value::from_fixnum(disk_len.max(buf_len) as i64))
+    }
+
+    fn eval_rename_file(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "RENAME-FILE requires 2 arguments",
+                Value::NIL,
+            ));
+        }
+        let old_pn = self.pathname_from_designator(args[0])?;
+        let new_pn = self.pathname_from_designator(args[1])?;
+        let old_s = self.resolve_pathspec_str(old_pn)?;
+        if old_s.contains('*') || old_s.contains('?') {
+            return Err(self.make_error(
+                "FILE-ERROR",
+                "Wildcard pathnames are not allowed in RENAME-FILE",
+                args[0],
+            ));
+        }
+        let old_ver = self.pathname_slots(old_pn).map(|s| s[5]);
+        let def_new_pn = self.merge_pathnames_val(new_pn, Some(old_pn), old_ver)?;
+        let new_s = self.resolve_pathspec_str(def_new_pn)?;
+        if new_s.contains('*') || new_s.contains('?') {
+            return Err(self.make_error(
+                "FILE-ERROR",
+                "Wildcard pathnames are not allowed in RENAME-FILE",
+                args[1],
+            ));
+        }
+        let old_resolved = self.resolve_default_pathname(std::path::Path::new(&old_s));
+        let new_resolved = self.resolve_default_pathname(std::path::Path::new(&new_s));
+        let old_truename = std::fs::canonicalize(&old_resolved)
+            .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+        std::fs::rename(&old_resolved, &new_resolved)
+            .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), args[0]))?;
+        let new_truename =
+            std::fs::canonicalize(&new_resolved).unwrap_or_else(|_| new_resolved.clone());
+        let old_tr = self.parse_pathname_str(&old_truename.to_string_lossy());
+        let new_tr = self.parse_pathname_str(&new_truename.to_string_lossy());
+        self.multiple_values = vec![def_new_pn, old_tr, new_tr];
+        Ok(def_new_pn)
+    }
+
+    fn eval_file_author(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+        if args.len() != 1 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "FILE-AUTHOR requires 1 argument",
+                Value::NIL,
+            ));
+        }
+        let s = self.resolve_pathspec_str(args[0])?;
+        if s.contains('*') || s.contains('?') {
+            return Err(self.make_error(
+                "FILE-ERROR",
+                "Wildcard pathnames are not allowed in FILE-AUTHOR",
+                args[0],
+            ));
+        }
+        let resolved = self.resolve_default_pathname(std::path::Path::new(&s));
+        if !resolved.exists() {
+            return Err(self.make_error("FILE-ERROR", "File does not exist", args[0]));
+        }
+        let author = std::env::var("USER").unwrap_or_else(|_| "rucl".to_string());
+        Ok(self.heap.alloc_str(&author))
+    }
 }

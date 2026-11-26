@@ -39,6 +39,13 @@ enum FaslVal {
     Cons(Box<Self>, Box<Self>),
     Vector(Vec<Self>),
     BigInt(String),
+    BitVector(Vec<u8>),
+    Ratio(String, String),
+    Complex(Box<Self>, Box<Self>),
+    F64Vector(Vec<u64>),
+    I32Vector(Vec<i32>),
+    Pathname(bool, Box<[Self; 6]>),
+    Package(String),
 }
 
 #[derive(Clone, Debug)]
@@ -340,17 +347,67 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
         let cdr = encode_val(vm, interner, vm.heap.conses.cdr(cid))?;
         return Ok(FaslVal::Cons(Box::new(car), Box::new(cdr)));
     }
-    if let Some((0, v_idx)) = val.as_vector()
-        && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
-    {
-        let mut out = Vec::with_capacity(items.len());
-        for &it in items {
-            out.push(encode_val(vm, interner, it)?);
+    if let Some((sub, v_idx)) = val.as_vector() {
+        match &vm.heap.vectors[v_idx as usize] {
+            SpecializedVector::General(items) if sub == 0 => {
+                let mut out = Vec::with_capacity(items.len());
+                for &it in items {
+                    out.push(encode_val(vm, interner, it)?);
+                }
+                return Ok(FaslVal::Vector(out));
+            }
+            SpecializedVector::U8(bits) if sub == 5 => {
+                return Ok(FaslVal::BitVector(bits.clone()));
+            }
+            SpecializedVector::F64(vals) => {
+                return Ok(FaslVal::F64Vector(vals.iter().map(|f| f.to_bits()).collect()));
+            }
+            SpecializedVector::I32(vals) => {
+                return Ok(FaslVal::I32Vector(vals.clone()));
+            }
+            _ => {}
         }
-        return Ok(FaslVal::Vector(out));
+    }
+    if let Some((num, den)) = vm.heap.get_ratio_big(val) {
+        return Ok(FaslVal::Ratio(num.to_string(), den.to_string()));
+    }
+    if let Some((re, im)) = vm.heap.get_complex(val) {
+        return Ok(FaslVal::Complex(
+            Box::new(encode_val(vm, interner, re)?),
+            Box::new(encode_val(vm, interner, im)?),
+        ));
     }
     if let Some(bi) = vm.heap.get_bigint(val) {
         return Ok(FaslVal::BigInt(bi.to_string()));
+    }
+    if let Some(slots) = vm.pathname_slots(val) {
+        let mut encoded = [
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+            FaslVal::Nil,
+        ];
+        for (dst, &slot) in encoded.iter_mut().zip(slots.iter()) {
+            *dst = encode_val(vm, interner, slot)?;
+        }
+        return Ok(FaslVal::Pathname(
+            vm.is_logical_pathname_val(val),
+            Box::new(encoded),
+        ));
+    }
+    if let Some((cid, _)) = val.as_instance()
+        && cid == vm.package_class_id
+        && let Some(id_val) = vm.heap.instance_slot(val, 1)
+        && let Some(raw_id) = id_val.as_fixnum()
+    {
+        let pkg_name = vm
+            .heap
+            .symbols
+            .package_name(rucl_core::PackageId(raw_id as u32))
+            .to_string();
+        return Ok(FaslVal::Package(pkg_name));
     }
     Err("Unsupported constant in FASL".to_string())
 }
@@ -388,6 +445,47 @@ fn decode_val(vm: &mut Vm, syms: &[SymbolId], val: &FaslVal) -> Result<Value, St
             let bi = BigInt::from_str_radix(s, 10)
                 .ok_or_else(|| "Invalid BigInt in FASL".to_string())?;
             Ok(vm.heap.alloc_bigint(bi))
+        }
+        FaslVal::BitVector(bits) => Ok(vm.heap.alloc_bit_vector(bits.clone(), None, false)),
+        FaslVal::Ratio(ns, ds) => {
+            let num = BigInt::from_str_radix(ns, 10)
+                .ok_or_else(|| "Invalid Ratio num in FASL".to_string())?;
+            let den = BigInt::from_str_radix(ds, 10)
+                .ok_or_else(|| "Invalid Ratio den in FASL".to_string())?;
+            vm.heap.alloc_ratio_big(num, den)
+        }
+        FaslVal::Complex(re, im) => {
+            let r = decode_val(vm, syms, re)?;
+            let i = decode_val(vm, syms, im)?;
+            Ok(vm.heap.alloc_complex(r, i))
+        }
+        FaslVal::F64Vector(bits) => {
+            let vals: Vec<f64> = bits.iter().map(|&b| f64::from_bits(b)).collect();
+            Ok(vm.heap.alloc_f64_vector(vals))
+        }
+        FaslVal::I32Vector(vals) => Ok(vm.heap.alloc_vector(
+            vals.iter()
+                .map(|&n| Value::from_fixnum(i64::from(n)))
+                .collect(),
+        )),
+        FaslVal::Pathname(logical, slots) => {
+            let decoded = [
+                decode_val(vm, syms, &slots[0])?,
+                decode_val(vm, syms, &slots[1])?,
+                decode_val(vm, syms, &slots[2])?,
+                decode_val(vm, syms, &slots[3])?,
+                decode_val(vm, syms, &slots[4])?,
+                decode_val(vm, syms, &slots[5])?,
+            ];
+            Ok(vm.alloc_pathname(*logical, decoded))
+        }
+        FaslVal::Package(name) => {
+            let pid = vm
+                .heap
+                .symbols
+                .find_package(name)
+                .unwrap_or(vm.heap.symbols.cl_user_pkg);
+            Ok(vm.package_value(pid))
         }
     }
 }
@@ -1222,6 +1320,48 @@ fn write_val(w: &mut BinW, v: &FaslVal) {
             w.u8(11);
             w.str(s);
         }
+        FaslVal::BitVector(bits) => {
+            w.u8(12);
+            w.u32(bits.len() as u32);
+            for &b in bits {
+                w.u8(b);
+            }
+        }
+        FaslVal::Ratio(ns, ds) => {
+            w.u8(13);
+            w.str(ns);
+            w.str(ds);
+        }
+        FaslVal::Complex(re, im) => {
+            w.u8(14);
+            write_val(w, re);
+            write_val(w, im);
+        }
+        FaslVal::F64Vector(vals) => {
+            w.u8(15);
+            w.u32(vals.len() as u32);
+            for &b in vals {
+                w.u64(b);
+            }
+        }
+        FaslVal::I32Vector(vals) => {
+            w.u8(16);
+            w.u32(vals.len() as u32);
+            for &n in vals {
+                w.u32(n as u32);
+            }
+        }
+        FaslVal::Pathname(logical, slots) => {
+            w.u8(17);
+            w.bool(*logical);
+            for s in &**slots {
+                write_val(w, s);
+            }
+        }
+        FaslVal::Package(name) => {
+            w.u8(18);
+            w.str(name);
+        }
     }
 }
 
@@ -1250,6 +1390,51 @@ fn read_val(r: &mut BinR<'_>) -> Result<FaslVal, String> {
             FaslVal::Vector(items)
         }
         11 => FaslVal::BigInt(r.str()?),
+        12 => {
+            let n = r.u32()? as usize;
+            let mut bits = Vec::with_capacity(n);
+            for _ in 0..n {
+                bits.push(r.u8()?);
+            }
+            FaslVal::BitVector(bits)
+        }
+        13 => {
+            let ns = r.str()?;
+            let ds = r.str()?;
+            FaslVal::Ratio(ns, ds)
+        }
+        14 => {
+            let re = read_val(r)?;
+            let im = read_val(r)?;
+            FaslVal::Complex(Box::new(re), Box::new(im))
+        }
+        15 => {
+            let n = r.u32()? as usize;
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                vals.push(r.u64()?);
+            }
+            FaslVal::F64Vector(vals)
+        }
+        16 => {
+            let n = r.u32()? as usize;
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                vals.push(r.u32()? as i32);
+            }
+            FaslVal::I32Vector(vals)
+        }
+        17 => {
+            let logical = r.bool()?;
+            let s0 = read_val(r)?;
+            let s1 = read_val(r)?;
+            let s2 = read_val(r)?;
+            let s3 = read_val(r)?;
+            let s4 = read_val(r)?;
+            let s5 = read_val(r)?;
+            FaslVal::Pathname(logical, Box::new([s0, s1, s2, s3, s4, s5]))
+        }
+        18 => FaslVal::Package(r.str()?),
         t => return Err(format!("Unknown FaslVal tag {t}")),
     })
 }
@@ -2263,7 +2448,8 @@ fn compile_fasl_form(
                 }
                 "DEFPACKAGE" | "IN-PACKAGE" | "DEFMACRO" | "DEFVAR" | "DEFPARAMETER"
                 | "DEFCONSTANT" | "DEFSTRUCT" | "DEFCLASS" | "DEFGENERIC" | "DEFMETHOD"
-                | "EXPORT" => {
+                | "EXPORT" | "DECLAIM" | "DEFTYPE" | "DEFINE-SETF-EXPANDER"
+                | "DEFSETF" | "DEFINE-MODIFY-MACRO" | "DEFINE-COMPILER-MACRO" => {
                     vm.eval_toplevel(form)?;
                     if let Ok(fv) = encode_val(vm, interner, form) {
                         records.push(FaslRecord::EvalForm(fv));
@@ -2366,6 +2552,7 @@ pub fn compile_file_to_fasl(
     let out_path = output_path.map_or_else(|| default_fasl_pathname(input_path), Path::to_path_buf);
 
     let saved_pkg_id = vm.current_package_id();
+    vm.heap.symbols.current_pkg = saved_pkg_id;
     let prev_mode = vm.evaluator_mode();
     vm.set_evaluator_mode(EvaluatorMode::Compile);
 
@@ -2388,6 +2575,10 @@ pub fn compile_file_to_fasl(
         failure_p = true;
         warnings_p = true;
         vm.heap.symbols.current_pkg = saved_pkg_id;
+        if let Some(sp_sym) = vm.star_package_sym {
+            let pkg_val = vm.package_value(saved_pkg_id);
+            vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+        }
         vm.set_evaluator_mode(prev_mode);
         let _ = sig;
         return Ok((out_path, warnings_p, failure_p));

@@ -94,7 +94,7 @@ fn compile_file_pathname_and_warnings_and_compilation_unit() {
     let lisp_str = lisp_path.to_string_lossy().replace('\\', "/");
     let res = vm
         .eval_str(&format!(
-            "(list (compile-file-pathname \"{lisp_str}\")
+            "(list (namestring (compile-file-pathname \"{lisp_str}\"))
                    (with-compilation-unit ()
                      (multiple-value-list (compile-file \"{lisp_str}\"))))"
         ))

@@ -51,6 +51,9 @@ fn canon_name(vm: &Vm, val: Value) -> String {
 }
 
 fn path_str_from_value(vm: &Vm, val: Value) -> Option<String> {
+    if let Some(s) = vm.pathname_to_namestring(val) {
+        return Some(s);
+    }
     if let Some(s) = vm.heap.get_str(val) {
         return Some(s);
     }
@@ -284,11 +287,71 @@ fn compare_versions_le(a: &str, b: &str) -> bool {
 }
 
 impl Vm {
+    pub(crate) fn resolve_default_pathname(&self, path: &Path) -> std::path::PathBuf {
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let dpd_opt = self
+            .heap
+            .symbols
+            .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
+            .and_then(|(sym, _)| {
+                let v = self.heap.symbols.get(sym).value;
+                self.pathspec_raw_str(v).ok()
+            })
+            .filter(|s| !s.is_empty());
+
+        if path.is_absolute() {
+            if path.exists() {
+                return path.to_path_buf();
+            }
+            if let Some(ref dpd) = dpd_opt {
+                let base = std::path::Path::new(dpd);
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let sb = base.join("sandbox").join(rel);
+                    if sb.exists() {
+                        return sb;
+                    }
+                    if let Some(parent_sb) = base.parent().map(|p| p.join("sandbox").join(rel))
+                        && parent_sb.exists()
+                    {
+                        return parent_sb;
+                    }
+                }
+            }
+            return path.to_path_buf();
+        }
+        if let Some(ref dpd) = dpd_opt {
+            let base = std::path::Path::new(dpd);
+            let direct = base.join(path);
+            if direct.exists() {
+                return direct;
+            }
+            let sandboxed = base.join("sandbox").join(path);
+            if sandboxed.exists() {
+                return sandboxed;
+            }
+            if let Some(parent_sb) = base.parent().map(|p| p.join("sandbox").join(path))
+                && parent_sb.exists()
+            {
+                return parent_sb;
+            }
+            return direct;
+        }
+        if !path.exists() {
+            let sandboxed = std::path::Path::new("sandbox").join(path);
+            if sandboxed.exists() {
+                return sandboxed;
+            }
+        }
+        path.to_path_buf()
+    }
+
     pub(crate) fn load_file_with_context(
         &mut self,
         path: &Path,
         initial_pkg: Option<PackageId>,
     ) -> Result<(), ControlSignal> {
+        let resolved = self.resolve_default_pathname(path);
+        let path = resolved.as_path();
         let bytes = std::fs::read(path).map_err(|e| {
             let p_val = self.heap.alloc_str(&path.display().to_string());
             self.make_error("FILE-ERROR", &e.to_string(), p_val)
@@ -316,8 +379,8 @@ impl Vm {
         let saved_load_path = load_path_sym.map(|s| self.heap.symbols.get(s).value);
         let saved_load_true = load_true_sym.map(|s| self.heap.symbols.get(s).value);
 
-        let path_val = self.heap.alloc_str(&path.display().to_string());
-        let true_val = self.heap.alloc_str(&abs_path.display().to_string());
+        let path_val = self.parse_pathname_str(&path.display().to_string());
+        let true_val = self.parse_pathname_str(&abs_path.display().to_string());
         if let Some(s) = load_path_sym {
             self.heap.symbols.get_mut(s).value = path_val;
         }

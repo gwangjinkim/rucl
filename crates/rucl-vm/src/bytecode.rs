@@ -6010,8 +6010,12 @@ impl Vm {
                         chunk.emit(Op::Zerop);
                         chunk.emit(Op::Not);
                     }
-                    CompileOp::Reduce => {
-                        let init_pair = (items.len() == 5).then_some((items[3], items[4]));
+                    CompileOp::Reduce if items.len() == 3 || items.len() == 5 => {
+                        let init_pair = if items.len() == 5 {
+                            Some((items[3], items[4]))
+                        } else {
+                            None
+                        };
                         self.compile_reduce_hof(
                             sym, items[1], items[2], init_pair, chunk, scope, macro_env,
                         )?;
@@ -8812,7 +8816,7 @@ impl Vm {
             host_op::COPY_LIST => Ok(self.copy_list_value(args[0])),
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
-                let matched = args[0].as_instance().is_some_and(|(cid, _)| {
+                let matched = self.instance_class_and_idx(args[0]).is_some_and(|(cid, _)| {
                     self.classes
                         .get(cid.0 as usize)
                         .is_some_and(|meta| meta.cpl.contains(&expected_cid))
@@ -10799,8 +10803,24 @@ impl Vm {
                 } => {
                     let new_val = stack.pop().unwrap_or(Value::NIL);
                     let inst = stack.pop().unwrap_or(Value::NIL);
-                    if let Some((actual_cid, inst_idx)) = inst.as_instance()
+                    if self.changed_instance_classes.is_empty()
+                        && let Some((actual_cid, inst_idx)) = inst.as_instance()
                         && actual_cid.0 == cid
+                        && self
+                            .classes
+                            .get(actual_cid.0 as usize)
+                            .is_none_or(|meta| {
+                                meta.slot_class_owner
+                                    .get(slot_idx as usize)
+                                    .copied()
+                                    .flatten()
+                                    .is_none()
+                                    && !meta
+                                        .read_only_slots
+                                        .get(slot_idx as usize)
+                                        .copied()
+                                        .unwrap_or(false)
+                            })
                         && let Some(slots) = self.heap.instances.get_mut(inst_idx as usize)
                         && let Some(slot) = slots.get_mut(slot_idx as usize)
                     {
@@ -10812,7 +10832,7 @@ impl Vm {
                 }
                 Op::InstanceOfP(expected_cid) => {
                     let val = stack.pop().unwrap_or(Value::NIL);
-                    let matched = val.as_instance().is_some_and(|(cid, _)| {
+                    let matched = self.instance_class_and_idx(val).is_some_and(|(cid, _)| {
                         cid.0 == expected_cid
                             || self.classes.get(cid.0 as usize).is_some_and(|meta| {
                                 meta.cpl.contains(&rucl_core::ClassId(expected_cid))

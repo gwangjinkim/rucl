@@ -47,6 +47,7 @@ pub struct Package {
     pub exported: HashMap<String, SymbolId>,
     pub use_list: Vec<PackageId>,
     pub shadowing_symbols: Vec<SymbolId>,
+    pub deleted: bool,
 }
 
 /// Global (or per-world-snapshot) Symbol and Package table.
@@ -129,6 +130,7 @@ impl SymbolTable {
             exported: HashMap::new(),
             use_list: use_list.to_vec(),
             shadowing_symbols: Vec::new(),
+            deleted: false,
         });
         id
     }
@@ -151,6 +153,12 @@ impl SymbolTable {
         if !self.packages[pkg_id.0 as usize].use_list.contains(&used_id) {
             self.packages[pkg_id.0 as usize].use_list.push(used_id);
         }
+    }
+
+    pub fn unuse_package(&mut self, pkg_id: PackageId, unused_id: PackageId) {
+        self.packages[pkg_id.0 as usize]
+            .use_list
+            .retain(|&id| id != unused_id);
     }
 
     pub fn set_use_list(&mut self, pkg_id: PackageId, uses: Vec<PackageId>) {
@@ -405,5 +413,171 @@ impl SymbolTable {
 
     pub fn packages_slice(&self) -> &[Package] {
         &self.packages
+    }
+
+    #[inline]
+    pub fn is_package_deleted(&self, pkg_id: PackageId) -> bool {
+        self.packages
+            .get(pkg_id.0 as usize)
+            .is_none_or(|p| p.deleted)
+    }
+
+    pub fn package_nicknames(&self, pkg_id: PackageId) -> &[String] {
+        &self.packages[pkg_id.0 as usize].nicknames
+    }
+
+    pub fn package_use_list(&self, pkg_id: PackageId) -> &[PackageId] {
+        &self.packages[pkg_id.0 as usize].use_list
+    }
+
+    pub fn package_used_by_list(&self, pkg_id: PackageId) -> Vec<PackageId> {
+        self.packages
+            .iter()
+            .filter(|p| !p.deleted && p.use_list.contains(&pkg_id))
+            .map(|p| p.id)
+            .collect()
+    }
+
+    pub fn package_shadowing_symbols(&self, pkg_id: PackageId) -> &[SymbolId] {
+        &self.packages[pkg_id.0 as usize].shadowing_symbols
+    }
+
+    pub fn list_all_packages(&self) -> Vec<PackageId> {
+        self.packages
+            .iter()
+            .filter(|p| !p.deleted)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    pub fn find_all_symbols(&self, name: &str) -> Vec<SymbolId> {
+        let mut out = Vec::new();
+        for p in &self.packages {
+            if p.deleted {
+                continue;
+            }
+            if let Some(&id) = p.symbols.get(name) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn delete_package(&mut self, pkg_id: PackageId) -> bool {
+        let idx = pkg_id.0 as usize;
+        if idx >= self.packages.len() || self.packages[idx].deleted {
+            return false;
+        }
+        let name = self.packages[idx].name.clone();
+        let nicks = self.packages[idx].nicknames.clone();
+        self.pkg_by_name.remove(&name);
+        for n in &nicks {
+            self.pkg_by_name.remove(n);
+        }
+        self.packages[idx].deleted = true;
+        self.packages[idx].nicknames.clear();
+        self.packages[idx].use_list.clear();
+        self.packages[idx].symbols.clear();
+        self.packages[idx].exported.clear();
+        self.packages[idx].shadowing_symbols.clear();
+        for p in &mut self.packages {
+            p.use_list.retain(|&u| u != pkg_id);
+        }
+        for sym in &mut self.symbols {
+            if sym.package == pkg_id {
+                sym.package = PackageId(u32::MAX);
+            }
+        }
+        true
+    }
+
+    pub fn rename_package(
+        &mut self,
+        pkg_id: PackageId,
+        new_name: &str,
+        new_nicknames: &[String],
+    ) -> Result<(), String> {
+        let idx = pkg_id.0 as usize;
+        if idx >= self.packages.len() || self.packages[idx].deleted {
+            return Err("Cannot rename deleted package".to_string());
+        }
+        let up_new = new_name.to_ascii_uppercase();
+        if let Some(&existing) = self.pkg_by_name.get(&up_new) {
+            if existing != pkg_id {
+                return Err(format!("Package named {up_new} already exists"));
+            }
+        }
+        let up_nicks: Vec<String> = new_nicknames
+            .iter()
+            .map(|n| n.to_ascii_uppercase())
+            .filter(|n| n != &up_new)
+            .collect();
+        for n in &up_nicks {
+            if let Some(&existing) = self.pkg_by_name.get(n) {
+                if existing != pkg_id {
+                    return Err(format!("Package nickname {n} already exists"));
+                }
+            }
+        }
+        let old_name = self.packages[idx].name.clone();
+        let old_nicks = self.packages[idx].nicknames.clone();
+        self.pkg_by_name.remove(&old_name);
+        for n in &old_nicks {
+            self.pkg_by_name.remove(n);
+        }
+        self.packages[idx].name.clone_from(&up_new);
+        self.packages[idx].nicknames.clone_from(&up_nicks);
+        self.pkg_by_name.insert(up_new, pkg_id);
+        for n in up_nicks {
+            self.pkg_by_name.insert(n, pkg_id);
+        }
+        Ok(())
+    }
+
+    pub fn unintern(&mut self, pkg_id: PackageId, sym_id: SymbolId) -> bool {
+        let idx = pkg_id.0 as usize;
+        if idx >= self.packages.len() || self.packages[idx].deleted {
+            return false;
+        }
+        let name = self.symbols[sym_id.0 as usize].name.clone();
+        let was_present = self.packages[idx]
+            .symbols
+            .get(&name)
+            .is_some_and(|&id| id == sym_id);
+        if !was_present {
+            return false;
+        }
+        self.packages[idx].symbols.remove(&name);
+        if self.packages[idx]
+            .exported
+            .get(&name)
+            .is_some_and(|&id| id == sym_id)
+        {
+            self.packages[idx].exported.remove(&name);
+        }
+        self.packages[idx]
+            .shadowing_symbols
+            .retain(|&id| id != sym_id);
+        if self.symbols[sym_id.0 as usize].package == pkg_id {
+            self.symbols[sym_id.0 as usize].package = PackageId(u32::MAX);
+        }
+        true
+    }
+
+    pub fn unexport(&mut self, pkg_id: PackageId, sym_id: SymbolId) {
+        let idx = pkg_id.0 as usize;
+        if idx >= self.packages.len() || self.packages[idx].deleted {
+            return;
+        }
+        let name = self.symbols[sym_id.0 as usize].name.clone();
+        if self.packages[idx]
+            .exported
+            .get(&name)
+            .is_some_and(|&id| id == sym_id)
+        {
+            self.packages[idx].exported.remove(&name);
+        }
     }
 }

@@ -36,6 +36,16 @@ impl fmt::Display for ReadError {
     }
 }
 
+/// Readtable case conversion mode matching ANSI CL `READTABLE-CASE`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum ReadtableCase {
+    #[default]
+    Upcase,
+    Downcase,
+    Preserve,
+    Invert,
+}
+
 /// Evaluation hook for `#.` read-time evaluation without forcing a dependency
 /// on the VM crate from `rucl-reader`.
 pub trait ReadEvalContext {
@@ -43,6 +53,14 @@ pub trait ReadEvalContext {
     fn heap_mut(&mut self) -> &mut Heap;
     fn eval_read_time(&mut self, _form: Value) -> Result<Value, String> {
         Err("#. read-time evaluation is not enabled in this reader".to_string())
+    }
+    /// Construct a `PATHNAME` from a `#P"..."` namestring when backed by a VM.
+    fn make_pathname_from_str(&mut self, _s: &str) -> Option<Value> {
+        None
+    }
+    /// Construct a `defstruct` instance from a `#S(...)` form when backed by a VM.
+    fn make_struct_from_form(&mut self, _form: Value) -> Result<Option<Value>, String> {
+        Ok(None)
     }
 }
 
@@ -64,8 +82,14 @@ pub struct Reader<'a> {
     col: u32,
     /// Active `*features*` keywords for `#+` and `#-` reader conditionals.
     pub features: Vec<String>,
-    /// True when reading inside a skipped `#+`/`#-` branch (disables `#.` evaluation).
-    read_suppress: bool,
+    /// Active `*read-base*` radix (`2..=36`, default `10`).
+    pub read_base: u32,
+    /// Active `READTABLE-CASE` mode (default `ReadtableCase::Upcase`).
+    pub readtable_case: ReadtableCase,
+    /// True when reading inside a skipped `#+`/`#-` branch or `*READ-SUPPRESS*`.
+    pub read_suppress: bool,
+    /// Reader labels for `#n=` and `#n#` shared/circular structures.
+    labels: std::collections::HashMap<usize, Value>,
 }
 
 impl<'a> Reader<'a> {
@@ -88,7 +112,10 @@ impl<'a> Reader<'a> {
                 "BORDEAUX-THREADS".to_string(),
                 "THREAD-SUPPORT".to_string(),
             ],
+            read_base: 10,
+            readtable_case: ReadtableCase::Upcase,
             read_suppress: false,
+            labels: std::collections::HashMap::new(),
         }
     }
 
@@ -249,6 +276,9 @@ impl<'a> Reader<'a> {
             b'\'' => {
                 self.bump();
                 let inner = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let heap = ctx.heap_mut();
                 let quote_sym = heap.symbols.intern_cl("QUOTE");
                 Ok(Some(heap.list(&[quote_sym, inner])))
@@ -256,6 +286,9 @@ impl<'a> Reader<'a> {
             b'`' => {
                 self.bump();
                 let inner = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 self.expand_quasiquote(inner, ctx.heap_mut()).map(Some)
             }
             b',' => {
@@ -267,6 +300,9 @@ impl<'a> Reader<'a> {
                     false
                 };
                 let inner = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let heap = ctx.heap_mut();
                 let marker = if is_splicing {
                     heap.symbols.intern("RUCL::UNQUOTE-SPLICING")
@@ -275,7 +311,13 @@ impl<'a> Reader<'a> {
                 };
                 Ok(Some(heap.list(&[marker, inner])))
             }
-            b'"' => self.read_string(ctx.heap_mut()).map(Some),
+            b'"' => self.read_string(ctx.heap_mut()).map(|s| {
+                if self.read_suppress {
+                    Some(Value::NIL)
+                } else {
+                    Some(s)
+                }
+            }),
             b'#' => self.read_dispatch_ctx(ctx),
             _ => self.read_atom_or_number(ctx.heap_mut()).map(Some),
         }
@@ -365,6 +407,10 @@ impl<'a> Reader<'a> {
                     .is_none_or(|c| c.is_ascii_whitespace() || *c == b'(' || *c == b')')
             {
                 self.bump();
+                if self.read_suppress {
+                    // Under *READ-SUPPRESS*, accept arbitrary tokens inside (...) cleanly.
+                    continue;
+                }
                 if elements.is_empty() {
                     return Err(ReadError {
                         message: "Illegal dotted pair: nothing before '.'".to_string(),
@@ -392,6 +438,9 @@ impl<'a> Reader<'a> {
             elements.push(elem);
         }
 
+        if self.read_suppress {
+            return Ok(Value::NIL);
+        }
         let heap = ctx.heap_mut();
         let mut acc = dotted_tail.unwrap_or(Value::NIL);
         for &item in elements.iter().rev() {
@@ -419,20 +468,23 @@ impl<'a> Reader<'a> {
                 break;
             }
             if b == b'\\' {
-                let Some(esc) = self.bump() else {
+                let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) else {
                     return Err(ReadError {
                         message: "EOF after '\\' in string literal".to_string(),
                         span: self.current_span(start, s_line, s_col),
                         agent_hint: None,
                     });
                 };
-                match esc {
-                    b'n' => buf.push('\n'),
-                    b't' => buf.push('\t'),
-                    b'r' => buf.push('\r'),
-                    b'"' => buf.push('"'),
-                    b'\\' => buf.push('\\'),
-                    other => buf.push(other as char),
+                for _ in 0..esc_ch.len_utf8() {
+                    self.bump();
+                }
+                match esc_ch {
+                    'n' => buf.push('\n'),
+                    't' => buf.push('\t'),
+                    'r' => buf.push('\r'),
+                    '"' => buf.push('"'),
+                    '\\' => buf.push('\\'),
+                    other => buf.push(other),
                 }
             } else {
                 // Handle multi-byte UTF-8 properly
@@ -490,6 +542,11 @@ impl<'a> Reader<'a> {
         match d {
             b'+' | b'-' => {
                 // Reader conditional `#+feature form` or `#-feature form`
+                if self.read_suppress {
+                    let _ = self.read_form_ctx(ctx)?;
+                    let _ = self.read_form_ctx(ctx)?;
+                    return Ok(Some(Value::NIL));
+                }
                 let feat_expr = self.read_form_ctx(ctx)?;
                 let matched = self.eval_feature_expr(feat_expr, ctx.heap());
                 let include = if d == b'+' { matched } else { !matched };
@@ -520,6 +577,9 @@ impl<'a> Reader<'a> {
             b'\'' => {
                 // `#'foo` -> `(FUNCTION foo)`
                 let inner = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let heap = ctx.heap_mut();
                 let fn_sym = heap.symbols.intern_cl("FUNCTION");
                 Ok(Some(heap.list(&[fn_sym, inner])))
@@ -528,6 +588,9 @@ impl<'a> Reader<'a> {
                 // Vector literal `#(1 2 3)`
                 self.pos -= 1; // put '(' back so `read_list_ctx` can parse elements
                 let list_val = self.read_list_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let heap = ctx.heap_mut();
                 let elems = heap.list_to_vec(list_val).map_err(|msg| ReadError {
                     message: msg,
@@ -537,19 +600,27 @@ impl<'a> Reader<'a> {
                 Ok(Some(heap.alloc_vector(elems)))
             }
             b'\\' => {
-                // Character literal `#\a`, `#\Space`, `#\Newline`, `#\Tab`
+                // Character literal `#\a`, `#\Space`, `#\Newline`, `#\Tab`, or UTF-8 chars
                 let tok_start = self.pos;
-                if let Some(first) = self.bump() {
-                    while let Some(c) = self.peek() {
-                        if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
-                            self.bump();
-                        } else {
-                            break;
+                if let Some(first_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
+                    for _ in 0..first_ch.len_utf8() {
+                        self.bump();
+                    }
+                    if first_ch.is_ascii() {
+                        while let Some(c) = self.peek() {
+                            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
+                                self.bump();
+                            } else {
+                                break;
+                            }
                         }
                     }
+                    if self.read_suppress {
+                        return Ok(Some(Value::NIL));
+                    }
                     let name = &self.src[tok_start..self.pos];
-                    let ch = if name.len() == 1 {
-                        first as char
+                    let ch = if name.chars().nth(1).is_none() {
+                        first_ch
                     } else {
                         match name.to_ascii_lowercase().as_str() {
                             "space" => ' ',
@@ -560,7 +631,7 @@ impl<'a> Reader<'a> {
                             "page" => '\x0c',
                             "rubout" => '\x7f',
                             "nul" | "null" => '\0',
-                            _ => name.chars().next().unwrap_or(first as char),
+                            _ => first_ch,
                         }
                     };
                     Ok(Some(Value::from_char(ch)))
@@ -572,18 +643,36 @@ impl<'a> Reader<'a> {
                     })
                 }
             }
-            b'x' | b'X' => self
-                .read_radix_int(16, start, s_line, s_col, ctx.heap_mut())
-                .map(Some),
-            b'b' | b'B' => self
-                .read_radix_int(2, start, s_line, s_col, ctx.heap_mut())
-                .map(Some),
-            b'o' | b'O' => self
-                .read_radix_int(8, start, s_line, s_col, ctx.heap_mut())
-                .map(Some),
+            b'x' | b'X' => {
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
+                self.read_radix_int(16, start, s_line, s_col, ctx.heap_mut())
+                    .map(Some)
+            }
+            b'b' | b'B' => {
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
+                self.read_radix_int(2, start, s_line, s_col, ctx.heap_mut())
+                    .map(Some)
+            }
+            b'o' | b'O' => {
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
+                self.read_radix_int(8, start, s_line, s_col, ctx.heap_mut())
+                    .map(Some)
+            }
             b'c' | b'C' => {
                 // Complex number literal `#C(real imag)`
                 let pair_list = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let heap = ctx.heap_mut();
                 let parts = heap.list_to_vec(pair_list).map_err(|msg| ReadError {
                     message: msg,
@@ -601,12 +690,19 @@ impl<'a> Reader<'a> {
             }
             b':' => {
                 // Uninterned gensym `#:G1`
-                let (tok, _) = self.read_symbol_token();
+                let (tok, _, _) = self.read_symbol_token();
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
                 let sym = ctx.heap_mut().symbols.make_uninterned(&tok);
                 Ok(Some(sym))
             }
             b'*' => {
                 // Bit-vector literal `#*1010` or `#4*1`
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
                 let mut bits = Vec::new();
                 while let Some(b) = self.peek() {
                     if b.is_ascii_whitespace()
@@ -655,8 +751,133 @@ impl<'a> Reader<'a> {
                 }
                 Ok(Some(ctx.heap_mut().alloc_bit_vector(bits, None, false)))
             }
-            b'r' | b'R' if infix.is_some() => {
-                let radix = infix.unwrap() as u32;
+            b'p' | b'P' => {
+                let arg = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                let Some(s) = ctx.heap().get_str(arg) else {
+                    return Err(ReadError {
+                        message: "Expected pathname namestring after '#P'".to_string(),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                };
+                Ok(Some(ctx.make_pathname_from_str(&s).unwrap_or(arg)))
+            }
+            b's' | b'S' => {
+                let form = self.read_form_ctx(ctx)?;
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                match ctx.make_struct_from_form(form) {
+                    Ok(Some(inst)) => Ok(Some(inst)),
+                    Ok(None) => Ok(Some(form)),
+                    Err(msg) => Err(ReadError {
+                        message: msg,
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    }),
+                }
+            }
+            b'=' => {
+                if self.read_suppress {
+                    let _ = self.read_form_opt_ctx(ctx)?;
+                    return Ok(Some(Value::NIL));
+                }
+                let n = infix.ok_or_else(|| ReadError {
+                    message: "Reader label '#=' requires an integer label (e.g. #1=...)".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                let placeholder = ctx
+                    .heap_mut()
+                    .symbols
+                    .make_uninterned(&format!("__READER_LABEL_{n}_"));
+                let prev = self.labels.insert(n, placeholder);
+                let val = self.read_form_opt_ctx(ctx)?.ok_or_else(|| ReadError {
+                    message: format!("Unexpected EOF after '#{n}='"),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if val == placeholder {
+                    return Err(ReadError {
+                        message: format!("Circular self-reference '#{n}=#{n}#'"),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                }
+                let mut visited = std::collections::HashSet::new();
+                patch_reader_label(ctx.heap_mut(), val, placeholder, val, &mut visited);
+                self.labels.insert(n, val);
+                let _ = prev;
+                Ok(Some(val))
+            }
+            b'#' => {
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                let n = infix.ok_or_else(|| ReadError {
+                    message: "Reader backreference '##' requires an integer label (e.g. #1#)".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                let val = self.labels.get(&n).copied().ok_or_else(|| ReadError {
+                    message: format!("Undefined reader label '#{n}#'"),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                Ok(Some(val))
+            }
+            b'a' | b'A' => {
+                let contents = self.read_form_opt_ctx(ctx)?.unwrap_or(Value::NIL);
+                if self.read_suppress {
+                    return Ok(Some(Value::NIL));
+                }
+                let rank = infix.ok_or_else(|| ReadError {
+                    message: "Array literal '#A' requires a rank (e.g. #2A(...))".to_string(),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                if rank == 0 {
+                    let arr = ctx.heap_mut().alloc_vector(vec![contents]);
+                    ctx.heap_mut().set_vector_dimensions(arr, Vec::new());
+                    return Ok(Some(arr));
+                }
+                let mut dims = Vec::with_capacity(rank);
+                let mut elems = Vec::new();
+                collect_array_dims_and_elems(
+                    ctx.heap(),
+                    contents,
+                    rank,
+                    0,
+                    &mut dims,
+                    &mut elems,
+                )
+                .map_err(|msg| ReadError {
+                    message: msg,
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })?;
+                let arr = ctx.heap_mut().alloc_vector(elems);
+                if rank != 1 {
+                    ctx.heap_mut().set_vector_dimensions(arr, dims);
+                }
+                Ok(Some(arr))
+            }
+            b'r' | b'R' => {
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
+                let Some(radix_val) = infix else {
+                    return Err(ReadError {
+                        message: "Radix literal '#R' requires an integer radix (e.g. #3R120)".to_string(),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                };
+                let radix = radix_val as u32;
                 if !(2..=36).contains(&radix) {
                     return Err(ReadError {
                         message: format!("Invalid radix #{radix}R (must be 2..36)"),
@@ -667,11 +888,17 @@ impl<'a> Reader<'a> {
                 self.read_radix_int(radix, start, s_line, s_col, ctx.heap_mut())
                     .map(Some)
             }
-            other => Err(ReadError {
-                message: format!("Unknown reader dispatch macro '#{}'", other as char),
-                span: self.current_span(start, s_line, s_col),
-                agent_hint: None,
-            }),
+            other => {
+                if self.read_suppress {
+                    self.read_symbol_token();
+                    return Ok(Some(Value::NIL));
+                }
+                Err(ReadError {
+                    message: format!("Unknown reader dispatch macro '#{}'", other as char),
+                    span: self.current_span(start, s_line, s_col),
+                    agent_hint: None,
+                })
+            }
         }
     }
 
@@ -707,7 +934,7 @@ impl<'a> Reader<'a> {
         s_col: u32,
         heap: &mut Heap,
     ) -> Result<Value, ReadError> {
-        let (tok, _) = self.read_symbol_token();
+        let (tok, _, _) = self.read_symbol_token();
         if let Some((lhs, rhs)) = tok.split_once('/')
             && !rhs.starts_with(['+', '-'])
             && let (Some(num), Some(den)) = (
@@ -731,10 +958,11 @@ impl<'a> Reader<'a> {
             })
     }
 
-    fn read_symbol_token(&mut self) -> (String, bool) {
-        let mut tok = String::new();
+    fn read_symbol_token(&mut self) -> (String, bool, Option<(usize, usize)>) {
+        let mut chars: Vec<(char, bool)> = Vec::new();
         let mut in_bars = false;
         let mut has_escape = false;
+        let mut colon_char_idx: Option<(usize, usize)> = None;
         while let Some(b) = self.peek() {
             if !in_bars
                 && (b.is_ascii_whitespace()
@@ -745,33 +973,116 @@ impl<'a> Reader<'a> {
             self.bump();
             if b == b'\\' {
                 has_escape = true;
-                if let Some(esc) = self.bump() {
-                    tok.push(esc as char);
+                if let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
+                    for _ in 0..esc_ch.len_utf8() {
+                        self.bump();
+                    }
+                    chars.push((esc_ch, true));
                 }
             } else if b == b'|' {
                 has_escape = true;
                 in_bars = !in_bars;
             } else if in_bars {
-                tok.push(b as char);
+                let char_start = self.pos - 1;
+                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
+                for _ in 1..ch.len_utf8() {
+                    self.bump();
+                }
+                chars.push((ch, true));
+            } else if b == b':' {
+                let colon_idx = chars.len();
+                chars.push((':', false));
+                let clen = if self.peek() == Some(b':') {
+                    self.bump();
+                    chars.push((':', false));
+                    2
+                } else {
+                    1
+                };
+                if colon_char_idx.is_none() {
+                    colon_char_idx = Some((colon_idx, clen));
+                }
             } else {
-                tok.push((b as char).to_ascii_uppercase());
+                let char_start = self.pos - 1;
+                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
+                for _ in 1..ch.len_utf8() {
+                    self.bump();
+                }
+                chars.push((ch, false));
             }
         }
-        (tok, has_escape)
+        match self.readtable_case {
+            ReadtableCase::Upcase => {
+                for (ch, esc) in &mut chars {
+                    if !*esc && ch.is_ascii_lowercase() {
+                        *ch = ch.to_ascii_uppercase();
+                    }
+                }
+            }
+            ReadtableCase::Downcase => {
+                for (ch, esc) in &mut chars {
+                    if !*esc && ch.is_ascii_uppercase() {
+                        *ch = ch.to_ascii_lowercase();
+                    }
+                }
+            }
+            ReadtableCase::Preserve => {}
+            ReadtableCase::Invert => {
+                let mut saw_upper = false;
+                let mut saw_lower = false;
+                for &(ch, esc) in &chars {
+                    if !esc {
+                        if ch.is_ascii_uppercase() {
+                            saw_upper = true;
+                        } else if ch.is_ascii_lowercase() {
+                            saw_lower = true;
+                        }
+                    }
+                }
+                if saw_upper && !saw_lower {
+                    for (ch, esc) in &mut chars {
+                        if !*esc && ch.is_ascii_uppercase() {
+                            *ch = ch.to_ascii_lowercase();
+                        }
+                    }
+                } else if saw_lower && !saw_upper {
+                    for (ch, esc) in &mut chars {
+                        if !*esc && ch.is_ascii_lowercase() {
+                            *ch = ch.to_ascii_uppercase();
+                        }
+                    }
+                }
+            }
+        }
+        let mut tok = String::with_capacity(chars.len());
+        let mut unescaped_colon = None;
+        for (idx, (ch, _)) in chars.into_iter().enumerate() {
+            if let Some((c_idx, clen)) = colon_char_idx
+                && idx == c_idx
+            {
+                unescaped_colon = Some((tok.len(), clen));
+            }
+            tok.push(ch);
+        }
+        (tok, has_escape, unescaped_colon)
     }
 
     fn read_atom_or_number(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
-        let (raw_tok, has_escape) = self.read_symbol_token();
+        let (raw_tok, has_escape, unescaped_colon) = self.read_symbol_token();
+        if self.read_suppress {
+            return Ok(Value::NIL);
+        }
+        let radix = self.read_base.clamp(2, 36);
         // Common Lisp `1+` and `1-` are standard functions, not numbers!
         // Escaped tokens (`\123`, `|123|`) always read as symbols, never numbers.
         if !has_escape && raw_tok != "1+" && raw_tok != "1-" {
-            if let Ok(n) = raw_tok.parse::<i128>() {
+            if let Ok(n) = i128::from_str_radix(&raw_tok, radix) {
                 return Ok(heap.alloc_int(n));
             }
-            if let Some(big) = BigInt::from_str_radix(&raw_tok, 10) {
+            if let Some(big) = BigInt::from_str_radix(&raw_tok, radix) {
                 return Ok(heap.alloc_bigint(big));
             }
-            // ANSI CL 2.3.1: Decimal integers may end in a trailing dot (e.g., `3.`, `-3.`, `+1.`)
+            // ANSI CL 2.3.1: Decimal integers may end in a trailing dot (e.g., `3.`, `-3.`, `+1.`) in base 10.
             if let Some(int_tok) = raw_tok.strip_suffix('.') {
                 if let Ok(n) = int_tok.parse::<i128>() {
                     return Ok(heap.alloc_int(n));
@@ -780,21 +1091,24 @@ impl<'a> Reader<'a> {
                     return Ok(heap.alloc_bigint(big));
                 }
             }
-            // Exact Ratio literal (`num/den`, e.g., `1/3`, `-6/3`, `2/4`)
+            // Exact Ratio literal (`num/den` in `*read-base*`)
             if let Some((num_s, den_s)) = raw_tok.split_once('/')
                 && !num_s.is_empty()
                 && !den_s.is_empty()
-                && den_s.bytes().all(|b| b.is_ascii_digit())
+                && !den_s.starts_with(['+', '-'])
+                && den_s.chars().all(|c| c.is_digit(radix))
             {
-                if let (Ok(num), Ok(den)) = (num_s.parse::<i128>(), den_s.parse::<i128>())
-                    && den > 0
+                if let (Ok(num), Ok(den)) = (
+                    i128::from_str_radix(num_s, radix),
+                    i128::from_str_radix(den_s, radix),
+                ) && den > 0
                     && let Ok(ratio_val) = heap.alloc_ratio(num, den)
                 {
                     return Ok(ratio_val);
                 }
                 if let (Some(num), Some(den)) = (
-                    BigInt::from_str_radix(num_s, 10),
-                    BigInt::from_str_radix(den_s, 10),
+                    BigInt::from_str_radix(num_s, radix),
+                    BigInt::from_str_radix(den_s, radix),
                 ) && den.is_positive()
                     && let Ok(ratio_val) = heap.alloc_ratio_big(num, den)
                 {
@@ -802,25 +1116,139 @@ impl<'a> Reader<'a> {
                 }
             }
             // Check Common Lisp float markers (`1.5`, `1.5d0`, `1.5f0`, `1e-3`)
-            let is_double = raw_tok.contains('D') || raw_tok.contains('L');
-            let normalized = raw_tok.replace(['D', 'F', 'S', 'L'], "E");
-            if raw_tok.contains('.')
-                || raw_tok.contains('D')
-                || raw_tok.contains('F')
-                || raw_tok.contains('S')
-                || raw_tok.contains('E')
-            {
-                if is_double {
-                    if let Ok(f) = normalized.parse::<f64>() {
-                        return Ok(heap.alloc_f64(f));
+            if raw_tok.bytes().any(|b| b.is_ascii_digit()) {
+                let up = raw_tok.to_ascii_uppercase();
+                let is_double = up.contains('D') || up.contains('L');
+                let normalized = up.replace(['D', 'F', 'S', 'L'], "E");
+                if up.contains('.')
+                    || up.contains('D')
+                    || up.contains('F')
+                    || up.contains('S')
+                    || up.contains('E')
+                {
+                    if is_double {
+                        if let Ok(f) = normalized.parse::<f64>()
+                            && f.is_finite()
+                        {
+                            return Ok(heap.alloc_f64(f));
+                        }
+                    } else if let Ok(f) = normalized.parse::<f32>()
+                        && f.is_finite()
+                    {
+                        return Ok(Value::from_f32(f));
                     }
-                } else if let Ok(f) = normalized.parse::<f32>() {
-                    return Ok(Value::from_f32(f));
                 }
             }
         }
-        Ok(heap.symbols.intern(&raw_tok))
+        match unescaped_colon {
+            None => {
+                let id = heap.symbols.intern_in(heap.symbols.current_pkg, &raw_tok);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+            Some((0, clen)) => {
+                let kw = &raw_tok[clen..];
+                let id = heap.symbols.intern_in(heap.symbols.keyword_pkg, kw);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+            Some((cpos, clen)) => {
+                let pkg_part = &raw_tok[..cpos];
+                let sym_part = &raw_tok[cpos + clen..];
+                let pkg = heap
+                    .symbols
+                    .find_package(pkg_part)
+                    .unwrap_or(heap.symbols.current_pkg);
+                let id = heap.symbols.intern_in(pkg, sym_part);
+                Ok(Value::from_symbol_raw(id.0))
+            }
+        }
     }
+}
+
+fn patch_reader_label(
+    heap: &mut Heap,
+    cur: Value,
+    placeholder: Value,
+    replacement: Value,
+    visited: &mut std::collections::HashSet<u64>,
+) {
+    if !visited.insert(cur.0) {
+        return;
+    }
+    if let Some(cid) = cur.as_cons() {
+        let a = heap.conses.car(cid);
+        let d = heap.conses.cdr(cid);
+        if a == placeholder {
+            heap.conses.set_car(cid, replacement);
+        } else {
+            patch_reader_label(heap, a, placeholder, replacement, visited);
+        }
+        if d == placeholder {
+            heap.conses.set_cdr(cid, replacement);
+        } else {
+            patch_reader_label(heap, d, placeholder, replacement, visited);
+        }
+    } else if let Some((_, v_idx)) = cur.as_vector()
+        && let Some(rucl_core::SpecializedVector::General(items)) =
+            heap.vectors.get_mut(v_idx as usize)
+    {
+        let mut nested = Vec::new();
+        for item in items.iter_mut() {
+            if *item == placeholder {
+                *item = replacement;
+            } else if item.is_cons() || item.as_vector().is_some() {
+                nested.push(*item);
+            }
+        }
+        for sub in nested {
+            patch_reader_label(heap, sub, placeholder, replacement, visited);
+        }
+    }
+}
+
+fn collect_array_dims_and_elems(
+    heap: &Heap,
+    val: Value,
+    rank: usize,
+    depth: usize,
+    dims: &mut Vec<usize>,
+    elems: &mut Vec<Value>,
+) -> Result<(), String> {
+    if depth == rank {
+        elems.push(val);
+        return Ok(());
+    }
+    let items: Vec<Value> = if val.is_list() {
+        heap.list_to_vec(val)?
+    } else if let Some((_, v_idx)) = val.as_vector() {
+        match &heap.vectors[v_idx as usize] {
+            rucl_core::SpecializedVector::General(v) => v.clone(),
+            rucl_core::SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
+            rucl_core::SpecializedVector::F64(v) => {
+                return Err(format!("Unsupported F64 nested vector in #A: {}", v.len()));
+            }
+            rucl_core::SpecializedVector::I32(v) => {
+                v.iter().map(|&n| Value::from_fixnum(i64::from(n))).collect()
+            }
+            rucl_core::SpecializedVector::U8(v) => {
+                v.iter().map(|&n| Value::from_fixnum(i64::from(n))).collect()
+            }
+        }
+    } else {
+        return Err("Expected sequence in #A array literal".to_string());
+    };
+    if dims.len() == depth {
+        dims.push(items.len());
+    } else if dims[depth] != items.len() {
+        return Err(format!(
+            "Inconsistent #A array dimension at axis {depth}: expected {}, got {}",
+            dims[depth],
+            items.len()
+        ));
+    }
+    for item in items {
+        collect_array_dims_and_elems(heap, item, rank, depth + 1, dims, elems)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

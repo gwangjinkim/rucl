@@ -653,7 +653,7 @@ fn ansi_compile_file_forces_compile_mode_and_restores_evaluator_mode() {
                     (comp-after (compiled-function-p #'cf-square))
                     (mode-after sb-ext:*evaluator-mode*)
                     (res (cf-square 9)))
-               (list (stringp out-path) tier-after comp-after mode-after res)))"#
+               (list (pathnamep out-path) tier-after comp-after mode-after res)))"#
     );
 
     let val = vm.eval_str(&code).unwrap();
@@ -766,10 +766,24 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
             entry.package, cl_pkg,
             "Symbol {sym_name} must belong to COMMON-LISP"
         );
-        assert!(
-            entry.function != rucl_core::Value::UNBOUND || entry.value != rucl_core::Value::UNBOUND,
-            "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
-        );
+        let ansi_unbound = sym_name.starts_with('&')
+            || matches!(
+                sym_name,
+                "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
+            );
+        if ansi_unbound {
+            assert!(
+                entry.value == rucl_core::Value::UNBOUND
+                    && entry.function == rucl_core::Value::UNBOUND,
+                "ANSI CL symbol {sym_name} must remain unbound and fbound-free per BOUNDP.5"
+            );
+        } else {
+            assert!(
+                entry.function != rucl_core::Value::UNBOUND
+                    || entry.value != rucl_core::Value::UNBOUND,
+                "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
+            );
+        }
     }
 }
 
@@ -1421,7 +1435,7 @@ line2\")
                (ct-err (let ((n 42))
                          (handler-case (progn (check-type n cons) :bad)
                            (type-error () :caught))))
-               (unimpl-err (handler-case (broadcast-stream-streams 123)
+               (unimpl-err (handler-case (ed)
                              (undefined-function () :signaled))))
            (list (nreverse s1-forms)
                  ch-seq
@@ -3867,3 +3881,496 @@ fn ansi_p33_conditions_handler_bind_and_restarts() {
         "(246 (:BEFORE-ERR :HANDLED :RESTARTED))"
     );
 }
+
+deftest_ansi!(
+    ansi_clos_streams_printer_and_env_batch,
+    "(progn
+       (defclass batch-box ()
+         ((x :initarg :x :accessor batch-box-x)
+          (y :initarg :y :initform 10)))
+       (defstruct batch-pt px py)
+       (defgeneric batch-tag (obj))
+       (defmethod batch-tag ((obj t)) :any)
+       (defmethod batch-tag :before ((obj batch-box)) :prep)
+       (defun batch-doc-fn () \"hello doc\" 1)
+       (setf (documentation 'batch-doc-fn 'function) \"updated doc\")
+       (let* ((box (make-instance 'batch-box :x 7))
+              (pt (make-batch-pt :px 1 :py 2))
+              (alloc (allocate-instance 'batch-box))
+              (methods (compute-applicable-methods #'batch-tag (list box)))
+              (quals (mapcar #'method-qualifiers methods))
+              (acc-res (with-accessors ((bx batch-box-x)) box
+                         (setf bx (+ bx 5))
+                         bx))
+              (doc-res (documentation 'batch-doc-fn 'function))
+              (out1 (make-string-output-stream))
+              (out2 (make-string-output-stream))
+              (bstream (make-broadcast-stream out1 out2))
+              (fmt-fn (formatter \"~A=~D\"))
+              (_ (funcall fmt-fn bstream 'v 42))
+              (_ (write \"hi\" :stream out1 :escape nil))
+              (_ (write-sequence \"!\" out1))
+              (in1 (make-string-input-stream \"10 20)rest\"))
+              (in2 (make-string-input-stream \"Z\"))
+              (concat (make-concatenated-stream in1 in2))
+              (rd-list (read-delimited-list #\\) in1))
+              (seq-buf (make-string 3 :initial-element #\\_))
+              (seq-end (read-sequence seq-buf concat))
+              (two-way (make-two-way-stream (make-string-input-stream \"a\") out2))
+              (echo (make-echo-stream (make-string-input-stream \"b\") out2))
+              (syn (make-synonym-stream '*standard-output*))
+              (wos-closed nil)
+              (wos-res (with-open-stream (tmp (make-string-output-stream))
+                         (write-sequence \"ok\" tmp)
+                         (prog1 (open-stream-p tmp)
+                           (setq wos-closed tmp))))
+              (ut (encode-universal-time 15 30 14 19 11 2026 0))
+              (decoded (multiple-value-list (decode-universal-time ut 0))))
+         (list
+           (typep box 'standard-object)
+           (typep box 'slot-object)
+           (typep box t)
+           (typep pt 'structure-object)
+           (typep pt 'slot-object)
+           (typep pt t)
+           (batch-tag 123)
+           (batch-tag box)
+           (slot-exists-p box 'y)
+           (slot-exists-p box 'missing)
+           (progn (slot-makunbound box 'y) (slot-boundp box 'y))
+           (slot-boundp alloc 'x)
+           acc-res
+           (length methods)
+           quals
+           doc-res
+           (length (broadcast-stream-streams bstream))
+           (get-output-stream-string out1)
+           (get-output-stream-string out2)
+           (input-stream-p two-way)
+           (output-stream-p two-way)
+           (input-stream-p echo)
+           (output-stream-p echo)
+           (eq (synonym-stream-symbol syn) '*standard-output*)
+           (open-stream-p bstream)
+           (progn (close bstream) (open-stream-p bstream))
+           wos-res
+           (open-stream-p wos-closed)
+           rd-list
+           seq-buf
+           seq-end
+           (subseq decoded 0 6)
+           (integerp (get-universal-time))
+           (not (null (member 'apropos-list (apropos-list \"APROPOS\")))))))",
+    "(T T T T T T :ANY :ANY T NIL NIL NIL 12 2 ((:BEFORE) NIL) \"updated doc\" 2 \"V=42hi!\" \"V=42\" T T T T T T NIL T NIL (10 20) \"res\" 3 (15 30 14 19 11 2026) T T)"
+);
+
+deftest_ansi!(
+    ansi_printer_clos_filestreams_subtypep_and_utf8_reader,
+    "(progn
+       (defclass batch2-box () ((v :initarg :v)))
+       (defmethod make-instance :around ((c (eql (find-class 'batch2-box))) &key (v 0))
+         (call-next-method c :v (+ v 100)))
+       (defgeneric batch2-sum (x)
+         (:method-combination +)
+         (:method + ((x integer)) 1)
+         (:method + ((x real)) 2)
+         (:method + ((x number)) 4))
+       (let* ((rt (copy-readtable nil))
+              (_ (setf (readtable-case rt) :downcase))
+              (sym1 '\\€)
+              (sym2 '|€|)
+              (b (make-instance 'batch2-box :v 5))
+              (radix-str (with-output-to-string (*standard-output*)
+                           (let ((*print-base* 2) (*print-radix* t))
+                             (prin1 5))))
+              (pp-str (with-output-to-string (os)
+                        (pprint-logical-block (os '(1 2 . 3) :prefix \"[\" :suffix \"]\")
+                          (write (pprint-pop) :stream os)
+                          (write-string \" \" os)
+                          (write (pprint-pop) :stream os)
+                          (write-string \" \" os)
+                          (pprint-pop))))
+              (fresh-res (with-output-to-string (os)
+                           (fresh-line os)
+                           (write-string \"a\" os)
+                           (fresh-line os)
+                           (fresh-line os)))
+              (f-path \"/tmp/rucl-batch2-stream-test.txt\")
+              (out-s (open f-path :direction :output :if-exists :supersede))
+              (_ (write-string \"hello\" out-s))
+              (pos-out (file-position out-s))
+              (_ (close out-s))
+              (in-s (open f-path :direction :input))
+              (flen (file-length in-s))
+              (c1 (read-char in-s))
+              (pos-in (file-position in-s))
+              (_ (file-position in-s 0))
+              (line (read-line in-s))
+              (_ (close in-s))
+              (_ (ignore-errors (delete-file f-path)))
+              (st1 (multiple-value-list (subtypep '(and symbol (not symbol)) nil)))
+              (st2 (multiple-value-list (subtypep 'symbol 'atom)))
+              (st3 (multiple-value-list (subtypep 'boolean 'symbol))))
+           (list
+             (readtable-case rt)
+             (string= (symbol-name sym1) (symbol-name sym2))
+             (slot-value b 'v)
+             (batch2-sum 1)
+             (typep #'make-instance 'standard-generic-function)
+             radix-str
+             pp-str
+             fresh-res
+             pos-out flen c1 pos-in line
+             st1 st2 st3)))",
+    "(:DOWNCASE T 105 7 T \"#b101\" \"[1 2 . 3]\" \"a
+\" 5 5 #\\h 1 \"hello\" (T T) (T T) (T T))"
+);
+
+deftest_ansi!(
+    ansi_clos_protocols_coerce_conditions_pathspecs_and_symbols,
+    "(progn
+       (defclass batch3-a ()
+         ((r :initarg :r1 :initarg :r2 :reader b3-r)
+          (c :initarg :c :allocation :class :accessor b3-c :initform :shared)
+          (s :initarg :s :writer b3-w :initform 1)))
+       (defclass batch3-b ()
+         ((r :initarg :r :accessor b3-br)
+          (extra :initform :fresh)))
+       (let* ((a1 (make-instance 'batch3-a :r1 :first :r2 :second))
+              (a2 (make-instance 'batch3-a :r2 :second-only))
+              (_ (setf (b3-c a1) :updated-shared))
+              (shared-seen (b3-c a2))
+              (gf-setf-p (typep #'(setf b3-c) 'generic-function))
+              (_ (b3-w 99 a1))
+              (_ (reinitialize-instance a1 :s 77))
+              (after-reinit (slot-value a1 's))
+              (_ (change-class a1 'batch3-b))
+              (changed-ok (list (eq (class-of a1) (find-class 'batch3-b))
+                                (slot-value a1 'r)
+                                (slot-value a1 'extra)))
+              (mv-setf (let ((sym (copy-symbol 'batch3-tmp nil)))
+                         (list (multiple-value-list (setf (symbol-value sym) (values 10 20)))
+                               (multiple-value-list (setf (get sym :k) (values 30 40)))
+                               (multiple-value-list (setf (symbol-plist sym) (values '(:x 1) 50)))
+                               (get sym :x))))
+              (disjoint-ok (list (stringp *standard-output*)
+                                 (stringp *readtable*)
+                                 (pathnamep *standard-input*)
+                                 (simple-vector-p *standard-output*)
+                                 (typep *readtable* 'readtable)
+                                 (type-of *readtable*)
+                                 (multiple-value-list (subtypep 'generic-function 'slot-object))
+                                 (multiple-value-list (subtypep 'standard-generic-function 'slot-object))))
+              (bv (coerce '(1 0 1 1) 'bit-vector))
+              (coerce-res (list (coerce #(#\\a #\\b) 'string)
+                                (bit-vector-p bv)
+                                (coerce bv 'list)
+                                (funcall (coerce '(lambda (x) (+ x 3)) 'function) 4)
+                                (typep (coerce 2.0d0 'single-float) 'single-float)
+                                (handler-case (progn (coerce '(1 2) '(vector t 3)) :ok)
+                                  (type-error () :ty-err))
+                                (handler-case (progn (coerce 'if 'function) :ok)
+                                  (type-error () :mac-err))))
+              (cond1 (make-condition 'simple-type-error
+                                     :datum :bad :expected-type 'integer
+                                     :format-control \"bad ~S\" :format-arguments '(:x)))
+              (cond2 (make-condition 'arithmetic-error :operation '+ :operands '(1 2)))
+              (cond-ok (list (type-error-datum cond1)
+                             (type-error-expected-type cond1)
+                             (simple-condition-format-control cond1)
+                             (arithmetic-error-operation cond2)
+                             (arithmetic-error-operands cond2)
+                             (handler-case (progn (type-error-datum (make-condition 'type-error)) :ok)
+                               (unbound-slot (e) (list (cell-error-name e) (typep e 'unbound-slot))))))
+              (f-path \"/tmp/rucl-batch3-pathspec.txt\")
+              (s-out (open f-path :direction :output :if-exists :supersede))
+              (_ (write-string \"hi\" s-out))
+              (_ (close s-out))
+              (probe-ok (and (probe-file s-out) (truename s-out) t))
+              (_ (ignore-errors (delete-file f-path)))
+              (wild-ok (handler-case (progn (probe-file \"/tmp/rucl-wild-*.txt\") :ok)
+                         (file-error () :wild-err)))
+              (puo-str (with-output-to-string (os)
+                         (print-unreadable-object (123 os :type t)
+                           (princ \"val\" os))))
+              (puo-err (handler-case
+                           (let ((*print-readably* t))
+                             (with-output-to-string (os)
+                               (print-unreadable-object (123 os :type t))))
+                         (print-not-readable (c) (print-not-readable-object c))))
+              (big-gs (symbol-name (let ((*gensym-counter* 100000000000000000000))
+                                     (list (gensym \"B\") *gensym-counter*)
+                                     (gensym \"B\"))))
+              (rt-invert (let ((*readtable* (copy-readtable nil)))
+                           (setf (readtable-case *readtable*) :invert)
+                           (with-output-to-string (os)
+                             (prin1 '|FOO| os)
+                             (write-char #\\Space os)
+                             (prin1 '|foo| os)
+                             (write-char #\\Space os)
+                             (prin1 '|Foo| os)))))
+         (list (b3-r a2) shared-seen gf-setf-p after-reinit changed-ok
+               mv-setf disjoint-ok coerce-res cond-ok probe-ok wild-ok
+               puo-str puo-err big-gs rt-invert)))",
+    "(:SECOND-ONLY :UPDATED-SHARED T 77 (T :FIRST :FRESH) ((10) (30) ((:X 1)) 1) (NIL NIL NIL NIL T READTABLE (T T) (T T)) (\"ab\" T (1 0 1 1) 7 T :TY-ERR :MAC-ERR) (:BAD INTEGER \"bad ~S\" + (1 2) (DATUM T)) T :WILD-ERR \"#<FIXNUM val>\" 123 \"B100000000000000000001\" \"foo FOO Foo\")"
+);
+
+deftest_ansi!(
+    ansi_batch1_symbols_files_pathnames_reader_printer,
+    "(progn
+       (defclass b1-clos () ((x :initarg :x :initform 1)))
+       (defstruct b1-st a (b 2))
+       (setf (logical-pathname-translations \"B1HOST\")
+             '((\"SRC;*.LISP\" \"/tmp/b1src/*.lisp\")
+               (\"BIN;**;*.*\" \"/tmp/b1bin/**/*.*\")))
+       (let ((c-clos (find-class 'b1-clos))
+             (c-fix (find-class 'fixnum))
+             (c-st (find-class 'b1-st))
+             (p1 (make-pathname :directory '(:absolute \"tmp\") :name \"foo\" :type \"lsp\"))
+             (p2 (parse-namestring \"/tmp/foo.lsp\"))
+             (lp (logical-pathname \"B1HOST:SRC;TEST.LISP\"))
+             (pkg-ext (or (find-package \"B1-TMP-PKG\") (make-package \"B1-TMP-PKG\" :use '()))))
+         (export (intern \"EXT\" pkg-ext) pkg-ext)
+         (intern \"INT\" pkg-ext)
+         (let ((st (read-from-string \"#S(B1-ST :A 42)\")))
+           (list
+             ;; 1. First-class CLASS objects & metaclasses
+             (class-name c-clos)
+             (eq (class-of (make-instance c-clos)) c-clos)
+             (typep c-clos 'standard-class)
+             (typep c-fix 'built-in-class)
+             (typep c-st 'structure-class)
+             ;; 2. Symbols: fboundp, macro-function, boundp, gentemp type-error, interactive vars
+             (not (null (fboundp 'defun)))
+             (not (null (macro-function 'cond)))
+             (boundp '&key)
+             (boundp 'single-float)
+             (boundp '*)
+             (handler-case (progn (gentemp 123) :ok) (type-error () :ty))
+             (handler-case (progn (coerce 'when 'function) :ok) (type-error () :mac))
+             ;; 3. Pathnames & logical pathnames
+             (pathnamep p1)
+             (equal p1 p2)
+             (equalp p1 p2)
+             (typep lp 'logical-pathname)
+             (namestring (translate-logical-pathname lp))
+             (equal #P\"/tmp/foo.lsp\" p1)
+             ;; 4. Reader: readtable-case, *read-base*, *read-suppress*
+             (let ((*readtable* (copy-readtable)))
+               (setf (readtable-case *readtable*) :invert)
+               (list (symbol-name (read-from-string \"zebr\\\\a\"))
+                     (symbol-name (read-from-string \"ZEBR\\\\a\"))))
+             (let ((*read-base* 16))
+               (list (read-from-string \"FF\")
+                     (read-from-string \"10.\")))
+             (let ((*read-suppress* t))
+               (list (read-from-string \"#99RXYZ\")
+                     (read-from-string \"#C(1 2 3)\")))
+             ;; 5. Printer & FORMAT ~R / commas / prefixes / #S / #P
+             (prin1-to-string st)
+             (prin1-to-string p1)
+             (princ-to-string p1)
+             (list (prin1-to-string (find-symbol \"EXT\" pkg-ext))
+                   (prin1-to-string (find-symbol \"INT\" pkg-ext)))
+             (list (format nil \"~:D\" -1234567)
+                   (format nil \"~2R\" 42)
+                   (format nil \"~16,4,'0R\" 255)
+                   (format nil \"~R\" 1234)
+                   (format nil \"~:R\" 21)
+                   (format nil \"~@R\" 1994)
+                   (format nil \"~:@R\" 4))))))",
+    "(B1-CLOS T T T T T T NIL NIL T :TY :MAC T T T T \"/tmp/b1src/test.lisp\" T (\"ZEBRa\" \"zebra\") (255 10) (NIL NIL) \"#S(B1-ST :A 42 :B 2)\" \"#P\\\"/tmp/foo.lsp\\\"\" \"/tmp/foo.lsp\" (\"B1-TMP-PKG:EXT\" \"B1-TMP-PKG::INT\") (\"-1,234,567\" \"101010\" \"00FF\" \"one thousand two hundred thirty-four\" \"twenty-first\" \"MCMXCIV\" \"IIII\"))"
+);
+
+deftest_ansi!(
+    ansi_batch2_files_pathnames_format_printer_subtypep,
+    "(progn
+       (defun b2-fmt-fn (s arg colon at &rest params)
+         (declare (ignore colon at params))
+         (princ (list arg) s))
+       (setf (logical-pathname-translations \"B2HOST\")
+             '((\"*\" \"/tmp/rucl-b2-*.txt\")
+               (\"*.*\" \"/tmp/rucl-b2-*.txt\")
+               (\"*.*.*\" \"/tmp/rucl-b2-*.txt\")))
+       (defclass b2-cls () ())
+       (declaim (special *b2-dyn*))
+       (defun b2-read-dyn () *b2-dyn*)
+       (let* ((lp (logical-pathname \"B2HOST:TEST\"))
+              (p #P\"/tmp/rucl-b2-direct.txt\")
+              (cls (find-class 'b2-cls))
+              (circ (list 1 2)))
+         (setf (cdr (cdr circ)) circ)
+         (with-open-file (s p :direction :output :if-exists :supersede)
+           (write-string \"ok\" s))
+         (with-open-file (s lp :direction :output :if-exists :supersede)
+           (write-string \"lp\" s))
+         (prog1
+             (list
+              ;; 1. Files & Pathnames
+              (with-open-file (s p) (read-line s))
+              (with-open-file (s lp)
+                (list (typep (pathname s) 'logical-pathname) (read-line s)))
+              (handler-case (with-open-file (s #P\"/tmp/rucl-b2-*.txt\") nil)
+                (file-error () :wild-err))
+              (handler-case (make-pathname :directory '(:absolute :up))
+                (file-error (c) (pathnamep (file-error-pathname c))))
+              (pathname-version (logical-pathname \"B2HOST:FOO.LISP.NEWEST\"))
+              (pathname-match-p #P\"/a/b.txt\" #P\"/a/*.txt\")
+              (pathname-match-p #P\"/a/b.txt\" #P\"/c/*.txt\")
+              (pathname-match-p (make-pathname :name \"a\" :type :wild)
+                                (make-pathname :name \"a\"))
+              ;; 2. PRINT-NOT-READABLE & WITH-STANDARD-IO-SYNTAX
+              (handler-case (let ((*print-readably* t))
+                              (prin1-to-string (make-pathname :directory '(:relative))))
+                (print-not-readable (c) (pathnamep (print-not-readable-object c))))
+              (let ((*print-base* 16)
+                    (*print-readably* nil)
+                    (*readtable* (copy-readtable)))
+                (setf (readtable-case *readtable*) :invert)
+                (with-standard-io-syntax
+                  (list *print-base* *print-readably* (readtable-case *readtable*)
+                        (write-to-string 16))))
+              ;; 3. FORMAT / FORMATTER
+              (format nil \"~{~A~^,~}\" '(1 2 3))
+              (format nil \"~:{~A~:^,~A~}\" '((1 2) (3 4)))
+              (format nil \"~:(hello WORLD~)\")
+              (format nil \"~@{~A~^|~}\" 'a 'b 'c)
+              (format nil \"~:@{(~A.~A)~}\" '(1 2) '(3 4))
+              (list (format nil \"~@[x=~A~]\" 5) (format nil \"~@[x=~A~]\" nil))
+              (format nil \"~[~;one~:;other~]\" 5)
+              (list (format nil \"~D item~:P\" 1)
+                    (format nil \"~D item~:P\" 2)
+                    (format nil \"~D pupp~:@P\" 1)
+                    (format nil \"~D pupp~:@P\" 2))
+              (format nil \"~/b2-fmt-fn/\" 7)
+              (format nil \"~,2E\" 12.5)
+              (format nil \"~,3G\" 12.5)
+              (format nil \"~$\" 3.5)
+              (format nil \"~:C\" #\\Space)
+              (format nil \"a~5Tb\")
+              (let* ((tail nil)
+                     (out (with-output-to-string (s)
+                            (setf tail (funcall (formatter \"~:(~A~^!~)\") s 'hi 'more)))))
+                (list out tail))
+              (with-output-to-string (s)
+                (funcall (formatter \"~:(~A~^!~)\") s 'hi))
+              ;; 4. Printer
+              (let ((*print-level* 2)) (prin1-to-string '(1 (2 (3)))))
+              (let ((*print-length* 2)) (prin1-to-string '(1 2 3 4)))
+              (let ((*print-circle* t)) (prin1-to-string circ))
+              (let ((r (read-from-string (write-to-string circ :circle t))))
+                (and (consp r) (eql (car r) 1) (eq (cddr r) r)))
+              (let ((*b2-dyn* 42)) (b2-read-dyn))
+              (let ((*print-array* t))
+                (list (prin1-to-string (make-array '(2 2) :initial-contents '((1 2) (3 4))))
+                      (prin1-to-string (make-array nil :initial-element 9))))
+              ;; 5. Types & Classes
+              (progn
+                (setf (class-name cls) 'b2-cls-renamed)
+                (setf (find-class 'b2-cls-renamed) cls)
+                (setf (find-class 'b2-cls) nil)
+                (let ((inst (make-instance cls)))
+                  (list (class-name cls)
+                        (eq (class-of inst) cls)
+                        (type-of inst)
+                        (progn
+                          (setf (class-name cls) nil)
+                          (eq (type-of inst) cls)))))
+              (list
+               (multiple-value-list (subtypep '(integer 0 5) '(integer 0 10)))
+               (multiple-value-list (subtypep '(or (integer 1 3) (integer 4 6)) '(integer 1 6)))
+               (multiple-value-list (subtypep '(integer 1 10) '(or (integer 1 5) (integer 6 10))))
+               (multiple-value-list (subtypep '(and fixnum (not (eql 0))) 'integer))
+               (multiple-value-list (subtypep '(vector character) 'string))
+               (multiple-value-list (subtypep 'string '(vector character)))
+               (multiple-value-list (subtypep '(simple-array * (2 3)) '(array * (* 3))))
+               (multiple-value-list (subtypep '(and integer symbol) 'nil)))
+              ;; 6. FASL DECLAIM & Pathname literal round-trip
+              (let* ((lsp #P\"/tmp/rucl-b2-fasl.lsp\")
+                     (fasl (make-pathname :type \"fasl\" :defaults lsp)))
+                (with-open-file (s lsp :direction :output :if-exists :supersede)
+                  (write-string \"(declaim (special *b2-fasl-sp*))\" s)
+                  (terpri s)
+                  (write-string \"(defparameter *b2-fasl-pn* #P\\\"/tmp/rucl-b2-lit.txt\\\")\" s)
+                  (terpri s)
+                  (write-string \"(defun b2-fasl-fn () (list *b2-fasl-sp* (pathname-name *b2-fasl-pn*)))\" s)
+                  (terpri s))
+                (prog1
+                    (progn
+                      (compile-file lsp :output-file fasl)
+                      (makunbound '*b2-fasl-pn*)
+                      (fmakunbound 'b2-fasl-fn)
+                      (load fasl)
+                      (let ((*b2-fasl-sp* 77)) (b2-fasl-fn)))
+                  (ignore-errors (delete-file lsp))
+                  (ignore-errors (delete-file fasl))))
+              ;; 7. Dynamic *PACKAGE* read & COMPILE-FILE
+              (let ((*package* (find-package :keyword)))
+                (read-from-string \"b2-kw\"))
+              (let* ((pkg (make-package \"B2-DYN-PKG\" :use '(\"CL\")))
+                     (lsp #P\"/tmp/rucl-b2-dynpkg.lsp\")
+                     (fasl (make-pathname :type \"fasl\" :defaults lsp)))
+                (with-open-file (s lsp :direction :output :if-exists :supersede)
+                  (write-string \"(defun b2-pkg-fn () 123)\" s)
+                  (terpri s))
+                (prog1
+                    (progn
+                      (let ((*package* pkg))
+                        (compile-file lsp :output-file fasl))
+                      (let ((sym (find-symbol \"B2-PKG-FN\" pkg)))
+                        (fmakunbound sym)
+                        (let ((*package* pkg))
+                          (load fasl))
+                        (list (not (null sym)) (funcall sym))))
+                  (ignore-errors (delete-file lsp))
+                  (ignore-errors (delete-file fasl))
+                  (ignore-errors (delete-package pkg)))))
+           (ignore-errors (delete-file p))
+           (ignore-errors (delete-file lp)))))",
+    "(\"ok\" (T \"lp\") :WILD-ERR T :NEWEST T NIL T T (10 T :UPCASE \"16\") \"1,2,3\" \"1,23\" \"Hello World\" \"A|B|C\" \"(1.2)(3.4)\" (\"x=5\" \"\") \"other\" (\"1 item\" \"2 items\" \"1 puppy\" \"2 puppies\") \"(7)\" \"1.25e+1\" \"12.5    \" \"3.50\" \"Space\" \"a    b\" (\"Hi!\" (MORE)) \"Hi\" \"(1 (2 #))\" \"(1 2 ...)\" \"#1=(1 2 . #1#)\" T 42 (\"#2A((1 2) (3 4))\" \"#0A9\") (B2-CLS-RENAMED T B2-CLS-RENAMED T) ((T T) (T T) (T T) (T T) (T T) (NIL T) (T T) (T T)) (77 \"rucl-b2-lit\") :B2-KW (T 123))"
+);
+
+deftest_ansi!(
+    ansi_bootstrap_macros_hygienic_nested_expansions,
+    "(labels ((expand-all (form)
+               (if (atom form)
+                   form
+                   (let ((exp (macroexpand form)))
+                     (if (atom exp)
+                         exp
+                         (cons (car exp) (mapcar #'expand-all (cdr exp))))))))
+       (list
+         ;; Nested PROG1 via macroexpansion must preserve outer first-form value
+         (eval (expand-all '(prog1 10 (prog1 20 30))))
+         ;; Nested OR via macroexpansion must not clobber outer temp
+         (eval (expand-all '(or (or nil 42) 99)))
+         (eval (expand-all '(let ((hit 0))
+                              (list (or (progn (incf hit) nil)
+                                        (or nil (progn (incf hit) 7))
+                                        99)
+                                    hit))))
+         ;; Nested DOLIST via macroexpansion must not clobber outer cursor or go tags,
+         ;; and must bind var to NIL for result-form
+         (eval (expand-all '(let ((pairs nil))
+                              (dolist (x '(1 2) (list x (nreverse pairs)))
+                                (dolist (y '(a b))
+                                  (push (list x y) pairs))))))
+         ;; Nested DOTIMES via macroexpansion must not clobber outer limit or go tags,
+         ;; and must bind var to count for result-form
+         (eval (expand-all '(let ((sum 0))
+                              (dotimes (i 3 (list i sum))
+                                (dotimes (j 4)
+                                  (incf sum (+ (* i 10) j)))))))
+         ;; Negative count DOTIMES returns 0 for var in result-form
+         (eval (expand-all '(dotimes (i -3 i))))
+         ;; Expansion temp bindings must be uninterned gensyms
+         (let ((or-var (caar (cadr (macroexpand-1 '(or a b)))))
+               (p1-var (caar (cadr (macroexpand-1 '(prog1 a b)))))
+               (dl-var (caar (cadr (caddr (macroexpand-1 '(dolist (x xs) x))))))
+               (dt-var (caar (cadr (caddr (macroexpand-1 '(dotimes (i 5) i)))))))
+           (list (null (symbol-package or-var))
+                 (null (symbol-package p1-var))
+                 (null (symbol-package dl-var))
+                 (null (symbol-package dt-var))))))",
+    "(10 42 (7 2) (NIL ((1 A) (1 B) (2 A) (2 B))) (3 138) 0 (T T T T))"
+);
