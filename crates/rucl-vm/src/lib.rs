@@ -13,6 +13,7 @@ pub mod ansi_symbols;
 pub mod asdf;
 pub mod bootstrap;
 pub mod bytecode;
+pub mod debug;
 pub mod debug_info;
 pub mod ecosystem_intrinsics;
 pub mod fasl;
@@ -21,6 +22,12 @@ pub mod loop_expander;
 pub mod quicklisp;
 pub mod sbcl;
 pub use bytecode::{BytecodeChunk, Op};
+pub use debug::{
+    Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_STEP,
+    DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction, DebugBcStack, DebugFrameInfo,
+    DebugLocalVar, DebugRestartInfo, DebuggerFrontend, InspectField, InspectObject, LiveFrame,
+    StepAction, StepState, StickerRecord, TraceConfig, TraceEvent,
+};
 pub use debug_info::{DebugInfo, LocalVarDebug, SourceFile, SourceSpan, SourceTable, XrefIndex};
 
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
@@ -70,6 +77,10 @@ impl LexicalEnv {
 
     pub fn bind_var(&mut self, sym: SymbolId, val: Value) {
         self.vars.push((sym, Rc::new(RefCell::new(val))));
+    }
+
+    pub fn bind_var_rc(&mut self, sym: SymbolId, cell: Rc<RefCell<Value>>) {
+        self.vars.push((sym, cell));
     }
 
     pub fn lookup_var(&self, sym: SymbolId) -> Option<Value> {
@@ -361,6 +372,19 @@ pub enum ControlSignal {
     Throw { tag: Value, value: Value },
     /// `(invoke-restart restart &rest args)` unwinding to `restart-case` / `with-simple-restart`
     InvokeRestart { restart_id: u64, args: Vec<Value> },
+    /// Debugger command: immediately return value(s) from a specific suspended stack frame.
+    DebugReturn {
+        frame_id: u64,
+        value: Value,
+        multiple_values: Vec<Value>,
+    },
+    /// Debugger command: restart a specific suspended stack frame (optionally with edited args).
+    DebugRestart {
+        frame_id: u64,
+        new_args: Option<Vec<Value>>,
+    },
+    /// Debugger command: abort back to debugger `target_level` (0 = top-level REPL).
+    DebugAbort { target_level: u32 },
     /// Structured ANSI Condition with machine-readable Restarts for AI agents!
     Condition(ConditionReport),
 }
@@ -431,6 +455,15 @@ impl std::fmt::Display for ControlSignal {
             Self::Throw { .. } => write!(f, "Unhandled THROW"),
             Self::InvokeRestart { restart_id, .. } => {
                 write!(f, "Unhandled INVOKE-RESTART ({restart_id})")
+            }
+            Self::DebugReturn { frame_id, .. } => {
+                write!(f, "Unhandled DebugReturn ({frame_id})")
+            }
+            Self::DebugRestart { frame_id, .. } => {
+                write!(f, "Unhandled DebugRestart ({frame_id})")
+            }
+            Self::DebugAbort { target_level } => {
+                write!(f, "Debugger aborted to level {target_level}")
             }
             Self::Condition(c) => write!(f, "{}: {}", c.condition_type, c.message),
         }
@@ -529,6 +562,9 @@ pub(crate) enum SpecialOp {
     DoSymbols { mode: DoSymbolsMode },
     WithMutex,
     Declaim,
+    Trace,
+    Untrace,
+    Step,
 }
 
 #[inline]
@@ -627,6 +663,9 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         },
         "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => SpecialOp::WithMutex,
         "DECLAIM" => SpecialOp::Declaim,
+        "TRACE" => SpecialOp::Trace,
+        "UNTRACE" => SpecialOp::Untrace,
+        "STEP" => SpecialOp::Step,
         _ => return None,
     })
 }
@@ -869,6 +908,39 @@ pub struct Vm {
     pub(crate) in_jit_depth: u32,
     /// Adaptive old-gen cons watermark for automatic Major GC at top-level safe points.
     pub(crate) next_major_gc_threshold: usize,
+    /// Bitmask of active debugger hooks (`DEBUG_FLAG_*`); zero on hot paths for zero overhead.
+    pub debug_flags: u32,
+    /// Optional interactive debugger frontend (REPL, Slynk, test driver); cloned per level for re-entrancy.
+    pub debugger_frontend: Option<Rc<dyn DebuggerFrontend>>,
+    /// Current debugger recursion nesting level (`0` = not suspended in debugger).
+    pub debug_level: u32,
+    pub(crate) next_debug_frame_id: u64,
+    /// Unified live dynamic call stack recorded when `debug_flags != 0`.
+    pub(crate) live_frames: Vec<LiveFrame>,
+    /// Stashed Tier-1 bytecode execution stacks when calling out or suspended under `debug_flags != 0`.
+    pub(crate) debug_bc_stacks: Vec<DebugBcStack>,
+    /// Condition types currently guarded by enclosing `HANDLER-CASE` / `IGNORE-ERRORS`.
+    pub(crate) active_handler_case_types: Vec<Value>,
+    /// Guard flag preventing duplicate debugger entry while unwinding an unhandled condition.
+    pub(crate) debug_unwinding: bool,
+    /// Traced functions (`TRACE` / `UNTRACE`).
+    pub traced_functions: HashMap<SymbolId, TraceConfig>,
+    /// Recorded call/return events for `RUCL-DEBUG:TRACE-HISTORY`.
+    pub trace_history: Vec<TraceEvent>,
+    pub(crate) trace_depth: usize,
+    pub(crate) next_trace_id: u64,
+    /// Interactive `STEP` state.
+    pub step_state: StepState,
+    /// Function breakpoints.
+    pub breakpoints: Vec<Breakpoint>,
+    pub(crate) next_breakpoint_id: u64,
+    /// Recorded SLY-style expression stickers (`RUCL-DEBUG:STICK`).
+    pub stickers: Vec<StickerRecord>,
+    pub(crate) next_sticker_id: u64,
+    /// Numbered object presentations `#v1`, `#v2`, ...
+    pub presentations: Vec<Value>,
+    /// Cached `SB-DEBUG:*DEBUG-CONDITION*` symbol ID.
+    pub(crate) sb_debug_cond_sym: Option<SymbolId>,
 }
 
 impl Default for Vm {
@@ -988,6 +1060,25 @@ impl Vm {
             tier0_root_vals: Vec::new(),
             in_jit_depth: 0,
             next_major_gc_threshold: 65_536,
+            debug_flags: 0,
+            debugger_frontend: None,
+            debug_level: 0,
+            next_debug_frame_id: 1,
+            live_frames: Vec::new(),
+            debug_bc_stacks: Vec::new(),
+            active_handler_case_types: Vec::new(),
+            debug_unwinding: false,
+            traced_functions: HashMap::new(),
+            trace_history: Vec::new(),
+            trace_depth: 0,
+            next_trace_id: 1,
+            step_state: StepState::default(),
+            breakpoints: Vec::new(),
+            next_breakpoint_id: 1,
+            stickers: Vec::new(),
+            next_sticker_id: 1,
+            presentations: Vec::new(),
+            sb_debug_cond_sym: None,
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1130,9 +1221,56 @@ impl Vm {
         Ok(target)
     }
 
+    fn format_reader_expansion(&self, val: Value) -> String {
+        match val.tag() {
+            Tag::Symbol => {
+                let sym = SymbolId(val.as_symbol_raw().unwrap());
+                let entry = self.heap.symbols.get(sym);
+                let cur_pkg = self.heap.symbols.current_pkg;
+                let is_accessible = entry.package == cur_pkg
+                    || entry.package == self.heap.symbols.cl_pkg
+                    || entry.package == self.heap.symbols.keyword_pkg;
+                if is_accessible {
+                    self.heap.prin1(val)
+                } else {
+                    let pkg_name = self.heap.symbols.package_name(entry.package);
+                    format!("{pkg_name}::{}", entry.name)
+                }
+            }
+            Tag::Cons => {
+                let mut out = String::from("(");
+                let mut cur = val;
+                let mut first = true;
+                while let Some(cid) = cur.as_cons() {
+                    if !first {
+                        out.push(' ');
+                    }
+                    first = false;
+                    out.push_str(&self.format_reader_expansion(self.heap.conses.car(cid)));
+                    cur = self.heap.conses.cdr(cid);
+                }
+                if !cur.is_nil() {
+                    out.push_str(" . ");
+                    out.push_str(&self.format_reader_expansion(cur));
+                }
+                out.push(')');
+                out
+            }
+            _ => self.heap.prin1(val),
+        }
+    }
+
     /// Expand any user-registered `set-macro-character` / `set-dispatch-macro-character` reader macros in `src`.
     pub fn preprocess_reader_macros(&mut self, src: &str) -> Result<String, ControlSignal> {
         if self.reader_macros.is_empty() && self.dispatch_reader_macros.is_empty() {
+            return Ok(src.to_string());
+        }
+        if self.reader_macros.is_empty()
+            && self
+                .dispatch_reader_macros
+                .keys()
+                .all(|&(dc, _)| !src.contains(dc))
+        {
             return Ok(src.to_string());
         }
         let chars: Vec<char> = src.chars().collect();
@@ -1169,12 +1307,12 @@ impl Vm {
                 }
                 continue;
             }
-            if !self.dispatch_reader_macros.is_empty() {
+            if self.dispatch_reader_macros.keys().any(|&(dc, _)| dc == c) {
                 let mut j = i + 1;
                 let mut arg_val: Option<i64> = None;
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     let d = i64::from(chars[j] as u8 - b'0');
-                    arg_val = Some(arg_val.unwrap_or(0) * 10 + d);
+                    arg_val = Some(arg_val.unwrap_or(0).saturating_mul(10).saturating_add(d));
                     j += 1;
                 }
                 if j < chars.len()
@@ -1201,7 +1339,7 @@ impl Vm {
                     let mut env = LexicalEnv::new();
                     let expanded =
                         self.apply_function(macro_fn, &[stream_val, sub_val, arg_v], &mut env)?;
-                    out.push_str(&self.heap.prin1(expanded));
+                    out.push_str(&self.format_reader_expansion(expanded));
                     continue;
                 }
             }
@@ -1220,7 +1358,7 @@ impl Vm {
                 let ch_val = Value::from_char(c);
                 let mut env = LexicalEnv::new();
                 let expanded = self.apply_function(macro_fn, &[stream_val, ch_val], &mut env)?;
-                out.push_str(&self.heap.prin1(expanded));
+                out.push_str(&self.format_reader_expansion(expanded));
                 continue;
             }
             out.push(c);
@@ -1231,7 +1369,9 @@ impl Vm {
 
     /// Evaluate a single top-level form under the active `SB-EXT:*EVALUATOR-MODE*`.
     pub fn eval_toplevel(&mut self, mut raw_form: Value) -> Result<Value, ControlSignal> {
-        if self.eval_depth == 0 {
+        let is_top = self.eval_depth == 0;
+        if is_top {
+            self.debug_unwinding = false;
             if self.heap.conses.nursery_is_full() {
                 self.collect_minor_gc_with_extra(&mut [&mut raw_form]);
             }
@@ -1260,8 +1400,17 @@ impl Vm {
             });
         let saved_root_vals = self.tier0_root_vals.len();
         self.tier0_root_vals.push(raw_form);
-        let res = self.eval_toplevel_inner(raw_form);
+        let res = match self.eval_toplevel_inner(raw_form) {
+            Ok(v) => Ok(v),
+            Err(ControlSignal::Condition(rep)) if self.debug_flags != 0 && !self.debug_unwinding => {
+                self.maybe_debug_condition(rep)
+            }
+            Err(other) => Err(other),
+        };
         self.tier0_root_vals.truncate(saved_root_vals);
+        if is_top {
+            self.debug_unwinding = false;
+        }
         res
     }
 
@@ -3139,9 +3288,12 @@ impl Vm {
     ) -> Result<Value, ConditionReport> {
         let snap = self.heap.snapshot();
         let prev_fuel = self.fuel_remaining;
+        let prev_dbg_flags = self.debug_flags;
+        self.debug_flags &= !DEBUG_FLAG_ON_ERROR;
         self.fuel_remaining = Some(max_steps);
         let res = self.eval_str(src);
         self.fuel_remaining = prev_fuel;
+        self.debug_flags = prev_dbg_flags;
 
         match res {
             Ok(val) => {
@@ -3434,9 +3586,19 @@ impl Vm {
                 });
             self.tier0_root_vals.push(form);
         }
+        let stepped = if self.debug_flags != 0 && self.step_state.active {
+            self.maybe_step_before_eval(form)?;
+            self.step_state.depth += 1;
+            true
+        } else {
+            false
+        };
         self.eval_depth += 1;
         let res = self.eval_inner(form, env);
         self.eval_depth -= 1;
+        if stepped {
+            self.step_state.depth = self.step_state.depth.saturating_sub(1);
+        }
         self.tier0_root_vals.truncate(saved_root_vals);
         res
     }
@@ -3831,9 +3993,15 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                match self.eval_body(&args, env) {
+                let err_sym = self.heap.symbols.intern_cl("ERROR");
+                let saved_hc = self.active_handler_case_types.len();
+                self.active_handler_case_types.push(err_sym);
+                let body_res = self.eval_body(&args, env);
+                self.active_handler_case_types.truncate(saved_hc);
+                match body_res {
                     Ok(v) => Ok(v),
                     Err(ControlSignal::Condition(rep)) => {
+                        self.debug_unwinding = false;
                         let cond_val = self.condition_value_for_report(&rep);
                         self.multiple_values = vec![Value::NIL, cond_val];
                         Ok(Value::NIL)
@@ -3920,6 +4088,9 @@ impl Vm {
                 }
                 self.eval_progn(body, env)
             }
+            Some(SpecialOp::Trace) => self.eval_trace(tail, form),
+            Some(SpecialOp::Untrace) => self.eval_untrace(tail, form),
+            Some(SpecialOp::Step) => self.eval_step(tail, env, form),
             None => unreachable!(),
         }
     }
@@ -5791,8 +5962,11 @@ impl Vm {
         }
         let protected_res = self.eval(args[0], env);
         let saved_mv = self.multiple_values.clone();
+        let saved_unwinding = self.debug_unwinding;
+        self.debug_unwinding = false;
         // Always run cleanup forms even if `protected_res` triggered `return-from`, `go`, `throw`, or `error`!
         let _ = self.eval_body(&args[1..], env)?;
+        self.debug_unwinding = saved_unwinding;
         self.multiple_values = saved_mv;
         protected_res
     }
@@ -6082,6 +6256,26 @@ impl Vm {
     ) -> Result<ConditionReport, ControlSignal> {
         match sig {
             ControlSignal::Condition(mut rep) => {
+                if !rep.handlers_invoked {
+                    let bos_sym = self
+                        .heap
+                        .symbols
+                        .find_in(self.heap.symbols.cl_pkg, "*BREAK-ON-SIGNALS*");
+                    let bos_val = bos_sym.map_or(Value::NIL, |s| self.heap.symbols.get(s).value);
+                    if !bos_val.is_nil()
+                        && bos_val != Value::UNBOUND
+                        && self.condition_matches_type(&rep, bos_val).unwrap_or(false)
+                    {
+                        if let Some(sym) = bos_sym {
+                            self.heap.symbols.get_mut(sym).value = Value::NIL;
+                        }
+                        let brk_res = self.invoke_debugger(rep.clone(), true);
+                        if let Some(sym) = bos_sym {
+                            self.heap.symbols.get_mut(sym).value = bos_val;
+                        }
+                        brk_res?;
+                    }
+                }
                 self.invoke_dynamic_handlers(&mut rep, 0)?;
                 Ok(rep)
             }
@@ -6094,9 +6288,14 @@ impl Vm {
         args: &[Value],
         form: Value,
     ) -> Result<(), ControlSignal> {
-        let sig = self.signal_condition_datum(args, form);
-        let rep = self.dispatch_condition_signal(sig)?;
-        Err(ControlSignal::Condition(rep))
+        self.debug_unwinding = false;
+        match self.signal_condition_datum(args, form) {
+            ControlSignal::Condition(rep) => {
+                let _ = self.maybe_debug_condition(rep)?;
+                Ok(())
+            }
+            other => Err(other),
+        }
     }
 
     fn alloc_restart_value(&mut self, restart: &ActiveRestart) -> Value {
@@ -6207,9 +6406,20 @@ impl Vm {
         if args.is_empty() {
             return Ok(Value::NIL);
         }
-        match self.eval(args[0], env) {
+        let saved_hc = self.active_handler_case_types.len();
+        for &clause in &args[1..] {
+            if let Ok(parts) = self.heap.list_to_vec(clause)
+                && !parts.is_empty()
+            {
+                self.active_handler_case_types.push(parts[0]);
+            }
+        }
+        let try_res = self.eval(args[0], env);
+        self.active_handler_case_types.truncate(saved_hc);
+        match try_res {
             Ok(v) => Ok(v),
             Err(ControlSignal::Condition(rep)) => {
+                self.debug_unwinding = false;
                 for &clause in &args[1..] {
                     let parts = self
                         .heap
@@ -13416,8 +13626,14 @@ impl Vm {
         if parts.len() <= 2 {
             let msg = format!("The assertion {} failed.", self.heap.prin1(parts[0]));
             let sig = self.make_error("SIMPLE-ERROR", &msg, form);
-            let rep = self.dispatch_condition_signal(sig)?;
-            return Err(ControlSignal::Condition(rep));
+            return match sig {
+                ControlSignal::Condition(rep) => {
+                    self.debug_unwinding = false;
+                    let _ = self.maybe_debug_condition(rep)?;
+                    Ok(Value::NIL)
+                }
+                other => Err(other),
+            };
         }
         let mut datum_args = Vec::with_capacity(parts.len() - 2);
         for &expr in &parts[2..] {
@@ -14069,18 +14285,35 @@ impl Vm {
             ));
         };
 
+        let fn_sym_opt = func.as_symbol_raw().map(SymbolId);
+
         match kind {
             0 => {
                 // Automatic Hot-Function Tier Promotion (Tier-0 AST -> Tier-1 Bytecode on 1st call)
                 let c_idx = idx as usize;
-                if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
+                let step_active = (self.debug_flags & DEBUG_FLAG_STEP) != 0;
+                if !step_active && let Some(bc_idx) = self.closures[c_idx].compiled_bc {
+                    if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                        let sym = fn_sym_opt.or(self.closures[c_idx].name);
+                        let tent = self.debug_call_enter(sym, args)?;
+                        let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
+                        self.debug_call_exit(sym, tent, &res);
+                        return res;
+                    }
                     return self.exec_bytecode_closure_idx(idx, bc_idx, args);
                 }
-                if self.evaluator_mode() != EvaluatorMode::Interpret {
+                if !step_active && self.evaluator_mode() != EvaluatorMode::Interpret {
                     self.closures[c_idx].call_count += 1;
                     if self.closures[c_idx].call_count == 1
                         && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
                     {
+                        if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                            let sym = fn_sym_opt.or(self.closures[c_idx].name);
+                            let tent = self.debug_call_enter(sym, args)?;
+                            let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
+                            self.debug_call_exit(sym, tent, &res);
+                            return res;
+                        }
                         return self.exec_bytecode_closure_idx(idx, bc_idx, args);
                     }
                 }
@@ -14088,45 +14321,161 @@ impl Vm {
                 // Lexical Closure (Tier-0 AST Interpreter)
                 let closure_name = self.closures[c_idx].name;
                 let closure_body = Rc::clone(&self.closures[c_idx].body);
-                let mut call_env = self.closures[c_idx].env.clone();
                 let nullary = self.closures[c_idx].params.is_empty();
-                let mut dynamic_restores = Vec::new();
                 let closure_specials = self.collect_declared_specials(&closure_body);
-                let saved_specials_len = call_env.local_specials.len();
-                for sym in &closure_specials {
-                    call_env.push_local_special(*sym, usize::MAX);
-                }
-                if nullary {
-                    if !args.is_empty() {
-                        return Err(self.make_error(
-                            "PROGRAM-ERROR",
-                            &format!(
-                                "Too many arguments ({}) supplied to 0-arg function",
-                                args.len()
-                            ),
+
+                if self.debug_flags == 0 {
+                    let mut call_env = self.closures[c_idx].env.clone();
+                    let mut dynamic_restores = Vec::new();
+                    let saved_specials_len = call_env.local_specials.len();
+                    for sym in &closure_specials {
+                        call_env.push_local_special(*sym, usize::MAX);
+                    }
+                    if nullary {
+                        if !args.is_empty() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                &format!(
+                                    "Too many arguments ({}) supplied to 0-arg function",
+                                    args.len()
+                                ),
+                                func,
+                            ));
+                        }
+                    } else {
+                        let params = Rc::clone(&self.closures[c_idx].params);
+                        if let Err(e) = self.bind_lambda_list(
+                            &params,
+                            args,
+                            &mut call_env,
+                            &mut dynamic_restores,
                             func,
-                        ));
+                        ) {
+                            self.restore_dynamic_vars(dynamic_restores);
+                            return Err(e);
+                        }
                     }
-                } else {
-                    let params = Rc::clone(&self.closures[c_idx].params);
-                    if let Err(e) = self.bind_lambda_list(
-                        &params,
-                        args,
+                    call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
+                    return self.exec_closure_body(
+                        closure_name,
+                        &closure_body,
                         &mut call_env,
-                        &mut dynamic_restores,
-                        func,
-                    ) {
-                        self.restore_dynamic_vars(dynamic_restores);
-                        return Err(e);
+                        dynamic_restores,
+                    );
+                }
+
+                // Debug-instrumented Tier-0 closure frame with live locals, breakpoints, trace, return & retry
+                let mut cur_args = args.to_vec();
+                loop {
+                    let mut call_env = self.closures[c_idx].env.clone();
+                    let mut dynamic_restores = Vec::new();
+                    let saved_specials_len = call_env.local_specials.len();
+                    for sym in &closure_specials {
+                        call_env.push_local_special(*sym, usize::MAX);
+                    }
+                    if nullary {
+                        if !cur_args.is_empty() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                &format!(
+                                    "Too many arguments ({}) supplied to 0-arg function",
+                                    cur_args.len()
+                                ),
+                                func,
+                            ));
+                        }
+                    } else {
+                        let params = Rc::clone(&self.closures[c_idx].params);
+                        if let Err(e) = self.bind_lambda_list(
+                            &params,
+                            &cur_args,
+                            &mut call_env,
+                            &mut dynamic_restores,
+                            func,
+                        ) {
+                            self.restore_dynamic_vars(dynamic_restores);
+                            return Err(e);
+                        }
+                    }
+                    call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
+
+                    let frame_id = self.next_frame_id();
+                    let sym_opt = closure_name.or(fn_sym_opt);
+                    let fn_name = sym_opt.map_or_else(
+                        || "#<LAMBDA>".to_string(),
+                        |s| self.symbol_display_name(s),
+                    );
+                    let span = self.source_table.closure_spans.get(&(idx)).copied();
+                    self.live_frames.push(LiveFrame::Tier0 {
+                        frame_id,
+                        fn_sym: sym_opt,
+                        fn_name,
+                        args: cur_args.clone(),
+                        env_vars: call_env.var_entries().to_vec(),
+                        span,
+                    });
+
+                    let mut res = match self.debug_call_enter(sym_opt, &cur_args) {
+                        Ok(tent) => {
+                            let r = self.exec_closure_body(
+                                closure_name,
+                                &closure_body,
+                                &mut call_env,
+                                dynamic_restores,
+                            );
+                            self.debug_call_exit(sym_opt, tent, &r);
+                            r
+                        }
+                        Err(sig) => {
+                            self.restore_dynamic_vars(dynamic_restores);
+                            Err(sig)
+                        }
+                    };
+
+                    if !self.debug_unwinding && matches!(res, Err(ControlSignal::Condition(_))) {
+                        if let Err(ControlSignal::Condition(rep)) = res {
+                            res = self.maybe_debug_condition(rep);
+                        }
+                    }
+
+                    self.live_frames.pop();
+
+                    match res {
+                        Err(ControlSignal::DebugReturn {
+                            frame_id: target_fid,
+                            value,
+                            multiple_values,
+                        }) if target_fid == frame_id => {
+                            self.multiple_values = multiple_values;
+                            return Ok(value);
+                        }
+                        Err(ControlSignal::DebugRestart {
+                            frame_id: target_fid,
+                            new_args,
+                        }) if target_fid == frame_id => {
+                            if let Some(na) = new_args {
+                                cur_args = na;
+                            }
+                            if let Some(sym) = sym_opt {
+                                let cur_global = self.heap.symbols.get(sym).function;
+                                if cur_global != Value::UNBOUND && cur_global != resolved_func {
+                                    return self.apply_function(cur_global, &cur_args, caller_env);
+                                }
+                            }
+                        }
+                        other => return other,
                     }
                 }
-                call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
-                self.exec_closure_body(closure_name, &closure_body, &mut call_env, dynamic_restores)
             }
             1 => {
                 // Builtin Rust Primitive
                 let (_, f) = self.builtins[idx as usize];
-                if idx == self.gc_builtin_idx {
+                let tent = if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                    self.debug_call_enter(fn_sym_opt, args)?
+                } else {
+                    (None, None)
+                };
+                let res = if idx == self.gc_builtin_idx {
                     let saved_t0 = self.tier0_root_cells.len();
                     for (_, rc) in caller_env.var_entries() {
                         self.tier0_root_cells.push(Rc::clone(rc));
@@ -14137,11 +14486,23 @@ impl Vm {
                 } else {
                     let _ = caller_env;
                     f(self, args)
+                };
+                if tent.0.is_some() {
+                    self.debug_call_exit(fn_sym_opt, tent, &res);
                 }
+                res
             }
             2 => {
                 // Compiled Tier-1 Bytecode Function!
-                self.exec_bytecode_idx(idx, args)
+                if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                    let sym = fn_sym_opt.or(self.bytecode_chunks[idx as usize].name);
+                    let tent = self.debug_call_enter(sym, args)?;
+                    let res = self.exec_bytecode_idx(idx, args);
+                    self.debug_call_exit(sym, tent, &res);
+                    res
+                } else {
+                    self.exec_bytecode_idx(idx, args)
+                }
             }
             3 => {
                 // Full CLOS Generic Function Dispatch with inline ClassId cache!
@@ -22150,6 +22511,7 @@ impl Vm {
         });
 
         self.register_sbcl_compat_packages();
+        self.register_debug_builtins();
         self.register_ecosystem_intrinsics();
     }
 

@@ -7896,7 +7896,8 @@ impl Vm {
         chunk: &BytecodeChunk,
         initial_args: &[Value],
     ) -> Result<Value, ControlSignal> {
-        if self.fuel_remaining.is_none()
+        if self.debug_flags == 0
+            && self.fuel_remaining.is_none()
             && chunk.has_loop
             && jit_min_max_arity(chunk).is_some()
             && !chunk.has_prologue_box
@@ -8185,7 +8186,7 @@ impl Vm {
         closure_idx: Option<u32>,
         args: &[Value],
     ) -> Option<Result<Value, ControlSignal>> {
-        if self.fuel_remaining.is_some() {
+        if self.fuel_remaining.is_some() || self.debug_flags != 0 {
             return None;
         }
         let chunk_meta = &self.bytecode_chunks[bc_idx as usize];
@@ -9558,10 +9559,336 @@ impl Vm {
         let mut cur_closure: Option<u32> = init_closure;
         let mut frame_base: usize = 0;
         let mut pc: usize = 0;
+        let mut dbg_frames: Vec<(u64, Vec<Value>)> = Vec::new();
+        let mut cur_frame_id: u64 = if self.debug_flags != 0 {
+            self.next_frame_id()
+        } else {
+            0
+        };
+        let mut cur_args: Vec<Value> = if self.debug_flags != 0 {
+            stack[..init_argc.min(stack.len())].to_vec()
+        } else {
+            Vec::new()
+        };
         if let Some(bi) = cur_slot {
-            self.enter_chunk_frame(stack, 0, init_argc, bi, Value::NIL)?;
+            if self.debug_flags != 0 {
+                let stashed = crate::DebugBcStack {
+                    stack: std::mem::take(stack),
+                    frames: std::mem::take(frames),
+                    dbg_frames: std::mem::take(&mut dbg_frames),
+                    cur_slot,
+                    cur_closure,
+                    frame_base,
+                    pc,
+                    cur_frame_id,
+                    cur_args: std::mem::take(&mut cur_args),
+                };
+                self.push_live_bc_stack(stashed);
+                let mut tmp_stack = self.debug_bc_stacks.last_mut().unwrap().stack.clone();
+                let prep_res = self.enter_chunk_frame(&mut tmp_stack, 0, init_argc, bi, Value::NIL);
+                let restored = self.pop_live_bc_stack();
+                *stack = restored.stack;
+                *frames = restored.frames;
+                dbg_frames = restored.dbg_frames;
+                cur_args = restored.cur_args;
+                match prep_res {
+                    Ok(()) => *stack = tmp_stack,
+                    Err(ControlSignal::Condition(rep)) if !self.debug_unwinding => {
+                        let stashed2 = crate::DebugBcStack {
+                            stack: std::mem::take(stack),
+                            frames: std::mem::take(frames),
+                            dbg_frames: std::mem::take(&mut dbg_frames),
+                            cur_slot,
+                            cur_closure,
+                            frame_base,
+                            pc,
+                            cur_frame_id,
+                            cur_args: std::mem::take(&mut cur_args),
+                        };
+                        self.push_live_bc_stack(stashed2);
+                        let d_res = self.maybe_debug_condition(rep);
+                        let restored2 = self.pop_live_bc_stack();
+                        *stack = restored2.stack;
+                        *frames = restored2.frames;
+                        dbg_frames = restored2.dbg_frames;
+                        cur_args = restored2.cur_args;
+                        d_res?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.enter_chunk_frame(stack, 0, init_argc, bi, Value::NIL)?;
+            }
         }
 
+        loop {
+            let mut sig = match self.exec_bytecode_fast_loop(
+                root_chunk,
+                &mut cur_slot,
+                &mut cur_closure,
+                &mut frame_base,
+                &mut pc,
+                &mut cur_frame_id,
+                &mut cur_args,
+                stack,
+                frames,
+                &mut dbg_frames,
+                dyn_saves,
+            ) {
+                Ok(v) => return Ok(v),
+                Err(s) => s,
+            };
+
+            if self.debug_flags == 0 {
+                return Err(sig);
+            }
+
+            if let ControlSignal::Condition(rep) = sig {
+                if self.debug_unwinding {
+                    return Err(ControlSignal::Condition(rep));
+                }
+                let stashed = crate::DebugBcStack {
+                    stack: std::mem::take(stack),
+                    frames: std::mem::take(frames),
+                    dbg_frames: std::mem::take(&mut dbg_frames),
+                    cur_slot,
+                    cur_closure,
+                    frame_base,
+                    pc,
+                    cur_frame_id,
+                    cur_args: std::mem::take(&mut cur_args),
+                };
+                self.push_live_bc_stack(stashed);
+                let dbg_res = self.maybe_debug_condition(rep);
+                let restored = self.pop_live_bc_stack();
+                *stack = restored.stack;
+                *frames = restored.frames;
+                dbg_frames = restored.dbg_frames;
+                cur_slot = restored.cur_slot;
+                cur_closure = restored.cur_closure;
+                frame_base = restored.frame_base;
+                pc = restored.pc;
+                cur_frame_id = restored.cur_frame_id;
+                cur_args = restored.cur_args;
+                match dbg_res {
+                    Ok(v) => {
+                        stack.push(v);
+                        continue;
+                    }
+                    Err(new_sig) => sig = new_sig,
+                }
+            }
+
+            match sig {
+                ControlSignal::DebugReturn {
+                    frame_id: target_fid,
+                    value,
+                    multiple_values,
+                } => {
+                    let match_pos = if cur_frame_id == target_fid {
+                        Some(frames.len())
+                    } else {
+                        dbg_frames.iter().rposition(|&(fid, _)| fid == target_fid)
+                    };
+                    let Some(target_depth) = match_pos else {
+                        return Err(ControlSignal::DebugReturn {
+                            frame_id: target_fid,
+                            value,
+                            multiple_values,
+                        });
+                    };
+                    while frames.len() > target_depth {
+                        let d = frames.len();
+                        while dyn_saves.last().is_some_and(|e| e.2 >= d) {
+                            let (sym, old_val, _) = dyn_saves.pop().unwrap();
+                            self.heap.symbols.get_mut(sym).value = old_val;
+                        }
+                        if let Some((_ret_slot, _ret_pc, caller_base, _caller_closure)) = frames.pop()
+                        {
+                            frame_base = caller_base;
+                            let _ = dbg_frames.pop();
+                        }
+                    }
+                    let d = frames.len();
+                    while dyn_saves.last().is_some_and(|e| e.2 >= d) {
+                        let (sym, old_val, _) = dyn_saves.pop().unwrap();
+                        self.heap.symbols.get_mut(sym).value = old_val;
+                    }
+                    self.multiple_values = multiple_values;
+                    stack.truncate(frame_base);
+                    if let Some((ret_slot, ret_pc, caller_base, caller_closure)) = frames.pop() {
+                        stack.push(value);
+                        cur_slot = ret_slot;
+                        cur_closure = caller_closure;
+                        pc = ret_pc;
+                        frame_base = caller_base;
+                        if let Some((fid, fargs)) = dbg_frames.pop() {
+                            cur_frame_id = fid;
+                            cur_args = fargs;
+                        }
+                        continue;
+                    }
+                    return Ok(value);
+                }
+                ControlSignal::DebugRestart {
+                    frame_id: target_fid,
+                    new_args,
+                } => {
+                    let match_pos = if cur_frame_id == target_fid {
+                        Some(frames.len())
+                    } else {
+                        dbg_frames.iter().rposition(|&(fid, _)| fid == target_fid)
+                    };
+                    let Some(target_depth) = match_pos else {
+                        return Err(ControlSignal::DebugRestart {
+                            frame_id: target_fid,
+                            new_args,
+                        });
+                    };
+                    while frames.len() > target_depth {
+                        let d = frames.len();
+                        while dyn_saves.last().is_some_and(|e| e.2 >= d) {
+                            let (sym, old_val, _) = dyn_saves.pop().unwrap();
+                            self.heap.symbols.get_mut(sym).value = old_val;
+                        }
+                        if let Some((_ret_slot, _ret_pc, caller_base, _caller_closure)) = frames.pop()
+                        {
+                            frame_base = caller_base;
+                            let _ = dbg_frames.pop();
+                        }
+                    }
+                    let d = frames.len();
+                    while dyn_saves.last().is_some_and(|e| e.2 >= d) {
+                        let (sym, old_val, _) = dyn_saves.pop().unwrap();
+                        self.heap.symbols.get_mut(sym).value = old_val;
+                    }
+                    let restart_args = new_args.unwrap_or_else(|| cur_args.clone());
+                    let sym_opt = cur_slot
+                        .and_then(|bi| self.bytecode_chunks.get(bi as usize).and_then(|c| c.name));
+                    let new_global_fn = sym_opt.and_then(|sym| {
+                        let gf = self.heap.symbols.get(sym).function;
+                        if gf == Value::UNBOUND {
+                            return None;
+                        }
+                        let cur_fn = cur_closure
+                            .map(|ci| Value::from_function(0, ci))
+                            .or_else(|| cur_slot.map(|bi| Value::from_function(2, bi)));
+                        if Some(gf) != cur_fn {
+                            Some(gf)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(new_fn) = new_global_fn {
+                        stack.truncate(frame_base);
+                        let stashed = crate::DebugBcStack {
+                            stack: std::mem::take(stack),
+                            frames: std::mem::take(frames),
+                            dbg_frames: std::mem::take(&mut dbg_frames),
+                            cur_slot,
+                            cur_closure,
+                            frame_base,
+                            pc,
+                            cur_frame_id,
+                            cur_args: std::mem::take(&mut cur_args),
+                        };
+                        self.push_live_bc_stack(stashed);
+                        let mut tmp_env = LexicalEnv::new();
+                        let res = self.apply_function(new_fn, &restart_args, &mut tmp_env);
+                        let restored = self.pop_live_bc_stack();
+                        *stack = restored.stack;
+                        *frames = restored.frames;
+                        dbg_frames = restored.dbg_frames;
+                        cur_slot = restored.cur_slot;
+                        cur_closure = restored.cur_closure;
+                        frame_base = restored.frame_base;
+                        pc = restored.pc;
+                        cur_frame_id = restored.cur_frame_id;
+                        cur_args = restored.cur_args;
+                        if let Err(e) = res {
+                            if let ControlSignal::Condition(rep) = e {
+                                if self.debug_unwinding {
+                                    return Err(ControlSignal::Condition(rep));
+                                }
+                                let stashed2 = crate::DebugBcStack {
+                                    stack: std::mem::take(stack),
+                                    frames: std::mem::take(frames),
+                                    dbg_frames: std::mem::take(&mut dbg_frames),
+                                    cur_slot,
+                                    cur_closure,
+                                    frame_base,
+                                    pc,
+                                    cur_frame_id,
+                                    cur_args: std::mem::take(&mut cur_args),
+                                };
+                                self.push_live_bc_stack(stashed2);
+                                let d_res = self.maybe_debug_condition(rep);
+                                let restored2 = self.pop_live_bc_stack();
+                                *stack = restored2.stack;
+                                *frames = restored2.frames;
+                                let _ = (
+                                    restored2.dbg_frames,
+                                    restored2.cur_slot,
+                                    restored2.cur_closure,
+                                    restored2.frame_base,
+                                    restored2.pc,
+                                    restored2.cur_frame_id,
+                                    restored2.cur_args,
+                                );
+                                return d_res;
+                            }
+                            return Err(e);
+                        }
+                        let val = res.unwrap();
+                        if let Some((ret_slot, ret_pc, caller_base, caller_closure)) = frames.pop()
+                        {
+                            stack.push(val);
+                            cur_slot = ret_slot;
+                            cur_closure = caller_closure;
+                            pc = ret_pc;
+                            frame_base = caller_base;
+                            if let Some((fid, fargs)) = dbg_frames.pop() {
+                                cur_frame_id = fid;
+                                cur_args = fargs;
+                            }
+                            continue;
+                        }
+                        return Ok(val);
+                    }
+                    stack.truncate(frame_base);
+                    stack.extend_from_slice(&restart_args);
+                    if let Some(bi) = cur_slot {
+                        self.enter_chunk_frame(
+                            stack,
+                            frame_base,
+                            restart_args.len(),
+                            bi,
+                            Value::NIL,
+                        )?;
+                    }
+                    cur_args = restart_args;
+                    pc = 0;
+                }
+                other => return Err(other),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bytecode_fast_loop(
+        &mut self,
+        root_chunk: Option<&BytecodeChunk>,
+        cur_slot_ref: &mut Option<u32>,
+        cur_closure_ref: &mut Option<u32>,
+        frame_base_ref: &mut usize,
+        pc_ref: &mut usize,
+        cur_frame_id_ref: &mut u64,
+        cur_args_ref: &mut Vec<Value>,
+        stack: &mut Vec<Value>,
+        frames: &mut Vec<crate::BcFrame>,
+        dbg_frames: &mut Vec<(u64, Vec<Value>)>,
+        dyn_saves: &mut Vec<(SymbolId, Value, usize)>,
+    ) -> Result<Value, ControlSignal> {
         macro_rules! bc_try_call {
             ($expr:expr) => {
                 match $expr {
@@ -9571,10 +9898,10 @@ impl Vm {
                             name,
                             value,
                             root_chunk,
-                            &mut cur_slot,
-                            &mut cur_closure,
-                            &mut frame_base,
-                            &mut pc,
+                            cur_slot_ref,
+                            cur_closure_ref,
+                            frame_base_ref,
+                            pc_ref,
                             stack,
                             frames,
                             dyn_saves,
@@ -9588,7 +9915,45 @@ impl Vm {
             };
         }
 
+        macro_rules! bc_stash_call {
+            ($call:expr) => {{
+                let r = if self.debug_flags != 0 {
+                    let stashed = crate::DebugBcStack {
+                        stack: std::mem::take(stack),
+                        frames: std::mem::take(frames),
+                        dbg_frames: std::mem::take(dbg_frames),
+                        cur_slot: *cur_slot_ref,
+                        cur_closure: *cur_closure_ref,
+                        frame_base: *frame_base_ref,
+                        pc: *pc_ref,
+                        cur_frame_id: *cur_frame_id_ref,
+                        cur_args: std::mem::take(cur_args_ref),
+                    };
+                    self.push_live_bc_stack(stashed);
+                    let res = $call;
+                    let restored = self.pop_live_bc_stack();
+                    *stack = restored.stack;
+                    *frames = restored.frames;
+                    *dbg_frames = restored.dbg_frames;
+                    *cur_slot_ref = restored.cur_slot;
+                    *cur_closure_ref = restored.cur_closure;
+                    *frame_base_ref = restored.frame_base;
+                    *pc_ref = restored.pc;
+                    *cur_frame_id_ref = restored.cur_frame_id;
+                    *cur_args_ref = restored.cur_args;
+                    res
+                } else {
+                    $call
+                };
+                bc_try_call!(r)
+            }};
+        }
+
         loop {
+            let cur_slot = *cur_slot_ref;
+            let cur_closure = *cur_closure_ref;
+            let frame_base = *frame_base_ref;
+            let pc = *pc_ref;
             let op = match cur_slot {
                 None => {
                     root_chunk
@@ -9597,7 +9962,8 @@ impl Vm {
                 }
                 Some(idx) => self.bytecode_chunks[idx as usize].code[pc],
             };
-            pc += 1;
+            *pc_ref = pc + 1;
+            let pc = pc + 1;
             match op {
                 Op::Const(idx) => {
                     let val = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, idx);
@@ -9732,23 +10098,23 @@ impl Vm {
                     stack.push(Value::from_function(0, c_idx));
                 }
                 Op::Jump(target) => {
-                    self.bc_jump_to(target, &mut pc)?;
+                    self.bc_jump_to(target, pc_ref)?;
                 }
                 Op::JumpIfNil(target) => {
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_nil() {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfTruthy(target) => {
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_truthy() {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfBound { slot, target } => {
                     if stack[frame_base + slot as usize] != Value::UNBOUND {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::Add2 => {
@@ -9875,28 +10241,28 @@ impl Vm {
                     let a = stack[frame_base + lhs as usize];
                     let b = stack[frame_base + rhs as usize];
                     if !self.bc_cmp(a, b, CmpKind::Le)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotLtLocal { lhs, rhs, target } => {
                     let a = stack[frame_base + lhs as usize];
                     let b = stack[frame_base + rhs as usize];
                     if !self.bc_cmp(a, b, CmpKind::Lt)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotGeLocal { lhs, rhs, target } => {
                     let a = stack[frame_base + lhs as usize];
                     let b = stack[frame_base + rhs as usize];
                     if !self.bc_cmp(a, b, CmpKind::Ge)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotGtLocal { lhs, rhs, target } => {
                     let a = stack[frame_base + lhs as usize];
                     let b = stack[frame_base + rhs as usize];
                     if !self.bc_cmp(a, b, CmpKind::Gt)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotLeLocalConst {
@@ -9907,7 +10273,7 @@ impl Vm {
                     let a = stack[frame_base + lhs as usize];
                     let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
                     if !self.bc_cmp(a, b, CmpKind::Le)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotLtLocalConst {
@@ -9918,7 +10284,7 @@ impl Vm {
                     let a = stack[frame_base + lhs as usize];
                     let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
                     if !self.bc_cmp(a, b, CmpKind::Lt)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotGeLocalConst {
@@ -9929,7 +10295,7 @@ impl Vm {
                     let a = stack[frame_base + lhs as usize];
                     let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
                     if !self.bc_cmp(a, b, CmpKind::Ge)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfNotGtLocalConst {
@@ -9940,7 +10306,7 @@ impl Vm {
                     let a = stack[frame_base + lhs as usize];
                     let b = chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, const_idx);
                     if !self.bc_cmp(a, b, CmpKind::Gt)? {
-                        self.bc_jump_to(target, &mut pc)?;
+                        self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::Eq2 => {
@@ -10060,10 +10426,43 @@ impl Vm {
                         self.tick_fuel(Value::NIL)?;
                     }
                     let argc = argc as usize;
+                    if let Some(bi) = cur_slot
+                        && let Some(sym) = self.bytecode_chunks[bi as usize].name
+                        && self.is_traced_or_breakpointed(sym)
+                    {
+                        let start = stack.len() - argc;
+                        let call_args: Vec<Value> = stack.drain(start..).collect();
+                        let sym_val = Value::from_symbol_raw(sym.0);
+                        let mut env = LexicalEnv::new();
+                        let res = bc_stash_call!(self.apply_function(sym_val, &call_args, &mut env));
+                        let cur_depth = frames.len();
+                        while dyn_saves.last().is_some_and(|e| e.2 >= cur_depth) {
+                            let (ds, old_val, _) = dyn_saves.pop().unwrap();
+                            self.heap.symbols.get_mut(ds).value = old_val;
+                        }
+                        stack.truncate(*frame_base_ref);
+                        if let Some((ret_slot, ret_pc, caller_base, caller_closure)) = frames.pop()
+                        {
+                            stack.push(res);
+                            *cur_slot_ref = ret_slot;
+                            *cur_closure_ref = caller_closure;
+                            *pc_ref = ret_pc;
+                            *frame_base_ref = caller_base;
+                            if let Some((fid, fargs)) = dbg_frames.pop() {
+                                *cur_frame_id_ref = fid;
+                                *cur_args_ref = fargs;
+                            }
+                            continue;
+                        }
+                        return Ok(res);
+                    }
                     let src_start = stack.len() - argc;
                     stack.copy_within(src_start.., frame_base);
                     stack.truncate(frame_base + argc);
-                    pc = 0;
+                    if self.debug_flags != 0 {
+                        *cur_args_ref = stack[frame_base..frame_base + argc].to_vec();
+                    }
+                    *pc_ref = 0;
                 }
                 Op::CallSelf(argc) => {
                     if self.fuel_remaining.is_some() {
@@ -10072,6 +10471,17 @@ impl Vm {
                     let argc = argc as usize;
                     let start = stack.len() - argc;
                     if let Some(bi) = cur_slot {
+                        if let Some(sym) = self.bytecode_chunks[bi as usize].name
+                            && self.is_traced_or_breakpointed(sym)
+                        {
+                            let call_args: Vec<Value> = stack.drain(start..).collect();
+                            let sym_val = Value::from_symbol_raw(sym.0);
+                            let mut env = LexicalEnv::new();
+                            let res =
+                                bc_stash_call!(self.apply_function(sym_val, &call_args, &mut env));
+                            stack.push(res);
+                            continue;
+                        }
                         if let Some(res) = self.maybe_try_jit_idx(bi, cur_closure, &stack[start..])
                         {
                             let val = bc_try_call!(res);
@@ -10079,10 +10489,15 @@ impl Vm {
                             stack.push(val);
                             continue;
                         }
+                        if self.debug_flags != 0 {
+                            dbg_frames.push((*cur_frame_id_ref, std::mem::take(cur_args_ref)));
+                            *cur_frame_id_ref = self.next_frame_id();
+                            *cur_args_ref = stack[start..].to_vec();
+                        }
                         frames.push((cur_slot, pc, frame_base, cur_closure));
                         self.enter_chunk_frame(stack, start, argc, bi, Value::NIL)?;
-                        frame_base = start;
-                        pc = 0;
+                        *frame_base_ref = start;
+                        *pc_ref = 0;
                     } else {
                         return Err(self.make_error(
                             "CONTROL-ERROR",
@@ -10103,26 +10518,68 @@ impl Vm {
                     } else {
                         raw_fn
                     };
-                    if let Some((kind, idx)) = fn_val.as_function() {
+                    let bypass_dbg = self.debug_flags
+                        & (crate::DEBUG_FLAG_TRACE | crate::DEBUG_FLAG_BREAKPOINTS)
+                        != 0
+                        && raw_fn
+                            .as_symbol_raw()
+                            .is_some_and(|sr| self.is_traced_or_breakpointed(SymbolId(sr)));
+                    if !bypass_dbg && let Some((kind, idx)) = fn_val.as_function() {
                         match kind {
                             1 => {
                                 self.clear_stale_mv();
                                 let arg_start = fn_pos + 1;
                                 let (_, f) = self.builtins[idx as usize];
-                                let res = bc_try_call!(if idx == self.gc_builtin_idx {
+                                let res = bc_try_call!(if self.debug_flags != 0 || idx == self.gc_builtin_idx {
                                     let args_copy = stack[arg_start..].to_vec();
-                                    let dyn_vals: Vec<Value> =
-                                        dyn_saves.iter().map(|(_, v, _)| *v).collect();
-                                    self.active_bc_stacks.push(std::mem::take(stack));
-                                    self.active_bc_stacks.push(dyn_vals);
-                                    let r = f(self, &args_copy);
-                                    if let Some(updated_dyn) = self.active_bc_stacks.pop() {
-                                        for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn) {
-                                            slot.1 = nv;
+                                    if self.debug_flags != 0 {
+                                        let stashed = crate::DebugBcStack {
+                                            stack: std::mem::take(stack),
+                                            frames: std::mem::take(frames),
+                                            dbg_frames: std::mem::take(dbg_frames),
+                                            cur_slot: *cur_slot_ref,
+                                            cur_closure: *cur_closure_ref,
+                                            frame_base: *frame_base_ref,
+                                            pc: *pc_ref,
+                                            cur_frame_id: *cur_frame_id_ref,
+                                            cur_args: std::mem::take(cur_args_ref),
+                                        };
+                                        self.push_live_bc_stack(stashed);
+                                        let sym_opt = raw_fn.as_symbol_raw().map(SymbolId);
+                                        let tent = self.debug_call_enter(sym_opt, &args_copy);
+                                        let r = match tent {
+                                            Ok(t) => {
+                                                let out = f(self, &args_copy);
+                                                self.debug_call_exit(sym_opt, t, &out);
+                                                out
+                                            }
+                                            Err(e) => Err(e),
+                                        };
+                                        let restored = self.pop_live_bc_stack();
+                                        *stack = restored.stack;
+                                        *frames = restored.frames;
+                                        *dbg_frames = restored.dbg_frames;
+                                        *cur_slot_ref = restored.cur_slot;
+                                        *cur_closure_ref = restored.cur_closure;
+                                        *frame_base_ref = restored.frame_base;
+                                        *pc_ref = restored.pc;
+                                        *cur_frame_id_ref = restored.cur_frame_id;
+                                        *cur_args_ref = restored.cur_args;
+                                        r
+                                    } else {
+                                        let dyn_vals: Vec<Value> =
+                                            dyn_saves.iter().map(|(_, v, _)| *v).collect();
+                                        self.active_bc_stacks.push(std::mem::take(stack));
+                                        self.active_bc_stacks.push(dyn_vals);
+                                        let r = f(self, &args_copy);
+                                        if let Some(updated_dyn) = self.active_bc_stacks.pop() {
+                                            for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn) {
+                                                slot.1 = nv;
+                                            }
                                         }
+                                        *stack = self.active_bc_stacks.pop().unwrap_or_default();
+                                        r
                                     }
-                                    *stack = self.active_bc_stacks.pop().unwrap_or_default();
-                                    r
                                 } else {
                                     f(self, &stack[arg_start..])
                                 });
@@ -10143,17 +10600,25 @@ impl Vm {
                                     stack.push(val);
                                     continue;
                                 }
+                                if self.debug_flags != 0 {
+                                    dbg_frames
+                                        .push((*cur_frame_id_ref, std::mem::take(cur_args_ref)));
+                                    *cur_frame_id_ref = self.next_frame_id();
+                                    *cur_args_ref = stack[fn_pos..].to_vec();
+                                }
                                 frames.push((cur_slot, pc, frame_base, cur_closure));
                                 self.enter_chunk_frame(stack, fn_pos, argc, idx, raw_fn)?;
-                                cur_slot = Some(idx);
-                                cur_closure = None;
-                                frame_base = fn_pos;
-                                pc = 0;
+                                *cur_slot_ref = Some(idx);
+                                *cur_closure_ref = None;
+                                *frame_base_ref = fn_pos;
+                                *pc_ref = 0;
                                 continue;
                             }
                             0 => {
                                 let c_idx = idx as usize;
-                                let compiled_bc = if let Some(bc_idx) =
+                                let compiled_bc = if (self.debug_flags & crate::DEBUG_FLAG_STEP) != 0 {
+                                    None
+                                } else if let Some(bc_idx) =
                                     self.closures[c_idx].compiled_bc
                                 {
                                     Some(bc_idx)
@@ -10182,12 +10647,20 @@ impl Vm {
                                         stack.push(val);
                                         continue;
                                     }
+                                    if self.debug_flags != 0 {
+                                        dbg_frames.push((
+                                            *cur_frame_id_ref,
+                                            std::mem::take(cur_args_ref),
+                                        ));
+                                        *cur_frame_id_ref = self.next_frame_id();
+                                        *cur_args_ref = stack[fn_pos..].to_vec();
+                                    }
                                     frames.push((cur_slot, pc, frame_base, cur_closure));
                                     self.enter_chunk_frame(stack, fn_pos, argc, bc_idx, raw_fn)?;
-                                    cur_slot = Some(bc_idx);
-                                    cur_closure = Some(idx);
-                                    frame_base = fn_pos;
-                                    pc = 0;
+                                    *cur_slot_ref = Some(bc_idx);
+                                    *cur_closure_ref = Some(idx);
+                                    *frame_base_ref = fn_pos;
+                                    *pc_ref = 0;
                                     continue;
                                 }
                             }
@@ -10205,7 +10678,9 @@ impl Vm {
                                                 2 => (Some(midx), None),
                                                 0 => {
                                                     let ci = midx as usize;
-                                                    let bc = if let Some(b) =
+                                                    let bc = if (self.debug_flags & crate::DEBUG_FLAG_STEP) != 0 {
+                                                        None
+                                                    } else if let Some(b) =
                                                         self.closures[ci].compiled_bc
                                                     {
                                                         Some(b)
@@ -10235,6 +10710,14 @@ impl Vm {
                                                     stack.push(val);
                                                     continue;
                                                 }
+                                                if self.debug_flags != 0 {
+                                                    dbg_frames.push((
+                                                        *cur_frame_id_ref,
+                                                        std::mem::take(cur_args_ref),
+                                                    ));
+                                                    *cur_frame_id_ref = self.next_frame_id();
+                                                    *cur_args_ref = stack[fn_pos..].to_vec();
+                                                }
                                                 frames.push((
                                                     cur_slot,
                                                     pc,
@@ -10244,10 +10727,10 @@ impl Vm {
                                                 self.enter_chunk_frame(
                                                     stack, fn_pos, argc, bc_idx, raw_fn,
                                                 )?;
-                                                cur_slot = Some(bc_idx);
-                                                cur_closure = m_closure;
-                                                frame_base = fn_pos;
-                                                pc = 0;
+                                                *cur_slot_ref = Some(bc_idx);
+                                                *cur_closure_ref = m_closure;
+                                                *frame_base_ref = fn_pos;
+                                                *pc_ref = 0;
                                                 continue;
                                             }
                                         }
@@ -10258,7 +10741,7 @@ impl Vm {
                                             buf[..argc].copy_from_slice(&stack[fn_pos + 1..]);
                                             stack.truncate(fn_pos);
                                             let mut env = LexicalEnv::new();
-                                            bc_try_call!(self.exec_next_method_chain(
+                                            bc_stash_call!(self.exec_next_method_chain(
                                                 &buf[..argc],
                                                 &steps,
                                                 &mut env,
@@ -10269,7 +10752,7 @@ impl Vm {
                                                 stack.drain(fn_pos + 1..).collect();
                                             stack.truncate(fn_pos);
                                             let mut env = LexicalEnv::new();
-                                            bc_try_call!(self.exec_next_method_chain(
+                                            bc_stash_call!(self.exec_next_method_chain(
                                                 &call_args, &steps, &mut env, fn_val
                                             ))
                                         };
@@ -10286,13 +10769,13 @@ impl Vm {
                         buf[..argc].copy_from_slice(&stack[fn_pos + 1..]);
                         stack.truncate(fn_pos);
                         let mut env = LexicalEnv::new();
-                        let res = bc_try_call!(self.apply_function(fn_val, &buf[..argc], &mut env));
+                        let res = bc_stash_call!(self.apply_function(fn_val, &buf[..argc], &mut env));
                         stack.push(res);
                     } else {
                         let call_args: Vec<Value> = stack.drain(fn_pos + 1..).collect();
                         stack.truncate(fn_pos);
                         let mut env = LexicalEnv::new();
-                        let res = bc_try_call!(self.apply_function(fn_val, &call_args, &mut env));
+                        let res = bc_stash_call!(self.apply_function(fn_val, &call_args, &mut env));
                         stack.push(res);
                     }
                 }
@@ -10312,6 +10795,7 @@ impl Vm {
                     };
                     if allow_self_shortcut
                         && self_sym == Some(sym)
+                        && !self.is_traced_or_breakpointed(sym)
                         && !matches!(
                             self.heap.symbols.get(sym).function.as_function(),
                             Some((3, _))
@@ -10327,6 +10811,11 @@ impl Vm {
                                 stack.push(val);
                                 continue;
                             }
+                            if self.debug_flags != 0 {
+                                dbg_frames.push((*cur_frame_id_ref, std::mem::take(cur_args_ref)));
+                                *cur_frame_id_ref = self.next_frame_id();
+                                *cur_args_ref = stack[start..].to_vec();
+                            }
                             frames.push((cur_slot, pc, frame_base, cur_closure));
                             self.enter_chunk_frame(
                                 stack,
@@ -10336,10 +10825,15 @@ impl Vm {
                                 Value::from_symbol_raw(sym.0),
                             )?;
                         } else {
+                            if self.debug_flags != 0 {
+                                dbg_frames.push((*cur_frame_id_ref, std::mem::take(cur_args_ref)));
+                                *cur_frame_id_ref = self.next_frame_id();
+                                *cur_args_ref = stack[start..].to_vec();
+                            }
                             frames.push((cur_slot, pc, frame_base, cur_closure));
                         }
-                        frame_base = start;
-                        pc = 0;
+                        *frame_base_ref = start;
+                        *pc_ref = 0;
                     } else {
                         let start = stack.len() - argc as usize;
                         let fn_val = self.heap.symbols.get(sym).function;
@@ -10353,27 +10847,64 @@ impl Vm {
                                 Value::from_symbol_raw(sym.0),
                             ));
                         }
-                        if let Some((kind, idx)) = fn_val.as_function() {
+                        if !self.is_traced_or_breakpointed(sym)
+                            && let Some((kind, idx)) = fn_val.as_function()
+                        {
                             match kind {
                                 1 => {
                                     // Zero-allocation native builtin call via stack slice!
                                     self.clear_stale_mv();
                                     let (_, f) = self.builtins[idx as usize];
-                                    let res = bc_try_call!(if idx == self.gc_builtin_idx {
+                                    let res = bc_try_call!(if self.debug_flags != 0 || idx == self.gc_builtin_idx {
                                         let args_copy = stack[start..].to_vec();
-                                        let dyn_vals: Vec<Value> =
-                                            dyn_saves.iter().map(|(_, v, _)| *v).collect();
-                                        self.active_bc_stacks.push(std::mem::take(stack));
-                                        self.active_bc_stacks.push(dyn_vals);
-                                        let r = f(self, &args_copy);
-                                        if let Some(updated_dyn) = self.active_bc_stacks.pop() {
-                                            for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn)
-                                            {
-                                                slot.1 = nv;
+                                        if self.debug_flags != 0 {
+                                            let stashed = crate::DebugBcStack {
+                                                stack: std::mem::take(stack),
+                                                frames: std::mem::take(frames),
+                                                dbg_frames: std::mem::take(dbg_frames),
+                                                cur_slot: *cur_slot_ref,
+                                                cur_closure: *cur_closure_ref,
+                                                frame_base: *frame_base_ref,
+                                                pc: *pc_ref,
+                                                cur_frame_id: *cur_frame_id_ref,
+                                                cur_args: std::mem::take(cur_args_ref),
+                                            };
+                                            self.push_live_bc_stack(stashed);
+                                            let tent = self.debug_call_enter(Some(sym), &args_copy);
+                                            let r = match tent {
+                                                Ok(t) => {
+                                                    let out = f(self, &args_copy);
+                                                    self.debug_call_exit(Some(sym), t, &out);
+                                                    out
+                                                }
+                                                Err(e) => Err(e),
+                                            };
+                                            let restored = self.pop_live_bc_stack();
+                                            *stack = restored.stack;
+                                            *frames = restored.frames;
+                                            *dbg_frames = restored.dbg_frames;
+                                            *cur_slot_ref = restored.cur_slot;
+                                            *cur_closure_ref = restored.cur_closure;
+                                            *frame_base_ref = restored.frame_base;
+                                            *pc_ref = restored.pc;
+                                            *cur_frame_id_ref = restored.cur_frame_id;
+                                            *cur_args_ref = restored.cur_args;
+                                            r
+                                        } else {
+                                            let dyn_vals: Vec<Value> =
+                                                dyn_saves.iter().map(|(_, v, _)| *v).collect();
+                                            self.active_bc_stacks.push(std::mem::take(stack));
+                                            self.active_bc_stacks.push(dyn_vals);
+                                            let r = f(self, &args_copy);
+                                            if let Some(updated_dyn) = self.active_bc_stacks.pop() {
+                                                for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn)
+                                                {
+                                                    slot.1 = nv;
+                                                }
                                             }
+                                            *stack = self.active_bc_stacks.pop().unwrap_or_default();
+                                            r
                                         }
-                                        *stack = self.active_bc_stacks.pop().unwrap_or_default();
-                                        r
                                     } else {
                                         f(self, &stack[start..])
                                     });
@@ -10391,6 +10922,14 @@ impl Vm {
                                         stack.push(val);
                                         continue;
                                     }
+                                    if self.debug_flags != 0 {
+                                        dbg_frames.push((
+                                            *cur_frame_id_ref,
+                                            std::mem::take(cur_args_ref),
+                                        ));
+                                        *cur_frame_id_ref = self.next_frame_id();
+                                        *cur_args_ref = stack[start..].to_vec();
+                                    }
                                     frames.push((cur_slot, pc, frame_base, cur_closure));
                                     self.enter_chunk_frame(
                                         stack,
@@ -10399,32 +10938,32 @@ impl Vm {
                                         idx,
                                         Value::from_symbol_raw(sym.0),
                                     )?;
-                                    cur_slot = Some(idx);
-                                    cur_closure = None;
-                                    frame_base = start;
-                                    pc = 0;
+                                    *cur_slot_ref = Some(idx);
+                                    *cur_closure_ref = None;
+                                    *frame_base_ref = start;
+                                    *pc_ref = 0;
                                     continue;
                                 }
                                 0 => {
                                     let c_idx = idx as usize;
-                                    let compiled_bc =
-                                        if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
-                                            Some(bc_idx)
-                                        } else if self.evaluator_mode()
-                                            != crate::EvaluatorMode::Interpret
+                                    let compiled_bc = if (self.debug_flags & crate::DEBUG_FLAG_STEP) != 0 {
+                                        None
+                                    } else if let Some(bc_idx) = self.closures[c_idx].compiled_bc {
+                                        Some(bc_idx)
+                                    } else if self.evaluator_mode() != crate::EvaluatorMode::Interpret
+                                    {
+                                        self.closures[c_idx].call_count += 1;
+                                        if self.closures[c_idx].call_count == 1
+                                            && let Ok(Some(bc_idx)) =
+                                                self.compile_closure_idx(c_idx)
                                         {
-                                            self.closures[c_idx].call_count += 1;
-                                            if self.closures[c_idx].call_count == 1
-                                                && let Ok(Some(bc_idx)) =
-                                                    self.compile_closure_idx(c_idx)
-                                            {
-                                                Some(bc_idx)
-                                            } else {
-                                                None
-                                            }
+                                            Some(bc_idx)
                                         } else {
                                             None
-                                        };
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     if let Some(bc_idx) = compiled_bc {
                                         if let Some(res) = self.maybe_try_jit_idx(
                                             bc_idx,
@@ -10436,6 +10975,14 @@ impl Vm {
                                             stack.push(val);
                                             continue;
                                         }
+                                        if self.debug_flags != 0 {
+                                            dbg_frames.push((
+                                                *cur_frame_id_ref,
+                                                std::mem::take(cur_args_ref),
+                                            ));
+                                            *cur_frame_id_ref = self.next_frame_id();
+                                            *cur_args_ref = stack[start..].to_vec();
+                                        }
                                         frames.push((cur_slot, pc, frame_base, cur_closure));
                                         self.enter_chunk_frame(
                                             stack,
@@ -10444,10 +10991,10 @@ impl Vm {
                                             bc_idx,
                                             Value::from_symbol_raw(sym.0),
                                         )?;
-                                        cur_slot = Some(bc_idx);
-                                        cur_closure = Some(idx);
-                                        frame_base = start;
-                                        pc = 0;
+                                        *cur_slot_ref = Some(bc_idx);
+                                        *cur_closure_ref = Some(idx);
+                                        *frame_base_ref = start;
+                                        *pc_ref = 0;
                                         continue;
                                     }
                                 }
@@ -10464,7 +11011,9 @@ impl Vm {
                                                     2 => (Some(midx), None),
                                                     0 => {
                                                         let ci = midx as usize;
-                                                        let bc = if let Some(b) =
+                                                        let bc = if (self.debug_flags & crate::DEBUG_FLAG_STEP) != 0 {
+                                                            None
+                                                        } else if let Some(b) =
                                                             self.closures[ci].compiled_bc
                                                         {
                                                             Some(b)
@@ -10492,6 +11041,14 @@ impl Vm {
                                                         stack.push(val);
                                                         continue;
                                                     }
+                                                    if self.debug_flags != 0 {
+                                                        dbg_frames.push((
+                                                            *cur_frame_id_ref,
+                                                            std::mem::take(cur_args_ref),
+                                                        ));
+                                                        *cur_frame_id_ref = self.next_frame_id();
+                                                        *cur_args_ref = stack[start..].to_vec();
+                                                    }
                                                     frames.push((
                                                         cur_slot,
                                                         pc,
@@ -10505,10 +11062,10 @@ impl Vm {
                                                         bc_idx,
                                                         Value::from_symbol_raw(sym.0),
                                                     )?;
-                                                    cur_slot = Some(bc_idx);
-                                                    cur_closure = m_closure;
-                                                    frame_base = start;
-                                                    pc = 0;
+                                                    *cur_slot_ref = Some(bc_idx);
+                                                    *cur_closure_ref = m_closure;
+                                                    *frame_base_ref = start;
+                                                    *pc_ref = 0;
                                                     continue;
                                                 }
                                             }
@@ -10520,7 +11077,7 @@ impl Vm {
                                                     .copy_from_slice(&stack[start..]);
                                                 stack.truncate(start);
                                                 let mut env = LexicalEnv::new();
-                                                bc_try_call!(self.exec_next_method_chain(
+                                                bc_stash_call!(self.exec_next_method_chain(
                                                     &buf[..argc as usize],
                                                     &steps,
                                                     &mut env,
@@ -10530,7 +11087,7 @@ impl Vm {
                                                 let call_args: Vec<Value> =
                                                     stack.drain(start..).collect();
                                                 let mut env = LexicalEnv::new();
-                                                bc_try_call!(self.exec_next_method_chain(
+                                                bc_stash_call!(self.exec_next_method_chain(
                                                     &call_args, &steps, &mut env, fn_val
                                                 ))
                                             };
@@ -10547,8 +11104,9 @@ impl Vm {
                             buf[..argc as usize].copy_from_slice(&stack[start..]);
                             stack.truncate(start);
                             let mut env = LexicalEnv::new();
-                            let res = bc_try_call!(self.apply_function(
-                                fn_val,
+                            let sym_val = Value::from_symbol_raw(sym.0);
+                            let res = bc_stash_call!(self.apply_function(
+                                sym_val,
                                 &buf[..argc as usize],
                                 &mut env
                             ));
@@ -10556,8 +11114,12 @@ impl Vm {
                         } else {
                             let call_args: Vec<Value> = stack.drain(start..).collect();
                             let mut env = LexicalEnv::new();
-                            let res =
-                                bc_try_call!(self.apply_function(fn_val, &call_args, &mut env));
+                            let sym_val = Value::from_symbol_raw(sym.0);
+                            let res = bc_stash_call!(self.apply_function(
+                                sym_val,
+                                &call_args,
+                                &mut env
+                            ));
                             stack.push(res);
                         }
                     }
@@ -11084,7 +11646,7 @@ impl Vm {
                     };
                     let call_args: Vec<Value> = stack.drain(start..).collect();
                     let mut env = LexicalEnv::new();
-                    let res = bc_try_call!(self.apply_function(fn_val, &call_args, &mut env));
+                    let res = bc_stash_call!(self.apply_function(fn_val, &call_args, &mut env));
                     stack.push(res);
                 }
                 Op::CollectMV => {
@@ -11120,13 +11682,13 @@ impl Vm {
                         chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, form_const_idx);
                     let msg = format!("The assertion {} failed.", self.heap.prin1(expr));
                     let sig = self.make_error("SIMPLE-ERROR", &msg, expr);
-                    let rep = bc_try_call!(self.dispatch_condition_signal(sig));
+                    let rep = bc_stash_call!(self.dispatch_condition_signal(sig));
                     return Err(ControlSignal::Condition(rep));
                 }
                 Op::SignalCondition(argc) => {
                     let start = stack.len() - argc as usize;
                     let datum_args: Vec<Value> = stack.drain(start..).collect();
-                    bc_try_call!(self.dispatch_error_datum(&datum_args, Value::NIL));
+                    bc_stash_call!(self.dispatch_error_datum(&datum_args, Value::NIL));
                     self.clear_stale_mv();
                 }
                 Op::BindDynamic(sym) => {
@@ -11148,10 +11710,10 @@ impl Vm {
                         sym,
                         val,
                         root_chunk,
-                        &mut cur_slot,
-                        &mut cur_closure,
-                        &mut frame_base,
-                        &mut pc,
+                        cur_slot_ref,
+                        cur_closure_ref,
+                        frame_base_ref,
+                        pc_ref,
                         stack,
                         frames,
                         dyn_saves,
@@ -11214,7 +11776,7 @@ impl Vm {
                     }
                     stack.truncate(fn_pos);
                     let mut env = LexicalEnv::new();
-                    let res = bc_try_call!(self.apply_function(fn_val, &all_args, &mut env));
+                    let res = bc_stash_call!(self.apply_function(fn_val, &all_args, &mut env));
                     stack.push(res);
                 }
                 Op::SetSlotDynamic => {
@@ -11282,10 +11844,16 @@ impl Vm {
                     stack.truncate(frame_base);
                     if let Some((ret_slot, ret_pc, caller_base, caller_closure)) = frames.pop() {
                         stack.push(ret_val);
-                        cur_slot = ret_slot;
-                        cur_closure = caller_closure;
-                        pc = ret_pc;
-                        frame_base = caller_base;
+                        *cur_slot_ref = ret_slot;
+                        *cur_closure_ref = caller_closure;
+                        *pc_ref = ret_pc;
+                        *frame_base_ref = caller_base;
+                        if self.debug_flags != 0
+                            && let Some((fid, fargs)) = dbg_frames.pop()
+                        {
+                            *cur_frame_id_ref = fid;
+                            *cur_args_ref = fargs;
+                        }
                     } else {
                         return Ok(ret_val);
                     }
