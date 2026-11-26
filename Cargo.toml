@@ -8,6 +8,7 @@ members = [
     "crates/ruclo",
     "crates/rucl-mcp",
     "crates/rucl-jit",
+    "crates/rucl-repl",
     "crates/rucl-cli",
 ]
 
