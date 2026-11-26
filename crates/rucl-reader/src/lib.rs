@@ -62,6 +62,8 @@ pub trait ReadEvalContext {
     fn make_struct_from_form(&mut self, _form: Value) -> Result<Option<Value>, String> {
         Ok(None)
     }
+    /// Record the source byte span of a newly read cons form (for diagnostics, debug info, and xref).
+    fn record_form_span(&mut self, _form: Value, _span: Span) {}
 }
 
 impl ReadEvalContext for Heap {
@@ -279,9 +281,13 @@ impl<'a> Reader<'a> {
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
                 }
-                let heap = ctx.heap_mut();
-                let quote_sym = heap.symbols.intern_cl("QUOTE");
-                Ok(Some(heap.list(&[quote_sym, inner])))
+                let val = {
+                    let heap = ctx.heap_mut();
+                    let quote_sym = heap.symbols.intern_cl("QUOTE");
+                    heap.list(&[quote_sym, inner])
+                };
+                ctx.record_form_span(val, self.current_span(start, s_line, s_col));
+                Ok(Some(val))
             }
             b'`' => {
                 self.bump();
@@ -289,7 +295,9 @@ impl<'a> Reader<'a> {
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
                 }
-                self.expand_quasiquote(inner, ctx.heap_mut()).map(Some)
+                let val = self.expand_quasiquote(inner, ctx.heap_mut())?;
+                ctx.record_form_span(val, self.current_span(start, s_line, s_col));
+                Ok(Some(val))
             }
             b',' => {
                 self.bump();
@@ -303,13 +311,17 @@ impl<'a> Reader<'a> {
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
                 }
-                let heap = ctx.heap_mut();
-                let marker = if is_splicing {
-                    heap.symbols.intern("RUCL::UNQUOTE-SPLICING")
-                } else {
-                    heap.symbols.intern("RUCL::UNQUOTE")
+                let val = {
+                    let heap = ctx.heap_mut();
+                    let marker = if is_splicing {
+                        heap.symbols.intern("RUCL::UNQUOTE-SPLICING")
+                    } else {
+                        heap.symbols.intern("RUCL::UNQUOTE")
+                    };
+                    heap.list(&[marker, inner])
                 };
-                Ok(Some(heap.list(&[marker, inner])))
+                ctx.record_form_span(val, self.current_span(start, s_line, s_col));
+                Ok(Some(val))
             }
             b'"' => self.read_string(ctx.heap_mut()).map(|s| {
                 if self.read_suppress {
@@ -441,11 +453,15 @@ impl<'a> Reader<'a> {
         if self.read_suppress {
             return Ok(Value::NIL);
         }
-        let heap = ctx.heap_mut();
-        let mut acc = dotted_tail.unwrap_or(Value::NIL);
-        for &item in elements.iter().rev() {
-            acc = heap.cons(item, acc);
-        }
+        let acc = {
+            let heap = ctx.heap_mut();
+            let mut acc = dotted_tail.unwrap_or(Value::NIL);
+            for &item in elements.iter().rev() {
+                acc = heap.cons(item, acc);
+            }
+            acc
+        };
+        ctx.record_form_span(acc, self.current_span(start, s_line, s_col));
         Ok(acc)
     }
 

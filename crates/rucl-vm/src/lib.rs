@@ -12,11 +12,13 @@ use std::rc::Rc;
 pub mod ansi_symbols;
 pub mod asdf;
 pub mod bytecode;
+pub mod debug_info;
 pub mod ecosystem_intrinsics;
 pub mod fasl;
 pub mod loop_expander;
 pub mod quicklisp;
 pub use bytecode::{BytecodeChunk, Op};
+pub use debug_info::{DebugInfo, LocalVarDebug, SourceFile, SourceSpan, SourceTable, XrefIndex};
 
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
 /// with indefinite extent, as mandated by ANSI Common Lisp!
@@ -844,6 +846,10 @@ pub struct Vm {
     pub(crate) closed_streams: std::collections::HashSet<u64>,
     /// Runtime `CHANGE-CLASS` overrides mapping `instance_idx -> new ClassId`.
     pub(crate) changed_instance_classes: HashMap<u32, rucl_core::ClassId>,
+    /// Source file & cons-span side-table + macro expansion provenance.
+    pub source_table: SourceTable,
+    /// Workspace-wide definition-source & cross-reference index (`SB-INTROSPECT`).
+    pub xref: XrefIndex,
 }
 
 impl Default for Vm {
@@ -953,6 +959,8 @@ impl Vm {
             file_stream_pathnames: HashMap::new(),
             closed_streams: std::collections::HashSet::new(),
             changed_instance_classes: HashMap::new(),
+            source_table: SourceTable::default(),
+            xref: XrefIndex::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1459,6 +1467,9 @@ impl Vm {
                         Err(msg)
                     }
                 }
+            }
+            fn record_form_span(&mut self, form: Value, span: rucl_reader::Span) {
+                self.vm.source_table.record_read_span(form, span);
             }
         }
         let mut ctx = VmReadCtx {
@@ -3027,7 +3038,13 @@ impl Vm {
     /// Reads and evaluates form-by-form so `(in-package ...)` and `defpackage`
     /// take effect immediately for subsequent forms in the same file/string!
     pub fn eval_str(&mut self, src: &str) -> Result<Value, ControlSignal> {
+        self.eval_str_in_source("<eval>", src)
+    }
+
+    /// Parse & evaluate a string of Common Lisp code tagged with a source name for diagnostics & `SB-INTROSPECT`.
+    pub fn eval_str_in_source(&mut self, source_name: &str, src: &str) -> Result<Value, ControlSignal> {
         let processed = self.preprocess_reader_macros(src)?;
+        self.source_table.add_source(source_name, processed.clone());
         let mut reader = self.make_reader(&processed);
         let mut last = Value::NIL;
         while let Some(form) = self.read_next_with_vm(&mut reader)? {
@@ -3204,6 +3221,8 @@ impl Vm {
                     let macro_fn = entry.function;
                     let arg_datum = self.heap.conses.cdr(cid);
                     let expanded = self.invoke_macro_expander(macro_fn, form, arg_datum, env)?;
+                    self.source_table
+                        .propagate_macro_span(&self.heap, form, expanded, sym);
                     return Ok((expanded, true));
                 }
                 if entry.package == self.heap.symbols.cl_pkg
@@ -3212,6 +3231,8 @@ impl Vm {
                 {
                     let tail = self.heap.conses.cdr(cid);
                     let expanded = loop_expander::LoopExpander::expand(self, tail, form)?;
+                    self.source_table
+                        .propagate_macro_span(&self.heap, form, expanded, sym);
                     return Ok((expanded, true));
                 }
             }
@@ -5174,12 +5195,99 @@ impl Vm {
             return Ok(parts[0]);
         }
         self.invalidate_struct_fn(name_sym);
+        let def_span = self.source_table.span_of(form);
+        if let Some(sp) = def_span {
+            self.xref.record_def_span(0, name_sym, sp);
+        }
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
+        if let (Some(sp), Some((0, c_idx))) = (def_span, closure_val.as_function()) {
+            self.source_table.closure_spans.insert(c_idx, sp);
+        }
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
         entry.is_macro = false;
         self.maybe_compile_closure_eager(closure_val);
+        if let Some((0, c_idx)) = closure_val.as_function()
+            && self.closures[c_idx as usize].compiled_bc.is_none()
+        {
+            self.record_ast_xref(name_sym, c_idx as usize);
+        }
         Ok(parts[0])
+    }
+
+    fn record_ast_xref(&mut self, fn_sym: SymbolId, c_idx: usize) {
+        let body = self.closures[c_idx].body.clone();
+        let mut info = DebugInfo {
+            source_span: self.source_table.closure_spans.get(&(c_idx as u32)).copied(),
+            ..Default::default()
+        };
+        let mut worklist: Vec<Value> = body.to_vec();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(v) = worklist.pop() {
+            if let Some(sr) = v.as_symbol_raw() {
+                let s = SymbolId(sr);
+                if self.heap.symbols.get(s).is_special {
+                    info.special_reads.push(s);
+                }
+                continue;
+            }
+            let Some(cid) = v.as_cons() else {
+                continue;
+            };
+            if !visited.insert(cid) {
+                continue;
+            }
+            let car = self.heap.conses.car(cid);
+            let cdr = self.heap.conses.cdr(cid);
+            if let Some(h_raw) = car.as_symbol_raw() {
+                let h = SymbolId(h_raw);
+                let h_name = self.heap.symbols.name(h);
+                if h_name == "QUOTE" {
+                    continue;
+                }
+                if h_name == "SETQ" || h_name == "SETF" {
+                    let mut cur = cdr;
+                    while let Some(c1) = cur.as_cons() {
+                        let target = self.heap.conses.car(c1);
+                        if let Some(t_raw) = target.as_symbol_raw() {
+                            let ts = SymbolId(t_raw);
+                            if self.heap.symbols.get(ts).is_special {
+                                info.special_writes.push(ts);
+                            }
+                        } else if target.is_cons() {
+                            worklist.push(target);
+                        }
+                        let rest = self.heap.conses.cdr(c1);
+                        if let Some(c2) = rest.as_cons() {
+                            worklist.push(self.heap.conses.car(c2));
+                            cur = self.heap.conses.cdr(c2);
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if self.heap.symbols.get(h).is_macro {
+                    info.macro_uses.push(h);
+                } else {
+                    info.calls.push(h);
+                }
+                if h_name == "FUNCTION"
+                    && let Some(c1) = cdr.as_cons()
+                    && let Some(f_raw) = self.heap.conses.car(c1).as_symbol_raw()
+                {
+                    info.calls.push(SymbolId(f_raw));
+                }
+            } else {
+                worklist.push(car);
+            }
+            let mut cur = cdr;
+            while let Some(c1) = cur.as_cons() {
+                worklist.push(self.heap.conses.car(c1));
+                cur = self.heap.conses.cdr(c1);
+            }
+        }
+        self.xref.record_function_debug(fn_sym, &info);
     }
 
     fn eval_defmacro(
@@ -5203,6 +5311,9 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMACRO name must be a symbol", form));
         };
         let name_sym = SymbolId(name_raw);
+        if let Some(sp) = self.source_table.span_of(form) {
+            self.xref.record_def_span(0, name_sym, sp);
+        }
         self.invalidate_struct_fn(name_sym);
         let lambda_tail = self.heap.cdr(tail).unwrap_or(Value::NIL);
         let closure_val = self.make_macro_closure(Some(name_sym), lambda_tail, env)?;
@@ -5230,6 +5341,9 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "DEFVAR target must be a symbol", form));
         };
         let sym = SymbolId(sym_raw);
+        if let Some(sp) = self.source_table.span_of(form) {
+            self.xref.record_def_span(1, sym, sp);
+        }
         self.heap.symbols.get_mut(sym).is_special = true;
         if parts.len() >= 2 && (always_assign || self.heap.symbols.get(sym).value == Value::UNBOUND)
         {
@@ -6737,6 +6851,9 @@ impl Vm {
         };
 
         let struct_sym = SymbolId(name_val.as_symbol_raw().unwrap());
+        if let Some(sp) = self.source_table.span_of(form) {
+            self.xref.record_def_span(2, struct_sym, sp);
+        }
         let struct_name = self.heap.symbols.name(struct_sym).to_string();
         let class_id = rucl_core::ClassId(self.classes.len() as u32);
 
@@ -7026,6 +7143,9 @@ impl Vm {
             ));
         }
         let class_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+        if let Some(sp) = self.source_table.span_of(form) {
+            self.xref.record_def_span(2, class_sym, sp);
+        }
         let class_id = rucl_core::ClassId(self.classes.len() as u32);
 
         // Compute topological Class Precedence List (CPL) and inherit parent slots!
@@ -22361,7 +22481,64 @@ impl Vm {
             Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
         });
 
-        // `SB-INTROSPECT:FUNCTION-LAMBDA-LIST` -> Inspects function parameters for SLIME/Agents!
+        // `SB-INTROSPECT` -> Inspects function parameters, cross-references, and source locations!
+        fn param_pattern_to_val(heap: &mut Heap, pat: &ParamPattern) -> Value {
+            match pat {
+                ParamPattern::Symbol(s) => Value::from_symbol_raw(s.0),
+                ParamPattern::Destructure(ll) => lambda_list_to_val(heap, ll),
+            }
+        }
+        fn lambda_list_to_val(heap: &mut Heap, ll: &LambdaList) -> Value {
+            let mut items = Vec::new();
+            for pat in &ll.required {
+                items.push(param_pattern_to_val(heap, pat));
+            }
+            if !ll.optional.is_empty() {
+                items.push(heap.symbols.intern_cl("&OPTIONAL"));
+                for opt in &ll.optional {
+                    let p = param_pattern_to_val(heap, &opt.pattern);
+                    if opt.default == Value::NIL && opt.supplied_p.is_none() {
+                        items.push(p);
+                    } else if let Some(sp) = opt.supplied_p {
+                        items.push(heap.list(&[p, opt.default, Value::from_symbol_raw(sp.0)]));
+                    } else {
+                        items.push(heap.list(&[p, opt.default]));
+                    }
+                }
+            }
+            if let Some(rest) = &ll.rest {
+                items.push(heap.symbols.intern_cl("&REST"));
+                items.push(param_pattern_to_val(heap, rest));
+            }
+            if ll.has_keys || !ll.keys.is_empty() || ll.allow_other_keys {
+                items.push(heap.symbols.intern_cl("&KEY"));
+                for kp in &ll.keys {
+                    let p = param_pattern_to_val(heap, &kp.pattern);
+                    if kp.default == Value::NIL && kp.supplied_p.is_none() {
+                        items.push(p);
+                    } else if let Some(sp) = kp.supplied_p {
+                        items.push(heap.list(&[p, kp.default, Value::from_symbol_raw(sp.0)]));
+                    } else {
+                        items.push(heap.list(&[p, kp.default]));
+                    }
+                }
+                if ll.allow_other_keys {
+                    items.push(heap.symbols.intern_cl("&ALLOW-OTHER-KEYS"));
+                }
+            }
+            if !ll.aux.is_empty() {
+                items.push(heap.symbols.intern_cl("&AUX"));
+                for &(sym, init) in &ll.aux {
+                    if init == Value::NIL {
+                        items.push(Value::from_symbol_raw(sym.0));
+                    } else {
+                        items.push(heap.list(&[Value::from_symbol_raw(sym.0), init]));
+                    }
+                }
+            }
+            heap.list(&items)
+        }
+
         self.def_builtin_in_pkg("SB-INTROSPECT", "FUNCTION-LAMBDA-LIST", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);
             let fn_val = if let Some(s) = target.as_symbol_raw() {
@@ -22369,18 +22546,193 @@ impl Vm {
             } else {
                 target
             };
-            if let Some((0, idx)) = fn_val.as_function() {
-                let closure = vm.closures[idx as usize].clone();
-                let mut syms = Vec::new();
-                for pat in &closure.params.required {
-                    if let ParamPattern::Symbol(s) = pat {
-                        syms.push(Value::from_symbol_raw(s.0));
+            match fn_val.as_function() {
+                Some((0, idx)) => {
+                    let ll = vm.closures[idx as usize].params.clone();
+                    Ok(lambda_list_to_val(&mut vm.heap, &ll))
+                }
+                Some((2, bc_idx)) => {
+                    if let Some(ll) = vm.bytecode_chunks[bc_idx as usize]
+                        .debug_info
+                        .as_ref()
+                        .and_then(|d| d.arglist.clone())
+                    {
+                        return Ok(lambda_list_to_val(&mut vm.heap, &ll));
+                    }
+                    let chunk = &vm.bytecode_chunks[bc_idx as usize];
+                    let mut items = Vec::with_capacity(chunk.arity as usize + 4);
+                    for i in 0..chunk.arity {
+                        items.push(vm.heap.symbols.intern(&format!("ARG{i}")));
+                    }
+                    if let Some(ref spec) = chunk.param_spec {
+                        let opt_n = spec.opt_supplied_p.len();
+                        if opt_n > 0 {
+                            items.push(vm.heap.symbols.intern_cl("&OPTIONAL"));
+                            for i in 0..opt_n {
+                                items.push(vm.heap.symbols.intern(&format!("OPT{i}")));
+                            }
+                        }
+                        if spec.has_rest {
+                            items.push(vm.heap.symbols.intern_cl("&REST"));
+                            items.push(vm.heap.symbols.intern("REST"));
+                        }
+                        if spec.has_keys {
+                            items.push(vm.heap.symbols.intern_cl("&KEY"));
+                            for &kw in &spec.keys {
+                                let kw_name = vm.heap.symbols.name(kw).to_string();
+                                let clean = kw_name.strip_prefix(':').unwrap_or(&kw_name);
+                                items.push(vm.heap.symbols.intern(clean));
+                            }
+                            if spec.allow_other_keys {
+                                items.push(vm.heap.symbols.intern_cl("&ALLOW-OTHER-KEYS"));
+                            }
+                        }
+                    }
+                    Ok(vm.heap.list(&items))
+                }
+                Some((3, gf_idx)) => {
+                    let first_fn = vm
+                        .generics
+                        .get(gf_idx as usize)
+                        .and_then(|g| g.methods.first())
+                        .map(|m| m.closure);
+                    if let Some(mf) = first_fn
+                        && let Some((0, idx)) = mf.as_function()
+                    {
+                        let ll = vm.closures[idx as usize].params.clone();
+                        return Ok(lambda_list_to_val(&mut vm.heap, &ll));
+                    }
+                    Ok(Value::NIL)
+                }
+                _ => Ok(Value::NIL),
+            }
+        });
+
+        fn xref_lookup(vm: &mut Vm, args: &[Value], mode: u8) -> Result<Value, ControlSignal> {
+            let Some(sym_raw) = args.first().and_then(|v| v.as_symbol_raw()) else {
+                return Ok(Value::NIL);
+            };
+            let sym = SymbolId(sym_raw);
+            let empty = Vec::new();
+            let callers = match mode {
+                0 => vm.xref.callers_of.get(&sym).unwrap_or(&empty),
+                1 => vm.xref.readers_of.get(&sym).unwrap_or(&empty),
+                2 => vm.xref.writers_of.get(&sym).unwrap_or(&empty),
+                _ => vm.xref.macro_users_of.get(&sym).unwrap_or(&empty),
+            };
+            let vals: Vec<Value> = callers
+                .iter()
+                .map(|s| Value::from_symbol_raw(s.0))
+                .collect();
+            Ok(vm.heap.list(&vals))
+        }
+        self.def_builtin_in_pkg("SB-INTROSPECT", "WHO-CALLS", |vm, args| {
+            xref_lookup(vm, args, 0)
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "WHO-REFERENCES", |vm, args| {
+            xref_lookup(vm, args, 1)
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "WHO-SETS", |vm, args| {
+            xref_lookup(vm, args, 2)
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "WHO-MACROEXPANDS", |vm, args| {
+            xref_lookup(vm, args, 3)
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "FIND-DEFINITION-SOURCES-BY-NAME", |vm, args| {
+            let Some(sym_raw) = args.first().and_then(|v| v.as_symbol_raw()) else {
+                return Ok(Value::NIL);
+            };
+            let sym = SymbolId(sym_raw);
+            let kind_filter = args.get(1).and_then(|&v| {
+                if v.is_nil() || v == Value::T {
+                    None
+                } else {
+                    match vm.designator_str(v).as_str() {
+                        "FUNCTION" | "MACRO" | "GENERIC-FUNCTION" | "METHOD" => Some(0u8),
+                        "VARIABLE" | "CONSTANT" => Some(1u8),
+                        "CLASS" | "STRUCT" | "STRUCTURE" | "TYPE" | "CONDITION" => Some(2u8),
+                        _ => None,
                     }
                 }
-                Ok(vm.heap.list(&syms))
-            } else {
-                Ok(Value::NIL)
+            });
+            let mut spans = Vec::new();
+            for k in [0u8, 1u8, 2u8] {
+                if kind_filter.is_some_and(|f| f != k) {
+                    continue;
+                }
+                if let Some(&sp) = vm.xref.def_spans.get(&(k, sym)) {
+                    spans.push(sp);
+                }
             }
+            let tag = vm.heap.symbols.intern(":RUCL-DEF-SOURCE");
+            let mut out = Vec::with_capacity(spans.len());
+            for sp in spans {
+                let fname = vm.source_table.file_name(sp.file_id).to_string();
+                let path_val = if fname == "<eval>" || fname == "<unknown>" {
+                    Value::NIL
+                } else {
+                    vm.parse_pathname_str(&fname)
+                };
+                out.push(vm.heap.alloc_vector(vec![
+                    tag,
+                    path_val,
+                    Value::from_fixnum(i64::from(sp.start)),
+                    Value::from_fixnum(i64::from(sp.line)),
+                    Value::from_fixnum(i64::from(sp.col)),
+                ]));
+            }
+            Ok(vm.heap.list(&out))
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "DEFINITION-SOURCE-PATHNAME", |vm, args| {
+            let ds = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = ds.as_vector()
+                && let Some(SpecializedVector::General(vec)) = vm.heap.vectors.get(v_idx as usize)
+                && vec.len() >= 2
+            {
+                return Ok(vec[1]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-INTROSPECT", "DEFINITION-SOURCE-CHARACTER-OFFSET", |vm, args| {
+            let ds = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((0, v_idx)) = ds.as_vector()
+                && let Some(SpecializedVector::General(vec)) = vm.heap.vectors.get(v_idx as usize)
+                && vec.len() >= 3
+            {
+                return Ok(vec[2]);
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("RUCL", "SOURCE-LOCATION", |vm, args| {
+            let Some(sym_raw) = args.first().and_then(|v| v.as_symbol_raw()) else {
+                return Ok(Value::NIL);
+            };
+            let sym = SymbolId(sym_raw);
+            let kind = args.get(1).map(|&v| match vm.designator_str(v).as_str() {
+                "VARIABLE" => 1u8,
+                "CLASS" | "STRUCT" | "TYPE" => 2u8,
+                _ => 0u8,
+            });
+            let found = if let Some(k) = kind {
+                vm.xref.def_spans.get(&(k, sym)).copied()
+            } else {
+                vm.xref
+                    .def_spans
+                    .get(&(0, sym))
+                    .or_else(|| vm.xref.def_spans.get(&(1, sym)))
+                    .or_else(|| vm.xref.def_spans.get(&(2, sym)))
+                    .copied()
+            };
+            let Some(sp) = found else {
+                return Ok(Value::NIL);
+            };
+            let fname = vm.source_table.file_name(sp.file_id).to_string();
+            let f_val = vm.heap.alloc_str(&fname);
+            Ok(vm.heap.list(&[
+                f_val,
+                Value::from_fixnum(i64::from(sp.line)),
+                Value::from_fixnum(i64::from(sp.col)),
+            ]))
         });
 
         // `CL:FIND-CLASS`, `CL:CLASS-NAME`, `CL:CLASS-OF` + `SB-MOP` / `CLOSER-MOP` introspection!

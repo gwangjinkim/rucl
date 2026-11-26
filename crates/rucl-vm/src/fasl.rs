@@ -2564,6 +2564,8 @@ pub fn compile_file_to_fasl(
 
     let compile_res: Result<(), ControlSignal> = (|| {
         let processed = vm.preprocess_reader_macros(&src)?;
+        vm.source_table
+            .add_source(input_path.display().to_string(), processed.clone());
         let mut reader = vm.make_reader(&processed);
         while let Some(form) = vm.read_next_with_vm(&mut reader)? {
             compile_fasl_form(vm, form, &mut interner, &mut records, &mut compiled_bcs)?;
