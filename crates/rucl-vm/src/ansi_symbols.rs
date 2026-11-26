@@ -4113,19 +4113,7 @@ impl Vm {
             vm.multiple_values.clear();
             Ok(Value::NIL)
         });
-        self.def_builtin("INSPECT", |vm, args| {
-            if args.len() != 1 {
-                return Err(vm.make_error("PROGRAM-ERROR", "INSPECT requires 1 argument", Value::NIL));
-            }
-            Ok(Value::NIL)
-        });
-        self.def_builtin("DESCRIBE", |vm, args| {
-            if args.is_empty() || args.len() > 2 {
-                return Err(vm.make_error("PROGRAM-ERROR", "DESCRIBE requires 1 or 2 arguments", Value::NIL));
-            }
-            vm.multiple_values.clear();
-            Ok(Value::NIL)
-        });
+        // `INSPECT` and `DESCRIBE` are registered in `Vm::register_debug_builtins` (`debug.rs`).
         self.def_builtin("LISP-IMPLEMENTATION-TYPE", |vm, args| {
             if !args.is_empty() {
                 return Err(vm.make_error("PROGRAM-ERROR", "LISP-IMPLEMENTATION-TYPE takes 0 arguments", Value::NIL));

@@ -394,6 +394,47 @@ impl Vm {
             root_vals.push(k);
             root_vals.push(v);
         }
+        // Debugger & REPL live roots
+        let dbg_roots_start = root_vals.len();
+        root_vals.extend_from_slice(&self.active_handler_case_types);
+        root_vals.extend_from_slice(&self.presentations);
+        for st in &self.debug_bc_stacks {
+            root_vals.extend_from_slice(&st.stack);
+            root_vals.extend_from_slice(&st.cur_args);
+            for (_, fargs) in &st.dbg_frames {
+                root_vals.extend_from_slice(fargs);
+            }
+        }
+        for lf in &self.live_frames {
+            if let crate::LiveFrame::Tier0 { args, env_vars, .. } = lf {
+                root_vals.extend_from_slice(args);
+                for (_, rc) in env_vars {
+                    root_vals.push(*rc.borrow());
+                }
+            }
+        }
+        for cfg in self.traced_functions.values() {
+            if let Some(v) = cfg.condition {
+                root_vals.push(v);
+            }
+            if let Some(v) = cfg.break_cond {
+                root_vals.push(v);
+            }
+        }
+        for ev in &self.trace_history {
+            root_vals.extend_from_slice(&ev.args);
+            if let Some(vs) = &ev.values {
+                root_vals.extend_from_slice(vs);
+            }
+        }
+        for sk in &self.stickers {
+            root_vals.extend_from_slice(&sk.values);
+        }
+        for bp in &self.breakpoints {
+            if let Some(v) = bp.condition {
+                root_vals.push(v);
+            }
+        }
 
         // Run promotion across all external roots + heap containers
         let mut refs: Vec<&mut Value> = root_vals.iter_mut().collect();
@@ -698,6 +739,77 @@ impl Vm {
                 *v = root_vals[cursor + 1];
                 cursor += 2;
             }
+            debug_assert_eq!(cursor, dbg_roots_start);
+            for v in &mut self.active_handler_case_types {
+                *v = root_vals[cursor];
+                cursor += 1;
+            }
+            for v in &mut self.presentations {
+                *v = root_vals[cursor];
+                cursor += 1;
+            }
+            for st in &mut self.debug_bc_stacks {
+                for v in &mut st.stack {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+                for v in &mut st.cur_args {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+                for (_, fargs) in &mut st.dbg_frames {
+                    for v in fargs {
+                        *v = root_vals[cursor];
+                        cursor += 1;
+                    }
+                }
+            }
+            for lf in &mut self.live_frames {
+                if let crate::LiveFrame::Tier0 { args, env_vars, .. } = lf {
+                    for v in args {
+                        *v = root_vals[cursor];
+                        cursor += 1;
+                    }
+                    for (_, rc) in env_vars {
+                        *rc.borrow_mut() = root_vals[cursor];
+                        cursor += 1;
+                    }
+                }
+            }
+            for cfg in self.traced_functions.values_mut() {
+                if let Some(ref mut v) = cfg.condition {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+                if let Some(ref mut v) = cfg.break_cond {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+            }
+            for ev in &mut self.trace_history {
+                for v in &mut ev.args {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+                if let Some(ref mut vs) = ev.values {
+                    for v in vs {
+                        *v = root_vals[cursor];
+                        cursor += 1;
+                    }
+                }
+            }
+            for sk in &mut self.stickers {
+                for v in &mut sk.values {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+            }
+            for bp in &mut self.breakpoints {
+                if let Some(ref mut v) = bp.condition {
+                    *v = root_vals[cursor];
+                    cursor += 1;
+                }
+            }
             debug_assert_eq!(cursor, root_vals.len());
         }
 
@@ -886,6 +998,45 @@ impl Vm {
         for &(k, v) in &self.maphash_scratch {
             roots.push(k);
             roots.push(v);
+        }
+        roots.extend_from_slice(&self.active_handler_case_types);
+        roots.extend_from_slice(&self.presentations);
+        for st in &self.debug_bc_stacks {
+            roots.extend_from_slice(&st.stack);
+            roots.extend_from_slice(&st.cur_args);
+            for (_, fargs) in &st.dbg_frames {
+                roots.extend_from_slice(fargs);
+            }
+        }
+        for lf in &self.live_frames {
+            if let crate::LiveFrame::Tier0 { args, env_vars, .. } = lf {
+                roots.extend_from_slice(args);
+                for (_, rc) in env_vars {
+                    roots.push(*rc.borrow());
+                }
+            }
+        }
+        for cfg in self.traced_functions.values() {
+            if let Some(v) = cfg.condition {
+                roots.push(v);
+            }
+            if let Some(v) = cfg.break_cond {
+                roots.push(v);
+            }
+        }
+        for ev in &self.trace_history {
+            roots.extend_from_slice(&ev.args);
+            if let Some(vs) = &ev.values {
+                roots.extend_from_slice(vs);
+            }
+        }
+        for sk in &self.stickers {
+            roots.extend_from_slice(&sk.values);
+        }
+        for bp in &self.breakpoints {
+            if let Some(v) = bp.condition {
+                roots.push(v);
+            }
         }
     }
 
