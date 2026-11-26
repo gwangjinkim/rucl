@@ -4936,7 +4936,21 @@ impl Vm {
         for (_, rc) in &env.vars[saved_vars_len..] {
             self.tier0_root_cells.push(Rc::clone(rc));
         }
+        let saved_lf_len = if self.debug_flags != 0
+            && let Some(LiveFrame::Tier0 { env_vars, .. }) = self.live_frames.last_mut()
+        {
+            let prev = env_vars.len();
+            env_vars.extend(env.vars[saved_vars_len..].iter().map(|(s, rc)| (*s, Rc::clone(rc))));
+            Some(prev)
+        } else {
+            None
+        };
         let result = self.eval_body(&args[1..], env);
+        if let Some(prev) = saved_lf_len
+            && let Some(LiveFrame::Tier0 { env_vars, .. }) = self.live_frames.last_mut()
+        {
+            env_vars.truncate(prev);
+        }
         self.tier0_root_cells.truncate(saved_t0_roots);
         env.vars.truncate(saved_vars_len);
         env.local_specials.truncate(saved_specials_len);

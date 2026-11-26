@@ -63,6 +63,7 @@ fn main() {
         println!("  --script <file>       Run script and exit");
         println!("  --load <file>         Load file and exit");
         println!("  --agent-eval <expr>   Evaluate in JSON sandbox mode");
+        println!("  --slynk [port]        Start Slynk/Swank TCP server (default 4005)");
         println!("  mcp                   Start Model Context Protocol server");
         println!("  ruclo <file.asd>      Parse ASDF system to ruclo.toml");
         println!("  rucll [--fix] <code>  Lint or auto-fix Common Lisp code");
@@ -79,6 +80,12 @@ fn main() {
     if !rest.is_empty() && rest[0] == "mcp" {
         let mut mcp = McpServer { vm };
         mcp.run_stdio_loop();
+        return;
+    }
+
+    if !rest.is_empty() && (rest[0] == "--slynk" || rest[0] == "slynk") {
+        let port = rest.get(1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(4005);
+        rucl_repl::slynk::run_slynk_server(vm, &format!("127.0.0.1:{port}"));
         return;
     }
 
