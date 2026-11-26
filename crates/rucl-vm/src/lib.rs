@@ -15,6 +15,7 @@ pub mod bytecode;
 pub mod debug_info;
 pub mod ecosystem_intrinsics;
 pub mod fasl;
+pub mod gc;
 pub mod loop_expander;
 pub mod quicklisp;
 pub use bytecode::{BytecodeChunk, Op};
@@ -187,7 +188,7 @@ impl LambdaList {
 pub struct Closure {
     pub name: Option<SymbolId>,
     pub params: Rc<LambdaList>,
-    pub body: Rc<[Value]>,
+    pub body: Rc<Vec<Value>>,
     pub env: LexicalEnv,
     pub docstring: Option<String>,
     pub call_count: u32,
@@ -850,6 +851,22 @@ pub struct Vm {
     pub source_table: SourceTable,
     /// Workspace-wide definition-source & cross-reference index (`SB-INTROSPECT`).
     pub xref: XrefIndex,
+    /// Built-in `SB-EXT:WEAK-POINTER` class ID for Major GC weak-reference clearing.
+    pub weak_pointer_cid: rucl_core::ClassId,
+    /// Registered finalizer callbacks `(target_val, zero_arg_fn)`.
+    pub finalizers: Vec<(Value, Value)>,
+    /// Builtin index of `SB-EXT:GC` so Tier-1 VM and Tier-0 eval root live stacks/envs on GC.
+    pub(crate) gc_builtin_idx: u32,
+    /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
+    pub(crate) active_bc_stacks: Vec<Vec<Value>>,
+    /// Live Tier-0 lexical binding cells rooted during `SB-EXT:GC`.
+    pub(crate) tier0_root_cells: Vec<Rc<RefCell<Value>>>,
+    /// Live Tier-0 AST forms currently evaluating (rooted during `SB-EXT:GC`).
+    pub(crate) tier0_root_vals: Vec<Value>,
+    /// Active native Tier-2 JIT call nesting depth.
+    pub(crate) in_jit_depth: u32,
+    /// Adaptive old-gen cons watermark for automatic Major GC at top-level safe points.
+    pub(crate) next_major_gc_threshold: usize,
 }
 
 impl Default for Vm {
@@ -961,6 +978,14 @@ impl Vm {
             changed_instance_classes: HashMap::new(),
             source_table: SourceTable::default(),
             xref: XrefIndex::default(),
+            weak_pointer_cid: rucl_core::ClassId(0),
+            finalizers: Vec::new(),
+            gc_builtin_idx: u32::MAX,
+            active_bc_stacks: Vec::new(),
+            tier0_root_cells: Vec::new(),
+            tier0_root_vals: Vec::new(),
+            in_jit_depth: 0,
+            next_major_gc_threshold: 65_536,
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1000,7 +1025,7 @@ impl Vm {
         self.closures.push(Closure {
             name,
             params: Rc::new(params),
-            body: Rc::from(body),
+            body: Rc::new(body),
             env: LexicalEnv::new(),
             docstring: None,
             call_count: 0,
@@ -1203,7 +1228,42 @@ impl Vm {
     }
 
     /// Evaluate a single top-level form under the active `SB-EXT:*EVALUATOR-MODE*`.
-    pub fn eval_toplevel(&mut self, raw_form: Value) -> Result<Value, ControlSignal> {
+    pub fn eval_toplevel(&mut self, mut raw_form: Value) -> Result<Value, ControlSignal> {
+        if self.eval_depth == 0 {
+            if self.heap.conses.nursery_is_full() {
+                self.collect_minor_gc_with_extra(&mut [&mut raw_form]);
+            }
+            if self.heap.conses.old_len() >= self.next_major_gc_threshold {
+                let _ = self.collect_major_gc_with_extra(&mut [&mut raw_form]);
+            }
+        }
+        let cons_spans = &mut self.source_table.cons_spans;
+        raw_form = self
+            .heap
+            .conses
+            .promote_subtree_to_old_with(raw_form, &mut |n_idx, old_idx| {
+                let n_cid = rucl_core::ConsId {
+                    index: n_idx,
+                    is_nursery: true,
+                };
+                if let Some(sp) = cons_spans.remove(&n_cid) {
+                    cons_spans.insert(
+                        rucl_core::ConsId {
+                            index: old_idx,
+                            is_nursery: false,
+                        },
+                        sp,
+                    );
+                }
+            });
+        let saved_root_vals = self.tier0_root_vals.len();
+        self.tier0_root_vals.push(raw_form);
+        let res = self.eval_toplevel_inner(raw_form);
+        self.tier0_root_vals.truncate(saved_root_vals);
+        res
+    }
+
+    fn eval_toplevel_inner(&mut self, raw_form: Value) -> Result<Value, ControlSignal> {
         let mut env = LexicalEnv::new();
         if self.evaluator_mode() != EvaluatorMode::Compile {
             return self.eval(raw_form, &mut env);
@@ -1216,11 +1276,19 @@ impl Vm {
                 if name == "PROGN" {
                     let mut cur = self.heap.conses.cdr(cid);
                     let mut last = Value::NIL;
+                    self.eval_depth += 1;
                     while let Some(sub_cid) = cur.as_cons() {
                         let sub_form = self.heap.conses.car(sub_cid);
-                        last = self.eval_toplevel(sub_form)?;
+                        match self.eval_toplevel(sub_form) {
+                            Ok(v) => last = v,
+                            Err(e) => {
+                                self.eval_depth -= 1;
+                                return Err(e);
+                            }
+                        }
                         cur = self.heap.conses.cdr(sub_cid);
                     }
+                    self.eval_depth -= 1;
                     return Ok(last);
                 }
                 if !matches!(
@@ -3310,7 +3378,12 @@ impl Vm {
         call_env: &mut LexicalEnv,
         dynamic_restores: Vec<(SymbolId, Value)>,
     ) -> Result<Value, ControlSignal> {
+        let saved_t0_roots = self.tier0_root_cells.len();
+        for (_, rc) in call_env.var_entries() {
+            self.tier0_root_cells.push(Rc::clone(rc));
+        }
         let res = self.eval_body(closure_body, call_env);
+        self.tier0_root_cells.truncate(saved_t0_roots);
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
             self.heap.symbols.get_mut(sym).value = old_val;
         }
@@ -3324,7 +3397,7 @@ impl Vm {
     }
 
     /// Core evaluator supporting all 25 ANSI Common Lisp Special Operators + Macros + Function Calls.
-    pub fn eval(&mut self, form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
+    pub fn eval(&mut self, mut form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
         #[cfg(debug_assertions)]
         const MAX_EVAL_DEPTH: usize = 120;
         #[cfg(not(debug_assertions))]
@@ -3336,9 +3409,33 @@ impl Vm {
                 form,
             ));
         }
+        let saved_root_vals = self.tier0_root_vals.len();
+        if form.as_cons().is_some_and(|c| c.is_nursery) {
+            let cons_spans = &mut self.source_table.cons_spans;
+            form = self
+                .heap
+                .conses
+                .promote_subtree_to_old_with(form, &mut |n_idx, old_idx| {
+                    let n_cid = rucl_core::ConsId {
+                        index: n_idx,
+                        is_nursery: true,
+                    };
+                    if let Some(sp) = cons_spans.remove(&n_cid) {
+                        cons_spans.insert(
+                            rucl_core::ConsId {
+                                index: old_idx,
+                                is_nursery: false,
+                            },
+                            sp,
+                        );
+                    }
+                });
+            self.tier0_root_vals.push(form);
+        }
         self.eval_depth += 1;
         let res = self.eval_inner(form, env);
         self.eval_depth -= 1;
+        self.tier0_root_vals.truncate(saved_root_vals);
         res
     }
 
@@ -4369,11 +4466,22 @@ impl Vm {
         if !cur.is_nil() {
             return Err(self.make_error("PROGRAM-ERROR", "Improper argument list", form));
         }
-        let mut args = [Value::NIL; 8];
-        for i in 0..count {
-            args[i] = self.eval(arg_forms[i], env)?;
+        let mut args = Vec::with_capacity(count);
+        let base_rv = self.tier0_root_vals.len();
+        for &af in &arg_forms[..count] {
+            let v = match self.eval(af, env) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.tier0_root_vals.truncate(base_rv);
+                    return Err(e);
+                }
+            };
+            self.tier0_root_vals.push(v);
         }
-        self.apply_function(func_val, &args[..count], env)
+        args.extend_from_slice(&self.tier0_root_vals[base_rv..base_rv + count]);
+        let res = self.apply_function(func_val, &args, env);
+        self.tier0_root_vals.truncate(base_rv);
+        res
     }
 
     pub fn eval_progn(
@@ -4612,12 +4720,31 @@ impl Vm {
                 }
             }
         } else {
-            let mut evaluated = Vec::with_capacity(bindings.len());
+            let mut syms = Vec::with_capacity(bindings.len());
+            let base_rv = self.tier0_root_vals.len();
             for b in bindings {
-                let (sym, init_expr) = self.parse_let_binding(b, form)?;
-                let val = self.eval(init_expr, env)?;
-                evaluated.push((sym, val));
+                let (sym, init_expr) = match self.parse_let_binding(b, form) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.tier0_root_vals.truncate(base_rv);
+                        return Err(e);
+                    }
+                };
+                let val = match self.eval(init_expr, env) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.tier0_root_vals.truncate(base_rv);
+                        return Err(e);
+                    }
+                };
+                syms.push(sym);
+                self.tier0_root_vals.push(val);
             }
+            let evaluated: Vec<(SymbolId, Value)> = syms
+                .into_iter()
+                .zip(self.tier0_root_vals[base_rv..].iter().copied())
+                .collect();
+            self.tier0_root_vals.truncate(base_rv);
             for (sym, val) in evaluated {
                 if self.heap.symbols.get(sym).is_special || body_specials.contains(&sym) {
                     let old_val = self.heap.symbols.get(sym).value;
@@ -4632,7 +4759,12 @@ impl Vm {
             env.push_local_special(*sym, env.vars.len());
         }
 
+        let saved_t0_roots = self.tier0_root_cells.len();
+        for (_, rc) in &env.vars[saved_vars_len..] {
+            self.tier0_root_cells.push(Rc::clone(rc));
+        }
         let result = self.eval_body(&args[1..], env);
+        self.tier0_root_cells.truncate(saved_t0_roots);
         env.vars.truncate(saved_vars_len);
         env.local_specials.truncate(saved_specials_len);
         self.restore_dynamic_vars(dynamic_restores);
@@ -4783,7 +4915,7 @@ impl Vm {
         self.closures.push(Closure {
             name,
             params,
-            body: Rc::from(body),
+            body: Rc::new(body),
             env: env.clone(),
             docstring,
             call_count: 0,
@@ -6598,7 +6730,7 @@ impl Vm {
         self.closures.push(Closure {
             name: Some(fn_sym),
             params: Rc::new(params),
-            body: Rc::from([body_form]),
+            body: Rc::new(vec![body_form]),
             env: env.clone(),
             docstring: None,
             call_count: 0,
@@ -7254,7 +7386,7 @@ impl Vm {
                                 self.closures.push(Closure {
                                     name: None,
                                     params: Rc::new(LambdaList::default()),
-                                    body: Rc::from([pair[1]]),
+                                    body: Rc::new(vec![pair[1]]),
                                     env: env.clone(),
                                     docstring: None,
                                     call_count: 0,
@@ -7350,7 +7482,7 @@ impl Vm {
                             required: vec![ParamPattern::Symbol(obj_sym)],
                             ..LambdaList::default()
                         }),
-                        body: Rc::from([reader_body]),
+                        body: Rc::new(vec![reader_body]),
                         env: LexicalEnv::new(),
                         docstring: None,
                         call_count: 0,
@@ -7381,7 +7513,7 @@ impl Vm {
                             ],
                             ..LambdaList::default()
                         }),
-                        body: Rc::from([writer_body]),
+                        body: Rc::new(vec![writer_body]),
                         env: LexicalEnv::new(),
                         docstring: None,
                         call_count: 0,
@@ -7413,7 +7545,7 @@ impl Vm {
                             ],
                             ..LambdaList::default()
                         }),
-                        body: Rc::from([writer_body]),
+                        body: Rc::new(vec![writer_body]),
                         env: LexicalEnv::new(),
                         docstring: None,
                         call_count: 0,
@@ -7449,7 +7581,7 @@ impl Vm {
                         self.closures.push(Closure {
                             name: None,
                             params: Rc::new(LambdaList::default()),
-                            body: Rc::from([pair[1]]),
+                            body: Rc::new(vec![pair[1]]),
                             env: env.clone(),
                             docstring: None,
                             call_count: 0,
@@ -13992,8 +14124,18 @@ impl Vm {
             1 => {
                 // Builtin Rust Primitive
                 let (_, f) = self.builtins[idx as usize];
-                let _ = caller_env;
-                f(self, args)
+                if idx == self.gc_builtin_idx {
+                    let saved_t0 = self.tier0_root_cells.len();
+                    for (_, rc) in caller_env.var_entries() {
+                        self.tier0_root_cells.push(Rc::clone(rc));
+                    }
+                    let res = f(self, args);
+                    self.tier0_root_cells.truncate(saved_t0);
+                    res
+                } else {
+                    let _ = caller_env;
+                    f(self, args)
+                }
             }
             2 => {
                 // Compiled Tier-1 Bytecode Function!
@@ -22078,14 +22220,151 @@ impl Vm {
             self.kw_compile = kw_compile;
         }
 
-        // `SB-EXT:GC` -> Triggers Nursery Minor GC!
-        self.def_builtin_in_pkg("SB-EXT", "GC", |vm, _| {
-            let mut roots = Vec::new();
-            let promoted = vm.heap.conses.collect_nursery(&mut roots);
-            for chunk in &mut vm.bytecode_chunks {
-                chunk.jit_code = None;
+        // `SB-EXT:WEAK-POINTER` class & GC / Weak-Pointer / Finalizer APIs
+        if let Some(sb_ext_pkg) = self.heap.symbols.find_package("SB-EXT") {
+            let wp_sym = SymbolId(self.heap.symbols.intern_in(sb_ext_pkg, "WEAK-POINTER").0);
+            self.heap.symbols.export(sb_ext_pkg, wp_sym);
+            let wp_cid = rucl_core::ClassId(self.classes.len() as u32);
+            let t_cid = self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "T")
+                .and_then(|s| self.class_by_name.get(&s).copied())
+                .unwrap_or(rucl_core::ClassId(0));
+            let cpl = if t_cid == wp_cid {
+                vec![wp_cid]
+            } else {
+                vec![wp_cid, t_cid]
+            };
+            self.classes.push(ClassMeta {
+                id: wp_cid,
+                name: wp_sym,
+                class_object: Value::NIL,
+                cpl,
+                slots: Vec::new(),
+                slot_initargs: Vec::new(),
+                slot_class_owner: Vec::new(),
+                class_slot_values: HashMap::new(),
+                slot_initfuncs: Vec::new(),
+                struct_initforms: Vec::new(),
+                read_only_slots: Vec::new(),
+                default_initargs: Vec::new(),
+            });
+            self.class_by_name.insert(wp_sym, wp_cid);
+            self.weak_pointer_cid = wp_cid;
+        }
+
+        // `SB-EXT:GC` -> Triggers Nursery Minor GC (or full Major GC with `:FULL T`)!
+        self.gc_builtin_idx = self.builtins.len() as u32;
+        self.def_builtin_in_pkg("SB-EXT", "GC", |vm, args| {
+            if vm.in_jit_depth > 0 {
+                return Ok(Value::from_fixnum(0));
             }
-            Ok(Value::from_fixnum(promoted as i64))
+            let mut full = false;
+            for pair in args.chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "FULL" && !pair[1].is_nil() {
+                    full = true;
+                }
+            }
+            if full {
+                let stats = vm.collect_major_gc();
+                Ok(Value::from_fixnum(
+                    (stats.conses_reclaimed
+                        + stats.vectors_reclaimed
+                        + stats.numbers_reclaimed
+                        + stats.instances_reclaimed
+                        + stats.hash_tables_reclaimed) as i64,
+                ))
+            } else {
+                let promoted = vm.collect_minor_gc();
+                Ok(Value::from_fixnum(promoted as i64))
+            }
+        });
+
+        self.def_builtin_in_pkg("SB-EXT", "MAKE-WEAK-POINTER", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-WEAK-POINTER requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let slot = vm.heap.alloc_weak_pointer_slot(args[0]);
+            Ok(vm
+                .heap
+                .alloc_instance(vm.weak_pointer_cid, vec![Value::from_fixnum(i64::from(slot))]))
+        });
+        self.def_builtin_in_pkg("SB-EXT", "WEAK-POINTER-P", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WEAK-POINTER-P requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let is_wp = args[0]
+                .as_instance()
+                .is_some_and(|(cid, _)| cid == vm.weak_pointer_cid);
+            Ok(if is_wp { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("SB-EXT", "WEAK-POINTER-VALUE", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "WEAK-POINTER-VALUE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let Some((cid, idx)) = args[0].as_instance() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected WEAK-POINTER", args[0]));
+            };
+            if cid != vm.weak_pointer_cid {
+                return Err(vm.make_error("TYPE-ERROR", "Expected WEAK-POINTER", args[0]));
+            }
+            let wp_slot = vm
+                .heap
+                .instances
+                .get(idx as usize)
+                .and_then(|slots| slots.first())
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(-1);
+            vm.multiple_values.clear();
+            if wp_slot >= 0
+                && let Some(target) = vm.heap.weak_pointer_get(wp_slot as u32)
+            {
+                vm.multiple_values.push(target);
+                vm.multiple_values.push(Value::T);
+                Ok(target)
+            } else {
+                vm.multiple_values.push(Value::NIL);
+                vm.multiple_values.push(Value::NIL);
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin_in_pkg("SB-EXT", "FINALIZE", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FINALIZE requires object and function",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let func = args[1];
+            vm.finalizers.push((obj, func));
+            Ok(obj)
+        });
+        self.def_builtin_in_pkg("SB-EXT", "CANCEL-FINALIZATION", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CANCEL-FINALIZATION requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            vm.finalizers.retain(|(target, _)| *target != obj);
+            Ok(obj)
         });
 
         // `SB-EXT:FUNCTION-TIER` -> Returns `0` (Tier-0 AST), `1` (Tier-1 Bytecode), or `2` (Native/JIT)!

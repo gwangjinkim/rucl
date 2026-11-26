@@ -8030,7 +8030,9 @@ impl Vm {
             0
         };
         let (mut ctx, dyn_mark) = self.prepare_jit_ctx(closure_idx, min_spare, min_float_spare);
+        self.in_jit_depth += 1;
         let outcome = jit.call_with_ctx(args, &mut ctx, self);
+        self.in_jit_depth -= 1;
         self.finish_jit_ctx(&mut ctx, dyn_mark);
         match outcome {
             JitHostCallResult::Value(val) => {
@@ -8397,7 +8399,7 @@ impl Vm {
                 let new_closure = Closure {
                     name: proto.name,
                     params: proto.params,
-                    body: Rc::from([]),
+                    body: Rc::new(Vec::new()),
                     env: LexicalEnv::new(),
                     docstring: None,
                     call_count: 0,
@@ -9718,7 +9720,7 @@ impl Vm {
                     let new_closure = Closure {
                         name: proto.name,
                         params: proto.params.clone(),
-                        body: Rc::from([]),
+                        body: Rc::new(Vec::new()),
                         env: LexicalEnv::new(),
                         docstring: None,
                         call_count: 0,
@@ -10107,7 +10109,23 @@ impl Vm {
                                 self.clear_stale_mv();
                                 let arg_start = fn_pos + 1;
                                 let (_, f) = self.builtins[idx as usize];
-                                let res = bc_try_call!(f(self, &stack[arg_start..]));
+                                let res = bc_try_call!(if idx == self.gc_builtin_idx {
+                                    let args_copy = stack[arg_start..].to_vec();
+                                    let dyn_vals: Vec<Value> =
+                                        dyn_saves.iter().map(|(_, v, _)| *v).collect();
+                                    self.active_bc_stacks.push(std::mem::take(stack));
+                                    self.active_bc_stacks.push(dyn_vals);
+                                    let r = f(self, &args_copy);
+                                    if let Some(updated_dyn) = self.active_bc_stacks.pop() {
+                                        for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn) {
+                                            slot.1 = nv;
+                                        }
+                                    }
+                                    *stack = self.active_bc_stacks.pop().unwrap_or_default();
+                                    r
+                                } else {
+                                    f(self, &stack[arg_start..])
+                                });
                                 stack.truncate(fn_pos);
                                 stack.push(res);
                                 continue;
@@ -10341,7 +10359,24 @@ impl Vm {
                                     // Zero-allocation native builtin call via stack slice!
                                     self.clear_stale_mv();
                                     let (_, f) = self.builtins[idx as usize];
-                                    let res = bc_try_call!(f(self, &stack[start..]));
+                                    let res = bc_try_call!(if idx == self.gc_builtin_idx {
+                                        let args_copy = stack[start..].to_vec();
+                                        let dyn_vals: Vec<Value> =
+                                            dyn_saves.iter().map(|(_, v, _)| *v).collect();
+                                        self.active_bc_stacks.push(std::mem::take(stack));
+                                        self.active_bc_stacks.push(dyn_vals);
+                                        let r = f(self, &args_copy);
+                                        if let Some(updated_dyn) = self.active_bc_stacks.pop() {
+                                            for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn)
+                                            {
+                                                slot.1 = nv;
+                                            }
+                                        }
+                                        *stack = self.active_bc_stacks.pop().unwrap_or_default();
+                                        r
+                                    } else {
+                                        f(self, &stack[start..])
+                                    });
                                     stack.truncate(start);
                                     stack.push(res);
                                     continue;
@@ -12739,6 +12774,12 @@ impl crate::Vm {
         let (min_arity, max_arity, needs_prep) =
             (abi.min_arity, abi.frame_param_slots, abi.needs_prep);
         if self.chunk_has_nested_non_local_return(chunk) {
+            return None;
+        }
+        let gc_fn_val = Value::from_function(1, self.gc_builtin_idx);
+        if chunk.code.iter().any(|op| {
+            matches!(op, Op::CallGlobal { sym, .. } if self.heap.symbols.get(*sym).function == gc_fn_val)
+        }) {
             return None;
         }
         let depths = compute_chunk_depths(&chunk.code, max_arity)?;

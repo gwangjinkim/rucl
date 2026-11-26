@@ -51,6 +51,7 @@ pub enum SpecializedVector {
 pub struct VectorSlab {
     items: Vec<SpecializedVector>,
     dirty: Vec<u32>,
+    free: Vec<u32>,
 }
 
 impl Clone for VectorSlab {
@@ -58,6 +59,7 @@ impl Clone for VectorSlab {
         Self {
             items: self.items.clone(),
             dirty: Vec::new(),
+            free: self.free.clone(),
         }
     }
 }
@@ -66,6 +68,49 @@ impl VectorSlab {
     #[inline]
     pub fn push(&mut self, val: SpecializedVector) {
         self.items.push(val);
+    }
+
+    #[inline]
+    pub fn alloc(&mut self, val: SpecializedVector) -> u32 {
+        if let Some(idx) = self.free.pop() {
+            self.items[idx as usize] = val;
+            self.mark_dirty(idx);
+            idx
+        } else {
+            let idx = self.items.len() as u32;
+            self.items.push(val);
+            idx
+        }
+    }
+
+    #[inline]
+    pub fn live_len(&self) -> usize {
+        self.items.len().saturating_sub(self.free.len())
+    }
+
+    pub fn sweep_unmarked(&mut self, marked: &[u64]) -> Vec<u32> {
+        let len = self.items.len();
+        let mut already_free = vec![false; len];
+        for &f in &self.free {
+            if (f as usize) < len {
+                already_free[f as usize] = true;
+            }
+        }
+        let mut swept = Vec::new();
+        for (i, slot) in self.items.iter_mut().enumerate() {
+            if already_free[i] {
+                continue;
+            }
+            let word = i / 64;
+            let bit = i % 64;
+            let is_marked = marked.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0);
+            if !is_marked {
+                *slot = SpecializedVector::U8(Vec::new());
+                self.free.push(i as u32);
+                swept.push(i as u32);
+            }
+        }
+        swept
     }
 
     #[inline]
@@ -369,6 +414,98 @@ impl ConsArena {
         promoted_count
     }
 
+    /// Copy any nursery cons cells reachable from `root` into `old`, leaving all
+    /// non-root nursery cells untouched. Used for AST forms entering `eval_toplevel` / `eval`
+    /// so Tier-0 evaluator Rust frames never hold dangling nursery cons handles across GC.
+    pub fn promote_subtree_to_old(&mut self, root: Value) -> Value {
+        self.promote_subtree_to_old_with(root, &mut |_, _| {})
+    }
+
+    pub fn promote_subtree_to_old_with(
+        &mut self,
+        root: Value,
+        on_map: &mut impl FnMut(u32, u32),
+    ) -> Value {
+        if !root.as_cons().is_some_and(|c| c.is_nursery) {
+            return root;
+        }
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut worklist: Vec<u32> = Vec::new();
+        let alloc_old_copy = |n_idx: u32,
+                              map: &mut HashMap<u32, u32>,
+                              old: &mut Vec<Cons>,
+                              old_free: &mut Vec<u32>,
+                              nursery: &[Cons],
+                              worklist: &mut Vec<u32>,
+                              on_map: &mut dyn FnMut(u32, u32)|
+         -> Value {
+            let old_idx = if let Some(&existing) = map.get(&n_idx) {
+                existing
+            } else {
+                let cell = nursery[n_idx as usize];
+                let idx = if let Some(free_idx) = old_free.pop() {
+                    old[free_idx as usize] = cell;
+                    free_idx
+                } else {
+                    let i = old.len() as u32;
+                    old.push(cell);
+                    i
+                };
+                map.insert(n_idx, idx);
+                on_map(n_idx, idx);
+                worklist.push(idx);
+                idx
+            };
+            Value::from_cons(ConsId {
+                index: old_idx,
+                is_nursery: false,
+            })
+        };
+
+        let root_cid = root.as_cons().unwrap();
+        let new_root = alloc_old_copy(
+            root_cid.index,
+            &mut map,
+            &mut self.old,
+            &mut self.old_free,
+            &self.nursery,
+            &mut worklist,
+            on_map,
+        );
+        while let Some(old_idx) = worklist.pop() {
+            let cell = self.old[old_idx as usize];
+            if let Some(car_id) = cell.car.as_cons()
+                && car_id.is_nursery
+            {
+                let new_car = alloc_old_copy(
+                    car_id.index,
+                    &mut map,
+                    &mut self.old,
+                    &mut self.old_free,
+                    &self.nursery,
+                    &mut worklist,
+                    on_map,
+                );
+                self.old[old_idx as usize].car = new_car;
+            }
+            if let Some(cdr_id) = cell.cdr.as_cons()
+                && cdr_id.is_nursery
+            {
+                let new_cdr = alloc_old_copy(
+                    cdr_id.index,
+                    &mut map,
+                    &mut self.old,
+                    &mut self.old_free,
+                    &self.nursery,
+                    &mut worklist,
+                    on_map,
+                );
+                self.old[old_idx as usize].cdr = new_cdr;
+            }
+        }
+        new_root
+    }
+
     pub fn nursery_len(&self) -> usize {
         self.nursery.len()
     }
@@ -392,6 +529,46 @@ impl ConsArena {
     pub fn old_len(&self) -> usize {
         self.old.len() - self.old_free.len()
     }
+
+    /// Look up the forwarded `old` index for a nursery cell promoted in the most recent minor GC.
+    #[inline]
+    pub fn forwarded_old_index(&self, nursery_idx: u32) -> Option<u32> {
+        self.forwarded_scratch
+            .get(nursery_idx as usize)
+            .copied()
+            .filter(|&idx| idx != u32::MAX)
+    }
+
+    /// Sweep unmarked old-generation cons cells into `old_free` without moving live slots.
+    pub fn sweep_unmarked_old(&mut self, marked: &[u64]) -> usize {
+        let len = self.old.len();
+        let mut already_free = vec![false; len];
+        for &f in &self.old_free {
+            if (f as usize) < len {
+                already_free[f as usize] = true;
+            }
+        }
+        let mut reclaimed = 0usize;
+        for (i, cell) in self.old.iter_mut().enumerate() {
+            if already_free[i] {
+                continue;
+            }
+            let word = i / 64;
+            let bit = i % 64;
+            let is_marked = marked.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0);
+            if !is_marked {
+                *cell = Cons {
+                    car: Value::UNBOUND,
+                    cdr: Value::UNBOUND,
+                };
+                self.old_free.push(i as u32);
+                reclaimed += 1;
+            }
+        }
+        self.remembered_set.clear();
+        self.major_gc_count += 1;
+        reclaimed
+    }
 }
 
 /// Complete Lisp World Heap (Cons Arena + Symbols + Vectors/Strings + Heap Numbers).
@@ -404,13 +581,22 @@ pub struct Heap {
     pub vectors: VectorSlab,
     pub vector_meta: HashMap<u32, VectorMeta>,
     pub floats: Vec<f64>,
+    pub float_free: Vec<u32>,
     pub bignums: Vec<BigInt>,
+    pub bignum_free: Vec<u32>,
     pub ratios: Vec<(BigInt, BigInt)>,
+    pub ratio_free: Vec<u32>,
     pub complexes: Vec<(Value, Value)>,
+    pub complex_free: Vec<u32>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
+    pub instance_free: Vec<u32>,
     /// Open-addressed O(1) hash tables stored on the heap (`(make-hash-table)`).
     pub hash_tables: Vec<LispHashTable>,
+    pub hash_table_free: Vec<u32>,
+    /// Weak pointer slots (`Some(target)` while target is alive, `None` once cleared by Major GC).
+    pub weak_pointers: Vec<Option<Value>>,
+    pub weak_pointer_free: Vec<u32>,
 }
 
 /// Equality predicate used by a Common Lisp `HASH-TABLE`.
@@ -486,6 +672,18 @@ impl LispHashTable {
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
         self.entries.iter().map(|e| (e.key, e.val))
+    }
+
+    #[inline]
+    pub fn entries_mut(&mut self) -> &mut [HtEntry] {
+        &mut self.entries
+    }
+
+    pub fn rehash_existing(&mut self) {
+        if !self.entries.is_empty() {
+            let min_cap = self.buckets.len().max(16);
+            self.rehash(min_cap);
+        }
     }
 
     fn rehash(&mut self, min_cap: usize) {
@@ -583,8 +781,7 @@ impl Heap {
         if let Some(short) = Value::from_short_str(s) {
             return short;
         }
-        let idx = self.vectors.len() as u32;
-        self.vectors.push(SpecializedVector::String(s.to_string()));
+        let idx = self.vectors.alloc(SpecializedVector::String(s.to_string()));
         Value::from_vector(1, idx)
     }
 
@@ -593,8 +790,7 @@ impl Heap {
         if let Some(short) = Value::from_short_str(&s) {
             return short;
         }
-        let idx = self.vectors.len() as u32;
-        self.vectors.push(SpecializedVector::String(s));
+        let idx = self.vectors.alloc(SpecializedVector::String(s));
         Value::from_vector(1, idx)
     }
 
@@ -730,8 +926,7 @@ impl Heap {
 
     /// Allocate a general vector `#(...)`.
     pub fn alloc_vector(&mut self, elems: Vec<Value>) -> Value {
-        let idx = self.vectors.len() as u32;
-        self.vectors.push(SpecializedVector::General(elems));
+        let idx = self.vectors.alloc(SpecializedVector::General(elems));
         Value::from_vector(0, idx)
     }
 
@@ -742,9 +937,8 @@ impl Heap {
         fill_pointer: Option<usize>,
         adjustable: bool,
     ) -> Value {
-        let idx = self.vectors.len() as u32;
         let total_size = bits.len();
-        self.vectors.push(SpecializedVector::U8(bits));
+        let idx = self.vectors.alloc(SpecializedVector::U8(bits));
         if fill_pointer.is_some() || adjustable {
             self.vector_meta.insert(
                 idx,
@@ -762,9 +956,8 @@ impl Heap {
 
     /// Allocate a mutable heap-backed string (even for length <= 6), bypassing immutable `ShortStr`.
     pub fn alloc_mutable_string(&mut self, s: String) -> Value {
-        let idx = self.vectors.len() as u32;
         let len = s.chars().count();
-        self.vectors.push(SpecializedVector::String(s));
+        let idx = self.vectors.alloc(SpecializedVector::String(s));
         self.vector_meta.insert(
             idx,
             VectorMeta {
@@ -782,7 +975,6 @@ impl Heap {
         fill_pointer: Option<usize>,
         adjustable: bool,
     ) -> Value {
-        let idx = self.vectors.len() as u32;
         let total_size = chars.len();
         let fp = fill_pointer.map(|n| n.min(total_size));
         let active: String = match fp {
@@ -790,7 +982,7 @@ impl Heap {
             None => chars.iter().collect(),
         };
         let string_chars = fp.map(|_| chars);
-        self.vectors.push(SpecializedVector::String(active));
+        let idx = self.vectors.alloc(SpecializedVector::String(active));
         self.vector_meta.insert(
             idx,
             VectorMeta {
@@ -813,10 +1005,9 @@ impl Heap {
         fill_pointer: Option<usize>,
         adjustable: bool,
     ) -> Value {
-        let idx = self.vectors.len() as u32;
         let total_size = elems.len();
         let fp = fill_pointer.map(|n| n.min(total_size));
-        self.vectors.push(SpecializedVector::General(elems));
+        let idx = self.vectors.alloc(SpecializedVector::General(elems));
         self.vector_meta.insert(
             idx,
             VectorMeta {
@@ -1186,9 +1377,8 @@ impl Heap {
         let target_idx = if is_adjustable {
             idx
         } else {
-            let new_idx = self.vectors.len() as u32;
             let cloned_vec = self.vectors[idx as usize].clone();
-            self.vectors.push(cloned_vec);
+            let new_idx = self.vectors.alloc(cloned_vec);
             if let Some(m) = self.vector_meta.get(&idx).cloned() {
                 self.vector_meta.insert(new_idx, m);
             }
@@ -1431,9 +1621,15 @@ impl Heap {
 
     /// Allocate a Common Lisp Hash Table with explicit `:test` and initial `:size`.
     pub fn alloc_hash_table_with(&mut self, test: HashTest, size: usize) -> Value {
-        let idx = self.hash_tables.len() as u32;
-        self.hash_tables
-            .push(LispHashTable::with_capacity_and_test(test, size));
+        let ht = LispHashTable::with_capacity_and_test(test, size);
+        let idx = if let Some(free_idx) = self.hash_table_free.pop() {
+            self.hash_tables[free_idx as usize] = ht;
+            free_idx
+        } else {
+            let idx = self.hash_tables.len() as u32;
+            self.hash_tables.push(ht);
+            idx
+        };
         Value::from_vector(9, idx)
     }
 
@@ -1890,8 +2086,7 @@ impl Heap {
 
     /// Allocate a zero-copy FFI-ready `f64` vector (`(simple-array double-float (*))`).
     pub fn alloc_f64_vector(&mut self, elems: Vec<f64>) -> Value {
-        let idx = self.vectors.len() as u32;
-        self.vectors.push(SpecializedVector::F64(elems));
+        let idx = self.vectors.alloc(SpecializedVector::F64(elems));
         Value::from_vector(2, idx)
     }
 
@@ -1910,8 +2105,14 @@ impl Heap {
     /// Checking `(typep x 'my-class)` or dispatching a generic function takes 1 CPU cycle
     /// without dereferencing `self.instances`!
     pub fn alloc_instance(&mut self, class_id: crate::value::ClassId, slots: Vec<Value>) -> Value {
-        let idx = self.instances.len() as u32;
-        self.instances.push(slots);
+        let idx = if let Some(free_idx) = self.instance_free.pop() {
+            self.instances[free_idx as usize] = slots;
+            free_idx
+        } else {
+            let idx = self.instances.len() as u32;
+            self.instances.push(slots);
+            idx
+        };
         Value::from_instance(class_id, idx)
     }
 
@@ -1939,8 +2140,14 @@ impl Heap {
 
     /// Allocate an `f64` (`double-float`) on the number arena.
     pub fn alloc_f64(&mut self, f: f64) -> Value {
-        let idx = self.floats.len() as u32;
-        self.floats.push(f);
+        let idx = if let Some(free_idx) = self.float_free.pop() {
+            self.floats[free_idx as usize] = f;
+            free_idx
+        } else {
+            let idx = self.floats.len() as u32;
+            self.floats.push(f);
+            idx
+        };
         Value::from_heap_number(0, idx)
     }
 
@@ -1979,8 +2186,14 @@ impl Heap {
         {
             Value::from_fixnum(small)
         } else {
-            let idx = self.bignums.len() as u32;
-            self.bignums.push(n);
+            let idx = if let Some(free_idx) = self.bignum_free.pop() {
+                self.bignums[free_idx as usize] = n;
+                free_idx
+            } else {
+                let idx = self.bignums.len() as u32;
+                self.bignums.push(n);
+                idx
+            };
             Value::from_heap_number(1, idx)
         }
     }
@@ -2065,8 +2278,14 @@ impl Heap {
         if den.is_one() {
             Ok(self.alloc_bigint(num))
         } else {
-            let idx = self.ratios.len() as u32;
-            self.ratios.push((num, den));
+            let idx = if let Some(free_idx) = self.ratio_free.pop() {
+                self.ratios[free_idx as usize] = (num, den);
+                free_idx
+            } else {
+                let idx = self.ratios.len() as u32;
+                self.ratios.push((num, den));
+                idx
+            };
             Ok(Value::from_heap_number(2, idx))
         }
     }
@@ -2127,9 +2346,424 @@ impl Heap {
         if self.get_int(imag) == Some(0) {
             return real;
         }
-        let idx = self.complexes.len() as u32;
-        self.complexes.push((real, imag));
+        let idx = if let Some(free_idx) = self.complex_free.pop() {
+            self.complexes[free_idx as usize] = (real, imag);
+            free_idx
+        } else {
+            let idx = self.complexes.len() as u32;
+            self.complexes.push((real, imag));
+            idx
+        };
         Value::from_heap_number(3, idx)
+    }
+
+    /// Allocate a weak pointer slot and return its index.
+    pub fn alloc_weak_pointer_slot(&mut self, target: Value) -> u32 {
+        if let Some(free_idx) = self.weak_pointer_free.pop() {
+            self.weak_pointers[free_idx as usize] = Some(target);
+            free_idx
+        } else {
+            let idx = self.weak_pointers.len() as u32;
+            self.weak_pointers.push(Some(target));
+            idx
+        }
+    }
+
+    #[inline]
+    pub fn weak_pointer_get(&self, slot: u32) -> Option<Value> {
+        self.weak_pointers.get(slot as usize).copied().flatten()
+    }
+
+    /// Promote all nursery conses reachable from `roots` and heap containers into `old`.
+    pub fn promote_nursery_all(&mut self, roots: &mut [&mut Value]) -> usize {
+        if self.conses.nursery_len() == 0 {
+            return 0;
+        }
+        let mut flat: Vec<Value> = Vec::with_capacity(roots.len() + 256);
+        let ext_len = roots.len();
+        for r in roots.iter() {
+            flat.push(**r);
+        }
+
+        let vec_len = self.vectors.len();
+        let mut vec_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        for i in 0..vec_len {
+            if let SpecializedVector::General(elems) = &self.vectors[i]
+                && elems.iter().any(|v| v.as_cons().is_some_and(|c| c.is_nursery))
+            {
+                let start = flat.len();
+                flat.extend_from_slice(elems);
+                vec_ranges.push((i, start, elems.len()));
+            }
+        }
+
+        let mut meta_displaced: Vec<(u32, usize)> = Vec::new();
+        for (&idx, meta) in &self.vector_meta {
+            if let Some((disp, _)) = meta.displaced_to
+                && disp.as_cons().is_some_and(|c| c.is_nursery)
+            {
+                meta_displaced.push((idx, flat.len()));
+                flat.push(disp);
+            }
+        }
+
+        let mut inst_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, slots) in self.instances.iter().enumerate() {
+            if slots.iter().any(|v| v.as_cons().is_some_and(|c| c.is_nursery)) {
+                let start = flat.len();
+                flat.extend_from_slice(slots);
+                inst_ranges.push((i, start, slots.len()));
+            }
+        }
+
+        let mut ht_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, ht) in self.hash_tables.iter().enumerate() {
+            if ht.entries.iter().any(|e| {
+                e.key.as_cons().is_some_and(|c| c.is_nursery)
+                    || e.val.as_cons().is_some_and(|c| c.is_nursery)
+            }) {
+                let start = flat.len();
+                for e in &ht.entries {
+                    flat.push(e.key);
+                    flat.push(e.val);
+                }
+                ht_ranges.push((i, start, ht.entries.len()));
+            }
+        }
+
+        let mut cx_indices: Vec<(usize, usize)> = Vec::new();
+        for (i, &(re, im)) in self.complexes.iter().enumerate() {
+            if re.as_cons().is_some_and(|c| c.is_nursery)
+                || im.as_cons().is_some_and(|c| c.is_nursery)
+            {
+                let start = flat.len();
+                flat.push(re);
+                flat.push(im);
+                cx_indices.push((i, start));
+            }
+        }
+
+        let mut wp_indices: Vec<(usize, usize)> = Vec::new();
+        for (i, wp) in self.weak_pointers.iter().enumerate() {
+            if let Some(v) = *wp
+                && v.as_cons().is_some_and(|c| c.is_nursery)
+            {
+                wp_indices.push((i, flat.len()));
+                flat.push(v);
+            }
+        }
+
+        let promoted = self.conses.collect_nursery(&mut flat);
+
+        for (i, r) in roots.iter_mut().enumerate() {
+            **r = flat[i];
+        }
+        debug_assert_eq!(ext_len, roots.len());
+        for (v_idx, start, count) in vec_ranges {
+            if let Some(SpecializedVector::General(elems)) = self.vectors.get_mut(v_idx) {
+                elems.copy_from_slice(&flat[start..start + count]);
+            }
+        }
+        for (idx, pos) in meta_displaced {
+            if let Some(meta) = self.vector_meta.get_mut(&idx)
+                && let Some((_, off)) = meta.displaced_to
+            {
+                meta.displaced_to = Some((flat[pos], off));
+            }
+        }
+        for (i_idx, start, count) in inst_ranges {
+            self.instances[i_idx].copy_from_slice(&flat[start..start + count]);
+        }
+        for (ht_idx, start, count) in ht_ranges {
+            let mut keys_changed = false;
+            let test = self.hash_tables[ht_idx].test;
+            for j in 0..count {
+                let new_k = flat[start + j * 2];
+                let new_v = flat[start + j * 2 + 1];
+                if self.hash_tables[ht_idx].entries[j].key != new_k {
+                    keys_changed = true;
+                }
+                self.hash_tables[ht_idx].entries[j].key = new_k;
+                self.hash_tables[ht_idx].entries[j].val = new_v;
+            }
+            if keys_changed {
+                let mut new_hashes = Vec::with_capacity(count);
+                for j in 0..count {
+                    let k = self.hash_tables[ht_idx].entries[j].key;
+                    new_hashes.push(self.hash_key(test, k));
+                }
+                for (j, h) in new_hashes.into_iter().enumerate() {
+                    self.hash_tables[ht_idx].entries[j].hash = h;
+                }
+                self.hash_tables[ht_idx].rehash_existing();
+            }
+        }
+        for (c_idx, start) in cx_indices {
+            self.complexes[c_idx] = (flat[start], flat[start + 1]);
+        }
+        for (w_idx, pos) in wp_indices {
+            self.weak_pointers[w_idx] = Some(flat[pos]);
+        }
+
+        promoted
+    }
+
+    pub fn new_mark_state(&self) -> HeapMarkState {
+        HeapMarkState {
+            cons_old: vec![0u64; self.conses.old.len().div_ceil(64)],
+            vectors: vec![0u64; self.vectors.len().div_ceil(64)],
+            floats: vec![0u64; self.floats.len().div_ceil(64)],
+            bignums: vec![0u64; self.bignums.len().div_ceil(64)],
+            ratios: vec![0u64; self.ratios.len().div_ceil(64)],
+            complexes: vec![0u64; self.complexes.len().div_ceil(64)],
+            instances: vec![0u64; self.instances.len().div_ceil(64)],
+            hash_tables: vec![0u64; self.hash_tables.len().div_ceil(64)],
+            weak_pointers: vec![0u64; self.weak_pointers.len().div_ceil(64)],
+        }
+    }
+
+    /// Trace all heap objects reachable from `roots`, pushing newly discovered `Tag::Function`
+    /// handles into `found_functions` so the VM can trace closure environments & chunks.
+    pub fn mark_and_trace(
+        &self,
+        roots: &[Value],
+        weak_pointer_cid: u32,
+        marks: &mut HeapMarkState,
+        found_functions: &mut Vec<Value>,
+    ) {
+        let mut worklist: Vec<Value> = roots.to_vec();
+        while let Some(val) = worklist.pop() {
+            match val.tag() {
+                Tag::Cons => {
+                    if let Some(cid) = val.as_cons()
+                        && !cid.is_nursery
+                        && (cid.index as usize) < self.conses.old.len()
+                        && bitset_set(&mut marks.cons_old, cid.index as usize)
+                    {
+                        let cell = self.conses.old[cid.index as usize];
+                        worklist.push(cell.car);
+                        worklist.push(cell.cdr);
+                    }
+                }
+                Tag::Vector => {
+                    if let Some((sub, idx)) = val.as_vector() {
+                        if sub == 9 {
+                            if (idx as usize) < self.hash_tables.len()
+                                && bitset_set(&mut marks.hash_tables, idx as usize)
+                            {
+                                for e in &self.hash_tables[idx as usize].entries {
+                                    worklist.push(e.key);
+                                    worklist.push(e.val);
+                                }
+                            }
+                        } else if (idx as usize) < self.vectors.len()
+                            && bitset_set(&mut marks.vectors, idx as usize)
+                        {
+                            if let SpecializedVector::General(elems) = &self.vectors[idx as usize] {
+                                worklist.extend_from_slice(elems);
+                            }
+                            if let Some(meta) = self.vector_meta.get(&idx)
+                                && let Some((disp, _)) = meta.displaced_to
+                            {
+                                worklist.push(disp);
+                            }
+                        }
+                    }
+                }
+                Tag::Instance => {
+                    if let Some((cid, idx)) = val.as_instance()
+                        && (idx as usize) < self.instances.len()
+                        && bitset_set(&mut marks.instances, idx as usize)
+                    {
+                        let slots = &self.instances[idx as usize];
+                        if cid.0 == weak_pointer_cid {
+                            if let Some(wp_idx) = slots.first().and_then(|v| v.as_fixnum())
+                                && wp_idx >= 0
+                                && (wp_idx as usize) < self.weak_pointers.len()
+                            {
+                                bitset_set(&mut marks.weak_pointers, wp_idx as usize);
+                            }
+                        } else {
+                            worklist.extend_from_slice(slots);
+                        }
+                    }
+                }
+                Tag::HeapNumber => {
+                    if let Some((kind, idx)) = val.as_heap_number() {
+                        match kind {
+                            0 => {
+                                if (idx as usize) < self.floats.len() {
+                                    bitset_set(&mut marks.floats, idx as usize);
+                                }
+                            }
+                            1 => {
+                                if (idx as usize) < self.bignums.len() {
+                                    bitset_set(&mut marks.bignums, idx as usize);
+                                }
+                            }
+                            2 => {
+                                if (idx as usize) < self.ratios.len() {
+                                    bitset_set(&mut marks.ratios, idx as usize);
+                                }
+                            }
+                            3 => {
+                                if (idx as usize) < self.complexes.len()
+                                    && bitset_set(&mut marks.complexes, idx as usize)
+                                {
+                                    let (re, im) = self.complexes[idx as usize];
+                                    worklist.push(re);
+                                    worklist.push(im);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Tag::Function => found_functions.push(val),
+                Tag::Fixnum
+                | Tag::Symbol
+                | Tag::Char
+                | Tag::SingleFloat
+                | Tag::ShortStr
+                | Tag::Unbound => {}
+            }
+        }
+    }
+
+    pub fn is_marked(&self, val: Value, marks: &HeapMarkState) -> bool {
+        match val.tag() {
+            Tag::Cons => val.as_cons().is_some_and(|cid| {
+                !cid.is_nursery && bitset_get(&marks.cons_old, cid.index as usize)
+            }),
+            Tag::Vector => val.as_vector().is_some_and(|(sub, idx)| {
+                if sub == 9 {
+                    bitset_get(&marks.hash_tables, idx as usize)
+                } else {
+                    bitset_get(&marks.vectors, idx as usize)
+                }
+            }),
+            Tag::Instance => val
+                .as_instance()
+                .is_some_and(|(_, idx)| bitset_get(&marks.instances, idx as usize)),
+            Tag::HeapNumber => val.as_heap_number().is_some_and(|(kind, idx)| match kind {
+                0 => bitset_get(&marks.floats, idx as usize),
+                1 => bitset_get(&marks.bignums, idx as usize),
+                2 => bitset_get(&marks.ratios, idx as usize),
+                3 => bitset_get(&marks.complexes, idx as usize),
+                _ => true,
+            }),
+            Tag::Fixnum
+            | Tag::Symbol
+            | Tag::Char
+            | Tag::SingleFloat
+            | Tag::ShortStr
+            | Tag::Unbound
+            | Tag::Function => true,
+        }
+    }
+
+    /// Clear dead weak pointers and sweep all unmarked arena slots into free-lists.
+    pub fn sweep_unmarked(&mut self, marks: &HeapMarkState) -> HeapGcStats {
+        let mut stats = HeapGcStats::default();
+
+        // 1. Weak pointers: clear dead targets and reclaim dead weak-pointer slots
+        let wp_len = self.weak_pointers.len();
+        let mut wp_already_free = vec![false; wp_len];
+        for &f in &self.weak_pointer_free {
+            if (f as usize) < wp_len {
+                wp_already_free[f as usize] = true;
+            }
+        }
+        for (i, &was_free) in wp_already_free.iter().enumerate() {
+            if was_free {
+                continue;
+            }
+            if bitset_get(&marks.weak_pointers, i) {
+                if let Some(target) = self.weak_pointers[i]
+                    && !self.is_marked(target, marks)
+                {
+                    self.weak_pointers[i] = None;
+                    stats.weak_pointers_cleared += 1;
+                }
+            } else {
+                self.weak_pointers[i] = None;
+                self.weak_pointer_free.push(i as u32);
+            }
+        }
+
+        // 2. Old cons cells
+        stats.conses_reclaimed = self.conses.sweep_unmarked_old(&marks.cons_old);
+
+        // 3. Vectors & strings
+        let swept_vecs = self.vectors.sweep_unmarked(&marks.vectors);
+        for idx in &swept_vecs {
+            self.vector_meta.remove(idx);
+        }
+        stats.vectors_reclaimed = swept_vecs.len();
+
+        // 4. Floats, bignums, ratios, complexes, instances, hash tables
+        stats.numbers_reclaimed += sweep_plain_arena(
+            &mut self.floats,
+            &mut self.float_free,
+            &marks.floats,
+            0.0,
+        );
+        stats.numbers_reclaimed += sweep_plain_arena(
+            &mut self.bignums,
+            &mut self.bignum_free,
+            &marks.bignums,
+            BigInt::zero(),
+        );
+        stats.numbers_reclaimed += sweep_plain_arena_with(
+            &mut self.ratios,
+            &mut self.ratio_free,
+            &marks.ratios,
+            || (BigInt::zero(), BigInt::one()),
+        );
+        stats.numbers_reclaimed += sweep_plain_arena(
+            &mut self.complexes,
+            &mut self.complex_free,
+            &marks.complexes,
+            (Value::NIL, Value::NIL),
+        );
+        stats.instances_reclaimed = sweep_plain_arena_with(
+            &mut self.instances,
+            &mut self.instance_free,
+            &marks.instances,
+            Vec::new,
+        );
+        stats.hash_tables_reclaimed = sweep_plain_arena_with(
+            &mut self.hash_tables,
+            &mut self.hash_table_free,
+            &marks.hash_tables,
+            LispHashTable::default,
+        );
+
+        stats
+    }
+
+    pub fn live_counts(&self) -> HeapLiveCounts {
+        HeapLiveCounts {
+            cons_nursery: self.conses.nursery_len(),
+            cons_old: self.conses.old_len(),
+            vectors: self.vectors.live_len(),
+            floats: self.floats.len().saturating_sub(self.float_free.len()),
+            bignums: self.bignums.len().saturating_sub(self.bignum_free.len()),
+            ratios: self.ratios.len().saturating_sub(self.ratio_free.len()),
+            complexes: self.complexes.len().saturating_sub(self.complex_free.len()),
+            instances: self.instances.len().saturating_sub(self.instance_free.len()),
+            hash_tables: self
+                .hash_tables
+                .len()
+                .saturating_sub(self.hash_table_free.len()),
+            weak_pointers: self
+                .weak_pointers
+                .len()
+                .saturating_sub(self.weak_pointer_free.len()),
+            minor_gc_count: self.conses.minor_gc_count,
+            major_gc_count: self.conses.major_gc_count,
+            total_cons_allocated: self.conses.total_cons_allocated,
+        }
     }
 
     pub fn get_complex(&self, val: Value) -> Option<(Value, Value)> {
@@ -2337,6 +2971,97 @@ impl Heap {
             Tag::Unbound => out.push_str("#<UNBOUND>"),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HeapMarkState {
+    pub cons_old: Vec<u64>,
+    pub vectors: Vec<u64>,
+    pub floats: Vec<u64>,
+    pub bignums: Vec<u64>,
+    pub ratios: Vec<u64>,
+    pub complexes: Vec<u64>,
+    pub instances: Vec<u64>,
+    pub hash_tables: Vec<u64>,
+    pub weak_pointers: Vec<u64>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeapGcStats {
+    pub conses_reclaimed: usize,
+    pub vectors_reclaimed: usize,
+    pub numbers_reclaimed: usize,
+    pub instances_reclaimed: usize,
+    pub hash_tables_reclaimed: usize,
+    pub weak_pointers_cleared: usize,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeapLiveCounts {
+    pub cons_nursery: usize,
+    pub cons_old: usize,
+    pub vectors: usize,
+    pub floats: usize,
+    pub bignums: usize,
+    pub ratios: usize,
+    pub complexes: usize,
+    pub instances: usize,
+    pub hash_tables: usize,
+    pub weak_pointers: usize,
+    pub minor_gc_count: u64,
+    pub major_gc_count: u64,
+    pub total_cons_allocated: u64,
+}
+
+#[inline]
+fn bitset_get(bits: &[u64], idx: usize) -> bool {
+    bits.get(idx / 64)
+        .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
+}
+
+#[inline]
+fn bitset_set(bits: &mut [u64], idx: usize) -> bool {
+    let word = idx / 64;
+    let mask = 1u64 << (idx % 64);
+    let was = (bits[word] & mask) != 0;
+    bits[word] |= mask;
+    !was
+}
+
+fn sweep_plain_arena<T: Clone>(
+    arena: &mut [T],
+    free: &mut Vec<u32>,
+    marked: &[u64],
+    sentinel: T,
+) -> usize {
+    sweep_plain_arena_with(arena, free, marked, || sentinel.clone())
+}
+
+fn sweep_plain_arena_with<T>(
+    arena: &mut [T],
+    free: &mut Vec<u32>,
+    marked: &[u64],
+    mut make_sentinel: impl FnMut() -> T,
+) -> usize {
+    let len = arena.len();
+    let mut already_free = vec![false; len];
+    for &f in free.iter() {
+        if (f as usize) < len {
+            already_free[f as usize] = true;
+        }
+    }
+    let mut reclaimed = 0usize;
+    for (i, slot) in arena.iter_mut().enumerate() {
+        if already_free[i] {
+            continue;
+        }
+        if !bitset_get(marked, i) {
+            *slot = make_sentinel();
+            free.push(i as u32);
+            reclaimed += 1;
+        }
+    }
+    reclaimed
 }
 
 #[cfg(test)]

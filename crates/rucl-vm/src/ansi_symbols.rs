@@ -4108,6 +4108,9 @@ impl Vm {
             {
                 return Err(vm.make_error("TYPE-ERROR", "ROOM expects NIL, T, or :DEFAULT", arg));
             }
+            let report = vm.format_room_report();
+            vm.write_str_to_stream(None, &report);
+            vm.multiple_values.clear();
             Ok(Value::NIL)
         });
         self.def_builtin("INSPECT", |vm, args| {

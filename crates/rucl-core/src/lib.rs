@@ -7,8 +7,8 @@ pub mod symbol;
 pub mod value;
 
 pub use arena::{
-    Cons, ConsArena, HashTest, Heap, HeapSnapshot, LispHashTable, SpecializedVector, VectorMeta,
-    VectorSlab,
+    Cons, ConsArena, HashTest, Heap, HeapGcStats, HeapLiveCounts, HeapMarkState, HeapSnapshot,
+    LispHashTable, SpecializedVector, VectorMeta, VectorSlab,
 };
 pub use bigint::{BigInt, ratio_to_f64};
 pub use symbol::{PackageId, SymbolEntry, SymbolId, SymbolStatus, SymbolTable};
