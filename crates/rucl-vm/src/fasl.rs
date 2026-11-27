@@ -315,6 +315,18 @@ impl SymInterner {
 }
 
 fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal, String> {
+    encode_val_depth(vm, interner, val, 0)
+}
+
+fn encode_val_depth(
+    vm: &Vm,
+    interner: &mut SymInterner,
+    val: Value,
+    depth: usize,
+) -> Result<FaslVal, String> {
+    if depth > 512 {
+        return Err("FASL constant recursion depth exceeded".to_string());
+    }
     if val.is_nil() {
         return Ok(FaslVal::Nil);
     }
@@ -343,8 +355,8 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
         return Ok(FaslVal::Str(s));
     }
     if let Some(cid) = val.as_cons() {
-        let car = encode_val(vm, interner, vm.heap.conses.car(cid))?;
-        let cdr = encode_val(vm, interner, vm.heap.conses.cdr(cid))?;
+        let car = encode_val_depth(vm, interner, vm.heap.conses.car(cid), depth + 1)?;
+        let cdr = encode_val_depth(vm, interner, vm.heap.conses.cdr(cid), depth + 1)?;
         return Ok(FaslVal::Cons(Box::new(car), Box::new(cdr)));
     }
     if let Some((sub, v_idx)) = val.as_vector() {
@@ -352,7 +364,7 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
             SpecializedVector::General(items) if sub == 0 => {
                 let mut out = Vec::with_capacity(items.len());
                 for &it in items {
-                    out.push(encode_val(vm, interner, it)?);
+                    out.push(encode_val_depth(vm, interner, it, depth + 1)?);
                 }
                 return Ok(FaslVal::Vector(out));
             }
@@ -373,8 +385,8 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
     }
     if let Some((re, im)) = vm.heap.get_complex(val) {
         return Ok(FaslVal::Complex(
-            Box::new(encode_val(vm, interner, re)?),
-            Box::new(encode_val(vm, interner, im)?),
+            Box::new(encode_val_depth(vm, interner, re, depth + 1)?),
+            Box::new(encode_val_depth(vm, interner, im, depth + 1)?),
         ));
     }
     if let Some(bi) = vm.heap.get_bigint(val) {
@@ -390,7 +402,7 @@ fn encode_val(vm: &Vm, interner: &mut SymInterner, val: Value) -> Result<FaslVal
             FaslVal::Nil,
         ];
         for (dst, &slot) in encoded.iter_mut().zip(slots.iter()) {
-            *dst = encode_val(vm, interner, slot)?;
+            *dst = encode_val_depth(vm, interner, slot, depth + 1)?;
         }
         return Ok(FaslVal::Pathname(
             vm.is_logical_pathname_val(val),
@@ -2891,6 +2903,29 @@ pub fn save_core_file(
     output_path: &Path,
     toplevel: Option<Value>,
 ) -> Result<(), ControlSignal> {
+    let bytes = save_core_bytes_inner(vm, toplevel, true)?;
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(output_path, &bytes).map_err(|e| {
+        let pv = vm.heap.alloc_str(&output_path.display().to_string());
+        vm.make_error("FILE-ERROR", &e.to_string(), pv)
+    })?;
+    Ok(())
+}
+
+/// Encode user packages, globals, functions, macros, and optional `:toplevel` into an in-memory `RUCLCORE` buffer.
+pub fn save_core_bytes(vm: &mut Vm, toplevel: Option<Value>) -> Result<Vec<u8>, ControlSignal> {
+    save_core_bytes_inner(vm, toplevel, false)
+}
+
+fn save_core_bytes_inner(
+    vm: &mut Vm,
+    toplevel: Option<Value>,
+    eager_compile: bool,
+) -> Result<Vec<u8>, ControlSignal> {
     let mut pkg_defs = Vec::new();
     for pkg in vm.heap.symbols.packages_slice().iter().skip(vm.base_pkg_count) {
         let uses: Vec<String> = pkg
@@ -2907,17 +2942,19 @@ pub fn save_core_file(
         });
     }
 
-    // Eagerly compile eligible Tier-0 user closures/macros to bytecode before saving.
+    // Eagerly compile eligible Tier-0 user closures/macros to bytecode before saving to disk.
     let sym_count = vm.heap.symbols.symbol_count();
-    for idx in 0..sym_count {
-        let sid = SymbolId(idx as u32);
-        let fn_val = vm.heap.symbols.get(sid).function;
-        if let Some((0, c_idx)) = fn_val.as_function()
-            && (c_idx as usize) >= vm.base_closure_count
-            && vm.closures[c_idx as usize].upval_cells.is_empty()
-            && vm.closures[c_idx as usize].env.is_empty()
-        {
-            let _ = vm.compile_closure_idx(c_idx as usize);
+    if eager_compile {
+        for idx in 0..sym_count {
+            let sid = SymbolId(idx as u32);
+            let fn_val = vm.heap.symbols.get(sid).function;
+            if let Some((0, c_idx)) = fn_val.as_function()
+                && (c_idx as usize) >= vm.base_closure_count
+                && vm.closures[c_idx as usize].upval_cells.is_empty()
+                && vm.closures[c_idx as usize].env.is_empty()
+            {
+                let _ = vm.compile_closure_idx(c_idx as usize);
+            }
         }
     }
 
@@ -3136,16 +3173,29 @@ pub fn save_core_file(
         }
     }
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(output_path, &w.buf).map_err(|e| {
-        let pv = vm.heap.alloc_str(&output_path.display().to_string());
-        vm.make_error("FILE-ERROR", &e.to_string(), pv)
-    })?;
-    Ok(())
+    Ok(w.buf)
+}
+
+/// Serialize a single standalone `BytecodeChunk` (and its nested `closure_protos`) into bytes
+/// so OS worker threads can reconstruct arbitrary compiled lambdas safely without sharing `Rc`s.
+pub(crate) fn encode_standalone_chunk_bytes(
+    vm: &Vm,
+    chunk: &BytecodeChunk,
+) -> Result<Vec<u8>, String> {
+    let mut interner = SymInterner::new();
+    let fc = encode_chunk(vm, &mut interner, chunk)?;
+    let mut w = BinW::new();
+    write_sym_table(&mut w, &interner.entries);
+    write_chunk(&mut w, &fc);
+    Ok(w.buf)
+}
+
+/// Decode a standalone serialized `BytecodeChunk` into `vm.bytecode_chunks`, returning its new chunk index.
+pub(crate) fn decode_standalone_chunk_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<u32, String> {
+    let mut r = BinR::new(bytes);
+    let syms = read_sym_table(vm, &mut r).map_err(|e| e.to_string())?;
+    let fc = read_chunk(&mut r)?;
+    decode_chunk(vm, &syms, &fc)
 }
 
 /// Load a `RUCLCORE` binary image into `vm`, returning an optional `:toplevel` function.

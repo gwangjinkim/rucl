@@ -3,6 +3,26 @@ use super::{
     ParamPattern, SpecializedVector, SymbolId, Value, Vm,
 };
 
+#[derive(Clone, Debug)]
+pub(crate) enum AlienTypeSpec {
+    Scalar(String),
+    Pointer(Box<AlienTypeSpec>),
+    Struct(Vec<(String, AlienTypeSpec, usize)>, usize),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CffiStructLayout {
+    pub fields: Vec<(String, String, usize)>,
+    pub size: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FfiRegistry {
+    pub(crate) cffi_structs: HashMap<String, CffiStructLayout>,
+    pub(crate) cffi_enums: HashMap<String, Vec<(String, i64)>>,
+    pub(crate) alien_types: HashMap<String, AlienTypeSpec>,
+}
+
 impl Vm {
     /// Initialize standard `SB-*` compatibility packages (`SB-EXT`, `SB-THREAD`, `SB-SYS`,
     /// `SB-INTROSPECT`, `SB-MOP`, `SB-BSD-SOCKETS`, `UIOP`) backed by safe Rust `std`!
@@ -382,234 +402,7 @@ impl Vm {
         self.def_builtin_in_pkg("SB-EXT", "POSIX-GETENV", getenv_fn);
         self.def_builtin_in_pkg("UIOP", "GETENV", getenv_fn);
 
-        // `SB-THREAD` compatibility suite for `bordeaux-threads` (`bt`)!
-        if let Some(sb_thread_pkg) = self.heap.symbols.find_package("SB-THREAD") {
-            let cur_th_id = self
-                .heap
-                .symbols
-                .intern_in(sb_thread_pkg, "*CURRENT-THREAD*");
-            self.heap.symbols.export(sb_thread_pkg, cur_th_id);
-            let tag = self.heap.symbols.intern(":SB-THREAD");
-            let main_name = self.heap.alloc_str("main thread");
-            let main_th = self.heap.alloc_vector(vec![tag, main_name, Value::T]);
-            self.heap.symbols.get_mut(cur_th_id).is_special = true;
-            self.heap.symbols.get_mut(cur_th_id).value = main_th;
-        }
-        self.def_builtin_in_pkg("SB-THREAD", "MAKE-THREAD", |vm, args| {
-            if args.is_empty() {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "MAKE-THREAD requires a function",
-                    Value::NIL,
-                ));
-            }
-            let tag = *vm
-                .cached_thread_tag
-                .get_or_insert_with(|| vm.heap.symbols.intern(":SB-THREAD"));
-            let mut name_val = *vm
-                .cached_anon_thread_name
-                .get_or_insert_with(|| vm.heap.alloc_str("anonymous-thread"));
-            if args.len() == 1 {
-                let mut env = LexicalEnv::new();
-                let res = vm.apply_function(args[0], &[], &mut env)?;
-                return Ok(vm.heap.alloc_vector(vec![tag, name_val, res]));
-            }
-            let mut call_args = Vec::new();
-            for pair in args[1..].chunks(2) {
-                if pair.len() == 2 {
-                    match vm.designator_str(pair[0]).as_str() {
-                        "NAME" => name_val = pair[1],
-                        "ARGUMENTS" => {
-                            call_args = if pair[1].is_list() {
-                                vm.heap.list_to_vec(pair[1]).unwrap_or_default()
-                            } else {
-                                vec![pair[1]]
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let mut env = LexicalEnv::new();
-            let res = vm.apply_function(args[0], &call_args, &mut env)?;
-            Ok(vm.heap.alloc_vector(vec![tag, name_val, res]))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "JOIN-THREAD", |vm, args| {
-            let th = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = th.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() == 3
-            {
-                return Ok(vec[2]);
-            }
-            Ok(th)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "THREAD-NAME", |vm, args| {
-            let th = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = th.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 2
-            {
-                return Ok(vec[1]);
-            }
-            Ok(vm.heap.alloc_str("main thread"))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "THREAD-ALIVE-P", |_, _| Ok(Value::NIL));
-        self.def_builtin_in_pkg("SB-THREAD", "THREAD-P", |vm, args| {
-            let th = args.first().copied().unwrap_or(Value::NIL);
-            let tag = vm.heap.symbols.intern(":SB-THREAD");
-            let is_th = if let Some((0, v_idx)) = th.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-            {
-                vec.first().copied() == Some(tag)
-            } else {
-                false
-            };
-            Ok(if is_th { Value::T } else { Value::NIL })
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "LIST-ALL-THREADS", |vm, _| {
-            let tag = vm.heap.symbols.intern(":SB-THREAD");
-            let main_name = vm.heap.alloc_str("main thread");
-            let main_th = vm.heap.alloc_vector(vec![tag, main_name, Value::T]);
-            Ok(vm.heap.list(&[main_th]))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "MAKE-MUTEX", |vm, args| {
-            let mut name_val = vm.heap.alloc_str("anonymous-mutex");
-            for pair in args.chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "NAME" {
-                    name_val = pair[1];
-                }
-            }
-            let tag = vm.heap.symbols.intern(":SB-MUTEX");
-            Ok(vm
-                .heap
-                .alloc_vector(vec![tag, name_val, Value::from_fixnum(0)]))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "MUTEX-NAME", |vm, args| {
-            let m = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = m.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 2
-            {
-                return Ok(vec[1]);
-            }
-            Ok(Value::NIL)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "GRAB-MUTEX", |vm, args| {
-            let m = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = m.as_vector()
-                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-            {
-                let cur = vec[2].as_fixnum().unwrap_or(0);
-                vec[2] = Value::from_fixnum(cur + 1);
-            }
-            Ok(Value::T)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "RELEASE-MUTEX", |vm, args| {
-            let m = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = m.as_vector()
-                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-            {
-                let cur = vec[2].as_fixnum().unwrap_or(0);
-                vec[2] = Value::from_fixnum((cur - 1).max(0));
-            }
-            Ok(Value::T)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "WITH-MUTEX", |_, _| Ok(Value::T));
-        self.def_builtin_in_pkg("SB-THREAD", "WITH-RECURSIVE-LOCK", |_, _| Ok(Value::T));
-        self.def_builtin_in_pkg("SB-THREAD", "MAKE-WAITQUEUE", |vm, args| {
-            let mut name_val = vm.heap.alloc_str("anonymous-waitqueue");
-            for pair in args.chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "NAME" {
-                    name_val = pair[1];
-                }
-            }
-            let tag = vm.heap.symbols.intern(":SB-WAITQUEUE");
-            Ok(vm
-                .heap
-                .alloc_vector(vec![tag, name_val, Value::from_fixnum(0)]))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "WAITQUEUE-NAME", |vm, args| {
-            let wq = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = wq.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 2
-            {
-                return Ok(vec[1]);
-            }
-            Ok(Value::NIL)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "CONDITION-WAIT", |_, _| Ok(Value::T));
-        self.def_builtin_in_pkg("SB-THREAD", "CONDITION-NOTIFY", |_, _| Ok(Value::T));
-        self.def_builtin_in_pkg("SB-THREAD", "MAKE-SEMAPHORE", |vm, args| {
-            let mut name_val = vm.heap.alloc_str("anonymous-semaphore");
-            let mut count_val = Value::from_fixnum(0);
-            for pair in args.chunks(2) {
-                if pair.len() == 2 {
-                    match vm.designator_str(pair[0]).as_str() {
-                        "NAME" => name_val = pair[1],
-                        "COUNT" => count_val = pair[1],
-                        _ => {}
-                    }
-                }
-            }
-            let tag = vm.heap.symbols.intern(":SB-SEMAPHORE");
-            Ok(vm.heap.alloc_vector(vec![tag, name_val, count_val]))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "SEMAPHORE-NAME", |vm, args| {
-            let sem = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = sem.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 2
-            {
-                return Ok(vec[1]);
-            }
-            Ok(Value::NIL)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "SEMAPHORE-COUNT", |vm, args| {
-            let sem = args.first().copied().unwrap_or(Value::NIL);
-            if let Some((0, v_idx)) = sem.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-            {
-                return Ok(vec[2]);
-            }
-            Ok(Value::from_fixnum(0))
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "SIGNAL-SEMAPHORE", |vm, args| {
-            let sem = args.first().copied().unwrap_or(Value::NIL);
-            let delta = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(1);
-            if let Some((0, v_idx)) = sem.as_vector()
-                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-            {
-                let cur = vec[2].as_fixnum().unwrap_or(0);
-                vec[2] = Value::from_fixnum(cur + delta);
-            }
-            Ok(Value::T)
-        });
-        self.def_builtin_in_pkg("SB-THREAD", "WAIT-ON-SEMAPHORE", |vm, args| {
-            let sem = args.first().copied().unwrap_or(Value::NIL);
-            let mut n = 1_i64;
-            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
-                if pair.len() == 2 && vm.designator_str(pair[0]) == "N" {
-                    n = pair[1].as_fixnum().unwrap_or(1);
-                }
-            }
-            if let Some((0, v_idx)) = sem.as_vector()
-                && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
-                && vec.len() >= 3
-            {
-                let cur = vec[2].as_fixnum().unwrap_or(0);
-                let next = (cur - n).max(0);
-                vec[2] = Value::from_fixnum(next);
-                return Ok(vec[2]);
-            }
-            Ok(Value::from_fixnum(0))
-        });
-
+        // `SB-THREAD` real OS threads + `BORDEAUX-THREADS` are registered by `threads.rs`.
         // `SB-SYS:INT-SAP` & `SB-SYS:SAP-INT` (System Area Pointers for FFI)
         self.def_builtin_in_pkg("SB-SYS", "INT-SAP", |_, args| {
             Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
@@ -1243,26 +1036,229 @@ impl Vm {
             let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             Ok(Value::from_fixnum(v as i64))
         });
+        self.def_builtin_in_pkg("SB-SYS", "SIGNED-SAP-REF-8", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 1)?;
+            Ok(Value::from_fixnum(i64::from(b[0] as i8)))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SIGNED-SAP-REF-16", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 2)?;
+            Ok(Value::from_fixnum(i64::from(i16::from_le_bytes([b[0], b[1]]))))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SIGNED-SAP-REF-32", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 4)?;
+            Ok(Value::from_fixnum(i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "SIGNED-SAP-REF-64", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let b = vm.foreign_read_bytes(addr.wrapping_add(off), 8)?;
+            Ok(Value::from_fixnum(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])))
+        });
+        self.def_builtin_in_pkg("SB-SYS", "%SET-SAP-REF-8", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let n = val.as_fixnum().unwrap_or(0) as u8;
+            vm.foreign_write_bytes(addr.wrapping_add(off), &[n])?;
+            Ok(val)
+        });
+        self.def_builtin_in_pkg("SB-SYS", "%SET-SAP-REF-16", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let n = val.as_fixnum().unwrap_or(0) as u16;
+            vm.foreign_write_bytes(addr.wrapping_add(off), &n.to_le_bytes())?;
+            Ok(val)
+        });
+        self.def_builtin_in_pkg("SB-SYS", "%SET-SAP-REF-32", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let n = val.as_fixnum().unwrap_or(0) as u32;
+            vm.foreign_write_bytes(addr.wrapping_add(off), &n.to_le_bytes())?;
+            Ok(val)
+        });
+        self.def_builtin_in_pkg("SB-SYS", "%SET-SAP-REF-64", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let off = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let n = val.as_fixnum().unwrap_or(0);
+            vm.foreign_write_bytes(addr.wrapping_add(off), &n.to_le_bytes())?;
+            Ok(val)
+        });
         self.eval_str(
-            "(progn
-               (defmacro sb-sys:with-pinned-objects (objs &rest body)
-                 (declare (ignore objs))
-                 `(progn ,@body))
-               (defmacro sb-sys:without-gcing (&rest body)
-                 `(progn ,@body)))",
+            "(cl:progn
+               (cl:defsetf sb-sys:sap-ref-8 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-8 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:sap-ref-16 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-16 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:sap-ref-32 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-32 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:sap-ref-64 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-64 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:signed-sap-ref-8 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-8 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:signed-sap-ref-16 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-16 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:signed-sap-ref-32 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-32 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defsetf sb-sys:signed-sap-ref-64 (sb-sys::%s sb-sys::%o) (sb-sys::%v)
+                 `(sb-sys::%set-sap-ref-64 ,sb-sys::%v ,sb-sys::%s ,sb-sys::%o))
+               (cl:defmacro sb-sys:with-pinned-objects (sb-sys::%objs cl:&rest sb-sys::%body)
+                 (cl:declare (cl:ignore sb-sys::%objs))
+                 `(cl:progn ,@sb-sys::%body))
+               (cl:defmacro sb-sys:without-gcing (cl:&rest sb-sys::%body)
+                 `(cl:progn ,@sb-sys::%body)))",
         )
         .expect("SB-SYS macros must compile cleanly");
 
-        let _ = self.heap.symbols.make_package("SB-ALIEN", &[], &[cl_pkg]);
+        let sb_alien_pkg = self.heap.symbols.make_package("SB-ALIEN", &[], &[cl_pkg]);
+        for name in [
+            "STRUCT", "INT", "UNSIGNED-INT", "LONG", "UNSIGNED-LONG",
+            "CHAR", "UNSIGNED-CHAR", "SHORT", "UNSIGNED-SHORT", "FLOAT", "DOUBLE", "C-STRING", "VOID",
+            "SAP-ALIEN", "CAST", "ALIEN-SIZE",
+        ] {
+            let sym = self.heap.symbols.intern_in(sb_alien_pkg, name);
+            self.heap.symbols.export(sb_alien_pkg, sym);
+        }
         self.def_builtin_in_pkg("SB-ALIEN", "LOAD-SHARED-OBJECT", |_, args| {
             Ok(args.first().copied().unwrap_or(Value::T))
         });
-        self.def_builtin_in_pkg("SB-ALIEN", "SAP-ALIEN", |_, args| {
-            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        self.def_builtin_in_pkg("SB-ALIEN", "%SAP-ALIEN", |vm, args| {
+            let sap = args.first().copied().unwrap_or(Value::from_fixnum(0));
+            let ty = args.get(1).copied().unwrap_or(Value::NIL);
+            Ok(vm.make_alien_wrapper(sap.as_fixnum().unwrap_or(0) as u64, ty))
         });
-        self.def_builtin_in_pkg("SB-ALIEN", "ALIEN-SAP", |_, args| {
-            Ok(args.first().copied().unwrap_or(Value::from_fixnum(0)))
+        self.def_builtin_in_pkg("SB-ALIEN", "ALIEN-SAP", |vm, args| {
+            Ok(Value::from_fixnum(vm.alien_addr(args.first().copied().unwrap_or(Value::NIL)) as i64))
         });
+        self.def_builtin_in_pkg("SB-ALIEN", "NULL-ALIEN", |vm, args| {
+            let addr = vm.alien_addr(args.first().copied().unwrap_or(Value::NIL));
+            Ok(if addr == 0 { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "%CAST", |vm, args| {
+            let alien = args.first().copied().unwrap_or(Value::NIL);
+            let ty = args.get(1).copied().unwrap_or(Value::NIL);
+            let addr = vm.alien_addr(alien);
+            Ok(vm.make_alien_wrapper(addr, ty))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "ADDR", |vm, args| {
+            let alien = args.first().copied().unwrap_or(Value::NIL);
+            let addr = vm.alien_addr(alien);
+            let inner = vm.alien_type_of(alien);
+            let star = vm.heap.symbols.intern_cl("*");
+            let ptr_ty = vm.heap.list(&[star, inner]);
+            Ok(vm.make_alien_wrapper(addr, ptr_ty))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "%REGISTER-ALIEN-TYPE", |vm, args| {
+            let name = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let spec_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let parsed = vm.parse_alien_type_spec(spec_val);
+            vm.ffi_meta.alien_types.insert(name, parsed);
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "%ALIEN-SIZE", |vm, args| {
+            let ty = args.first().copied().unwrap_or(Value::NIL);
+            let spec = vm.parse_alien_type_spec(ty);
+            let bytes = Self::alien_spec_size(&spec);
+            let unit = args.get(1).map(|&v| vm.designator_str(v)).unwrap_or_default();
+            let sz = if unit == "BYTES" { bytes } else { bytes * 8 };
+            Ok(Value::from_fixnum(sz as i64))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "MAKE-ALIEN", |vm, args| {
+            let ty = args.first().copied().unwrap_or(Value::NIL);
+            let count = args.get(1).copied().and_then(Value::as_fixnum).unwrap_or(1).max(1) as usize;
+            let spec = vm.parse_alien_type_spec(ty);
+            let sz = Self::alien_spec_size(&spec);
+            let addr = vm.foreign_alloc_bytes(sz * count);
+            Ok(vm.make_alien_wrapper(addr, ty))
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "FREE-ALIEN", |vm, args| {
+            let addr = vm.alien_addr(args.first().copied().unwrap_or(Value::NIL));
+            vm.foreign_free_addr(addr);
+            Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "DEREF", |vm, args| {
+            let alien = args.first().copied().unwrap_or(Value::NIL);
+            let idx = args.get(1).copied().and_then(Value::as_fixnum).unwrap_or(0).max(0) as u64;
+            let addr = vm.alien_addr(alien);
+            let ty = vm.alien_type_of(alien);
+            let spec = vm.parse_alien_type_spec(ty);
+            let scalar = match &spec {
+                AlienTypeSpec::Pointer(inner) => inner.as_ref().clone(),
+                other => other.clone(),
+            };
+            let cty = Self::alien_spec_cffi_name(&scalar);
+            let sz = Self::cffi_type_size(&cty) as u64;
+            vm.cffi_read_typed(addr.wrapping_add(idx * sz), &cty)
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "%SET-DEREF", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let alien = args.get(1).copied().unwrap_or(Value::NIL);
+            let idx = args.get(2).copied().and_then(Value::as_fixnum).unwrap_or(0).max(0) as u64;
+            let addr = vm.alien_addr(alien);
+            let ty = vm.alien_type_of(alien);
+            let spec = vm.parse_alien_type_spec(ty);
+            let scalar = match &spec {
+                AlienTypeSpec::Pointer(inner) => inner.as_ref().clone(),
+                other => other.clone(),
+            };
+            let cty = Self::alien_spec_cffi_name(&scalar);
+            let sz = Self::cffi_type_size(&cty) as u64;
+            vm.cffi_write_typed(addr.wrapping_add(idx * sz), &cty, val)
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "SLOT", |vm, args| {
+            let alien = args.first().copied().unwrap_or(Value::NIL);
+            let field = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            let addr = vm.alien_addr(alien);
+            let ty = vm.alien_type_of(alien);
+            let (off, cty) = vm.alien_struct_field(ty, &field)?;
+            vm.cffi_read_typed(addr.wrapping_add(off as u64), &cty)
+        });
+        self.def_builtin_in_pkg("SB-ALIEN", "%SET-SLOT", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let alien = args.get(1).copied().unwrap_or(Value::NIL);
+            let field = vm.designator_str(args.get(2).copied().unwrap_or(Value::NIL));
+            let addr = vm.alien_addr(alien);
+            let ty = vm.alien_type_of(alien);
+            let (off, cty) = vm.alien_struct_field(ty, &field)?;
+            vm.cffi_write_typed(addr.wrapping_add(off as u64), &cty, val)
+        });
+        self.eval_str(
+            "(cl:progn
+               (cl:defmacro sb-alien:define-alien-type (sb-alien::%name sb-alien::%spec)
+                 `(sb-alien::%register-alien-type ',sb-alien::%name ',sb-alien::%spec))
+               (cl:defmacro sb-alien:alien-size (sb-alien::%type cl:&optional (sb-alien::%units :bits))
+                 `(sb-alien::%alien-size ',sb-alien::%type ,sb-alien::%units))
+               (cl:defmacro sb-alien:sap-alien (sb-alien::%sap sb-alien::%type)
+                 `(sb-alien::%sap-alien ,sb-alien::%sap ',sb-alien::%type))
+               (cl:defmacro sb-alien:cast (sb-alien::%alien sb-alien::%type)
+                 `(sb-alien::%cast ,sb-alien::%alien ',sb-alien::%type))
+               (cl:defsetf sb-alien:deref (sb-alien::%a cl:&optional (sb-alien::%i 0)) (sb-alien::%v)
+                 `(sb-alien::%set-deref ,sb-alien::%v ,sb-alien::%a ,sb-alien::%i))
+               (cl:defsetf sb-alien:slot (sb-alien::%a sb-alien::%f) (sb-alien::%v)
+                 `(sb-alien::%set-slot ,sb-alien::%v ,sb-alien::%a ,sb-alien::%f))
+               (cl:defmacro sb-alien:with-alien (sb-alien::%bindings cl:&body sb-alien::%body)
+                 (cl:let ((sb-alien::%lets
+                            (cl:mapcar (cl:lambda (sb-alien::%b)
+                                         `(,(cl:car sb-alien::%b) (sb-alien:make-alien ',(cl:cadr sb-alien::%b))))
+                                       sb-alien::%bindings))
+                          (sb-alien::%frees
+                            (cl:mapcar (cl:lambda (sb-alien::%b)
+                                         `(sb-alien:free-alien ,(cl:car sb-alien::%b)))
+                                       sb-alien::%bindings)))
+                   `(cl:let ,sb-alien::%lets
+                      (cl:unwind-protect
+                           (cl:progn ,@sb-alien::%body)
+                        ,@sb-alien::%frees)))))",
+        )
+        .expect("SB-ALIEN macros must compile cleanly");
 
         // `CFFI` safe-Rust foreign-memory & type/enum/struct compatibility package!
         let _ = self
@@ -1293,16 +1289,12 @@ impl Vm {
             Ok(Value::from_fixnum(base.wrapping_add(off)))
         });
         self.def_builtin_in_pkg("CFFI", "FOREIGN-TYPE-SIZE", |vm, args| {
-            let ty = args
-                .first()
-                .map(|&v| vm.designator_str(v))
-                .unwrap_or_default();
-            Ok(Value::from_fixnum(Self::cffi_type_size(&ty) as i64))
+            let ty_val = args.first().copied().unwrap_or(Value::NIL);
+            Ok(Value::from_fixnum(vm.cffi_resolve_type_size(ty_val) as i64))
         });
         self.def_builtin_in_pkg("CFFI", "FOREIGN-ALLOC", |vm, args| {
             let ty_val = args.first().copied().unwrap_or(Value::NIL);
-            let ty_name = vm.designator_str(ty_val);
-            let elem_sz = Self::cffi_type_size(&ty_name);
+            let elem_sz = vm.cffi_resolve_type_size(ty_val);
             let mut count = 1_usize;
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2 && vm.designator_str(pair[0]) == "COUNT" {
@@ -1337,30 +1329,400 @@ impl Vm {
             let off = args.get(3).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
             vm.cffi_write_typed(addr.wrapping_add(off), &ty, val)
         });
+        self.def_builtin_in_pkg("CFFI", "%REGISTER-STRUCT", |vm, args| {
+            let sname = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let fields_list = vm
+                .heap
+                .list_to_vec(args.get(1).copied().unwrap_or(Value::NIL))
+                .unwrap_or_default();
+            let mut offset = 0usize;
+            let mut layout = Vec::with_capacity(fields_list.len());
+            for f in fields_list {
+                let parts = vm.heap.list_to_vec(f).unwrap_or_default();
+                if parts.len() >= 2 {
+                    let fname = vm.designator_str(parts[0]);
+                    let fty = vm.designator_str(parts[1]);
+                    let fsz = vm.cffi_resolve_type_size(parts[1]).max(1);
+                    let align = fsz.min(8);
+                    let rem = offset % align;
+                    if rem != 0 {
+                        offset += align - rem;
+                    }
+                    layout.push((fname, fty, offset));
+                    offset += fsz;
+                }
+            }
+            vm.ffi_meta.cffi_structs.insert(
+                sname,
+                CffiStructLayout {
+                    fields: layout,
+                    size: offset.max(1),
+                },
+            );
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-SLOT-OFFSET", |vm, args| {
+            let ty_v = args.first().copied().unwrap_or(Value::NIL);
+            let sname = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            let (off, _) = vm.cffi_struct_field(ty_v, &sname)?;
+            Ok(Value::from_fixnum(off as i64))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-SLOT-NAMES", |vm, args| {
+            let ty_v = args.first().copied().unwrap_or(Value::NIL);
+            let struct_name = vm.cffi_extract_struct_name(ty_v);
+            let names: Vec<Value> = vm
+                .ffi_meta
+                .cffi_structs
+                .get(&struct_name)
+                .map(|st| st.fields.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| vm.heap.symbols.intern(&n))
+                .collect();
+            Ok(vm.heap.list(&names))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-SLOT-VALUE", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let ty_v = args.get(1).copied().unwrap_or(Value::NIL);
+            let sname = vm.designator_str(args.get(2).copied().unwrap_or(Value::NIL));
+            let (off, fty) = vm.cffi_struct_field(ty_v, &sname)?;
+            vm.cffi_read_typed(addr.wrapping_add(off as u64), &fty)
+        });
+        self.def_builtin_in_pkg("CFFI", "%SET-FOREIGN-SLOT-VALUE", |vm, args| {
+            let val = args.first().copied().unwrap_or(Value::NIL);
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let ty_v = args.get(2).copied().unwrap_or(Value::NIL);
+            let sname = vm.designator_str(args.get(3).copied().unwrap_or(Value::NIL));
+            let (off, fty) = vm.cffi_struct_field(ty_v, &sname)?;
+            vm.cffi_write_typed(addr.wrapping_add(off as u64), &fty, val)
+        });
+        self.def_builtin_in_pkg("CFFI", "%REGISTER-ENUM", |vm, args| {
+            let ename = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let items = vm
+                .heap
+                .list_to_vec(args.get(1).copied().unwrap_or(Value::NIL))
+                .unwrap_or_default();
+            let mut next_v = 0i64;
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_cons() {
+                    let parts = vm.heap.list_to_vec(item).unwrap_or_default();
+                    if let Some(&k) = parts.first() {
+                        let kn = vm.designator_str(k);
+                        if let Some(ev) = parts.get(1).copied().and_then(Value::as_fixnum) {
+                            next_v = ev;
+                        }
+                        entries.push((kn, next_v));
+                        next_v += 1;
+                    }
+                } else {
+                    entries.push((vm.designator_str(item), next_v));
+                    next_v += 1;
+                }
+            }
+            vm.ffi_meta.cffi_enums.insert(ename, entries);
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-ENUM-VALUE", |vm, args| {
+            let ename = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let kname = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            let val = vm
+                .ffi_meta
+                .cffi_enums
+                .get(&ename)
+                .and_then(|es| es.iter().find(|(k, _)| k == &kname).map(|(_, v)| *v))
+                .ok_or_else(|| vm.make_error("ERROR", "Unknown enum keyword", args.get(1).copied().unwrap_or(Value::NIL)))?;
+            Ok(Value::from_fixnum(val))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-ENUM-KEYWORD", |vm, args| {
+            let ename = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let num = args.get(1).copied().and_then(Value::as_fixnum).unwrap_or(0);
+            let kw = vm
+                .ffi_meta
+                .cffi_enums
+                .get(&ename)
+                .and_then(|es| es.iter().find(|(_, v)| *v == num).map(|(k, _)| k.clone()))
+                .ok_or_else(|| vm.make_error("ERROR", "Unknown enum integer value", args.get(1).copied().unwrap_or(Value::NIL)))?;
+            Ok(vm.heap.symbols.intern(&format!(":{kw}")))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-STRING-ALLOC", |vm, args| {
+            let s = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected string", Value::NIL))?;
+            let mut bytes = s.into_bytes();
+            bytes.push(0);
+            let addr = vm.foreign_alloc_bytes(bytes.len());
+            vm.foreign_write_bytes(addr, &bytes)?;
+            Ok(Value::from_fixnum(addr as i64))
+        });
+        self.def_builtin_in_pkg("CFFI", "LISP-STRING-TO-FOREIGN", |vm, args| {
+            let s = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected string", Value::NIL))?;
+            let addr = args.get(1).and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let buf_sz = args.get(2).and_then(|v| v.as_fixnum()).unwrap_or(s.len() as i64 + 1).max(1) as usize;
+            let mut bytes: Vec<u8> = s.bytes().take(buf_sz - 1).collect();
+            bytes.push(0);
+            vm.foreign_write_bytes(addr, &bytes)?;
+            Ok(args.get(1).copied().unwrap_or(Value::from_fixnum(addr as i64)))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-STRING-TO-LISP", |vm, args| {
+            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
+            let mut bytes = Vec::new();
+            for (base, buf) in &vm.foreign_buffers {
+                let end = base.saturating_add(buf.len() as u64);
+                if addr >= *base && addr < end {
+                    let off = (addr - *base) as usize;
+                    for &b in &buf[off..] {
+                        if b == 0 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                    let s = String::from_utf8_lossy(&bytes).into_owned();
+                    return Ok(vm.heap.alloc_str(&s));
+                }
+            }
+            Err(vm.make_error("ERROR", "Invalid foreign string pointer", Value::from_fixnum(addr as i64)))
+        });
+        self.def_builtin_in_pkg("CFFI", "%FOREIGN-FUNCALL-CALL", |vm, args| {
+            let name = args.first().map(|&v| vm.heap.princ(v)).unwrap_or_default();
+            let call_args = &args[1..];
+            match name.as_str() {
+                "strlen" => {
+                    let arg = call_args.first().copied().unwrap_or(Value::NIL);
+                    let len = if let Some(s) = vm.heap.get_str(arg) {
+                        s.len()
+                    } else if let Some(addr) = arg.as_fixnum() {
+                        let a = addr as u64;
+                        vm.foreign_buffers
+                            .iter()
+                            .find_map(|(base, buf)| {
+                                if a >= *base && a < base + buf.len() as u64 {
+                                    let off = (a - *base) as usize;
+                                    Some(buf[off..].iter().position(|&b| b == 0).unwrap_or(buf.len() - off))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    Ok(Value::from_fixnum(len as i64))
+                }
+                "abs" | "labs" => Ok(Value::from_fixnum(
+                    call_args.first().copied().and_then(Value::as_fixnum).unwrap_or(0).abs(),
+                )),
+                "sqrt" => {
+                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                    Ok(vm.heap.alloc_f64(x.sqrt()))
+                }
+                "sin" => {
+                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                    Ok(vm.heap.alloc_f64(x.sin()))
+                }
+                "cos" => {
+                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                    Ok(vm.heap.alloc_f64(x.cos()))
+                }
+                _ => {
+                    let upper = name.to_ascii_uppercase();
+                    if let Some(sym_id) = vm.heap.symbols.find_in(vm.heap.symbols.cl_pkg, &upper) {
+                        let fn_v = vm.heap.symbols.get(sym_id).function;
+                        if fn_v != Value::UNBOUND {
+                            let mut env = LexicalEnv::new();
+                            return vm.apply_function(fn_v, call_args, &mut env);
+                        }
+                    }
+                    Ok(Value::from_fixnum(0))
+                }
+            }
+        });
         self.eval_str(
-            "(progn
-               (defsetf cffi:mem-ref (ptr type &optional (offset 0)) (val)
-                 `(cffi::%mem-set ,val ,ptr ,type ,offset))
-               (defsetf cffi:mem-aref (ptr type &optional (index 0)) (val)
-                 `(cffi::%mem-set ,val ,ptr ,type (* ,index (cffi:foreign-type-size ,type))))
-               (defmacro cffi:with-foreign-object (binding &rest body)
-                 (let ((var (car binding))
-                       (type (cadr binding))
-                       (count (or (caddr binding) 1)))
-                   `(let ((,var (cffi:foreign-alloc ,type :count ,count)))
-                      (unwind-protect
-                           (progn ,@body)
-                        (cffi:foreign-free ,var)))))
-               (defmacro cffi:defctype (name base-type &optional doc)
-                 (declare (ignore name base-type doc))
-                 nil)
-               (defmacro cffi:define-foreign-library (name &rest clauses)
-                 (declare (ignore clauses))
-                 `',name)
-               (defmacro cffi:use-foreign-library (name)
-                 `',name))",
+            "(cl:progn
+               (cl:defsetf cffi:mem-ref (cffi::%ptr cffi::%type cl:&optional (cffi::%offset 0)) (cffi::%val)
+                 `(cffi::%mem-set ,cffi::%val ,cffi::%ptr ,cffi::%type ,cffi::%offset))
+               (cl:defsetf cffi:mem-aref (cffi::%ptr cffi::%type cl:&optional (cffi::%index 0)) (cffi::%val)
+                 `(cffi::%mem-set ,cffi::%val ,cffi::%ptr ,cffi::%type (cl:* ,cffi::%index (cffi:foreign-type-size ,cffi::%type))))
+               (cl:defsetf cffi:foreign-slot-value (cffi::%ptr cffi::%type cffi::%slot) (cffi::%val)
+                 `(cffi::%set-foreign-slot-value ,cffi::%val ,cffi::%ptr ,cffi::%type ,cffi::%slot))
+               (cl:defmacro cffi:with-foreign-object (cffi::%binding cl:&rest cffi::%body)
+                 (cl:let ((cffi::%var (cl:car cffi::%binding))
+                          (cffi::%type (cl:cadr cffi::%binding))
+                          (cffi::%count (cl:or (cl:caddr cffi::%binding) 1)))
+                   `(cl:let ((,cffi::%var (cffi:foreign-alloc ,cffi::%type :count ,cffi::%count)))
+                      (cl:unwind-protect
+                           (cl:progn ,@cffi::%body)
+                        (cffi:foreign-free ,cffi::%var)))))
+               (cl:defmacro cffi:with-foreign-string (cffi::%binding cl:&rest cffi::%body)
+                 (cl:let ((cffi::%var (cl:car cffi::%binding))
+                          (cffi::%str (cl:cadr cffi::%binding)))
+                   `(cl:let ((,cffi::%var (cffi:foreign-string-alloc ,cffi::%str)))
+                      (cl:unwind-protect
+                           (cl:progn ,@cffi::%body)
+                        (cffi:foreign-free ,cffi::%var)))))
+               (cl:defmacro cffi:defcstruct (cffi::%name cl:&body cffi::%fields)
+                 `(cffi::%register-struct ',cffi::%name ',cffi::%fields))
+               (cl:defmacro cffi:defcenum (cffi::%name cl:&body cffi::%entries)
+                 `(cffi::%register-enum ',cffi::%name ',cffi::%entries))
+               (cl:defmacro cffi:with-foreign-slots ((cffi::%vars cffi::%ptr cffi::%type) cl:&body cffi::%body)
+                 (cl:let ((cffi::%sm (cl:mapcar (cl:lambda (cffi::%v)
+                                                  `(,cffi::%v (cffi:foreign-slot-value ,cffi::%ptr ',cffi::%type ',cffi::%v)))
+                                                cffi::%vars)))
+                   `(cl:symbol-macrolet ,cffi::%sm
+                      ,@cffi::%body)))
+               (cl:defmacro cffi:foreign-funcall (cffi::%name cl:&rest cffi::%args)
+                 (cl:let ((cffi::%vals cl:nil)
+                          (cffi::%cur cffi::%args))
+                   (cl:loop while (cl:cdr cffi::%cur) do
+                     (cl:push (cl:cadr cffi::%cur) cffi::%vals)
+                     (cl:setf cffi::%cur (cl:cddr cffi::%cur)))
+                   `(cffi::%foreign-funcall-call ,cffi::%name ,@(cl:nreverse cffi::%vals))))
+               (cl:defmacro cffi:defctype (cffi::%name cffi::%base-type cl:&optional cffi::%doc)
+                 (cl:declare (cl:ignore cffi::%name cffi::%base-type cffi::%doc))
+                 cl:nil)
+               (cl:defmacro cffi:define-foreign-library (cffi::%name cl:&rest cffi::%clauses)
+                 (cl:declare (cl:ignore cffi::%clauses))
+                 `',cffi::%name)
+               (cl:defmacro cffi:use-foreign-library (cffi::%name)
+                 `',cffi::%name))",
         )
         .expect("CFFI macros must compile cleanly");
+    }
+
+    fn make_alien_wrapper(&mut self, addr: u64, ty: Value) -> Value {
+        let tag = self.heap.symbols.intern(":SB-ALIEN");
+        self.heap
+            .alloc_vector(vec![tag, Value::from_fixnum(addr as i64), ty])
+    }
+
+    fn alien_addr(&self, val: Value) -> u64 {
+        if let Some((0, v_idx)) = val.as_vector()
+            && let Some(SpecializedVector::General(vec)) = self.heap.vectors.get(v_idx as usize)
+            && vec.len() >= 2
+        {
+            return vec[1].as_fixnum().unwrap_or(0) as u64;
+        }
+        val.as_fixnum().unwrap_or(0) as u64
+    }
+
+    fn alien_type_of(&self, val: Value) -> Value {
+        if let Some((0, v_idx)) = val.as_vector()
+            && let Some(SpecializedVector::General(vec)) = self.heap.vectors.get(v_idx as usize)
+            && vec.len() >= 3
+        {
+            return vec[2];
+        }
+        Value::NIL
+    }
+
+    fn parse_alien_type_spec(&self, ty: Value) -> AlienTypeSpec {
+        if let Some(parts) = self.heap.list_to_vec(ty).ok().filter(|p| !p.is_empty()) {
+            let head = self.designator_str(parts[0]);
+            if head == "*" && parts.len() >= 2 {
+                return AlienTypeSpec::Pointer(Box::new(self.parse_alien_type_spec(parts[1])));
+            }
+            if head == "STRUCT" && parts.len() >= 2 {
+                let sname = self.designator_str(parts[1]);
+                if let Some(spec) = self.ffi_meta.alien_types.get(&sname) {
+                    return spec.clone();
+                }
+                let mut offset = 0usize;
+                let mut fields = Vec::new();
+                for f in &parts[2..] {
+                    if let Ok(fp) = self.heap.list_to_vec(*f)
+                        && fp.len() >= 2
+                    {
+                        let fname = self.designator_str(fp[0]);
+                        let fspec = self.parse_alien_type_spec(fp[1]);
+                        let fsz = Self::alien_spec_size(&fspec).max(1);
+                        let align = fsz.min(8);
+                        let rem = offset % align;
+                        if rem != 0 {
+                            offset += align - rem;
+                        }
+                        fields.push((fname, fspec, offset));
+                        offset += fsz;
+                    }
+                }
+                return AlienTypeSpec::Struct(fields, offset.max(1));
+            }
+        }
+        let name = self.designator_str(ty);
+        if let Some(registered) = self.ffi_meta.alien_types.get(&name) {
+            return registered.clone();
+        }
+        AlienTypeSpec::Scalar(name)
+    }
+
+    fn alien_spec_cffi_name(spec: &AlienTypeSpec) -> String {
+        match spec {
+            AlienTypeSpec::Pointer(_) | AlienTypeSpec::Struct(_, _) => "POINTER".to_string(),
+            AlienTypeSpec::Scalar(s) => match s.as_str() {
+                "CHAR" | "SIGNED-CHAR" => "INT8".to_string(),
+                "UNSIGNED-CHAR" => "UINT8".to_string(),
+                "SHORT" => "INT16".to_string(),
+                "UNSIGNED-SHORT" => "UINT16".to_string(),
+                "INT" => "INT32".to_string(),
+                "UNSIGNED-INT" => "UINT32".to_string(),
+                "FLOAT" => "FLOAT".to_string(),
+                "DOUBLE" | "DOUBLE-FLOAT" => "DOUBLE".to_string(),
+                _ => "INT64".to_string(),
+            },
+        }
+    }
+
+    fn alien_spec_size(spec: &AlienTypeSpec) -> usize {
+        match spec {
+            AlienTypeSpec::Pointer(_) => 8,
+            AlienTypeSpec::Struct(_, sz) => *sz,
+            AlienTypeSpec::Scalar(_) => Self::cffi_type_size(&Self::alien_spec_cffi_name(spec)),
+        }
+    }
+
+    fn alien_struct_field(&self, ty: Value, field: &str) -> Result<(usize, String), ControlSignal> {
+        let spec = self.parse_alien_type_spec(ty);
+        let unwrapped = match spec {
+            AlienTypeSpec::Pointer(inner) => *inner,
+            other => other,
+        };
+        if let AlienTypeSpec::Struct(ref fields, _) = unwrapped
+            && let Some((_, fspec, off)) = fields.iter().find(|(n, _, _)| n == field)
+        {
+            return Ok((*off, Self::alien_spec_cffi_name(fspec)));
+        }
+        Err(self.make_error("ERROR", "Unknown SB-ALIEN struct field", ty))
+    }
+
+    fn cffi_extract_struct_name(&self, ty_v: Value) -> String {
+        if let Ok(parts) = self.heap.list_to_vec(ty_v)
+            && parts.len() >= 2
+            && self.designator_str(parts[0]) == "STRUCT"
+        {
+            return self.designator_str(parts[1]);
+        }
+        self.designator_str(ty_v)
+    }
+
+    fn cffi_resolve_type_size(&self, ty_v: Value) -> usize {
+        let sname = self.cffi_extract_struct_name(ty_v);
+        if let Some(st) = self.ffi_meta.cffi_structs.get(&sname) {
+            return st.size;
+        }
+        Self::cffi_type_size(&sname)
+    }
+
+    fn cffi_struct_field(&self, ty_v: Value, slot: &str) -> Result<(usize, String), ControlSignal> {
+        let sname = self.cffi_extract_struct_name(ty_v);
+        if let Some(st) = self.ffi_meta.cffi_structs.get(&sname)
+            && let Some((_, fty, off)) = st.fields.iter().find(|(n, _, _)| n == slot)
+        {
+            return Ok((*off, fty.clone()));
+        }
+        Err(self.make_error("ERROR", "Unknown CFFI struct slot", ty_v))
     }
 
     fn foreign_alloc_bytes(&mut self, bytes: usize) -> u64 {

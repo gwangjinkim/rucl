@@ -873,7 +873,6 @@ enum CompileOp {
     Function,
     Lambda,
     Funcall,
-    WithMutex,
     Add,
     Sub,
     Mul,
@@ -1007,7 +1006,6 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "FUNCTION" => CompileOp::Function,
         "LAMBDA" => CompileOp::Lambda,
         "FUNCALL" => CompileOp::Funcall,
-        "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => CompileOp::WithMutex,
         "+" => CompileOp::Add,
         "-" => CompileOp::Sub,
         "*" => CompileOp::Mul,
@@ -5830,23 +5828,6 @@ impl Vm {
                     CompileOp::Lambda => {
                         self.compile_lambda_form(form, chunk, scope, macro_env)?;
                     }
-                    CompileOp::WithMutex => {
-                        if items.len() < 2 {
-                            chunk.emit(Op::Nil);
-                            scope.stack_depth += 1;
-                        } else {
-                            let spec = self
-                                .heap
-                                .list_to_vec(items[1])
-                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
-                            if let Some(&mutex_expr) = spec.first() {
-                                self.compile_expr(mutex_expr, chunk, scope, macro_env)?;
-                                chunk.emit(Op::Pop);
-                                scope.stack_depth -= 1;
-                            }
-                            self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
-                        }
-                    }
                     // Fast N-argument and 2-argument hardware intrinsics!
                     CompileOp::Add if items.len() >= 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
@@ -10522,6 +10503,12 @@ impl Vm {
                     if self.debug_flags != 0 {
                         *cur_args_ref = stack[frame_base..frame_base + argc].to_vec();
                     }
+                    if (self.debug_flags & crate::DEBUG_FLAG_PROFILE) != 0
+                        && let Some(bi) = cur_slot
+                    {
+                        let sym = self.bytecode_chunks[bi as usize].name;
+                        self.profile_record_tail_tick(sym);
+                    }
                     if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0
                         && let Some(bi) = cur_slot
                     {
@@ -10540,7 +10527,9 @@ impl Vm {
                     if let Some(bi) = cur_slot {
                         if let Some(sym) = self.bytecode_chunks[bi as usize].name
                             && (self.is_traced_or_breakpointed(sym)
-                                || (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0)
+                                || (self.debug_flags
+                                    & (crate::DEBUG_FLAG_RECORD | crate::DEBUG_FLAG_PROFILE))
+                                    != 0)
                         {
                             let call_args: Vec<Value> = stack.drain(start..).collect();
                             let sym_val = Value::from_symbol_raw(sym.0);
@@ -10592,7 +10581,9 @@ impl Vm {
                         && raw_fn
                             .as_symbol_raw()
                             .is_some_and(|sr| self.is_traced_or_breakpointed(SymbolId(sr))))
-                        || ((self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0
+                        || ((self.debug_flags
+                            & (crate::DEBUG_FLAG_RECORD | crate::DEBUG_FLAG_PROFILE))
+                            != 0
                             && !matches!(fn_val.as_function(), Some((1, _))));
                     if !bypass_dbg && let Some((kind, idx)) = fn_val.as_function() {
                         match kind {
@@ -10871,7 +10862,9 @@ impl Vm {
                     if allow_self_shortcut
                         && self_sym == Some(sym)
                         && !self.is_traced_or_breakpointed(sym)
-                        && (self.debug_flags & crate::DEBUG_FLAG_RECORD) == 0
+                        && (self.debug_flags
+                            & (crate::DEBUG_FLAG_RECORD | crate::DEBUG_FLAG_PROFILE))
+                            == 0
                         && !matches!(
                             self.heap.symbols.get(sym).function.as_function(),
                             Some((3, _))
@@ -10925,7 +10918,10 @@ impl Vm {
                         }
                         if !self.is_traced_or_breakpointed(sym)
                             && let Some((kind, idx)) = fn_val.as_function()
-                            && ((self.debug_flags & crate::DEBUG_FLAG_RECORD) == 0 || kind == 1)
+                            && ((self.debug_flags
+                                & (crate::DEBUG_FLAG_RECORD | crate::DEBUG_FLAG_PROFILE))
+                                == 0
+                                || kind == 1)
                         {
                             match kind {
                                 1 => {
