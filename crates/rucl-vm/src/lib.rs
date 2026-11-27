@@ -4953,7 +4953,13 @@ impl Vm {
         } else {
             None
         };
-        let result = self.eval_body(&args[1..], env);
+        let mut result = self.eval_body(&args[1..], env);
+        if self.debug_flags != 0
+            && !self.debug_unwinding
+            && let Err(ControlSignal::Condition(rep)) = result
+        {
+            result = self.maybe_debug_condition(rep);
+        }
         if let Some(prev) = saved_lf_len
             && let Some(LiveFrame::Tier0 { env_vars, .. }) = self.live_frames.last_mut()
         {
@@ -6617,7 +6623,17 @@ impl Vm {
                 });
             }
         }
-        let res = self.eval(args[0], env);
+        let mut res = self.eval(args[0], env);
+        if matches!(
+            res,
+            Err(ControlSignal::Condition(ref rep)) if !rep.handlers_invoked
+        ) && let Err(ControlSignal::Condition(mut rep)) = res
+        {
+            res = match self.invoke_dynamic_handlers(&mut rep, 0) {
+                Ok(()) => Err(ControlSignal::Condition(rep)),
+                Err(sig) => Err(sig),
+            };
+        }
         self.active_restarts.truncate(saved_active_len);
         self.restart_stack.truncate(saved_stack_len);
         match res {

@@ -3,6 +3,7 @@
 
 use rucl_core::{Heap, SymbolId, Tag, Value};
 use rucl_reader::Reader;
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +74,285 @@ impl Rucll {
             Self::lint_form(form, &heap, false, &mut diags);
         }
         Ok(diags)
+    }
+
+    /// Run all static lints PLUS live-VM-aware symbol existence (`L006`) and arity (`L007`) checks.
+    /// `lookup_fn` maps a symbol name to `Some((min_arity, max_arity))` if defined in the VM.
+    pub fn lint_with_env<F>(src: &str, lookup_fn: F) -> Result<Vec<RucllDiagnostic>, String>
+    where
+        F: Fn(&str) -> Option<(usize, Option<usize>)>,
+    {
+        let mut heap = Heap::new();
+        let forms = Reader::read_all(src, &mut heap).map_err(|e| e.to_string())?;
+        let mut diags = Vec::new();
+        let mut env_defs: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+        for &form in &forms {
+            Self::collect_toplevel_defs(form, &heap, &mut env_defs);
+        }
+        for &form in &forms {
+            Self::lint_form(form, &heap, false, &mut diags);
+            Self::lint_env_expr(form, &heap, &env_defs, &lookup_fn, &mut diags);
+        }
+        Ok(diags)
+    }
+
+    fn arity_from_lambda_list(ll_val: Value, heap: &Heap) -> (usize, Option<usize>) {
+        let Ok(params) = heap.list_to_vec(ll_val) else {
+            return (0, None);
+        };
+        let mut min_a = 0usize;
+        let mut max_a = Some(0usize);
+        let mut mode = 0u8; // 0=req, 1=opt, 2=rest/key/aux
+        for p in params {
+            if let Some(sr) = p.as_symbol_raw() {
+                let name = heap.symbols.name(SymbolId(sr));
+                match name {
+                    "&OPTIONAL" => {
+                        mode = 1;
+                        continue;
+                    }
+                    "&REST" | "&BODY" | "&KEY" | "&ALLOW-OTHER-KEYS" => {
+                        max_a = None;
+                        mode = 2;
+                        continue;
+                    }
+                    "&AUX" => {
+                        mode = 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match mode {
+                0 => {
+                    min_a += 1;
+                    if let Some(m) = max_a.as_mut() {
+                        *m += 1;
+                    }
+                }
+                1 => {
+                    if let Some(m) = max_a.as_mut() {
+                        *m += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (min_a, max_a)
+    }
+
+    fn collect_toplevel_defs(
+        form: Value,
+        heap: &Heap,
+        defs: &mut HashMap<String, (usize, Option<usize>)>,
+    ) {
+        let Ok(items) = heap.list_to_vec(form) else {
+            return;
+        };
+        if items.len() < 3 {
+            return;
+        }
+        let Some(head_raw) = items[0].as_symbol_raw() else {
+            return;
+        };
+        let op = heap.symbols.name(SymbolId(head_raw));
+        if matches!(op, "DEFUN" | "DEFMACRO")
+            && let Some(name_raw) = items[1].as_symbol_raw()
+        {
+            let fname = heap.symbols.name(SymbolId(name_raw)).to_string();
+            let arity = Self::arity_from_lambda_list(items[2], heap);
+            defs.insert(fname, arity);
+        } else if op == "DEFGENERIC"
+            && let Some(name_raw) = items[1].as_symbol_raw()
+        {
+            let fname = heap.symbols.name(SymbolId(name_raw)).to_string();
+            let arity = Self::arity_from_lambda_list(items[2], heap);
+            defs.insert(fname, arity);
+        } else if op == "PROGN" {
+            for &sub in &items[1..] {
+                Self::collect_toplevel_defs(sub, heap, defs);
+            }
+        }
+    }
+
+    fn lint_env_expr<F>(
+        form: Value,
+        heap: &Heap,
+        local_fns: &HashMap<String, (usize, Option<usize>)>,
+        lookup_fn: &F,
+        diags: &mut Vec<RucllDiagnostic>,
+    ) where
+        F: Fn(&str) -> Option<(usize, Option<usize>)>,
+    {
+        let Ok(items) = heap.list_to_vec(form) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let Some(head_raw) = items[0].as_symbol_raw() else {
+            return;
+        };
+        let head_sym = SymbolId(head_raw);
+        if heap.symbols.is_keyword(head_sym) {
+            return;
+        }
+        let op = heap.symbols.name(head_sym);
+
+        match op {
+            "QUOTE" | "FUNCTION" | "DECLARE" | "DECLAIM" | "PROCLAIM" | "DEFPACKAGE"
+            | "IN-PACKAGE" | "DEFVAR" | "DEFPARAMETER" | "DEFCONSTANT" | "DEFCLASS"
+            | "DEFSTRUCT" | "DEFTYPE" | "DEFINE-CONDITION" | "DEFGENERIC" | "LOOP" | "GO" => {}
+            "DEFUN" | "DEFMACRO" | "DEFMETHOD" => {
+                if let Some((idx, _)) = items
+                    .iter()
+                    .enumerate()
+                    .skip(2)
+                    .find(|(_, v)| v.is_nil() || v.is_cons())
+                {
+                    for &sub in &items[idx + 1..] {
+                        Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                    }
+                }
+            }
+            "LAMBDA" => {
+                if items.len() >= 3 {
+                    for &sub in &items[2..] {
+                        Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                    }
+                }
+            }
+            "LET" | "LET*" | "DO" | "DO*" | "DOLIST" | "DOTIMES" => {
+                if let Some(&bindings) = items.get(1)
+                    && let Ok(blist) = heap.list_to_vec(bindings)
+                {
+                    for b in blist {
+                        if let Ok(pair) = heap.list_to_vec(b) {
+                            for &expr in pair.iter().skip(1) {
+                                Self::lint_env_expr(expr, heap, local_fns, lookup_fn, diags);
+                            }
+                        }
+                    }
+                }
+                for &sub in items.iter().skip(2) {
+                    Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                }
+            }
+            "FLET" | "LABELS" | "MACROLET" => {
+                let mut inner = local_fns.clone();
+                let mut def_bodies = Vec::new();
+                if let Some(&defs) = items.get(1)
+                    && let Ok(dlist) = heap.list_to_vec(defs)
+                {
+                    for d in dlist {
+                        if let Ok(parts) = heap.list_to_vec(d)
+                            && parts.len() >= 2
+                            && let Some(sr) = parts[0].as_symbol_raw()
+                        {
+                            let fname = heap.symbols.name(SymbolId(sr)).to_string();
+                            let arity = Self::arity_from_lambda_list(parts[1], heap);
+                            inner.insert(fname, arity);
+                            def_bodies.push(parts);
+                        }
+                    }
+                }
+                let body_env = if op == "FLET" { local_fns } else { &inner };
+                for parts in def_bodies {
+                    for &sub in parts.iter().skip(2) {
+                        Self::lint_env_expr(sub, heap, body_env, lookup_fn, diags);
+                    }
+                }
+                for &sub in items.iter().skip(2) {
+                    Self::lint_env_expr(sub, heap, &inner, lookup_fn, diags);
+                }
+            }
+            "COND" => {
+                for &clause in &items[1..] {
+                    if let Ok(c_items) = heap.list_to_vec(clause) {
+                        for sub in c_items {
+                            Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                        }
+                    }
+                }
+            }
+            "CASE" | "ECASE" | "TYPECASE" | "ETYPECASE" | "CTYPECASE" => {
+                if let Some(&keyform) = items.get(1) {
+                    Self::lint_env_expr(keyform, heap, local_fns, lookup_fn, diags);
+                }
+                for &clause in items.iter().skip(2) {
+                    if let Ok(c_items) = heap.list_to_vec(clause) {
+                        for &sub in c_items.iter().skip(1) {
+                            Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                        }
+                    }
+                }
+            }
+            "SETQ" | "PSETQ" => {
+                for pair in items[1..].chunks(2) {
+                    if pair.len() == 2 {
+                        Self::lint_env_expr(pair[1], heap, local_fns, lookup_fn, diags);
+                    }
+                }
+            }
+            "HANDLER-CASE" | "RESTART-CASE" => {
+                if let Some(&expr) = items.get(1) {
+                    Self::lint_env_expr(expr, heap, local_fns, lookup_fn, diags);
+                }
+                for &clause in items.iter().skip(2) {
+                    if let Ok(c_items) = heap.list_to_vec(clause) {
+                        for &sub in c_items.iter().skip(2) {
+                            Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                        }
+                    }
+                }
+            }
+            "TAGBODY" => {
+                for &sub in &items[1..] {
+                    if sub.is_cons() {
+                        Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                    }
+                }
+            }
+            _ => {
+                let arity_opt = local_fns.get(op).copied().or_else(|| lookup_fn(op));
+                let provided = items.len() - 1;
+                match arity_opt {
+                    None => {
+                        diags.push(RucllDiagnostic {
+                            code: "L006",
+                            severity: Severity::Warn,
+                            message: format!("call to undefined function `{op}`"),
+                            offending_form: heap.prin1(form),
+                            suggested_fix: None,
+                        });
+                    }
+                    Some((min_a, max_a)) => {
+                        let too_few = provided < min_a;
+                        let too_many = max_a.is_some_and(|mx| provided > mx);
+                        if too_few || too_many {
+                            let expected = match max_a {
+                                Some(mx) if mx == min_a => format!("{min_a}"),
+                                Some(mx) => format!("{min_a}..={mx}"),
+                                None => format!("at least {min_a}"),
+                            };
+                            diags.push(RucllDiagnostic {
+                                code: "L007",
+                                severity: Severity::Warn,
+                                message: format!(
+                                    "wrong number of arguments in call to `{op}`: expected {expected}, got {provided}"
+                                ),
+                                offending_form: heap.prin1(form),
+                                suggested_fix: None,
+                            });
+                        }
+                    }
+                }
+                let skip = usize::from(matches!(op, "BLOCK" | "RETURN-FROM"));
+                for &sub in items.iter().skip(1 + skip) {
+                    Self::lint_env_expr(sub, heap, local_fns, lookup_fn, diags);
+                }
+            }
+        }
     }
 
     /// Recursively inspect S-expressions and return an auto-fixed S-expression string (`--fix`)!

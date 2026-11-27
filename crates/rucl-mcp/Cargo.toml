@@ -9,6 +9,7 @@ rucl-core = { path = "../rucl-core" }
 rucl-reader = { path = "../rucl-reader" }
 rucl-vm = { path = "../rucl-vm" }
 rucll = { path = "../rucll" }
+serde_json = "1"
 
 [lints]
 workspace = true

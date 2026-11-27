@@ -479,6 +479,9 @@ impl Vm {
 
     pub(crate) fn symbol_display_name(&self, sym: SymbolId) -> String {
         let entry = self.heap.symbols.get(sym);
+        if self.heap.symbols.is_uninterned(sym) || entry.package.0 == u32::MAX {
+            return format!("#:{}", entry.name);
+        }
         let pkg = self.heap.symbols.package_name(entry.package);
         match pkg {
             "COMMON-LISP" | "COMMON-LISP-USER" => entry.name.clone(),
