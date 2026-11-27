@@ -20,13 +20,43 @@ pub enum LispType {
     DoubleFloat,
     /// Contiguous zero-copy `(simple-array double-float (*))`
     SimpleArrayF64,
+    /// Exact empty list / `NIL` type
+    Null,
+    /// Non-empty cons pair
+    Cons,
+    /// Lisp string
+    String,
     /// Boolean (`NIL` or `T`)
     Boolean,
+    /// Tagged union `(or t1 t2 ...)`
+    Union(Vec<LispType>),
+    /// Multiple values `(values t1 t2 ...)`
+    Values(Vec<LispType>),
     /// Top type (`T` — any Lisp value)
     Any,
 }
 
 impl LispType {
+    fn sort_key(&self) -> String {
+        self.to_string()
+    }
+
+    fn flatten_into(ty: &Self, out: &mut Vec<Self>) {
+        match ty {
+            Self::Bottom => {}
+            Self::Union(parts) => {
+                for p in parts {
+                    Self::flatten_into(p, out);
+                }
+            }
+            other => {
+                if !out.contains(other) {
+                    out.push(other.clone());
+                }
+            }
+        }
+    }
+
     /// Compute the least upper bound (join $\sqcup$) of two types in the lattice.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
@@ -35,12 +65,42 @@ impl LispType {
         }
         match (self, other) {
             (Self::Bottom, x) | (x, Self::Bottom) => x.clone(),
+            (Self::Any, _) | (_, Self::Any) => Self::Any,
             (Self::IntegerInterval(l1, h1), Self::IntegerInterval(l2, h2)) => {
                 Self::IntegerInterval((*l1).min(*l2), (*h1).max(*h2))
             }
             (Self::IntegerInterval(_, _), Self::Fixnum)
             | (Self::Fixnum, Self::IntegerInterval(_, _)) => Self::Fixnum,
-            _ => Self::Any,
+            (Self::Null, Self::Boolean) | (Self::Boolean, Self::Null) => Self::Boolean,
+            (a, b) => {
+                let mut parts = Vec::new();
+                Self::flatten_into(a, &mut parts);
+                Self::flatten_into(b, &mut parts);
+                // Merge numeric intervals or interval+fixnum inside union parts
+                let mut merged: Vec<Self> = Vec::new();
+                for p in parts {
+                    if let Some(pos) = merged.iter().position(|m| {
+                        matches!(
+                            (m, &p),
+                            (Self::IntegerInterval(_, _), Self::IntegerInterval(_, _) | Self::Fixnum)
+                                | (Self::Fixnum, Self::IntegerInterval(_, _))
+                        )
+                    }) {
+                        let m = merged[pos].clone();
+                        merged[pos] = m.join(&p);
+                    } else if !merged.contains(&p) {
+                        merged.push(p);
+                    }
+                }
+                if merged.len() == 1 {
+                    merged.pop().unwrap()
+                } else if merged.len() > 4 {
+                    Self::Any
+                } else {
+                    merged.sort_by_key(Self::sort_key);
+                    Self::Union(merged)
+                }
+            }
         }
     }
 
@@ -58,7 +118,24 @@ impl fmt::Display for LispType {
             Self::Fixnum => write!(f, "FIXNUM"),
             Self::DoubleFloat => write!(f, "DOUBLE-FLOAT"),
             Self::SimpleArrayF64 => write!(f, "(SIMPLE-ARRAY DOUBLE-FLOAT (*))"),
+            Self::Null => write!(f, "NULL"),
+            Self::Cons => write!(f, "CONS"),
+            Self::String => write!(f, "STRING"),
             Self::Boolean => write!(f, "BOOLEAN"),
+            Self::Union(parts) => {
+                write!(f, "(OR")?;
+                for p in parts {
+                    write!(f, " {p}")?;
+                }
+                write!(f, ")")
+            }
+            Self::Values(parts) => {
+                write!(f, "(VALUES")?;
+                for p in parts {
+                    write!(f, " {p}")?;
+                }
+                write!(f, ")")
+            }
             Self::Any => write!(f, "T"),
         }
     }
@@ -241,22 +318,46 @@ impl SsaFunction {
     }
 
     fn parse_lisp_type(ty_form: Value, heap: &Heap) -> LispType {
+        if ty_form.is_nil() {
+            return LispType::Bottom;
+        }
         if let Some(s) = ty_form.as_symbol_raw() {
             match heap.symbols.name(SymbolId(s)) {
-                "FIXNUM" => return LispType::Fixnum,
+                "FIXNUM" | "INTEGER" => return LispType::Fixnum,
                 "DOUBLE-FLOAT" | "FLOAT" => return LispType::DoubleFloat,
+                "NULL" => return LispType::Null,
+                "CONS" => return LispType::Cons,
+                "STRING" | "SIMPLE-STRING" => return LispType::String,
                 "BOOLEAN" => return LispType::Boolean,
                 _ => return LispType::Any,
             }
         }
         if let Ok(items) = heap.list_to_vec(ty_form)
-            && items.len() == 3
-            && items[0]
-                .as_symbol_raw()
-                .is_some_and(|s| heap.symbols.name(SymbolId(s)) == "INTEGER")
-            && let (Some(lo), Some(hi)) = (items[1].as_fixnum(), items[2].as_fixnum())
+            && let Some(head_raw) = items.first().and_then(|v| v.as_symbol_raw())
         {
-            return LispType::IntegerInterval(lo, hi);
+            match heap.symbols.name(SymbolId(head_raw)) {
+                "INTEGER" if items.len() == 3 => {
+                    if let (Some(lo), Some(hi)) = (items[1].as_fixnum(), items[2].as_fixnum()) {
+                        return LispType::IntegerInterval(lo, hi);
+                    }
+                    return LispType::Fixnum;
+                }
+                "OR" => {
+                    let mut acc = LispType::Bottom;
+                    for &sub in &items[1..] {
+                        acc = acc.join(&Self::parse_lisp_type(sub, heap));
+                    }
+                    return acc;
+                }
+                "VALUES" => {
+                    let sub_tys: Vec<LispType> = items[1..]
+                        .iter()
+                        .map(|&s| Self::parse_lisp_type(s, heap))
+                        .collect();
+                    return LispType::Values(sub_tys);
+                }
+                _ => {}
+            }
         }
         LispType::Any
     }
@@ -269,6 +370,12 @@ impl SsaFunction {
         var_to_reg: &mut HashMap<String, VReg>,
         next_reg: &mut u32,
     ) -> Result<VReg, String> {
+        if expr.is_nil() {
+            let dst = VReg(*next_reg);
+            *next_reg += 1;
+            reg_types.insert(dst, LispType::Null);
+            return Ok(dst);
+        }
         match expr.tag() {
             Tag::Fixnum => {
                 let n = expr.as_fixnum().unwrap();
@@ -287,11 +394,29 @@ impl SsaFunction {
                 reg_types.insert(dst, LispType::DoubleFloat);
                 Ok(dst)
             }
+            Tag::ShortStr => {
+                let dst = VReg(*next_reg);
+                *next_reg += 1;
+                reg_types.insert(dst, LispType::String);
+                Ok(dst)
+            }
+            Tag::Vector if expr.as_vector().is_some_and(|(k, _)| k == 1) => {
+                let dst = VReg(*next_reg);
+                *next_reg += 1;
+                reg_types.insert(dst, LispType::String);
+                Ok(dst)
+            }
             Tag::Symbol => {
                 let name = heap
                     .symbols
                     .name(SymbolId(expr.as_symbol_raw().unwrap()))
                     .to_string();
+                if name == "T" {
+                    let dst = VReg(*next_reg);
+                    *next_reg += 1;
+                    reg_types.insert(dst, LispType::Boolean);
+                    return Ok(dst);
+                }
                 var_to_reg
                     .get(&name)
                     .copied()
@@ -299,13 +424,68 @@ impl SsaFunction {
             }
             Tag::Cons => {
                 let items = heap.list_to_vec(expr)?;
+                let op = items
+                    .first()
+                    .and_then(|v| v.as_symbol_raw())
+                    .map(|s| heap.symbols.name(SymbolId(s)).to_string())
+                    .unwrap_or_default();
+                if op == "LET" && items.len() >= 3 {
+                    let mut saved = Vec::new();
+                    if let Ok(bindings) = heap.list_to_vec(items[1]) {
+                        for b in bindings {
+                            if let Ok(pair) = heap.list_to_vec(b)
+                                && pair.len() >= 2
+                                && let Some(vs) = pair[0].as_symbol_raw()
+                            {
+                                let vname = heap.symbols.name(SymbolId(vs)).to_string();
+                                let vreg = Self::lower_expr(
+                                    pair[1], heap, insts, reg_types, var_to_reg, next_reg,
+                                )?;
+                                let prev = var_to_reg.insert(vname.clone(), vreg);
+                                saved.push((vname, prev));
+                            }
+                        }
+                    }
+                    let mut last = VReg(0);
+                    for &body_form in &items[2..] {
+                        last = Self::lower_expr(
+                            body_form, heap, insts, reg_types, var_to_reg, next_reg,
+                        )?;
+                    }
+                    for (vname, prev) in saved.into_iter().rev() {
+                        if let Some(p) = prev {
+                            var_to_reg.insert(vname, p);
+                        } else {
+                            var_to_reg.remove(&vname);
+                        }
+                    }
+                    return Ok(last);
+                }
+                if op == "IF" && (items.len() == 3 || items.len() == 4) {
+                    let _cond = Self::lower_expr(
+                        items[1], heap, insts, reg_types, var_to_reg, next_reg,
+                    )?;
+                    let then_r = Self::lower_expr(
+                        items[2], heap, insts, reg_types, var_to_reg, next_reg,
+                    )?;
+                    let else_r = if items.len() == 4 {
+                        Self::lower_expr(items[3], heap, insts, reg_types, var_to_reg, next_reg)?
+                    } else {
+                        let dst = VReg(*next_reg);
+                        *next_reg += 1;
+                        reg_types.insert(dst, LispType::Null);
+                        dst
+                    };
+                    let then_ty = reg_types.get(&then_r).cloned().unwrap_or(LispType::Any);
+                    let else_ty = reg_types.get(&else_r).cloned().unwrap_or(LispType::Any);
+                    let dst = VReg(*next_reg);
+                    *next_reg += 1;
+                    reg_types.insert(dst, then_ty.join(&else_ty));
+                    return Ok(dst);
+                }
                 if items.len() != 3 {
                     return Err("SSA lowering expects binary arithmetic ops".to_string());
                 }
-                let op = items[0]
-                    .as_symbol_raw()
-                    .map(|s| heap.symbols.name(SymbolId(s)).to_string())
-                    .unwrap_or_default();
                 let lhs = Self::lower_expr(items[1], heap, insts, reg_types, var_to_reg, next_reg)?;
                 let rhs = Self::lower_expr(items[2], heap, insts, reg_types, var_to_reg, next_reg)?;
                 let lhs_ty = reg_types.get(&lhs).cloned().unwrap_or(LispType::Any);
@@ -693,5 +873,31 @@ mod tests {
         let fs_stub = fsharp_sig.emit_binding_stub();
         assert!(fs_stub.contains("[<UnmanagedCallersOnly(EntryPoint = \"fs_black_scholes\")>]"));
         assert!(fs_stub.contains("extern \"C\" double fs_black_scholes(double, double, double);"));
+    }
+
+    #[test]
+    fn rucl_jit_ssa_union_and_branch_inference() {
+        let code = r#"
+            (defun branch-pick (flag a)
+              (declare (type (or null (integer 1 5)) a))
+              (let ((b (+ 10 5)))
+                (if flag
+                    b
+                    nil)))
+        "#;
+        let ssa = SsaFunction::compile_from_sexp(code).unwrap();
+        assert_eq!(ssa.return_type.to_string(), "(OR (INTEGER 15 15) NULL)");
+        assert_eq!(
+            ssa.reg_types.get(&VReg(1)).unwrap().to_string(),
+            "(OR (INTEGER 1 5) NULL)"
+        );
+
+        let val_code = r#"
+            (defun multi (x)
+              (declare (type (values fixnum string) x))
+              x)
+        "#;
+        let val_ssa = SsaFunction::compile_from_sexp(val_code).unwrap();
+        assert_eq!(val_ssa.return_type.to_string(), "(VALUES FIXNUM STRING)");
     }
 }

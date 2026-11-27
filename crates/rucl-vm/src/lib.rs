@@ -14,6 +14,7 @@ pub mod ansi_symbols;
 pub mod asdf;
 pub mod bootstrap;
 pub mod bytecode;
+pub mod compiler_opt;
 pub mod debug;
 pub mod debug_info;
 pub mod ecosystem_intrinsics;
@@ -29,6 +30,7 @@ use os_compat::{OsCompatIds, OsRuntimeState};
 pub use sbcl::FfiRegistry;
 use threads::{OsSyncRegistry, ProfilerState};
 pub use bytecode::{BytecodeChunk, Op};
+pub use compiler_opt::{DeclaredFtype, InferredType, OptimizationNote, OptimizePolicy};
 pub use debug::{
     Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_PROFILE,
     DEBUG_FLAG_RECORD, DEBUG_FLAG_STEP, DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction,
@@ -783,6 +785,20 @@ pub struct Vm {
     pub setf_expanders: HashMap<SymbolId, Value>,
     /// `DEFINE-COMPILER-MACRO` functions keyed by `(is_setf, symbol)`.
     pub compiler_macros: HashMap<(bool, SymbolId), Value>,
+    /// Global `(DECLAIM (FTYPE ...))` function type declarations.
+    pub declared_ftypes: HashMap<SymbolId, DeclaredFtype>,
+    /// Global `(DECLAIM (INLINE/NOTINLINE ...))` flags (`true` = inline, `false` = notinline).
+    pub inline_hints: HashMap<SymbolId, bool>,
+    /// Latest AST closure index recorded for top-level `DEFUN`s eligible for global inlining.
+    pub inline_source_closures: HashMap<SymbolId, u32>,
+    /// Global `(PROCLAIM/DECLAIM (OPTIMIZE ...))` qualities.
+    pub global_optimize: OptimizePolicy,
+    /// Emit optimization notes even when `(optimize (speed 3))` is not explicitly declared.
+    pub explain_opt: bool,
+    /// Optimization notes from the most recently analyzed function.
+    pub last_opt_notes: Vec<OptimizationNote>,
+    /// Per-function optimization notes recorded on bytecode compilation.
+    pub fn_opt_notes: HashMap<SymbolId, Vec<OptimizationNote>>,
     /// `DOCUMENTATION` strings keyed by `(kind_tag, symbol_or_pkg_id)`.
     pub docstrings: HashMap<(u64, u32), String>,
     /// Canonical `PACKAGE`, `PATHNAME`, and `LOGICAL-PATHNAME` CLOS class IDs and caches.
@@ -993,6 +1009,13 @@ impl Vm {
             setf_functions: HashMap::new(),
             setf_expanders: HashMap::new(),
             compiler_macros: HashMap::new(),
+            declared_ftypes: HashMap::new(),
+            inline_hints: HashMap::new(),
+            inline_source_closures: HashMap::new(),
+            global_optimize: OptimizePolicy::default(),
+            explain_opt: false,
+            last_opt_notes: Vec::new(),
+            fn_opt_notes: HashMap::new(),
             docstrings: HashMap::new(),
             package_class_id: rucl_core::ClassId(0),
             pathname_cid: rucl_core::ClassId(0),
@@ -1189,13 +1212,115 @@ impl Vm {
         }
     }
 
-    /// Eagerly compile an eligible closure when `SB-EXT:*EVALUATOR-MODE*` is `:COMPILE`.
+    /// Eagerly compile an eligible closure when `SB-EXT:*EVALUATOR-MODE*` is `:COMPILE`,
+    /// `(optimize (speed 3))` is active, `FTYPE` is declared, or `--explain-opt` is enabled.
     #[inline]
     fn maybe_compile_closure_eager(&mut self, fn_val: Value) {
-        if self.evaluator_mode() == EvaluatorMode::Compile
-            && let Some((0, c_idx)) = fn_val.as_function()
-        {
+        let Some((0, c_idx)) = fn_val.as_function() else {
+            return;
+        };
+        let should_compile = self.evaluator_mode() == EvaluatorMode::Compile
+            || self.global_optimize.speed >= 3
+            || self.explain_opt
+            || self.closures.get(c_idx as usize).is_some_and(|cl| {
+                cl.name.is_some_and(|s| self.declared_ftypes.contains_key(&s))
+                    || Self::body_has_speed_or_type(&self.heap, &cl.body)
+            });
+        if should_compile {
             let _ = self.compile_closure_idx(c_idx as usize);
+        }
+    }
+
+    fn body_has_speed_or_type(heap: &Heap, body: &[Value]) -> bool {
+        for &form in body {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let Some(hr) = heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if heap.symbols.name(SymbolId(hr)) != "DECLARE" {
+                break;
+            }
+            if let Ok(items) = heap.list_to_vec(form) {
+                for &clause in &items[1..] {
+                    if let Ok(parts) = heap.list_to_vec(clause)
+                        && let Some(cs) = parts.first().and_then(|v| v.as_symbol_raw())
+                    {
+                        let cname = heap.symbols.name(SymbolId(cs));
+                        if cname == "OPTIMIZE" || cname == "TYPE" {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn process_declaration_clause(&mut self, clause: Value) {
+        let Ok(parts) = self.heap.list_to_vec(clause) else {
+            return;
+        };
+        let Some(sr) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return;
+        };
+        match self.heap.symbols.name(SymbolId(sr)) {
+            "SPECIAL" => {
+                for &sym_val in &parts[1..] {
+                    if let Some(s) = sym_val.as_symbol_raw() {
+                        self.heap.symbols.get_mut(SymbolId(s)).is_special = true;
+                    }
+                }
+            }
+            "FTYPE" => {
+                if let Some((syms, ftype)) = compiler_opt::parse_ftype_clause(self, &parts) {
+                    for sym in syms {
+                        self.declared_ftypes.insert(sym, ftype.clone());
+                    }
+                }
+            }
+            "INLINE" => {
+                for &sym_val in &parts[1..] {
+                    if let Some(s) = sym_val.as_symbol_raw() {
+                        self.inline_hints.insert(SymbolId(s), true);
+                    }
+                }
+            }
+            "NOTINLINE" => {
+                for &sym_val in &parts[1..] {
+                    if let Some(s) = sym_val.as_symbol_raw() {
+                        self.inline_hints.insert(SymbolId(s), false);
+                    }
+                }
+            }
+            "OPTIMIZE" => {
+                for &spec in &parts[1..] {
+                    let (qname, qval) = if let Some(qs) = spec.as_symbol_raw() {
+                        (self.heap.symbols.name(SymbolId(qs)).to_string(), 3_u8)
+                    } else if let Ok(pair) = self.heap.list_to_vec(spec)
+                        && pair.len() >= 2
+                        && let Some(qs) = pair[0].as_symbol_raw()
+                        && let Some(n) = pair[1].as_fixnum()
+                    {
+                        (
+                            self.heap.symbols.name(SymbolId(qs)).to_string(),
+                            n.clamp(0, 3) as u8,
+                        )
+                    } else {
+                        continue;
+                    };
+                    match qname.as_str() {
+                        "SPEED" => self.global_optimize.speed = qval,
+                        "SAFETY" => self.global_optimize.safety = qval,
+                        "DEBUG" => self.global_optimize.debug = qval,
+                        "SPACE" => self.global_optimize.space = qval,
+                        "COMPILATION-SPEED" => self.global_optimize.compilation_speed = qval,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4317,16 +4442,7 @@ impl Vm {
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, tail))?;
         for clause in clauses {
-            if let Ok(parts) = self.heap.list_to_vec(clause)
-                && let Some(sr) = parts.first().and_then(|v| v.as_symbol_raw())
-                && self.heap.symbols.name(SymbolId(sr)) == "SPECIAL"
-            {
-                for &sym_val in &parts[1..] {
-                    if let Some(s) = sym_val.as_symbol_raw() {
-                        self.heap.symbols.get_mut(SymbolId(s)).is_special = true;
-                    }
-                }
-            }
+            self.process_declaration_clause(clause);
         }
         Ok(Value::NIL)
     }
@@ -5741,8 +5857,11 @@ impl Vm {
             self.xref.record_def_span(0, name_sym, sp);
         }
         let closure_val = self.make_closure(Some(name_sym), lambda_tail, env)?;
-        if let (Some(sp), Some((0, c_idx))) = (def_span, closure_val.as_function()) {
-            self.source_table.closure_spans.insert(c_idx, sp);
+        if let Some((0, c_idx)) = closure_val.as_function() {
+            if let Some(sp) = def_span {
+                self.source_table.closure_spans.insert(c_idx, sp);
+            }
+            self.inline_source_closures.insert(name_sym, c_idx);
         }
         let entry = self.heap.symbols.get_mut(name_sym);
         entry.function = closure_val;
@@ -18956,15 +19075,8 @@ impl Vm {
         self.def_builtin("PROCLAIM", |vm, args| {
             if let Some(&spec) = args.first()
                 && spec.is_cons()
-                && let Ok(items) = vm.heap.list_to_vec(spec)
-                && let Some(sr) = items.first().and_then(|v| v.as_symbol_raw())
-                && vm.heap.symbols.name(SymbolId(sr)) == "SPECIAL"
             {
-                for &v in &items[1..] {
-                    if let Some(s) = v.as_symbol_raw() {
-                        vm.heap.symbols.get_mut(SymbolId(s)).is_special = true;
-                    }
-                }
+                vm.process_declaration_clause(spec);
             }
             Ok(Value::NIL)
         });
@@ -23086,6 +23198,72 @@ impl Vm {
         self.register_threads_cltl2_sprof();
         self.register_debug_builtins();
         self.register_ecosystem_intrinsics();
+        self.register_compiler_ext_builtins();
+    }
+
+    fn resolve_or_compile_fn_bc(&mut self, sym_val: Value) -> Option<(SymbolId, u32)> {
+        let sym_raw = sym_val.as_symbol_raw()?;
+        let sym = SymbolId(sym_raw);
+        let fn_val = self.heap.symbols.get(sym).function;
+        let bc_idx = match fn_val.as_function()? {
+            (2, bc) => bc,
+            (0, c_idx) => {
+                if let Some(existing) = self.closures[c_idx as usize].compiled_bc {
+                    existing
+                } else {
+                    self.compile_closure_idx(c_idx as usize).ok().flatten()?
+                }
+            }
+            _ => return None,
+        };
+        Some((sym, bc_idx))
+    }
+
+    fn register_compiler_ext_builtins(&mut self) {
+        self.def_builtin_in_pkg("RUCL-EXT", "INFERRED-TYPE", |vm, args| {
+            let Some(&sym_val) = args.first() else {
+                return Ok(Value::NIL);
+            };
+            let Some((sym, bc_idx)) = vm.resolve_or_compile_fn_bc(sym_val) else {
+                return Ok(Value::NIL);
+            };
+            if let Some(ref ty_str) = vm.bytecode_chunks[bc_idx as usize].inferred_return_type {
+                return Ok(vm.heap.alloc_str(ty_str));
+            }
+            if let Some(ftype) = vm.declared_ftypes.get(&sym) {
+                let s = ftype.ret.to_string();
+                return Ok(vm.heap.alloc_str(&s));
+            }
+            Ok(Value::NIL)
+        });
+
+        self.def_builtin_in_pkg("RUCL-EXT", "COMPILER-NOTES", |vm, args| {
+            let notes = if let Some(&sym_val) = args.first().filter(|v| !v.is_nil()) {
+                if let Some((sym, _)) = vm.resolve_or_compile_fn_bc(sym_val) {
+                    vm.fn_opt_notes.get(&sym).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                vm.last_opt_notes.clone()
+            };
+            let text = compiler_opt::format_notes_human(&notes);
+            Ok(vm.heap.alloc_str(&text))
+        });
+
+        self.def_builtin_in_pkg("RUCL-EXT", "COMPILER-NOTES-JSON", |vm, args| {
+            let notes = if let Some(&sym_val) = args.first().filter(|v| !v.is_nil()) {
+                if let Some((sym, _)) = vm.resolve_or_compile_fn_bc(sym_val) {
+                    vm.fn_opt_notes.get(&sym).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                vm.last_opt_notes.clone()
+            };
+            let json = compiler_opt::format_notes_json(&notes);
+            Ok(vm.heap.alloc_str(&json))
+        });
     }
 
 }

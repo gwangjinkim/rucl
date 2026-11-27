@@ -86,6 +86,12 @@ pub struct VmSnapshot {
     pub setf_functions: HashMap<SymbolId, Value>,
     pub setf_expanders: HashMap<SymbolId, Value>,
     pub compiler_macros: HashMap<(bool, SymbolId), Value>,
+    pub declared_ftypes: HashMap<SymbolId, crate::DeclaredFtype>,
+    pub inline_hints: HashMap<SymbolId, bool>,
+    pub inline_source_closures: HashMap<SymbolId, u32>,
+    pub global_optimize: crate::OptimizePolicy,
+    pub last_opt_notes: Vec<crate::OptimizationNote>,
+    pub fn_opt_notes: HashMap<SymbolId, Vec<crate::OptimizationNote>>,
     pub docstrings: HashMap<(u64, u32), String>,
     pub logical_hosts: HashMap<String, Vec<(String, String)>>,
     pub package_values: Vec<Value>,
@@ -398,6 +404,12 @@ impl Vm {
             setf_functions: self.setf_functions.clone(),
             setf_expanders: self.setf_expanders.clone(),
             compiler_macros: self.compiler_macros.clone(),
+            declared_ftypes: self.declared_ftypes.clone(),
+            inline_hints: self.inline_hints.clone(),
+            inline_source_closures: self.inline_source_closures.clone(),
+            global_optimize: self.global_optimize,
+            last_opt_notes: self.last_opt_notes.clone(),
+            fn_opt_notes: self.fn_opt_notes.clone(),
             docstrings: self.docstrings.clone(),
             logical_hosts: self.logical_hosts.clone(),
             package_values: self.package_values.clone(),
@@ -451,6 +463,13 @@ impl Vm {
         self.setf_functions.clone_from(&snap.setf_functions);
         self.setf_expanders.clone_from(&snap.setf_expanders);
         self.compiler_macros.clone_from(&snap.compiler_macros);
+        self.declared_ftypes.clone_from(&snap.declared_ftypes);
+        self.inline_hints.clone_from(&snap.inline_hints);
+        self.inline_source_closures
+            .clone_from(&snap.inline_source_closures);
+        self.global_optimize = snap.global_optimize;
+        self.last_opt_notes.clone_from(&snap.last_opt_notes);
+        self.fn_opt_notes.clone_from(&snap.fn_opt_notes);
         self.docstrings.clone_from(&snap.docstrings);
         self.logical_hosts.clone_from(&snap.logical_hosts);
         self.package_values.clone_from(&snap.package_values);
