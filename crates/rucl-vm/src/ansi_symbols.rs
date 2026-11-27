@@ -3511,6 +3511,11 @@ impl Vm {
                 }
                 return Ok(if prev == Some(3) { Value::NIL } else { Value::T });
             }
+            if s.as_instance().is_some()
+                && let Some(was_open) = vm.fd_stream_close(s)
+            {
+                return Ok(if was_open { Value::T } else { Value::NIL });
+            }
             let was_open = vm.closed_streams.insert(s.0);
             Ok(if was_open { Value::T } else { Value::NIL })
         });
@@ -3554,6 +3559,9 @@ impl Vm {
             {
                 return Ok(if mode != 3 { Value::T } else { Value::NIL });
             }
+            if s.as_instance().is_some() && vm.is_fd_stream(s) {
+                return Ok(if vm.is_fd_stream_open(s) { Value::T } else { Value::NIL });
+            }
             Ok(if !vm.closed_streams.contains(&s.0) {
                 Value::T
             } else {
@@ -3567,11 +3575,26 @@ impl Vm {
             if !vm.is_stream_value(args[0]) {
                 return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM", args[0]));
             }
+            if let Some(id) = vm.fd_stream_id(args[0])
+                && vm
+                    .os_state
+                    .borrow()
+                    .fd_streams
+                    .get(&id)
+                    .is_some_and(|fd| fd.binary)
+            {
+                let ubyte = vm.heap.symbols.intern_cl("UNSIGNED-BYTE");
+                return Ok(vm.heap.list(&[ubyte, Value::from_fixnum(8)]));
+            }
             Ok(vm.heap.symbols.intern_cl("CHARACTER"))
         });
         self.def_builtin("CLEAR-INPUT", |vm, args| {
             if args.len() > 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "CLEAR-INPUT takes at most 1 argument", Value::NIL));
+            }
+            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), false);
+            if target.as_instance().is_some() && vm.is_gray_stream(target) {
+                vm.gray_clear_input(target)?;
             }
             Ok(Value::NIL)
         });
@@ -3736,6 +3759,27 @@ impl Vm {
             let stream_val = args[0];
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    return match vm.fd_stream_read_byte(target)? {
+                        Some(b) => Ok(Value::from_fixnum(i64::from(b))),
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-BYTE", stream_val))
+                        }
+                        None => Ok(eof_value),
+                    };
+                }
+                if vm.is_gray_stream(target) {
+                    return match vm.gray_read_byte(target)? {
+                        Some(b) => Ok(Value::from_fixnum(b)),
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-BYTE", stream_val))
+                        }
+                        None => Ok(eof_value),
+                    };
+                }
+            }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let rucl_core::SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
                 && let Some(ch) = buf.chars().next()
@@ -3753,11 +3797,19 @@ impl Vm {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "WRITE-BYTE requires 2 arguments", Value::NIL));
             }
-            if !vm.heap.is_integer(args[0]) {
+            let Some(byte) = args[0].as_fixnum() else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected INTEGER in WRITE-BYTE", args[0]));
-            }
+            };
             if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
                 return Err(vm.make_error("TYPE-ERROR", "Expected output STREAM in WRITE-BYTE", args[1]));
+            }
+            let target = vm.resolve_stream_target(args[1], true);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    let _ = vm.fd_stream_write_byte(target, (byte & 0xFF) as u8)?;
+                } else if vm.is_gray_stream(target) {
+                    vm.gray_write_byte(target, byte)?;
+                }
             }
             Ok(args[0])
         });
@@ -3770,6 +3822,14 @@ impl Vm {
                 ));
             }
             let stream_opt = args.first().copied();
+            let target = vm.resolve_stream_target(stream_opt.unwrap_or(Value::NIL), true);
+            if target.as_instance().is_some() && vm.is_gray_stream(target) {
+                return Ok(if vm.gray_fresh_line(target)? {
+                    Value::T
+                } else {
+                    Value::NIL
+                });
+            }
             if vm.output_stream_at_line_start(stream_opt) {
                 Ok(Value::NIL)
             } else {
@@ -4845,6 +4905,43 @@ impl Vm {
             let stream_val = args.first().copied().unwrap_or(Value::NIL);
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    return match vm.fd_stream_read_line(target)? {
+                        Some((line, missing_nl)) => {
+                            let lv = vm.heap.alloc_str(&line);
+                            let nl_v = if missing_nl { Value::T } else { Value::NIL };
+                            vm.multiple_values = vec![lv, nl_v];
+                            Ok(lv)
+                        }
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", stream_val))
+                        }
+                        None => {
+                            vm.multiple_values = vec![eof_value, Value::T];
+                            Ok(eof_value)
+                        }
+                    };
+                }
+                if vm.is_gray_stream(target) {
+                    return match vm.gray_read_line(target)? {
+                        Some((line, missing_nl)) => {
+                            let lv = vm.heap.alloc_str(&line);
+                            let nl_v = if missing_nl { Value::T } else { Value::NIL };
+                            vm.multiple_values = vec![lv, nl_v];
+                            Ok(lv)
+                        }
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", stream_val))
+                        }
+                        None => {
+                            vm.multiple_values = vec![eof_value, Value::T];
+                            Ok(eof_value)
+                        }
+                    };
+                }
+            }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
             {
@@ -5737,6 +5834,75 @@ impl Vm {
                     {
                         return va.get(..len_a) == vb.get(..len_b);
                     }
+                }
+                if let (Some((sub_a, idx_a)), Some((sub_b, idx_b))) = (a.as_vector(), b.as_vector())
+                    && sub_a != 9
+                    && sub_b != 9
+                    && vm.stream_compound_kind(a).is_none()
+                    && vm.stream_compound_kind(b).is_none()
+                {
+                    let len_a = vm.heap.vector_active_len(a).unwrap_or(0);
+                    let len_b = vm.heap.vector_active_len(b).unwrap_or(0);
+                    let dims_a = vm.heap.vector_dimensions(a);
+                    let dims_b = vm.heap.vector_dimensions(b);
+                    let same_shape = match (dims_a, dims_b) {
+                        (Some(da), Some(db)) => da == db,
+                        (Some(da), None) => da == [len_b],
+                        (None, Some(db)) => [len_a] == db,
+                        (None, None) => len_a == len_b,
+                    };
+                    if same_shape && len_a == len_b {
+                        #[derive(Copy, Clone)]
+                        enum EqElem {
+                            Val(Value),
+                            Float(f64),
+                        }
+                        fn elem_at(vm: &Vm, v: Value, sub: u8, idx: u32, i: usize) -> Option<EqElem> {
+                            if vm.is_real_str(v) {
+                                return vm
+                                    .heap
+                                    .get_str(v)
+                                    .and_then(|s| s.chars().nth(i))
+                                    .map(|ch| EqElem::Val(Value::from_char(ch)));
+                            }
+                            match vm.heap.vectors.get(idx as usize)? {
+                                SpecializedVector::General(items) => {
+                                    items.get(i).copied().map(EqElem::Val)
+                                }
+                                SpecializedVector::U8(items) => items.get(i).map(|&x| {
+                                    let n = if sub == 5 { i64::from(x != 0) } else { i64::from(x) };
+                                    EqElem::Val(Value::from_fixnum(n))
+                                }),
+                                SpecializedVector::I32(items) => {
+                                    items.get(i).map(|&x| EqElem::Val(Value::from_fixnum(i64::from(x))))
+                                }
+                                SpecializedVector::F64(items) => items.get(i).copied().map(EqElem::Float),
+                                SpecializedVector::String(s) => s
+                                    .chars()
+                                    .nth(i)
+                                    .map(|ch| EqElem::Val(Value::from_char(ch))),
+                            }
+                        }
+                        return (0..len_a).all(|i| {
+                            match (
+                                elem_at(vm, a, sub_a, idx_a, i),
+                                elem_at(vm, b, sub_b, idx_b, i),
+                            ) {
+                                (Some(EqElem::Val(va)), Some(EqElem::Val(vb))) => {
+                                    equalp_vals(vm, va, vb)
+                                }
+                                (Some(EqElem::Float(fa)), Some(EqElem::Float(fb))) => fa == fb,
+                                (Some(EqElem::Float(fa)), Some(EqElem::Val(vb))) => {
+                                    vm.heap.get_real_f64(vb).is_some_and(|fb| fa == fb)
+                                }
+                                (Some(EqElem::Val(va)), Some(EqElem::Float(fb))) => {
+                                    vm.heap.get_real_f64(va).is_some_and(|fa| fa == fb)
+                                }
+                                _ => false,
+                            }
+                        });
+                    }
+                    return false;
                 }
                 vm.heap.prin1(a).eq_ignore_ascii_case(&vm.heap.prin1(b))
             }
