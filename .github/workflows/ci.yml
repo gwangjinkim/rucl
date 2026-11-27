@@ -1,0 +1,32 @@
+name: RUCL Dual-Arch CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: aarch64
+          - os: ubuntu-latest
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Typecheck & Clippy
+        run: make check
+      - name: Workspace Unit & Integration Tests
+        run: make test
+      - name: ANSI Common Lisp Compliance Suite
+        run: make test-ansi
+      - name: Architecture-Specific JIT Parity Tests
+        run: cargo test -p rucl-jit

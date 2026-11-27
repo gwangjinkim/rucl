@@ -2208,6 +2208,11 @@ impl Drop for JitCode {
         unsafe {
             crate::arm64::munmap_jit(self.ptr, self.len);
         }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `self.ptr` and `self.len` come from `mmap` in `x86_64::compile_x86_64`.
+        unsafe {
+            crate::x86_64::munmap_jit(self.ptr, self.len);
+        }
     }
 }
 
@@ -2314,7 +2319,11 @@ pub fn compile_jit_with_declared(
     {
         crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero, builtins)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::x86_64::compile_x86_64(program, &layout, min_arity, safety_zero, builtins)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = (layout, safety_zero, builtins);
         None
