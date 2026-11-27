@@ -13,11 +13,20 @@ fn main() {
 
     let mut arg_idx = 1;
     let mut core_toplevel = None;
+    let mut explain_opt_mode: Option<bool> = None; // Some(false)=human, Some(true)=json
     while arg_idx < args.len() {
         match args[arg_idx].as_str() {
             "--interpret" => vm.set_evaluator_mode(EvaluatorMode::Interpret),
             "--compile" => vm.set_evaluator_mode(EvaluatorMode::Compile),
             "--auto" => vm.set_evaluator_mode(EvaluatorMode::Auto),
+            "--explain-opt" => {
+                vm.explain_opt = true;
+                explain_opt_mode = Some(false);
+            }
+            "--explain-opt-json" => {
+                vm.explain_opt = true;
+                explain_opt_mode = Some(true);
+            }
             "--core" => {
                 if arg_idx + 1 >= args.len() {
                     eprintln!("error: option '--core' requires a file path");
@@ -100,6 +109,15 @@ fn main() {
                     print!("{}", vm.stdout_capture);
                 }
                 println!("{}", vm.heap.prin1(val));
+                if let Some(json_mode) = explain_opt_mode
+                    && !vm.last_opt_notes.is_empty()
+                {
+                    if json_mode {
+                        eprintln!("{}", rucl_vm::compiler_opt::format_notes_json(&vm.last_opt_notes));
+                    } else {
+                        eprint!("{}", rucl_vm::compiler_opt::format_notes_human(&vm.last_opt_notes));
+                    }
+                }
             }
             Err(sig) => {
                 eprintln!("{sig}");
@@ -137,6 +155,15 @@ fn main() {
             Ok(_) => {
                 if !vm.stdout_capture.is_empty() {
                     print!("{}", vm.stdout_capture);
+                }
+                if let Some(json_mode) = explain_opt_mode
+                    && !vm.last_opt_notes.is_empty()
+                {
+                    if json_mode {
+                        eprintln!("{}", rucl_vm::compiler_opt::format_notes_json(&vm.last_opt_notes));
+                    } else {
+                        eprint!("{}", rucl_vm::compiler_opt::format_notes_human(&vm.last_opt_notes));
+                    }
                 }
             }
             Err(sig) => {

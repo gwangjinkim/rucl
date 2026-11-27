@@ -447,6 +447,10 @@ pub struct BytecodeChunk {
     /// Compile-time static type errors detected in `(the ...)` or `(declare (type ...))`.
     #[allow(clippy::box_collection)]
     pub static_type_errors: Option<Box<Vec<String>>>,
+    /// Inferred return type string populated by flow-sensitive analysis.
+    pub inferred_return_type: Option<String>,
+    /// Optimization notes (`GENERIC-ARITH`, `INLINED-CALL`, `DYNAMIC-CALL`, etc.).
+    pub opt_notes: Vec<crate::compiler_opt::OptimizationNote>,
     /// Source-span map, local-variable debug metadata, full arglist, and xref info.
     pub debug_info: Option<Box<DebugInfo>>,
 }
@@ -2252,23 +2256,16 @@ impl Vm {
             && let Ok(items) = self.heap.list_to_vec(form)
         {
             for &clause in &items[1..] {
-                if let Ok(parts) = self.heap.list_to_vec(clause)
-                    && let Some(sr) = parts.first().and_then(|v| v.as_symbol_raw())
-                    && self.heap.symbols.name(SymbolId(sr)) == "SPECIAL"
-                {
-                    for &sym_val in &parts[1..] {
-                        if let Some(s) = sym_val.as_symbol_raw() {
-                            self.heap.symbols.get_mut(SymbolId(s)).is_special = true;
-                        }
-                    }
-                }
+                self.process_declaration_clause(clause);
             }
         }
         Ok(true)
     }
 
-    /// Returns `true` if leading `(declare ...)` forms specify `(optimize ... (safety 0) ...)`.
-    fn body_has_safety_zero(&self, body: &[Value]) -> bool {
+    /// Parse leading `(declare (optimize ...))` returning `(safety, speed)` overrides.
+    fn body_optimize_qualities(&self, body: &[Value]) -> (Option<u8>, Option<u8>) {
+        let mut safety = None;
+        let mut speed = None;
         for &form in body {
             let Some(cid) = form.as_cons() else {
                 break;
@@ -2292,20 +2289,77 @@ impl Vm {
                     .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "OPTIMIZE")
                 {
                     for &spec in &parts[1..] {
-                        if let Ok(pair) = self.heap.list_to_vec(spec)
+                        if let Some(qs) = spec.as_symbol_raw() {
+                            match self.heap.symbols.name(SymbolId(qs)) {
+                                "SAFETY" => safety = Some(3),
+                                "SPEED" => speed = Some(3),
+                                _ => {}
+                            }
+                        } else if let Ok(pair) = self.heap.list_to_vec(spec)
                             && pair.len() >= 2
-                            && pair[0]
-                                .as_symbol_raw()
-                                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "SAFETY")
-                            && pair[1].as_fixnum() == Some(0)
+                            && let Some(sr) = pair[0].as_symbol_raw()
+                            && let Some(n) = pair[1].as_fixnum()
                         {
-                            return true;
+                            let q = n.clamp(0, 3) as u8;
+                            match self.heap.symbols.name(SymbolId(sr)) {
+                                "SAFETY" => safety = Some(q),
+                                "SPEED" => speed = Some(q),
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
         }
-        false
+        (safety, speed)
+    }
+
+    fn collect_declared_inferred_types(
+        &self,
+        forms: &[Value],
+    ) -> Vec<(SymbolId, crate::compiler_opt::InferredType)> {
+        let mut out = Vec::new();
+        for &form in forms {
+            let Some(cid) = form.as_cons() else {
+                break;
+            };
+            let Some(head_raw) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(head_raw)) != "DECLARE" {
+                break;
+            }
+            let Ok(items) = self.heap.list_to_vec(form) else {
+                continue;
+            };
+            for &clause in &items[1..] {
+                let Ok(parts) = self.heap.list_to_vec(clause) else {
+                    continue;
+                };
+                let Some(first_raw) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+                    continue;
+                };
+                let first_name = self.heap.symbols.name(SymbolId(first_raw));
+                if first_name == "TYPE" && parts.len() >= 3 {
+                    let ty = crate::compiler_opt::InferredType::from_lisp_type_spec(self, parts[1]);
+                    if ty != crate::compiler_opt::InferredType::Any {
+                        for &sym_val in &parts[2..] {
+                            if let Some(sr) = sym_val.as_symbol_raw() {
+                                out.push((SymbolId(sr), ty.clone()));
+                            }
+                        }
+                    }
+                } else if StaticType::from_name(first_name).is_some() {
+                    let ty = crate::compiler_opt::InferredType::from_lisp_type_spec(self, parts[0]);
+                    for &sym_val in &parts[1..] {
+                        if let Some(sr) = sym_val.as_symbol_raw() {
+                            out.push((SymbolId(sr), ty.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Compile and execute a Common Lisp source string using the Tier-1 Bytecode Compiler & VM!
@@ -2591,6 +2645,15 @@ impl Vm {
                 self.xref.record_function_debug(fn_sym, info);
             }
         }
+        if is_top_level_scope
+            && let Some(fn_sym) = name
+            && !fn_chunk.opt_notes.is_empty()
+        {
+            self.fn_opt_notes.insert(fn_sym, fn_chunk.opt_notes.clone());
+        }
+        if is_top_level_scope {
+            self.last_opt_notes.clone_from(&fn_chunk.opt_notes);
+        }
         self.bytecode_chunks.push(fn_chunk);
         Ok(CompiledLambda {
             bc_idx,
@@ -2683,14 +2746,57 @@ impl Vm {
         for &sp in &body_specials {
             fn_scope.mark_special(sp);
         }
-        fn_chunk.safety_zero = self.body_has_safety_zero(body);
-        let body_types = self.collect_declared_types(body);
+        let (local_safety, local_speed) = self.body_optimize_qualities(body);
+        fn_chunk.safety_zero = local_safety.map_or(self.global_optimize.safety == 0, |s| s == 0);
+        let eff_speed = local_speed.unwrap_or(self.global_optimize.speed);
+
+        let mut param_types: Vec<crate::compiler_opt::InferredType> =
+            vec![crate::compiler_opt::InferredType::Any; usize::from(total_param_slots)];
+        if let Some(fn_sym) = name
+            && let Some(ftype) = self.declared_ftypes.get(&fn_sym)
+        {
+            for (slot_i, pty) in ftype.params.iter().enumerate() {
+                if slot_i < param_types.len() {
+                    param_types[slot_i] = pty.clone();
+                }
+            }
+        }
+        let local_inferred_decls = self.collect_declared_inferred_types(body);
+        for (slot_i, pat) in params.required.iter().enumerate() {
+            if let ParamPattern::Symbol(sym) = pat
+                && slot_i < param_types.len()
+                && let Some((_, ty)) = local_inferred_decls.iter().find(|(s, _)| s == sym)
+            {
+                param_types[slot_i] = ty.clone();
+            }
+        }
+
         let mut decl_fix_mask = 0_u64;
+        for (slot_i, ty) in param_types.iter().enumerate() {
+            let is_spec_param = params
+                .required
+                .get(slot_i)
+                .is_some_and(|p| match p {
+                    ParamPattern::Symbol(s) => {
+                        self.heap.symbols.get(*s).is_special || body_specials.contains(s)
+                    }
+                    ParamPattern::Destructure(_) => false,
+                });
+            if ty.is_fixnum_proven() && slot_i < 64 && !is_spec_param {
+                decl_fix_mask |= 1_u64 << slot_i;
+            }
+        }
+        let body_types = self.collect_declared_types(body);
         for (sym, ty) in body_types {
             if ty == StaticType::Fixnum
-                && let Some(&( _, slot, false)) = fn_scope.locals.iter().find(|&&(s, _, _)| s == sym)
-                && (slot as usize) < 64
-                && !fn_scope.is_special(self, sym)
+                && let Some((slot, _)) = params
+                    .required
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| matches!(p, ParamPattern::Symbol(s) if *s == sym))
+                && slot < 64
+                && !self.heap.symbols.get(sym).is_special
+                && !body_specials.contains(&sym)
             {
                 decl_fix_mask |= 1_u64 << slot;
             }
@@ -2859,6 +2965,38 @@ impl Vm {
         }));
         unbox_unreferenced_local_cells(fn_chunk);
         optimize_chunk_with(fn_chunk, allow_self_call);
+        let mut seeded_param_types =
+            vec![crate::compiler_opt::InferredType::Any; usize::from(fn_chunk.arity)];
+        if let Some(fn_sym) = name
+            && let Some(ftype) = self.declared_ftypes.get(&fn_sym)
+        {
+            for (slot_i, pty) in ftype.params.iter().enumerate() {
+                if slot_i < seeded_param_types.len() {
+                    seeded_param_types[slot_i] = pty.clone();
+                }
+            }
+        }
+        let decls_for_ana = self.collect_declared_inferred_types(body);
+        for (i, pat) in params.required.iter().enumerate() {
+            if let ParamPattern::Symbol(psym) = pat
+                && i < seeded_param_types.len()
+            {
+                if let Some((_, ty)) = decls_for_ana.iter().find(|(s, _)| s == psym) {
+                    seeded_param_types[i] = ty.clone();
+                }
+            }
+        }
+        let emit_notes = eff_speed >= 3 || self.explain_opt;
+        let flow_notes = crate::compiler_opt::analyze_chunk_types_and_notes(
+            self,
+            fn_chunk,
+            &seeded_param_types,
+            &self.declared_ftypes,
+            &self.inline_hints,
+            eff_speed,
+            emit_notes,
+        );
+        fn_chunk.opt_notes.extend(flow_notes);
         let mut calls = Vec::new();
         let mut special_reads = Vec::new();
         let mut special_writes = Vec::new();
@@ -6373,6 +6511,15 @@ impl Vm {
                                     chunk.emit(Op::CallIndirect(argc));
                                 }
                                 Ok(None) => {
+                                    if self.try_compile_global_inline_call(
+                                        sym,
+                                        &items[1..],
+                                        chunk,
+                                        scope,
+                                        macro_env,
+                                    )? {
+                                        return Ok(());
+                                    }
                                     for &arg in &items[1..] {
                                         self.compile_expr(arg, chunk, scope, macro_env)?;
                                     }
@@ -6504,6 +6651,151 @@ impl Vm {
         scope.tagbody_tags.extend(tail_tags);
         scope.inline_call_depth -= 1;
         Ok(())
+    }
+
+    fn ast_references_sym(forms: &[Value], heap: &Heap, sym: SymbolId) -> bool {
+        let mut stack: Vec<Value> = forms.to_vec();
+        let mut budget = 64_usize;
+        while let Some(v) = stack.pop() {
+            if budget == 0 {
+                return true;
+            }
+            budget -= 1;
+            if let Some(sr) = v.as_symbol_raw()
+                && SymbolId(sr) == sym
+            {
+                return true;
+            }
+            let mut cur = v;
+            while let Some(c) = cur.as_cons() {
+                stack.push(heap.conses.car(c));
+                cur = heap.conses.cdr(c);
+            }
+        }
+        false
+    }
+
+    fn try_compile_global_inline_call(
+        &mut self,
+        sym: SymbolId,
+        arg_forms: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        if self.inline_hints.get(&sym) != Some(&true)
+            || scope.inline_call_depth >= 4
+            || scope.self_fn_sym == Some(sym)
+        {
+            return Ok(false);
+        }
+        let Some(&c_idx) = self.inline_source_closures.get(&sym) else {
+            return Ok(false);
+        };
+        let cur_fn = self.heap.symbols.get(sym).function;
+        let matches_source = cur_fn == Value::from_function(0, c_idx)
+            || matches!(
+                cur_fn.as_function(),
+                Some((2, bc)) if self.closures.get(c_idx as usize).and_then(|c| c.compiled_bc) == Some(bc)
+            );
+        if !matches_source {
+            return Ok(false);
+        }
+        let Some(cl) = self.closures.get(c_idx as usize) else {
+            return Ok(false);
+        };
+        if !cl.upval_cells.is_empty()
+            || !cl.env.is_empty()
+            || !cl.params.optional.is_empty()
+            || cl.params.rest.is_some()
+            || cl.params.has_keys
+            || !cl.params.keys.is_empty()
+            || !cl.params.aux.is_empty()
+            || cl.params.whole.is_some()
+            || cl.params.environment.is_some()
+            || cl.params.required.len() != arg_forms.len()
+            || !cl
+                .params
+                .required
+                .iter()
+                .all(|p| matches!(p, ParamPattern::Symbol(_)))
+            || cl.body.is_empty()
+            || ast_has_special_or_closure(&cl.body, &self.heap, 32)
+            || Self::ast_references_sym(&cl.body, &self.heap, sym)
+        {
+            return Ok(false);
+        }
+        let params_req = cl.params.required.clone();
+        let body = cl.body.clone();
+
+        let saved_depth = scope.stack_depth;
+        for &arg in arg_forms {
+            self.compile_expr(arg, chunk, scope, macro_env)?;
+        }
+
+        scope.inline_call_depth += 1;
+        let orig_locals = std::mem::take(&mut scope.locals);
+        let orig_active_dbg = std::mem::take(&mut scope.active_debug_locals);
+        let orig_var_shadows = std::mem::take(&mut scope.var_shadows);
+        let orig_local_fns = std::mem::take(&mut scope.local_fns);
+        let orig_self_fn = scope.self_fn_sym.take();
+        let orig_blocks = std::mem::take(&mut scope.blocks);
+        let orig_tags = std::mem::take(&mut scope.tagbody_tags);
+        let saved_dyn = scope.dyn_depth;
+
+        for (i, pat) in params_req.iter().enumerate() {
+            if let ParamPattern::Symbol(p_sym) = *pat {
+                self.bind_inline_param_slot(p_sym, saved_depth + i as u16, chunk, scope);
+            }
+        }
+        scope
+            .blocks
+            .push((sym, Vec::new(), saved_depth, saved_dyn));
+        let inline_pc = chunk.code.len();
+        self.compile_sequence(&body, chunk, scope, macro_env)?;
+        let (_, exit_jumps, _, _) = scope.blocks.pop().unwrap();
+        Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
+        if scope.stack_depth > saved_depth + 1 {
+            chunk.emit(Op::TrimLocals(saved_depth));
+        }
+        let end_pc = chunk.code.len() as u32;
+        for j in exit_jumps {
+            chunk.code[j] = Op::Jump(end_pc);
+        }
+
+        scope.dyn_depth = saved_dyn;
+        scope.stack_depth = saved_depth + 1;
+        for dbg_idx in scope.active_debug_locals.drain(..) {
+            if let Some(entry) = scope.debug_locals.get_mut(dbg_idx)
+                && entry.end_pc == u32::MAX
+            {
+                entry.end_pc = end_pc;
+            }
+        }
+        scope.active_debug_locals = orig_active_dbg;
+        scope.locals = orig_locals;
+        scope.var_shadows = orig_var_shadows;
+        scope.local_fns = orig_local_fns;
+        scope.self_fn_sym = orig_self_fn;
+        scope.blocks = orig_blocks;
+        scope.tagbody_tags = orig_tags;
+        scope.inline_call_depth -= 1;
+
+        let caller_name = chunk.name.map_or_else(
+            || "<LAMBDA>".to_string(),
+            |s| self.heap.symbols.name(s).to_string(),
+        );
+        let callee_name = self.heap.symbols.name(sym).to_string();
+        chunk.opt_notes.push(crate::compiler_opt::OptimizationNote {
+            function: caller_name,
+            pc: inline_pc,
+            severity: "note",
+            kind: "INLINED-CALL",
+            message: format!("inlined call to `{callee_name}`"),
+            suggestion: "Remove (declaim (inline ...)) if binary size is preferred over speed".to_string(),
+            source_span: scope.span_stack.last().copied(),
+        });
+        Ok(true)
     }
 
     fn compile_return_from_sym(
@@ -13525,6 +13817,7 @@ impl crate::Vm {
                         let max_inline_depth = if callee_len <= 8 { 4 } else { 2 };
                         let max_callee_len = if inline_depth == 0 { 64 } else { 32 };
                         let can_inline = inline_depth < max_inline_depth
+                            && self.inline_hints.get(&sym) != Some(&false)
                             && u16::from(argc) == c_abi.frame_param_slots
                             && !visiting.contains(&callee_bc)
                             && callee_len <= max_callee_len
