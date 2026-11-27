@@ -16,6 +16,7 @@ pub const DEBUG_FLAG_STEP: u32 = 1 << 3;
 pub const DEBUG_FLAG_BREAKPOINTS: u32 = 1 << 4;
 pub const DEBUG_FLAG_STICKERS: u32 = 1 << 5;
 pub const DEBUG_FLAG_RECORD: u32 = 1 << 6;
+pub const DEBUG_FLAG_PROFILE: u32 = 1 << 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebugLocalVar {

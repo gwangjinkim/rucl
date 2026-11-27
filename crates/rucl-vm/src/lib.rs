@@ -8,6 +8,7 @@ use rucl_reader::{ReadEvalContext, Reader};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub mod ansi_symbols;
 pub mod asdf;
@@ -22,14 +23,17 @@ pub mod loop_expander;
 pub mod os_compat;
 pub mod quicklisp;
 pub mod sbcl;
+pub mod threads;
 pub mod timeline;
 use os_compat::{OsCompatIds, OsRuntimeState};
+pub use sbcl::FfiRegistry;
+use threads::{OsSyncRegistry, ProfilerState};
 pub use bytecode::{BytecodeChunk, Op};
 pub use debug::{
-    Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_RECORD,
-    DEBUG_FLAG_STEP, DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction, DebugBcStack,
-    DebugFrameInfo, DebugLocalVar, DebugRestartInfo, DebuggerFrontend, InspectField, InspectObject,
-    LiveFrame, StepAction, StepState, StickerRecord, TraceConfig, TraceEvent,
+    Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_PROFILE,
+    DEBUG_FLAG_RECORD, DEBUG_FLAG_STEP, DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction,
+    DebugBcStack, DebugFrameInfo, DebugLocalVar, DebugRestartInfo, DebuggerFrontend, InspectField,
+    InspectObject, LiveFrame, StepAction, StepState, StickerRecord, TraceConfig, TraceEvent,
 };
 pub use debug_info::{DebugInfo, LocalVarDebug, SourceFile, SourceSpan, SourceTable, XrefIndex};
 pub use timeline::{
@@ -570,7 +574,6 @@ pub(crate) enum SpecialOp {
     InPackage,
     Assert,
     DoSymbols { mode: DoSymbolsMode },
-    WithMutex,
     Declaim,
     Trace,
     Untrace,
@@ -671,7 +674,6 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "DO-ALL-SYMBOLS" => SpecialOp::DoSymbols {
             mode: DoSymbolsMode::All,
         },
-        "WITH-MUTEX" | "WITH-RECURSIVE-LOCK" => SpecialOp::WithMutex,
         "DECLAIM" => SpecialOp::Declaim,
         "TRACE" => SpecialOp::Trace,
         "UNTRACE" => SpecialOp::Untrace,
@@ -957,6 +959,12 @@ pub struct Vm {
     pub(crate) os_state: Rc<RefCell<OsRuntimeState>>,
     /// Cached class IDs for `SB-EXT`, `SB-POSIX`, `SB-BSD-SOCKETS`, `SB-SYS:FD-STREAM`, `SB-GRAY`.
     pub(crate) os_ids: OsCompatIds,
+    /// Thread synchronization registry shared across parent and spawned worker VMs.
+    pub(crate) sync_registry: Arc<OsSyncRegistry>,
+    /// Statistical/call profiler state for `SB-SPROF` (`DEBUG_FLAG_PROFILE`).
+    pub(crate) profiler: Rc<RefCell<ProfilerState>>,
+    /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
+    pub(crate) ffi_meta: FfiRegistry,
 }
 
 impl Default for Vm {
@@ -967,6 +975,10 @@ impl Default for Vm {
 
 impl Vm {
     pub fn new() -> Self {
+        Self::new_with_registry(Arc::new(OsSyncRegistry::default()))
+    }
+
+    pub(crate) fn new_with_registry(sync_registry: Arc<OsSyncRegistry>) -> Self {
         let mut vm = Self {
             heap: Heap::new(),
             closures: Vec::new(),
@@ -1098,6 +1110,9 @@ impl Vm {
             timeline_state: TimelineManager::default(),
             os_state: Rc::new(RefCell::new(OsRuntimeState::default())),
             os_ids: OsCompatIds::default(),
+            sync_registry,
+            profiler: Rc::new(RefCell::new(ProfilerState::default())),
+            ffi_meta: FfiRegistry::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -4289,23 +4304,6 @@ impl Vm {
             Some(SpecialOp::InPackage) => self.eval_in_package(tail, form),
             Some(SpecialOp::Assert) => self.eval_assert(tail, env, form),
             Some(SpecialOp::DoSymbols { mode }) => self.eval_do_symbols(tail, env, mode, form),
-            Some(SpecialOp::WithMutex) => {
-                if tail.is_nil() {
-                    return Ok(Value::NIL);
-                }
-                let Some(c0) = tail.as_cons() else {
-                    return Err(self.make_error("PROGRAM-ERROR", "Expected proper list", form));
-                };
-                let spec = self.heap.conses.car(c0);
-                let body = self.heap.conses.cdr(c0);
-                if let Some(scid) = spec.as_cons() {
-                    let mutex_expr = self.heap.conses.car(scid);
-                    let _ = self.eval(mutex_expr, env)?;
-                } else if !spec.is_nil() {
-                    return Err(self.make_error("PROGRAM-ERROR", "Expected lock spec list", spec));
-                }
-                self.eval_progn(body, env)
-            }
             Some(SpecialOp::Trace) => self.eval_trace(tail, form),
             Some(SpecialOp::Untrace) => self.eval_untrace(tail, form),
             Some(SpecialOp::Step) => self.eval_step(tail, env, form),
@@ -14692,13 +14690,18 @@ impl Vm {
                 let step_active = (self.debug_flags & DEBUG_FLAG_STEP) != 0;
                 if !step_active && let Some(bc_idx) = self.closures[c_idx].compiled_bc {
                     if self.debug_flags
-                        & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                        & (DEBUG_FLAG_TRACE
+                            | DEBUG_FLAG_BREAKPOINTS
+                            | DEBUG_FLAG_RECORD
+                            | DEBUG_FLAG_PROFILE)
                         != 0
                     {
                         let sym = fn_sym_opt.or(self.closures[c_idx].name);
                         let tent = self.debug_call_enter(sym, args)?;
                         let rec_ent = self.record_call_enter(sym, "#<CLOSURE>", args)?;
+                        let prof_ent = self.profile_call_enter(sym);
                         let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
+                        self.profile_call_exit(prof_ent);
                         self.debug_call_exit(sym, tent, &res);
                         self.record_call_exit(rec_ent, sym, "#<CLOSURE>", &res)?;
                         return res;
@@ -14711,13 +14714,18 @@ impl Vm {
                         && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
                     {
                         if self.debug_flags
-                            & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                            & (DEBUG_FLAG_TRACE
+                                | DEBUG_FLAG_BREAKPOINTS
+                                | DEBUG_FLAG_RECORD
+                                | DEBUG_FLAG_PROFILE)
                             != 0
                         {
                             let sym = fn_sym_opt.or(self.closures[c_idx].name);
                             let tent = self.debug_call_enter(sym, args)?;
                             let rec_ent = self.record_call_enter(sym, "#<CLOSURE>", args)?;
+                            let prof_ent = self.profile_call_enter(sym);
                             let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
+                            self.profile_call_exit(prof_ent);
                             self.debug_call_exit(sym, tent, &res);
                             self.record_call_exit(rec_ent, sym, "#<CLOSURE>", &res)?;
                             return res;
@@ -14826,12 +14834,14 @@ impl Vm {
                     let mut res = match self.debug_call_enter(sym_opt, &cur_args) {
                         Ok(tent) => match self.record_call_enter(sym_opt, "#<LAMBDA>", &cur_args) {
                             Ok(rec_ent) => {
+                                let prof_ent = self.profile_call_enter(sym_opt);
                                 let r = self.exec_closure_body(
                                     closure_name,
                                     &closure_body,
                                     &mut call_env,
                                     dynamic_restores,
                                 );
+                                self.profile_call_exit(prof_ent);
                                 self.debug_call_exit(sym_opt, tent, &r);
                                 if let Err(pause_sig) =
                                     self.record_call_exit(rec_ent, sym_opt, "#<LAMBDA>", &r)
@@ -14918,13 +14928,18 @@ impl Vm {
             2 => {
                 // Compiled Tier-1 Bytecode Function!
                 if self.debug_flags
-                    & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                    & (DEBUG_FLAG_TRACE
+                        | DEBUG_FLAG_BREAKPOINTS
+                        | DEBUG_FLAG_RECORD
+                        | DEBUG_FLAG_PROFILE)
                     != 0
                 {
                     let sym = fn_sym_opt.or(self.bytecode_chunks[idx as usize].name);
                     let tent = self.debug_call_enter(sym, args)?;
                     let rec_ent = self.record_call_enter(sym, "#<BYTECODE-FN>", args)?;
+                    let prof_ent = self.profile_call_enter(sym);
                     let res = self.exec_bytecode_idx(idx, args);
+                    self.profile_call_exit(prof_ent);
                     self.debug_call_exit(sym, tent, &res);
                     self.record_call_exit(rec_ent, sym, "#<BYTECODE-FN>", &res)?;
                     res
@@ -23068,6 +23083,7 @@ impl Vm {
 
         self.register_sbcl_compat_packages();
         self.register_os_compat_packages();
+        self.register_threads_cltl2_sprof();
         self.register_debug_builtins();
         self.register_ecosystem_intrinsics();
     }
