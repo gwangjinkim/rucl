@@ -19,9 +19,11 @@ pub mod ecosystem_intrinsics;
 pub mod fasl;
 pub mod gc;
 pub mod loop_expander;
+pub mod os_compat;
 pub mod quicklisp;
 pub mod sbcl;
 pub mod timeline;
+use os_compat::{OsCompatIds, OsRuntimeState};
 pub use bytecode::{BytecodeChunk, Op};
 pub use debug::{
     Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_RECORD,
@@ -951,6 +953,10 @@ pub struct Vm {
     pub(crate) sb_debug_cond_sym: Option<SymbolId>,
     /// World snapshots, deterministic execution timeline, and speculative branches.
     pub timeline_state: TimelineManager,
+    /// Safe-Rust OS runtime handles (child processes, FD streams, TCP/UDP sockets).
+    pub(crate) os_state: Rc<RefCell<OsRuntimeState>>,
+    /// Cached class IDs for `SB-EXT`, `SB-POSIX`, `SB-BSD-SOCKETS`, `SB-SYS:FD-STREAM`, `SB-GRAY`.
+    pub(crate) os_ids: OsCompatIds,
 }
 
 impl Default for Vm {
@@ -1090,6 +1096,8 @@ impl Vm {
             presentations: Vec::new(),
             sb_debug_cond_sym: None,
             timeline_state: TimelineManager::default(),
+            os_state: Rc::new(RefCell::new(OsRuntimeState::default())),
+            os_ids: OsCompatIds::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1779,11 +1787,65 @@ impl Vm {
         false
     }
 
+    pub(crate) fn resolve_stream_target(&self, stream_arg: Value, output: bool) -> Value {
+        let mut target = if stream_arg.is_nil() {
+            let var = if output {
+                "*STANDARD-OUTPUT*"
+            } else {
+                "*STANDARD-INPUT*"
+            };
+            self.heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, var)
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+        } else if stream_arg == Value::T {
+            self.heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+        } else {
+            stream_arg
+        };
+        for _ in 0..8 {
+            if let Some(kind) = self.stream_compound_kind(target)
+                && let Some((_, v_idx)) = target.as_vector()
+                && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
+            {
+                match kind {
+                    "SYNONYM" => {
+                        if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
+                            target = self.heap.symbols.get(SymbolId(sr)).value;
+                            continue;
+                        }
+                    }
+                    "TWO-WAY" | "ECHO" => {
+                        let slot = if output { 3 } else { 2 };
+                        if let Some(&sub) = items.get(slot) {
+                            target = sub;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+        target
+    }
+
     pub(crate) fn is_input_stream(&self, v: Value) -> bool {
         if let Some((1, idx)) = v.as_vector()
             && let Some(&mode) = self.string_stream_modes.get(&idx)
         {
             return matches!(mode, 1 | 4);
+        }
+        if v.as_instance().is_some() {
+            if self.is_fd_stream(v) {
+                return self.is_fd_input_stream(v);
+            }
+            if self.is_gray_stream(v) {
+                return self.is_gray_input_stream(v);
+            }
         }
         if let Some(kind) = self.stream_compound_kind(v) {
             return match kind {
@@ -1809,6 +1871,14 @@ impl Vm {
             && let Some(&mode) = self.string_stream_modes.get(&idx)
         {
             return matches!(mode, 2 | 4);
+        }
+        if v.as_instance().is_some() {
+            if self.is_fd_stream(v) {
+                return self.is_fd_output_stream(v);
+            }
+            if self.is_gray_stream(v) {
+                return self.is_gray_output_stream(v);
+            }
         }
         if let Some(kind) = self.stream_compound_kind(v) {
             return match kind {
@@ -1880,6 +1950,16 @@ impl Vm {
             }
             break;
         }
+        if target.as_instance().is_some() {
+            if self.is_fd_stream(target) {
+                let _ = self.fd_stream_write_str(target, s);
+                return;
+            }
+            if self.is_gray_stream(target) {
+                let _ = self.gray_write_string(target, s);
+                return;
+            }
+        }
         if let Some((1, s_idx)) = target.as_vector()
             && let Some(SpecializedVector::String(buf)) = self.heap.vectors.get_mut(s_idx as usize)
         {
@@ -1935,6 +2015,9 @@ impl Vm {
             && let Some(SpecializedVector::String(buf)) = self.heap.vectors.get(s_idx as usize)
         {
             return buf.is_empty() || buf.ends_with('\n');
+        }
+        if target.as_instance().is_some() && self.is_fd_stream(target) {
+            return self.is_fd_stream_at_line_start(target);
         }
         self.stdout_capture.is_empty() || self.stdout_capture.ends_with('\n')
     }
@@ -3232,6 +3315,120 @@ impl Vm {
         Ok(Some((val, pos)))
     }
 
+    fn read_os_stream_char(&mut self, target: Value, is_fd: bool) -> Result<Option<char>, ControlSignal> {
+        if is_fd {
+            self.fd_stream_read_char(target)
+        } else {
+            self.gray_read_char(target)
+        }
+    }
+
+    fn unread_os_stream_char(&mut self, target: Value, is_fd: bool, ch: char) -> Result<(), ControlSignal> {
+        if is_fd {
+            self.fd_stream_unread_char(target, ch);
+            Ok(())
+        } else {
+            self.gray_unread_char(target, ch)
+        }
+    }
+
+    fn eval_os_stream_read(
+        &mut self,
+        target: Value,
+        is_fd: bool,
+        preserve_whitespace: bool,
+    ) -> Result<Option<Value>, ControlSignal> {
+        let mut buf = String::new();
+        let mut first_non_ws = None;
+        while let Some(ch) = self.read_os_stream_char(target, is_fd)? {
+            if ch == ';' {
+                while let Some(c2) = self.read_os_stream_char(target, is_fd)? {
+                    if c2 == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !ch.is_whitespace() {
+                first_non_ws = Some(ch);
+                buf.push(ch);
+                break;
+            }
+        }
+        let Some(first) = first_non_ws else {
+            return Ok(None);
+        };
+        if matches!(first, '\'' | '`' | ',' | '#') {
+            while let Some(ch) = self.read_os_stream_char(target, is_fd)? {
+                buf.push(ch);
+                if matches!(ch, '(' | '"') || !matches!(ch, '\'' | '`' | ',' | '@' | '#') {
+                    break;
+                }
+            }
+        }
+        let last = buf.chars().last().unwrap_or(first);
+        if last == '(' {
+            let mut depth = 1usize;
+            let mut in_string = false;
+            let mut escape = false;
+            while depth > 0 {
+                let Some(ch) = self.read_os_stream_char(target, is_fd)? else {
+                    break;
+                };
+                buf.push(ch);
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_string = !in_string;
+                } else if !in_string {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                    }
+                }
+            }
+        } else if last == '"' {
+            let mut escape = false;
+            while let Some(ch) = self.read_os_stream_char(target, is_fd)? {
+                buf.push(ch);
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    break;
+                }
+            }
+        } else {
+            let mut escape = false;
+            while let Some(ch) = self.read_os_stream_char(target, is_fd)? {
+                if escape {
+                    buf.push(ch);
+                    escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    buf.push(ch);
+                    escape = true;
+                    continue;
+                }
+                if ch.is_whitespace() || matches!(ch, '(' | ')' | '"' | ';') {
+                    if !ch.is_whitespace() || preserve_whitespace {
+                        self.unread_os_stream_char(target, is_fd, ch)?;
+                    }
+                    break;
+                }
+                buf.push(ch);
+            }
+        }
+        Ok(self
+            .read_one_from_str(&buf, preserve_whitespace)?
+            .map(|(val, _)| val))
+    }
+
     pub(crate) fn eval_stream_read(
         &mut self,
         args: &[Value],
@@ -3240,6 +3437,19 @@ impl Vm {
         let stream_val = args.first().copied().unwrap_or(Value::NIL);
         let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
         let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+        let target = self.resolve_stream_target(stream_val, false);
+        if target.as_instance().is_some() {
+            let is_fd = self.is_fd_stream(target);
+            if is_fd || self.is_gray_stream(target) {
+                return match self.eval_os_stream_read(target, is_fd, preserve_whitespace)? {
+                    Some(v) => Ok(v),
+                    None if eof_error_p => {
+                        Err(self.make_error("END-OF-FILE", "End of file in READ", stream_val))
+                    }
+                    None => Ok(eof_value),
+                };
+            }
+        }
         if let Some(s_idx) = self.resolve_input_stream_idx(stream_val)? {
             let snapshot = match &self.heap.vectors[s_idx] {
                 SpecializedVector::String(s) => s.clone(),
@@ -7957,7 +8167,18 @@ impl Vm {
                 site,
             ));
         }
+        let is_gray_extensible_cl_stream =
+            self.heap.symbols.get(gf_sym).package == self.heap.symbols.cl_pkg
+                && matches!(
+                    name,
+                    "CLOSE"
+                        | "OPEN-STREAM-P"
+                        | "INPUT-STREAM-P"
+                        | "OUTPUT-STREAM-P"
+                        | "STREAM-ELEMENT-TYPE"
+                );
         if self.heap.symbols.current_pkg != self.heap.symbols.cl_pkg
+            && !is_gray_extensible_cl_stream
             && existing.function.as_function().is_some_and(|(k, _)| k != 3)
         {
             return Err(self.make_error(
@@ -7970,14 +8191,39 @@ impl Vm {
     }
 
     fn ensure_generic_function(&mut self, gf_sym: SymbolId) -> u32 {
-        if let Some((3, gf_idx)) = self.heap.symbols.get(gf_sym).function.as_function() {
+        let existing_fn = self.heap.symbols.get(gf_sym).function;
+        if let Some((3, gf_idx)) = existing_fn.as_function() {
             return gf_idx;
+        }
+        let mut methods = Vec::new();
+        let mut max_spec_len = 0;
+        let sym_pkg = self.heap.symbols.get(gf_sym).package;
+        let sym_name = self.heap.symbols.name(gf_sym);
+        if sym_pkg == self.heap.symbols.cl_pkg
+            && existing_fn.as_function().is_some_and(|(k, _)| k == 1)
+            && matches!(
+                sym_name,
+                "CLOSE"
+                    | "OPEN-STREAM-P"
+                    | "INPUT-STREAM-P"
+                    | "OUTPUT-STREAM-P"
+                    | "STREAM-ELEMENT-TYPE"
+            )
+        {
+            methods.push(MethodEntry {
+                qualifier: MethodQualifier::Primary,
+                custom_qualifier: None,
+                specializers: vec![None],
+                eql_specializers: vec![None],
+                closure: existing_fn,
+            });
+            max_spec_len = 1;
         }
         let gf_idx = self.generics.len() as u32;
         self.generics.push(GenericFunction {
             name: gf_sym,
-            methods: Vec::new(),
-            max_spec_len: 0,
+            methods,
+            max_spec_len,
             has_eql_specializers: false,
             method_combination: None,
             dispatch_cache: Vec::new(),
@@ -19236,10 +19482,31 @@ impl Vm {
         self.def_builtin("READ-PRESERVING-WHITESPACE", |vm, args| {
             vm.eval_stream_read(args, true)
         });
-        let read_char_fn: crate::BuiltinFn = |vm, args| {
+        fn read_char_builtin(vm: &mut Vm, args: &[Value]) -> Result<Value, ControlSignal> {
             let stream_val = args.first().copied().unwrap_or(Value::NIL);
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    return match vm.fd_stream_read_char(target)? {
+                        Some(ch) => Ok(Value::from_char(ch)),
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-CHAR", stream_val))
+                        }
+                        None => Ok(eof_value),
+                    };
+                }
+                if vm.is_gray_stream(target) {
+                    return match vm.gray_read_char(target)? {
+                        Some(ch) => Ok(Value::from_char(ch)),
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-CHAR", stream_val))
+                        }
+                        None => Ok(eof_value),
+                    };
+                }
+            }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
                 && let Some(ch) = buf.chars().next()
@@ -19252,14 +19519,67 @@ impl Vm {
             } else {
                 Ok(eof_value)
             }
-        };
-        self.def_builtin("READ-CHAR", read_char_fn);
-        self.def_builtin("READ-CHAR-NO-HANG", read_char_fn);
+        }
+        self.def_builtin("READ-CHAR", read_char_builtin);
+        self.def_builtin("READ-CHAR-NO-HANG", |vm, args| {
+            let stream_val = args.first().copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() && vm.is_gray_stream(target) {
+                let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
+                let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
+                return match vm.gray_read_char_no_hang(target)? {
+                    Some(ch) => Ok(Value::from_char(ch)),
+                    None if eof_error_p => Err(vm.make_error(
+                        "END-OF-FILE",
+                        "End of file in READ-CHAR-NO-HANG",
+                        stream_val,
+                    )),
+                    None => Ok(eof_value),
+                };
+            }
+            read_char_builtin(vm, args)
+        });
         self.def_builtin("PEEK-CHAR", |vm, args| {
             let peek_type = args.first().copied().unwrap_or(Value::NIL);
             let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
             let eof_error_p = !args.get(2).is_some_and(|v| v.is_nil());
             let eof_value = args.get(3).copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if vm.is_gray_stream(target) {
+                    return match vm.gray_peek_char(target, peek_type)? {
+                        Some(ch) => Ok(Value::from_char(ch)),
+                        None if eof_error_p => {
+                            Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+                        }
+                        None => Ok(eof_value),
+                    };
+                }
+                if vm.is_fd_stream(target) {
+                    loop {
+                        let Some(ch) = vm.fd_stream_read_char(target)? else {
+                            return if eof_error_p {
+                                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+                            } else {
+                                Ok(eof_value)
+                            };
+                        };
+                        let matched = if peek_type.is_nil() {
+                            true
+                        } else if peek_type == Value::T {
+                            !ch.is_whitespace()
+                        } else if let Some(tc) = peek_type.as_char() {
+                            ch == tc
+                        } else {
+                            true
+                        };
+                        if matched {
+                            vm.fd_stream_unread_char(target, ch);
+                            return Ok(Value::from_char(ch));
+                        }
+                    }
+                }
+            }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
             {
@@ -19296,6 +19616,17 @@ impl Vm {
                 .and_then(|v| v.as_char())
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", Value::NIL))?;
             let stream_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    vm.fd_stream_unread_char(target, ch);
+                    return Ok(Value::NIL);
+                }
+                if vm.is_gray_stream(target) {
+                    vm.gray_unread_char(target, ch)?;
+                    return Ok(Value::NIL);
+                }
+            }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
             {
@@ -19305,6 +19636,15 @@ impl Vm {
         });
         self.def_builtin("LISTEN", |vm, args| {
             let stream_val = args.first().copied().unwrap_or(Value::NIL);
+            let target = vm.resolve_stream_target(stream_val, false);
+            if target.as_instance().is_some() {
+                if let Some(ready) = vm.fd_stream_listen(target) {
+                    return Ok(if ready { Value::T } else { Value::NIL });
+                }
+                if vm.is_gray_stream(target) {
+                    return Ok(if vm.gray_listen(target)? { Value::T } else { Value::NIL });
+                }
+            }
             let has_data = vm
                 .resolve_input_stream_idx(stream_val)?
                 .and_then(|s_idx| match &vm.heap.vectors[s_idx] {
@@ -22044,9 +22384,35 @@ impl Vm {
         self.def_builtin("COUNT-IF-NOT", |vm, args| {
             vm.eval_seq_search_common::<false, true, true>(args, true)
         });
-        self.def_builtin("FINISH-OUTPUT", |_, _| Ok(Value::NIL));
-        self.def_builtin("FORCE-OUTPUT", |_, _| Ok(Value::NIL));
-        self.def_builtin("CLEAR-OUTPUT", |_, _| Ok(Value::NIL));
+        self.def_builtin("FINISH-OUTPUT", |vm, args| {
+            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    let _ = vm.fd_stream_flush(target)?;
+                } else if vm.is_gray_stream(target) {
+                    vm.gray_finish_output(target)?;
+                }
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("FORCE-OUTPUT", |vm, args| {
+            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            if target.as_instance().is_some() {
+                if vm.is_fd_stream(target) {
+                    let _ = vm.fd_stream_flush(target)?;
+                } else if vm.is_gray_stream(target) {
+                    vm.gray_force_output(target)?;
+                }
+            }
+            Ok(Value::NIL)
+        });
+        self.def_builtin("CLEAR-OUTPUT", |vm, args| {
+            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            if target.as_instance().is_some() && vm.is_gray_stream(target) {
+                vm.gray_clear_output(target)?;
+            }
+            Ok(Value::NIL)
+        });
         self.def_builtin("COPY-SEQ", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "COPY-SEQ requires 1 argument", Value::NIL));
@@ -22701,6 +23067,7 @@ impl Vm {
         });
 
         self.register_sbcl_compat_packages();
+        self.register_os_compat_packages();
         self.register_debug_builtins();
         self.register_ecosystem_intrinsics();
     }
