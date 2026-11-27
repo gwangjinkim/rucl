@@ -648,13 +648,35 @@ impl DebuggerFrontend for ReplDebuggerFrontend {
 pub struct ReplSession {
     pub vm: Vm,
     pub io: Rc<ReplIo>,
+    pub last_replay_branch: Option<String>,
 }
 
 impl ReplSession {
     pub fn new(mut vm: Vm, io: Rc<ReplIo>) -> Self {
         let fe = Rc::new(ReplDebuggerFrontend::new(Rc::clone(&io)));
         vm.set_debugger_frontend(Some(fe), true);
-        Self { vm, io }
+        Self {
+            vm,
+            io,
+            last_replay_branch: None,
+        }
+    }
+
+    fn format_cursor_line(view: &rucl_vm::TimelineCursorView) -> String {
+        if let Some(ref ev) = view.event {
+            format!(
+                "  => step {}/{}: [{}] {} {} {} -> {}",
+                view.current_step,
+                view.total_steps,
+                ev.kind.as_str(),
+                ev.fn_name,
+                ev.target,
+                ev.old_val,
+                ev.new_val
+            )
+        } else {
+            format!("  => step 0/{} (initial pre-eval state)", view.total_steps)
+        }
     }
 
     fn handle_colon_command(&mut self, cmd: &str) -> bool {
@@ -663,7 +685,7 @@ impl ReplSession {
         }
         if cmd == ":h" || cmd == ":help" {
             self.io.writeln(
-                "RUCL REPL Commands:\n  :h / :help         Show this help\n  :p <pkg>           Switch *PACKAGE*\n  :l <file>          Load Lisp source file\n  :c <file>          Compile Lisp file to .fasl\n  :i <expr>          Inspect object interactively\n  :d <expr>          Describe object\n  :t <fn>            Trace function\n  :untrace [fn]      Untrace function(s)\n  :trace-history     Show SLY trace history\n  :bp <fn>           Set function breakpoint\n  :unbp <fn|id>      Remove breakpoint\n  :bps               List breakpoints\n  :stick             Show recorded stickers\n  :who-calls <sym>   Show callers via SB-INTROSPECT\n  :xref <sym>        Show cross-references for symbol\n  :lint <expr>       Run rucll linter diagnostics\n  :room              Print memory & GC report\n  :q / :quit         Exit REPL",
+                "RUCL REPL Commands:\n  :h / :help           Show this help\n  :p <pkg>             Switch *PACKAGE*\n  :l <file>            Load Lisp source file\n  :c <file>            Compile Lisp file to .fasl\n  :i <expr>            Inspect object interactively\n  :d <expr>            Describe object\n  :t <fn>              Trace function\n  :untrace [fn]        Untrace function(s)\n  :trace-history       Show SLY trace history\n  :bp <fn>             Set function breakpoint\n  :unbp <fn|id>        Remove breakpoint\n  :bps                 List breakpoints\n  :stick               Show recorded stickers\n  :who-calls <sym>     Show callers via SB-INTROSPECT\n  :xref <sym>          Show cross-references for symbol\n  :lint <expr>         Run rucll linter diagnostics\n  :record <form>       Record execution timeline for time-travel\n  :timeline [n]        Show recorded timeline events around cursor\n  :back [n] / :fwd [n] Play backward / forward along timeline\n  :goto <step>         Jump live VM to exact recorded step\n  :why <target>        Reverse watchpoint: trace writes to variable/slot\n  :fork-patch <form>   Speculatively apply patch & replay timeline\n  :commit-patch [id]   Commit speculative replay branch into VM\n  :discard-patch [id]  Discard speculative replay branch\n  :room                Print memory & GC report\n  :q / :quit           Exit REPL",
             );
             return false;
         }
@@ -830,6 +852,177 @@ impl ReplSession {
                     }
                 }
                 Err(e) => self.io.writeln(&format!("rucll error: {e}")),
+            }
+            return false;
+        }
+        if let Some(form) = cmd.strip_prefix(":record ") {
+            let run = self.vm.record_eval(form.trim());
+            if let Some(err) = run.error {
+                self.io
+                    .writeln(&format!("Recorded {} steps => ERROR: {err}", run.total_steps));
+            } else {
+                self.io.writeln(&format!(
+                    "Recorded {} steps => {}",
+                    run.total_steps,
+                    run.result.as_deref().unwrap_or("NIL")
+                ));
+            }
+            return false;
+        }
+        if cmd == ":timeline" || cmd.starts_with(":timeline ") {
+            let limit = cmd
+                .strip_prefix(":timeline")
+                .unwrap_or("")
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(25);
+            let Some(tl) = self.vm.timeline() else {
+                self.io.writeln("  (no timeline recorded; use :record <form>)");
+                return false;
+            };
+            self.io.writeln(&format!(
+                "Timeline ({} steps, cursor={}): {}",
+                tl.events.len(),
+                tl.cursor_step,
+                tl.form_src
+            ));
+            for ev in tl.events.iter().take(limit) {
+                let marker = if ev.step == tl.cursor_step { "=>" } else { "  " };
+                self.io.writeln(&format!(
+                    "{marker} #{}: [{}] {} {} {} -> {}",
+                    ev.step,
+                    ev.kind.as_str(),
+                    ev.fn_name,
+                    ev.target,
+                    ev.old_val,
+                    ev.new_val
+                ));
+            }
+            return false;
+        }
+        if cmd == ":back" || cmd.starts_with(":back ") {
+            let n = cmd
+                .strip_prefix(":back")
+                .unwrap_or("")
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(1);
+            match self.vm.timeline_step_back(n) {
+                Ok(view) => self.io.writeln(&Self::format_cursor_line(&view)),
+                Err(e) => self.io.writeln(&format!("Time-travel error: {e}")),
+            }
+            return false;
+        }
+        if cmd == ":fwd" || cmd.starts_with(":fwd ") {
+            let n = cmd
+                .strip_prefix(":fwd")
+                .unwrap_or("")
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(1);
+            match self.vm.timeline_step_forward(n) {
+                Ok(view) => self.io.writeln(&Self::format_cursor_line(&view)),
+                Err(e) => self.io.writeln(&format!("Time-travel error: {e}")),
+            }
+            return false;
+        }
+        if let Some(arg) = cmd.strip_prefix(":goto ") {
+            let Ok(step) = arg.trim().parse::<usize>() else {
+                self.io.writeln("Usage: :goto <step>");
+                return false;
+            };
+            match self.vm.timeline_goto(step) {
+                Ok(view) => self.io.writeln(&Self::format_cursor_line(&view)),
+                Err(e) => self.io.writeln(&format!("Time-travel error: {e}")),
+            }
+            return false;
+        }
+        if let Some(target) = cmd.strip_prefix(":why ") {
+            let hits = self.vm.timeline_reverse_watch(target.trim(), None);
+            if hits.is_empty() {
+                self.io.writeln(&format!("No recorded writes matching '{}'", target.trim()));
+            } else {
+                for ev in hits {
+                    self.io.writeln(&format!(
+                        "  step #{} [{} in {}]: {} {} -> {}",
+                        ev.step,
+                        ev.kind.as_str(),
+                        ev.fn_name,
+                        ev.target,
+                        ev.old_val,
+                        ev.new_val
+                    ));
+                }
+            }
+            return false;
+        }
+        if let Some(patch) = cmd.strip_prefix(":fork-patch ") {
+            match self.vm.timeline_fork_and_replay(patch.trim(), None, None) {
+                Ok(cmp) => {
+                    self.last_replay_branch = Some(cmp.branch_id.clone());
+                    let orig_s = cmp
+                        .original_error
+                        .as_deref()
+                        .or(cmp.original_result.as_deref())
+                        .unwrap_or("NIL");
+                    let new_s = cmp
+                        .patched_error
+                        .as_deref()
+                        .or(cmp.patched_result.as_deref())
+                        .unwrap_or("NIL");
+                    self.io.writeln(&format!(
+                        "Speculative branch '{}' ({} -> {} steps): orig=[{orig_s}] vs patched=[{new_s}]",
+                        cmp.branch_id, cmp.original_steps, cmp.patched_steps
+                    ));
+                    if let Some(ref detail) = cmp.first_divergence_detail {
+                        self.io.writeln(&format!("  First divergence: {detail}"));
+                    }
+                }
+                Err(e) => self.io.writeln(&format!("Fork-replay error: {e}")),
+            }
+            return false;
+        }
+        if cmd == ":commit-patch" || cmd.starts_with(":commit-patch ") {
+            let arg = cmd.strip_prefix(":commit-patch").unwrap_or("").trim();
+            let bid = if arg.is_empty() {
+                self.last_replay_branch.clone()
+            } else {
+                Some(arg.to_string())
+            };
+            let Some(bid) = bid else {
+                self.io.writeln("No speculative branch to commit");
+                return false;
+            };
+            match self.vm.commit_branch(&bid) {
+                Ok(()) => {
+                    if self.last_replay_branch.as_deref() == Some(bid.as_str()) {
+                        self.last_replay_branch = None;
+                    }
+                    self.io.writeln(&format!("Committed branch '{bid}' to live VM"));
+                }
+                Err(e) => self.io.writeln(&format!("Commit error: {e}")),
+            }
+            return false;
+        }
+        if cmd == ":discard-patch" || cmd.starts_with(":discard-patch ") {
+            let arg = cmd.strip_prefix(":discard-patch").unwrap_or("").trim();
+            let bid = if arg.is_empty() {
+                self.last_replay_branch.clone()
+            } else {
+                Some(arg.to_string())
+            };
+            let Some(bid) = bid else {
+                self.io.writeln("No speculative branch to discard");
+                return false;
+            };
+            match self.vm.discard_branch(&bid) {
+                Ok(()) => {
+                    if self.last_replay_branch.as_deref() == Some(bid.as_str()) {
+                        self.last_replay_branch = None;
+                    }
+                    self.io.writeln(&format!("Discarded branch '{bid}'"));
+                }
+                Err(e) => self.io.writeln(&format!("Discard error: {e}")),
             }
             return false;
         }

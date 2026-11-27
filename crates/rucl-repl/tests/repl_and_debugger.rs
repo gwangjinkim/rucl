@@ -138,3 +138,35 @@ fn scripted_debugger_bare_restart_ret_inspector_and_nested_break() {
     assert!(out.contains("CL-USER[2]> "), "expected nested level 2 prompt:\n{out}");
     assert!(out.contains("123  ; #v"), "expected :ret 123:\n{out}");
 }
+
+#[test]
+fn scripted_repl_time_travel_commands_work_end_to_end() {
+    let io = ReplIo::new_scripted([
+        "(defparameter *x* 10)",
+        "(defun calc (d) (setq *x* 99) (/ 10 d))",
+        ":record (calc 0)",
+        ":timeline 10",
+        ":why *x*",
+        ":goto 0",
+        "*x*",
+        ":fwd 2",
+        ":back 2",
+        ":fork-patch (defun calc (d) (setq *x* 42) (/ 10 (max 1 d)))",
+        ":commit-patch",
+        "(calc 0)",
+        "*x*",
+        ":q",
+    ]);
+    let vm = Vm::new();
+    let mut sess = ReplSession::new(vm, Rc::clone(&io));
+    sess.run();
+
+    let out = io.scripted_output();
+    assert!(out.contains("Recorded "), "expected :record summary:\n{out}");
+    assert!(out.contains("Timeline ("), "expected :timeline header:\n{out}");
+    assert!(out.contains("step #"), "expected :why reverse watch hits:\n{out}");
+    assert!(out.contains("10  ; #v"), "expected *x* = 10 at step 0:\n{out}");
+    assert!(out.contains("Speculative branch 'branch-1'"), "expected :fork-patch:\n{out}");
+    assert!(out.contains("Committed branch 'branch-1'"), "expected :commit-patch:\n{out}");
+    assert!(out.contains("42  ; #v"), "expected *x* = 42 after committed fix:\n{out}");
+}

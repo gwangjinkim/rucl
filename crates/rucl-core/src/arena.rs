@@ -709,6 +709,13 @@ pub struct HeapSnapshot {
     state: Heap,
 }
 
+impl HeapSnapshot {
+    /// Inspect the immutable snapshot heap state (e.g. for computing world diffs).
+    pub fn heap(&self) -> &Heap {
+        &self.state
+    }
+}
+
 impl Heap {
     pub fn new() -> Self {
         Self::default()
