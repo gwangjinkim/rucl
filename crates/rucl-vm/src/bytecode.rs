@@ -8583,14 +8583,22 @@ impl Vm {
                 let Some(cid) = args[0].as_cons() else {
                     return Err(self.make_error("TYPE-ERROR", "SETF CAR expects CONS", args[0]));
                 };
+                let old_val = self.heap.conses.car(cid);
                 self.heap.conses.set_car(cid, args[1]);
+                if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                    self.record_heap_write(format!("CONS#{}.CAR", cid.index), old_val, args[1])?;
+                }
                 Ok(args[1])
             }
             host_op::SET_CDR => {
                 let Some(cid) = args[0].as_cons() else {
                     return Err(self.make_error("TYPE-ERROR", "SETF CDR expects CONS", args[0]));
                 };
+                let old_val = self.heap.conses.cdr(cid);
                 self.heap.conses.set_cdr(cid, args[1]);
+                if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                    self.record_heap_write(format!("CONS#{}.CDR", cid.index), old_val, args[1])?;
+                }
                 Ok(args[1])
             }
             host_op::SET_ELEM => {
@@ -8603,7 +8611,17 @@ impl Vm {
                 let Some(ht_id) = self.heap.hash_table_id(ht) else {
                     return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
                 };
+                let rec = (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0;
+                let old_val = if rec {
+                    self.heap.hash_table_get(ht_id, key).unwrap_or(Value::UNBOUND)
+                } else {
+                    Value::UNBOUND
+                };
                 self.heap.hash_table_set(ht_id, key, new_val);
+                if rec {
+                    let target = format!("HASH[{}]", self.heap.prin1(key));
+                    self.record_heap_write(target, old_val, new_val)?;
+                }
                 Ok(new_val)
             }
             host_op::SLOT_SET => {
@@ -9984,7 +10002,17 @@ impl Vm {
                 }
                 Op::SetLocal(slot) => {
                     let val = *stack.last().unwrap();
+                    let old_val = stack[frame_base + slot as usize];
                     stack[frame_base + slot as usize] = val;
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_bc_local_write(
+                            cur_slot,
+                            pc.saturating_sub(1) as u32,
+                            slot,
+                            old_val,
+                            val,
+                        )?;
+                    }
                 }
                 Op::BoxLocal(slot) => {
                     let val = stack[frame_base + slot as usize];
@@ -10001,7 +10029,17 @@ impl Vm {
                     let val = *stack.last().unwrap();
                     let cell_id =
                         stack[frame_base + slot as usize].as_fixnum().unwrap_or(0) as usize;
+                    let old_val = self.lexical_cells[cell_id];
                     self.lexical_cells[cell_id] = val;
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_bc_local_write(
+                            cur_slot,
+                            pc.saturating_sub(1) as u32,
+                            slot,
+                            old_val,
+                            val,
+                        )?;
+                    }
                 }
                 Op::GetUpval(up_idx) => {
                     let c_idx = cur_closure.expect("GetUpval requires active closure");
@@ -10019,18 +10057,35 @@ impl Vm {
                     let val = *stack.last().unwrap();
                     let c_idx = cur_closure.expect("SetUpval requires active closure");
                     let cell_id = self.closures[c_idx as usize].upval_cells[up_idx as usize];
-                    if !self.env_cell_bridges.is_empty()
+                    let old_val = if !self.env_cell_bridges.is_empty()
                         && let Some(rc) = self.env_cell_bridges.get(&cell_id)
                     {
+                        let ov = *rc.borrow();
                         *rc.borrow_mut() = val;
+                        ov
                     } else {
+                        let ov = self.lexical_cells[cell_id as usize];
                         self.lexical_cells[cell_id as usize] = val;
+                        ov
+                    };
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_var_write(format!("UPVAL#{up_idx}"), old_val, val)?;
                     }
                 }
                 Op::PopSetLocal(slot) => {
                     self.clear_stale_mv();
                     let val = stack.pop().unwrap();
+                    let old_val = stack[frame_base + slot as usize];
                     stack[frame_base + slot as usize] = val;
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_bc_local_write(
+                            cur_slot,
+                            pc.saturating_sub(1) as u32,
+                            slot,
+                            old_val,
+                            val,
+                        )?;
+                    }
                 }
                 Op::GetGlobal(sym) => {
                     let v = self.heap.symbols.get(sym).value;
@@ -10045,7 +10100,12 @@ impl Vm {
                 }
                 Op::SetGlobal(sym) => {
                     let val = *stack.last().unwrap();
+                    let old_val = self.heap.symbols.get(sym).value;
                     self.heap.symbols.get_mut(sym).value = val;
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        let name = self.symbol_display_name(sym);
+                        self.record_var_write(name, old_val, val)?;
+                    }
                 }
                 Op::GetGlobalFn(sym) => {
                     let fn_val = self.heap.symbols.get(sym).function;
@@ -10462,6 +10522,13 @@ impl Vm {
                     if self.debug_flags != 0 {
                         *cur_args_ref = stack[frame_base..frame_base + argc].to_vec();
                     }
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0
+                        && let Some(bi) = cur_slot
+                    {
+                        let sym = self.bytecode_chunks[bi as usize].name;
+                        let tail_args = stack[frame_base..frame_base + argc].to_vec();
+                        let _ = self.record_call_enter(sym, "#<TAIL-SELF>", &tail_args)?;
+                    }
                     *pc_ref = 0;
                 }
                 Op::CallSelf(argc) => {
@@ -10472,7 +10539,8 @@ impl Vm {
                     let start = stack.len() - argc;
                     if let Some(bi) = cur_slot {
                         if let Some(sym) = self.bytecode_chunks[bi as usize].name
-                            && self.is_traced_or_breakpointed(sym)
+                            && (self.is_traced_or_breakpointed(sym)
+                                || (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0)
                         {
                             let call_args: Vec<Value> = stack.drain(start..).collect();
                             let sym_val = Value::from_symbol_raw(sym.0);
@@ -10518,12 +10586,14 @@ impl Vm {
                     } else {
                         raw_fn
                     };
-                    let bypass_dbg = self.debug_flags
+                    let bypass_dbg = (self.debug_flags
                         & (crate::DEBUG_FLAG_TRACE | crate::DEBUG_FLAG_BREAKPOINTS)
                         != 0
                         && raw_fn
                             .as_symbol_raw()
-                            .is_some_and(|sr| self.is_traced_or_breakpointed(SymbolId(sr)));
+                            .is_some_and(|sr| self.is_traced_or_breakpointed(SymbolId(sr))))
+                        || ((self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0
+                            && !matches!(fn_val.as_function(), Some((1, _))));
                     if !bypass_dbg && let Some((kind, idx)) = fn_val.as_function() {
                         match kind {
                             1 => {
@@ -10565,6 +10635,11 @@ impl Vm {
                                         *pc_ref = restored.pc;
                                         *cur_frame_id_ref = restored.cur_frame_id;
                                         *cur_args_ref = restored.cur_args;
+                                        if r.is_ok()
+                                            && (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0
+                                        {
+                                            self.check_record_pause()?;
+                                        }
                                         r
                                     } else {
                                         let dyn_vals: Vec<Value> =
@@ -10796,6 +10871,7 @@ impl Vm {
                     if allow_self_shortcut
                         && self_sym == Some(sym)
                         && !self.is_traced_or_breakpointed(sym)
+                        && (self.debug_flags & crate::DEBUG_FLAG_RECORD) == 0
                         && !matches!(
                             self.heap.symbols.get(sym).function.as_function(),
                             Some((3, _))
@@ -10849,6 +10925,7 @@ impl Vm {
                         }
                         if !self.is_traced_or_breakpointed(sym)
                             && let Some((kind, idx)) = fn_val.as_function()
+                            && ((self.debug_flags & crate::DEBUG_FLAG_RECORD) == 0 || kind == 1)
                         {
                             match kind {
                                 1 => {
@@ -10889,6 +10966,12 @@ impl Vm {
                                             *pc_ref = restored.pc;
                                             *cur_frame_id_ref = restored.cur_frame_id;
                                             *cur_args_ref = restored.cur_args;
+                                            if r.is_ok()
+                                                && (self.debug_flags & crate::DEBUG_FLAG_RECORD)
+                                                    != 0
+                                            {
+                                                self.check_record_pause()?;
+                                            }
                                             r
                                         } else {
                                             let dyn_vals: Vec<Value> =
@@ -11547,7 +11630,11 @@ impl Vm {
                     let Some(cid) = target.as_cons() else {
                         return Err(self.make_error("TYPE-ERROR", "SETF CAR expects CONS", target));
                     };
+                    let old_val = self.heap.conses.car(cid);
                     self.heap.conses.set_car(cid, new_val);
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_heap_write(format!("CONS#{}.CAR", cid.index), old_val, new_val)?;
+                    }
                     stack.push(new_val);
                 }
                 Op::SetCdr => {
@@ -11556,7 +11643,11 @@ impl Vm {
                     let Some(cid) = target.as_cons() else {
                         return Err(self.make_error("TYPE-ERROR", "SETF CDR expects CONS", target));
                     };
+                    let old_val = self.heap.conses.cdr(cid);
                     self.heap.conses.set_cdr(cid, new_val);
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        self.record_heap_write(format!("CONS#{}.CDR", cid.index), old_val, new_val)?;
+                    }
                     stack.push(new_val);
                 }
                 Op::SetElem(kind) => {
@@ -11573,7 +11664,17 @@ impl Vm {
                     let Some(ht_id) = self.heap.hash_table_id(ht) else {
                         return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
                     };
+                    let rec = (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0;
+                    let old_val = if rec {
+                        self.heap.hash_table_get(ht_id, key).unwrap_or(Value::UNBOUND)
+                    } else {
+                        Value::UNBOUND
+                    };
                     self.heap.hash_table_set(ht_id, key, new_val);
+                    if rec {
+                        let target = format!("HASH[{}]", self.heap.prin1(key));
+                        self.record_heap_write(target, old_val, new_val)?;
+                    }
                     stack.push(new_val);
                 }
                 Op::SlotSet(slot_sym) => {
@@ -11598,6 +11699,7 @@ impl Vm {
                     let new_val = stack.pop().unwrap_or(Value::NIL);
                     let inst = stack.pop().unwrap_or(Value::NIL);
                     if self.changed_instance_classes.is_empty()
+                        && (self.debug_flags & crate::DEBUG_FLAG_RECORD) == 0
                         && let Some((actual_cid, inst_idx)) = inst.as_instance()
                         && actual_cid.0 == cid
                         && self
@@ -11823,7 +11925,13 @@ impl Vm {
                     let Some(sr) = sym_val.as_symbol_raw() else {
                         return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
                     };
-                    self.heap.symbols.get_mut(SymbolId(sr)).value = new_val;
+                    let sym = SymbolId(sr);
+                    let old_val = self.heap.symbols.get(sym).value;
+                    self.heap.symbols.get_mut(sym).value = new_val;
+                    if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
+                        let name = self.symbol_display_name(sym);
+                        self.record_var_write(name, old_val, new_val)?;
+                    }
                     stack.push(new_val);
                 }
                 Op::TrimLocals(keep) => {

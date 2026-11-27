@@ -15,6 +15,7 @@ pub const DEBUG_FLAG_TRACE: u32 = 1 << 2;
 pub const DEBUG_FLAG_STEP: u32 = 1 << 3;
 pub const DEBUG_FLAG_BREAKPOINTS: u32 = 1 << 4;
 pub const DEBUG_FLAG_STICKERS: u32 = 1 << 5;
+pub const DEBUG_FLAG_RECORD: u32 = 1 << 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebugLocalVar {
@@ -213,6 +214,9 @@ impl Vm {
         if !self.stickers.is_empty() {
             flags |= DEBUG_FLAG_STICKERS;
         }
+        if self.timeline_state.active_recording.is_some() {
+            flags |= DEBUG_FLAG_RECORD;
+        }
         self.debug_flags = flags;
     }
 
@@ -279,6 +283,9 @@ impl Vm {
     ) -> Result<Value, ControlSignal> {
         // 1. Check *BREAK-ON-SIGNALS* if handlers have not yet processed this report.
         if !rep.handlers_invoked {
+            if self.is_recording() {
+                self.record_condition_event(&rep.condition_type, &rep.message);
+            }
             let bos_sym = self
                 .heap
                 .symbols
@@ -1807,6 +1814,147 @@ impl Vm {
         self.def_builtin_in_pkg("RUCL-DEBUG", "DISABLE-BREAK-ON-ERROR", |vm, _| {
             vm.debug_flags &= !DEBUG_FLAG_ON_ERROR;
             Ok(Value::NIL)
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "RECORD-EVAL", |vm, args| {
+            let src = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "RECORD-EVAL expects a Lisp form string", Value::NIL)
+                })?;
+            let run = vm.record_eval(&src);
+            let msg = if let Some(err) = run.error {
+                format!("ERROR({}) after {} steps", err, run.total_steps)
+            } else {
+                format!(
+                    "{} ({} steps)",
+                    run.result.as_deref().unwrap_or("NIL"),
+                    run.total_steps
+                )
+            };
+            Ok(vm.heap.alloc_str(&msg))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "TIMELINE-SUMMARY", |vm, _| {
+            let Some(sum) = vm.timeline_summary() else {
+                return Ok(Value::NIL);
+            };
+            let s = format!(
+                "steps={} cursor={} calls={} var-writes={} heap-writes={} conditions={}",
+                sum.total_steps,
+                sum.cursor_step,
+                sum.call_count,
+                sum.var_write_count,
+                sum.heap_write_count,
+                sum.condition_count
+            );
+            Ok(vm.heap.alloc_str(&s))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "TIMELINE-GOTO", |vm, args| {
+            let step = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| {
+                    vm.make_error(
+                        "TYPE-ERROR",
+                        "TIMELINE-GOTO expects non-negative fixnum step",
+                        Value::NIL,
+                    )
+                })? as usize;
+            let view = vm
+                .timeline_goto(step)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(Value::from_fixnum(view.current_step as i64))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "TIMELINE-BACK", |vm, args| {
+            let n = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(1)
+                .max(0) as usize;
+            let view = vm
+                .timeline_step_back(n)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(Value::from_fixnum(view.current_step as i64))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "TIMELINE-FORWARD", |vm, args| {
+            let n = args
+                .first()
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(1)
+                .max(0) as usize;
+            let view = vm
+                .timeline_step_forward(n)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(Value::from_fixnum(view.current_step as i64))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "REVERSE-WATCH", |vm, args| {
+            let query = args
+                .first()
+                .map(|&v| vm.designator_str(v))
+                .unwrap_or_default();
+            let from_step = args
+                .get(1)
+                .and_then(|v| v.as_fixnum())
+                .filter(|&n| n >= 0)
+                .map(|n| n as usize);
+            let hits = vm.timeline_reverse_watch(&query, from_step);
+            let items: Vec<Value> = hits
+                .into_iter()
+                .map(|ev| {
+                    let s = Value::from_fixnum(ev.step as i64);
+                    let f = vm.heap.alloc_str(&ev.fn_name);
+                    let t = vm.heap.alloc_str(&ev.target);
+                    let ov = vm.heap.alloc_str(&ev.old_val);
+                    let nv = vm.heap.alloc_str(&ev.new_val);
+                    vm.heap.list(&[s, f, t, ov, nv])
+                })
+                .collect();
+            Ok(vm.heap.list(&items))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "FORK-AND-REPLAY", |vm, args| {
+            let patch = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "FORK-AND-REPLAY expects patch string", Value::NIL)
+                })?;
+            let branch_name = args.get(1).and_then(|&v| vm.heap.get_str(v));
+            let cmp = vm
+                .timeline_fork_and_replay(&patch, branch_name, None)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(vm.heap.alloc_str(&cmp.branch_id))
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "COMMIT-BRANCH", |vm, args| {
+            let bid = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "COMMIT-BRANCH expects branch id string", Value::NIL)
+                })?;
+            vm.commit_branch(&bid)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(Value::T)
+        });
+
+        self.def_builtin_in_pkg("RUCL-DEBUG", "DISCARD-BRANCH", |vm, args| {
+            let bid = args
+                .first()
+                .and_then(|&v| vm.heap.get_str(v))
+                .ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "DISCARD-BRANCH expects branch id string", Value::NIL)
+                })?;
+            vm.discard_branch(&bid)
+                .map_err(|m| vm.make_error("ERROR", &m, Value::NIL))?;
+            Ok(Value::T)
         });
 
         self.eval_str(

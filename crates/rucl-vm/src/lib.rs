@@ -21,14 +21,19 @@ pub mod gc;
 pub mod loop_expander;
 pub mod quicklisp;
 pub mod sbcl;
+pub mod timeline;
 pub use bytecode::{BytecodeChunk, Op};
 pub use debug::{
-    Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_STEP,
-    DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction, DebugBcStack, DebugFrameInfo,
-    DebugLocalVar, DebugRestartInfo, DebuggerFrontend, InspectField, InspectObject, LiveFrame,
-    StepAction, StepState, StickerRecord, TraceConfig, TraceEvent,
+    Breakpoint, DEBUG_FLAG_BREAKPOINTS, DEBUG_FLAG_HOOK, DEBUG_FLAG_ON_ERROR, DEBUG_FLAG_RECORD,
+    DEBUG_FLAG_STEP, DEBUG_FLAG_STICKERS, DEBUG_FLAG_TRACE, DebugAction, DebugBcStack,
+    DebugFrameInfo, DebugLocalVar, DebugRestartInfo, DebuggerFrontend, InspectField, InspectObject,
+    LiveFrame, StepAction, StepState, StickerRecord, TraceConfig, TraceEvent,
 };
 pub use debug_info::{DebugInfo, LocalVarDebug, SourceFile, SourceSpan, SourceTable, XrefIndex};
+pub use timeline::{
+    ReplayComparison, TimelineCursorView, TimelineEvent, TimelineEventKind, TimelineManager,
+    TimelineRunResult, TimelineSummary, VmSnapshot, VmWorldDiff,
+};
 
 /// A mutable lexical binding cell so closures can mutate captured variables (`setq`)
 /// with indefinite extent, as mandated by ANSI Common Lisp!
@@ -385,6 +390,8 @@ pub enum ControlSignal {
     },
     /// Debugger command: abort back to debugger `target_level` (0 = top-level REPL).
     DebugAbort { target_level: u32 },
+    /// Deterministic time-travel replay pause at `record_stop_at_step`.
+    TimeTravelPause,
     /// Structured ANSI Condition with machine-readable Restarts for AI agents!
     Condition(ConditionReport),
 }
@@ -465,6 +472,7 @@ impl std::fmt::Display for ControlSignal {
             Self::DebugAbort { target_level } => {
                 write!(f, "Debugger aborted to level {target_level}")
             }
+            Self::TimeTravelPause => write!(f, "Time-travel replay paused"),
             Self::Condition(c) => write!(f, "{}: {}", c.condition_type, c.message),
         }
     }
@@ -941,6 +949,8 @@ pub struct Vm {
     pub presentations: Vec<Value>,
     /// Cached `SB-DEBUG:*DEBUG-CONDITION*` symbol ID.
     pub(crate) sb_debug_cond_sym: Option<SymbolId>,
+    /// World snapshots, deterministic execution timeline, and speculative branches.
+    pub timeline_state: TimelineManager,
 }
 
 impl Default for Vm {
@@ -1079,6 +1089,7 @@ impl Vm {
             next_sticker_id: 1,
             presentations: Vec::new(),
             sb_debug_cond_sym: None,
+            timeline_state: TimelineManager::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1876,6 +1887,9 @@ impl Vm {
             return;
         }
         self.stdout_capture.push_str(s);
+        if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+            self.record_stdout_chunk(s);
+        }
     }
 
     pub(crate) fn output_stream_at_line_start(&self, stream_opt: Option<Value>) -> bool {
@@ -3279,14 +3293,14 @@ impl Vm {
     }
 
     /// Evaluate a string inside an isolated, fuel-bounded Agent Sandbox!
-    /// If an error or fuel exhaustion occurs, the heap is automatically rolled back.
+    /// If an error or fuel exhaustion occurs, the VM world is automatically rolled back.
     pub fn eval_sandboxed(
         &mut self,
         src: &str,
         max_steps: u64,
         commit_on_success: bool,
     ) -> Result<Value, ConditionReport> {
-        let snap = self.heap.snapshot();
+        let snap = self.snapshot_vm();
         let prev_fuel = self.fuel_remaining;
         let prev_dbg_flags = self.debug_flags;
         self.debug_flags &= !DEBUG_FLAG_ON_ERROR;
@@ -3298,18 +3312,12 @@ impl Vm {
         match res {
             Ok(val) => {
                 if !commit_on_success {
-                    // Notice: if we rollback, only immediates/symbols remain valid unless promoted,
-                    // so for read-only queries we format or keep immediate.
-                    self.heap.rollback(snap);
-                    self.jit_vec_descs.clear();
-                    self.jit_inst_descs.clear();
+                    self.restore_vm_snapshot(&snap);
                 }
                 Ok(val)
             }
             Err(sig) => {
-                self.heap.rollback(snap);
-                self.jit_vec_descs.clear();
-                self.jit_inst_descs.clear();
+                self.restore_vm_snapshot(&snap);
                 match sig {
                     ControlSignal::Condition(rep) => Err(rep),
                     other => Err(ConditionReport {
@@ -4825,7 +4833,7 @@ impl Vm {
             let val_expr = self.heap.conses.car(c1);
             let next = self.heap.conses.cdr(c1);
             let val = self.eval(val_expr, env)?;
-            self.set_symbol_var(sym, val, env);
+            self.set_symbol_var(sym, val, env)?;
             last = val;
             cur = next;
         }
@@ -5667,7 +5675,12 @@ impl Vm {
         if parts.len() >= 2 && (always_assign || self.heap.symbols.get(sym).value == Value::UNBOUND)
         {
             let val = self.eval(parts[1], env)?;
+            let old_val = self.heap.symbols.get(sym).value;
             self.heap.symbols.get_mut(sym).value = val;
+            if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                let name = self.symbol_display_name(sym);
+                self.record_var_write(name, old_val, val)?;
+            }
         }
         Ok(parts[0])
     }
@@ -5975,6 +5988,12 @@ impl Vm {
             return Ok(Value::NIL);
         }
         let protected_res = self.eval(args[0], env);
+        if matches!(
+            protected_res,
+            Err(ControlSignal::TimeTravelPause | ControlSignal::DebugAbort { .. })
+        ) {
+            return protected_res;
+        }
         let saved_mv = self.multiple_values.clone();
         let saved_unwinding = self.debug_unwinding;
         self.debug_unwinding = false;
@@ -8211,6 +8230,20 @@ impl Vm {
                 ));
             }
             let canon_sym = meta.slots[slot_idx].0;
+            let rec = (self.debug_flags & DEBUG_FLAG_RECORD) != 0;
+            let old_val = if rec {
+                if let Some(owner_cid) = meta.slot_class_owner.get(slot_idx).copied().flatten() {
+                    self.classes[owner_cid.0 as usize]
+                        .class_slot_values
+                        .get(&canon_sym)
+                        .copied()
+                        .unwrap_or(Value::UNBOUND)
+                } else {
+                    self.heap.instance_slot(inst, slot_idx).unwrap_or(Value::UNBOUND)
+                }
+            } else {
+                Value::UNBOUND
+            };
             if let Some(owner_cid) = meta.slot_class_owner.get(slot_idx).copied().flatten() {
                 self.classes[owner_cid.0 as usize]
                     .class_slot_values
@@ -8218,19 +8251,45 @@ impl Vm {
             } else {
                 self.heap.set_instance_slot(inst, slot_idx, new_val);
             }
+            if rec {
+                let target = self.heap.symbols.name(canon_sym).to_string();
+                self.record_heap_write(target, old_val, new_val)?;
+            }
         }
         Ok(())
     }
 
     #[inline]
-    fn set_symbol_var(&mut self, sym: SymbolId, val: Value, env: &mut LexicalEnv) {
-        if !(self.heap.symbols.get(sym).is_special || env.is_locally_special(sym))
-            && env.set_var(sym, val)
-        {
+    fn set_symbol_var(
+        &mut self,
+        sym: SymbolId,
+        val: Value,
+        env: &mut LexicalEnv,
+    ) -> Result<(), ControlSignal> {
+        let is_special = self.heap.symbols.get(sym).is_special || env.is_locally_special(sym);
+        if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+            let old_val = if !is_special {
+                env.lookup_var(sym)
+                    .unwrap_or_else(|| self.heap.symbols.get(sym).value)
+            } else {
+                self.heap.symbols.get(sym).value
+            };
+            if !is_special && env.set_var(sym, val) {
+                let name = self.heap.symbols.name(sym).to_string();
+                self.record_var_write(name, old_val, val)?;
+            } else {
+                self.heap.symbols.get_mut(sym).value = val;
+                let name = self.symbol_display_name(sym);
+                self.record_var_write(name, old_val, val)?;
+            }
+            return Ok(());
+        }
+        if !is_special && env.set_var(sym, val) {
             // updated lexical variable
         } else {
             self.heap.symbols.get_mut(sym).value = val;
         }
+        Ok(())
     }
 
     fn add_or_sub_numbers(
@@ -8429,6 +8488,33 @@ impl Vm {
                     self.make_error("TYPE-ERROR", "Expected non-negative index", site)
                 })? as usize,
             };
+        let rec = (self.debug_flags & DEBUG_FLAG_RECORD) != 0;
+        let old_val = if rec {
+            match kind {
+                2 if seq.is_cons() => {
+                    let mut cur = seq;
+                    let mut found = Value::UNBOUND;
+                    let mut ok = true;
+                    for _ in 0..idx {
+                        if let Some(cid) = cur.as_cons() {
+                            cur = self.heap.conses.cdr(cid);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && let Some(cid) = cur.as_cons() {
+                        found = self.heap.conses.car(cid);
+                    }
+                    found
+                }
+                _ => self
+                    .read_array_elem(seq, Value::from_fixnum(idx as i64), site)
+                    .unwrap_or(Value::UNBOUND),
+            }
+        } else {
+            Value::UNBOUND
+        };
         match kind {
             1 => {
                 let ch = new_val
@@ -8458,6 +8544,9 @@ impl Vm {
             _ => {
                 self.write_array_elem(seq, idx, new_val, site)?;
             }
+        }
+        if rec {
+            self.record_heap_write(format!("SEQ[{idx}]"), old_val, new_val)?;
         }
         Ok(new_val)
     }
@@ -8892,7 +8981,7 @@ impl Vm {
                 return self.eval_setf_pair(sm, val_expr, env);
             }
             let new_val = self.eval(val_expr, env)?;
-            self.set_symbol_var(sym, new_val, env);
+            self.set_symbol_var(sym, new_val, env)?;
             return Ok(new_val);
         }
 
@@ -8924,7 +9013,11 @@ impl Vm {
                 let Some(cid) = target.as_cons() else {
                     return Err(self.make_error("TYPE-ERROR", "SETF CAR expects CONS", target));
                 };
+                let old_val = self.heap.conses.car(cid);
                 self.heap.conses.set_car(cid, new_val);
+                if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                    self.record_heap_write(format!("CONS#{}.CAR", cid.index), old_val, new_val)?;
+                }
                 Ok(new_val)
             }
             "CDR" | "REST" => {
@@ -8933,7 +9026,11 @@ impl Vm {
                 let Some(cid) = target.as_cons() else {
                     return Err(self.make_error("TYPE-ERROR", "SETF CDR expects CONS", target));
                 };
+                let old_val = self.heap.conses.cdr(cid);
                 self.heap.conses.set_cdr(cid, new_val);
+                if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                    self.record_heap_write(format!("CONS#{}.CDR", cid.index), old_val, new_val)?;
+                }
                 Ok(new_val)
             }
             "ROW-MAJOR-AREF" => {
@@ -9025,7 +9122,11 @@ impl Vm {
                         p_items[1],
                     ));
                 };
+                let old_val = self.heap.conses.car(cid);
                 self.heap.conses.set_car(cid, new_val);
+                if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                    self.record_heap_write(format!("CONS#{}.CAR", cid.index), old_val, new_val)?;
+                }
                 Ok(new_val)
             }
             "GETHASH" => {
@@ -9038,7 +9139,17 @@ impl Vm {
                 let Some(ht_id) = self.heap.hash_table_id(ht) else {
                     return Err(self.make_error("TYPE-ERROR", "Expected HASH-TABLE", ht));
                 };
+                let rec = (self.debug_flags & DEBUG_FLAG_RECORD) != 0;
+                let old_val = if rec {
+                    self.heap.hash_table_get(ht_id, key).unwrap_or(Value::UNBOUND)
+                } else {
+                    Value::UNBOUND
+                };
                 self.heap.hash_table_set(ht_id, key, new_val);
+                if rec {
+                    let target = format!("HASH[{}]", self.heap.prin1(key));
+                    self.record_heap_write(target, old_val, new_val)?;
+                }
                 Ok(new_val)
             }
             "SLOT-VALUE" => {
@@ -9390,10 +9501,18 @@ impl Vm {
                             cur,
                         ));
                     };
-                    if ops[0] {
+                    let old_val = if ops[0] {
+                        let o = self.heap.conses.car(cid);
                         self.heap.conses.set_car(cid, new_val);
+                        o
                     } else {
+                        let o = self.heap.conses.cdr(cid);
                         self.heap.conses.set_cdr(cid, new_val);
+                        o
+                    };
+                    if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                        let suffix = if ops[0] { "CAR" } else { "CDR" };
+                        self.record_heap_write(format!("CONS#{}.{suffix}", cid.index), old_val, new_val)?;
                     }
                     return Ok(new_val);
                 }
@@ -9483,7 +9602,7 @@ impl Vm {
                 Value::from_fixnum(1)
             };
             let next = self.add_or_sub_numbers(cur, delta, sign, env)?;
-            self.set_symbol_var(sym, next, env);
+            self.set_symbol_var(sym, next, env)?;
             return Ok(next);
         }
         self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
@@ -9519,7 +9638,7 @@ impl Vm {
         {
             let cur_list = self.eval(place, env)?;
             let new_list = self.heap.cons(item, cur_list);
-            self.set_symbol_var(SymbolId(sym_raw), new_list, env);
+            self.set_symbol_var(SymbolId(sym_raw), new_list, env)?;
             return Ok(new_list);
         }
         self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
@@ -9547,7 +9666,7 @@ impl Vm {
             let cur_list = self.eval(place, env)?;
             let first = self.heap.car(cur_list).unwrap_or(Value::NIL);
             let rest = self.heap.cdr(cur_list).unwrap_or(Value::NIL);
-            self.set_symbol_var(SymbolId(sym_raw), rest, env);
+            self.set_symbol_var(SymbolId(sym_raw), rest, env)?;
             return Ok(first);
         }
         let mut popped = Value::NIL;
@@ -14300,6 +14419,9 @@ impl Vm {
         };
 
         let fn_sym_opt = func.as_symbol_raw().map(SymbolId);
+        if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+            self.check_record_pause()?;
+        }
 
         match kind {
             0 => {
@@ -14307,11 +14429,16 @@ impl Vm {
                 let c_idx = idx as usize;
                 let step_active = (self.debug_flags & DEBUG_FLAG_STEP) != 0;
                 if !step_active && let Some(bc_idx) = self.closures[c_idx].compiled_bc {
-                    if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                    if self.debug_flags
+                        & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                        != 0
+                    {
                         let sym = fn_sym_opt.or(self.closures[c_idx].name);
                         let tent = self.debug_call_enter(sym, args)?;
+                        let rec_ent = self.record_call_enter(sym, "#<CLOSURE>", args)?;
                         let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
                         self.debug_call_exit(sym, tent, &res);
+                        self.record_call_exit(rec_ent, sym, "#<CLOSURE>", &res)?;
                         return res;
                     }
                     return self.exec_bytecode_closure_idx(idx, bc_idx, args);
@@ -14321,11 +14448,16 @@ impl Vm {
                     if self.closures[c_idx].call_count == 1
                         && let Ok(Some(bc_idx)) = self.compile_closure_idx(c_idx)
                     {
-                        if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                        if self.debug_flags
+                            & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                            != 0
+                        {
                             let sym = fn_sym_opt.or(self.closures[c_idx].name);
                             let tent = self.debug_call_enter(sym, args)?;
+                            let rec_ent = self.record_call_enter(sym, "#<CLOSURE>", args)?;
                             let res = self.exec_bytecode_closure_idx(idx, bc_idx, args);
                             self.debug_call_exit(sym, tent, &res);
+                            self.record_call_exit(rec_ent, sym, "#<CLOSURE>", &res)?;
                             return res;
                         }
                         return self.exec_bytecode_closure_idx(idx, bc_idx, args);
@@ -14430,16 +14562,28 @@ impl Vm {
                     });
 
                     let mut res = match self.debug_call_enter(sym_opt, &cur_args) {
-                        Ok(tent) => {
-                            let r = self.exec_closure_body(
-                                closure_name,
-                                &closure_body,
-                                &mut call_env,
-                                dynamic_restores,
-                            );
-                            self.debug_call_exit(sym_opt, tent, &r);
-                            r
-                        }
+                        Ok(tent) => match self.record_call_enter(sym_opt, "#<LAMBDA>", &cur_args) {
+                            Ok(rec_ent) => {
+                                let r = self.exec_closure_body(
+                                    closure_name,
+                                    &closure_body,
+                                    &mut call_env,
+                                    dynamic_restores,
+                                );
+                                self.debug_call_exit(sym_opt, tent, &r);
+                                if let Err(pause_sig) =
+                                    self.record_call_exit(rec_ent, sym_opt, "#<LAMBDA>", &r)
+                                {
+                                    Err(pause_sig)
+                                } else {
+                                    r
+                                }
+                            }
+                            Err(sig) => {
+                                self.restore_dynamic_vars(dynamic_restores);
+                                Err(sig)
+                            }
+                        },
                         Err(sig) => {
                             self.restore_dynamic_vars(dynamic_restores);
                             Err(sig)
@@ -14504,15 +14648,23 @@ impl Vm {
                 if tent.0.is_some() {
                     self.debug_call_exit(fn_sym_opt, tent, &res);
                 }
+                if res.is_ok() && (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                    self.check_record_pause()?;
+                }
                 res
             }
             2 => {
                 // Compiled Tier-1 Bytecode Function!
-                if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
+                if self.debug_flags
+                    & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS | DEBUG_FLAG_RECORD)
+                    != 0
+                {
                     let sym = fn_sym_opt.or(self.bytecode_chunks[idx as usize].name);
                     let tent = self.debug_call_enter(sym, args)?;
+                    let rec_ent = self.record_call_enter(sym, "#<BYTECODE-FN>", args)?;
                     let res = self.exec_bytecode_idx(idx, args);
                     self.debug_call_exit(sym, tent, &res);
+                    self.record_call_exit(rec_ent, sym, "#<BYTECODE-FN>", &res)?;
                     res
                 } else {
                     self.exec_bytecode_idx(idx, args)
@@ -17462,7 +17614,11 @@ impl Vm {
             let Some(cid) = args[0].as_cons() else {
                 return Err(vm.make_error("TYPE-ERROR", "RPLACA requires a CONS", args[0]));
             };
+            let old_val = vm.heap.conses.car(cid);
             vm.heap.conses.set_car(cid, args[1]);
+            if (vm.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                vm.record_heap_write(format!("CONS#{}.CAR", cid.index), old_val, args[1])?;
+            }
             Ok(args[0])
         });
         self.def_builtin("RPLACD", |vm, args| {
@@ -17472,7 +17628,11 @@ impl Vm {
             let Some(cid) = args[0].as_cons() else {
                 return Err(vm.make_error("TYPE-ERROR", "RPLACD requires a CONS", args[0]));
             };
+            let old_val = vm.heap.conses.cdr(cid);
             vm.heap.conses.set_cdr(cid, args[1]);
+            if (vm.debug_flags & DEBUG_FLAG_RECORD) != 0 {
+                vm.record_heap_write(format!("CONS#{}.CDR", cid.index), old_val, args[1])?;
+            }
             Ok(args[0])
         });
         self.def_builtin("LIST", |vm, args| Ok(vm.heap.list(args)));
