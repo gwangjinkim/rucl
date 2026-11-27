@@ -78,7 +78,7 @@ fn main() {
     }
 
     if !rest.is_empty() && rest[0] == "mcp" {
-        let mut mcp = McpServer { vm };
+        let mut mcp = McpServer::from_vm(vm);
         mcp.run_stdio_loop();
         return;
     }

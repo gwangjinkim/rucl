@@ -121,6 +121,30 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Read all top-level forms from `src` along with exact UTF-8 byte spans `(start, end, line, col)`
+    /// excluding leading whitespace and comments (`;` / `#|...|#`).
+    pub fn read_all_with_spans(
+        src: &'a str,
+        heap: &mut Heap,
+    ) -> Result<Vec<(Value, Span)>, ReadError> {
+        let mut reader = Self::new(src);
+        let mut out = Vec::new();
+        loop {
+            reader.skip_whitespace_and_comments()?;
+            if reader.is_eof() {
+                break;
+            }
+            let start = reader.pos;
+            let s_line = reader.line;
+            let s_col = reader.col;
+            if let Some(val) = reader.read_form_opt_ctx(heap)? {
+                let span = reader.current_span(start, s_line, s_col);
+                out.push((val, span));
+            }
+        }
+        Ok(out)
+    }
+
     /// Read all top-level forms from `src`.
     pub fn read_all(src: &'a str, heap: &mut Heap) -> Result<Vec<Value>, ReadError> {
         Self::read_all_with_eval(src, heap)
@@ -1350,5 +1374,18 @@ mod tests {
         let mut heap = Heap::new();
         let forms = Reader::read_all("(list #* #*1011 #4*1 #4*10)", &mut heap).unwrap();
         assert_eq!(heap.prin1(forms[0]), "(LIST #* #*1011 #*1111 #*1000)");
+    }
+
+    #[test]
+    fn test_reader_read_all_with_spans_preserves_exact_slices() {
+        let src = "; leading header\n#| block\ncomment |#\n(defun keep () 1)\n\n; mid comment\n(defun target (x)\n  (+ x 2))\n; trailer\n";
+        let mut heap = Heap::new();
+        let pairs = Reader::read_all_with_spans(src, &mut heap).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(&src[pairs[0].1.start..pairs[0].1.end], "(defun keep () 1)");
+        assert_eq!(
+            &src[pairs[1].1.start..pairs[1].1.end],
+            "(defun target (x)\n  (+ x 2))"
+        );
     }
 }
