@@ -359,7 +359,7 @@ impl Vm {
             ]))
         });
 
-        // `SB-EXT:SAVE-LISP-AND-DIE` -> Save precompiled core image (`RUCLCORE` v1)
+        // `SB-EXT:SAVE-LISP-AND-DIE` -> Save precompiled core image or standalone executable (`:executable t`)
         self.def_builtin_in_pkg("SB-EXT", "SAVE-LISP-AND-DIE", |vm, args| {
             let path_val = args.first().copied().ok_or_else(|| {
                 vm.make_error(
@@ -373,16 +373,28 @@ impl Vm {
                 .get_str(path_val)
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected path string", path_val))?;
             let mut toplevel: Option<Value> = None;
+            let mut executable = false;
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2
                     && let Some(sr) = pair[0].as_symbol_raw()
-                    && vm.heap.symbols.name(SymbolId(sr)) == "TOPLEVEL"
-                    && !pair[1].is_nil()
                 {
-                    toplevel = Some(pair[1]);
+                    match vm.heap.symbols.name(SymbolId(sr)) {
+                        "TOPLEVEL" if !pair[1].is_nil() => toplevel = Some(pair[1]),
+                        "EXECUTABLE" => executable = !pair[1].is_nil(),
+                        _ => {}
+                    }
                 }
             }
-            crate::fasl::save_core_file(vm, std::path::Path::new(&path_str), toplevel)?;
+            if executable {
+                crate::fasl::save_executable_file(
+                    vm,
+                    std::path::Path::new(&path_str),
+                    toplevel,
+                    None,
+                )?;
+            } else {
+                crate::fasl::save_core_file(vm, std::path::Path::new(&path_str), toplevel)?;
+            }
             Ok(Value::T)
         });
 

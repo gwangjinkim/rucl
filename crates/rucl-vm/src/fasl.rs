@@ -3415,3 +3415,198 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
 
     Ok(toplevel)
 }
+
+pub const EXE_TRAILER_MAGIC: &[u8; 8] = b"RUCLXEXE";
+
+/// Scan the tail of `path` (up to 256 KiB from EOF) for an embedded `RUCLCORE` payload
+/// marked by `[core_bytes][core_len: u64 LE][RUCLXEXE]`.
+#[must_use]
+pub fn extract_embedded_core(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 28 {
+        return None;
+    }
+    let tail_window = file_len.min(262_144);
+    let tail_start = file_len - tail_window;
+    f.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = Vec::with_capacity(tail_window as usize);
+    f.read_to_end(&mut tail).ok()?;
+
+    // Search backwards so embedded payloads appended right before optional signatures win.
+    for pos in (8..=tail.len().saturating_sub(8)).rev() {
+        if &tail[pos..pos + 8] != EXE_TRAILER_MAGIC {
+            continue;
+        }
+        let len_bytes: [u8; 8] = tail[pos - 8..pos].try_into().ok()?;
+        let core_len = u64::from_le_bytes(len_bytes);
+        if !(12..=256 * 1024 * 1024).contains(&core_len) {
+            continue;
+        }
+        let magic_file_pos = tail_start + (pos as u64);
+        let len_file_pos = magic_file_pos.checked_sub(8)?;
+        if core_len > len_file_pos {
+            continue;
+        }
+        let core_start = len_file_pos - core_len;
+        f.seek(SeekFrom::Start(core_start)).ok()?;
+        let mut core = vec![0_u8; core_len as usize];
+        f.read_exact(&mut core).ok()?;
+        if core.len() >= 8 && &core[0..8] == CORE_MAGIC {
+            return Some(core);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn patch_macho_linkedit(buf: &mut [u8], new_file_len: u64) -> bool {
+    // 64-bit little-endian Mach-O header (`MH_MAGIC_64 = 0xfeedfacf`).
+    if buf.len() < 32 || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != 0xFEED_FACF {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes(buf[16..20].try_into().unwrap()) as usize;
+    let mut off = 32_usize;
+    for _ in 0..ncmds {
+        if off + 8 > buf.len() {
+            return false;
+        }
+        let cmd = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || off + cmdsize > buf.len() {
+            return false;
+        }
+        // LC_SEGMENT_64 = 0x19
+        if cmd == 0x19 && cmdsize >= 72 {
+            let segname = &buf[off + 8..off + 24];
+            if segname.starts_with(b"__LINKEDIT\0") {
+                let fileoff = u64::from_le_bytes(buf[off + 40..off + 48].try_into().unwrap());
+                if new_file_len < fileoff {
+                    return false;
+                }
+                let new_filesz = new_file_len - fileoff;
+                let page_align = 16_384_u64;
+                let new_vmsz = new_filesz.next_multiple_of(page_align).max(page_align);
+                buf[off + 32..off + 40].copy_from_slice(&new_vmsz.to_le_bytes());
+                buf[off + 48..off + 56].copy_from_slice(&new_filesz.to_le_bytes());
+                return true;
+            }
+        }
+        off += cmdsize;
+    }
+    false
+}
+
+fn write_shell_embedded_launcher(
+    output_path: &Path,
+    runtime_path: Option<&Path>,
+    payload: &[u8],
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut script = String::from("#!/bin/sh\n");
+    if let Some(rt) = runtime_path {
+        let escaped = rt.display().to_string().replace('\'', "'\\''");
+        let _ = writeln!(script, "exec '{escaped}' --core-embedded \"$0\" \"$@\"");
+    } else {
+        script.push_str("exec rucl --core-embedded \"$0\" \"$@\"\n");
+    }
+    let mut bytes = script.into_bytes();
+    bytes.extend_from_slice(payload);
+    std::fs::write(output_path, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(output_path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// Save a standalone executable file at `output_path` embedding an eagerly-compiled `RUCLCORE`
+/// and optional `:toplevel` entry function.
+pub fn save_executable_file(
+    vm: &mut Vm,
+    output_path: &Path,
+    toplevel: Option<Value>,
+    runtime_exe: Option<&Path>,
+) -> Result<(), ControlSignal> {
+    let core_bytes = save_core_bytes_inner(vm, toplevel, true)?;
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut payload = Vec::with_capacity(core_bytes.len() + 16);
+    payload.extend_from_slice(&core_bytes);
+    payload.extend_from_slice(&(core_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(EXE_TRAILER_MAGIC);
+
+    let candidate_rt = runtime_exe.map(std::path::PathBuf::from).or_else(|| {
+        std::env::current_exe().ok().filter(|p| {
+            let in_deps = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .is_some_and(|n| n == "deps");
+            let is_rucl = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s == "rucl");
+            !in_deps && is_rucl
+        })
+    });
+
+    if let Some(ref rt_path) = candidate_rt
+        && let Ok(mut exe_bytes) = std::fs::read(rt_path)
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let total_len = (exe_bytes.len() + payload.len()) as u64;
+            if patch_macho_linkedit(&mut exe_bytes, total_len) {
+                exe_bytes.extend_from_slice(&payload);
+                if std::fs::write(output_path, &exe_bytes).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            output_path,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                    let signed = std::process::Command::new("codesign")
+                        .args(["--force", "--sign", "-"])
+                        .arg(output_path)
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if signed && extract_embedded_core(output_path).is_some() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            exe_bytes.extend_from_slice(&payload);
+            std::fs::write(output_path, &exe_bytes).map_err(|e| {
+                let pv = vm.heap.alloc_str(&output_path.display().to_string());
+                vm.make_error("FILE-ERROR", &e.to_string(), pv)
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    output_path,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    write_shell_embedded_launcher(output_path, candidate_rt.as_deref(), &payload).map_err(|e| {
+        let pv = vm.heap.alloc_str(&output_path.display().to_string());
+        vm.make_error("FILE-ERROR", &e, pv)
+    })?;
+    Ok(())
+}

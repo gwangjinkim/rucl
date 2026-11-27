@@ -7,8 +7,57 @@ use rucll::Rucll;
 use ruclo::RucloManifest;
 use std::env;
 
+fn run_embedded_core(core_bytes: &[u8]) -> ! {
+    let mut vm = Vm::new();
+    let toplevel = match rucl_vm::fasl::load_core_bytes(&mut vm, core_bytes) {
+        Ok(res) => res,
+        Err(sig) => {
+            eprintln!("{sig}");
+            std::process::exit(1);
+        }
+    };
+    if let Some(pkg) = vm.heap.symbols.find_package("SB-EXT") {
+        let argv_sym = vm.heap.symbols.intern_in(pkg, "*POSIX-ARGV*");
+        let argv: Vec<rucl_core::Value> = env::args()
+            .map(|s| vm.heap.alloc_str(&s))
+            .collect();
+        vm.heap.symbols.get_mut(argv_sym).value = vm.heap.list(&argv);
+    }
+    if let Some(top_fn) = toplevel {
+        let mut top_env = rucl_vm::LexicalEnv::new();
+        if let Err(sig) = vm.apply_function(top_fn, &[], &mut top_env) {
+            eprintln!("{sig}");
+            std::process::exit(1);
+        }
+        if !vm.stdout_capture.is_empty() {
+            print!("{}", vm.stdout_capture);
+        }
+    } else {
+        rucl_repl::run_interactive_repl(vm);
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if let Ok(exe_path) = env::current_exe()
+        && let Some(core_bytes) = rucl_vm::fasl::extract_embedded_core(&exe_path)
+    {
+        run_embedded_core(&core_bytes);
+    }
+    if args.get(1).is_some_and(|a| a == "--core-embedded") {
+        let Some(target_path) = args.get(2) else {
+            eprintln!("error: option '--core-embedded' requires a file path");
+            std::process::exit(1);
+        };
+        let Some(core_bytes) =
+            rucl_vm::fasl::extract_embedded_core(std::path::Path::new(target_path))
+        else {
+            eprintln!("error: no embedded RUCLCORE image found in {target_path}");
+            std::process::exit(1);
+        };
+        run_embedded_core(&core_bytes);
+    }
     let mut vm = Vm::new();
 
     let mut arg_idx = 1;
@@ -68,14 +117,16 @@ fn main() {
         println!("RUCL 0.1.0 — Rust Unified Common Lisp (ANSI X3.226-1994 / ruclo / rucll)");
         println!("Usage: rucl [OPTIONS] [FILE.lisp]");
         println!("Options:");
-        println!("  -e, --eval <expr>     Evaluate Lisp expression and print result");
-        println!("  --script <file>       Run script and exit");
-        println!("  --load <file>         Load file and exit");
-        println!("  --agent-eval <expr>   Evaluate in JSON sandbox mode");
-        println!("  --slynk [port]        Start Slynk/Swank TCP server (default 4005)");
-        println!("  mcp                   Start Model Context Protocol server");
-        println!("  ruclo <file.asd>      Parse ASDF system to ruclo.toml");
-        println!("  rucll [--fix] <code>  Lint or auto-fix Common Lisp code");
+        println!("  -e, --eval <expr>          Evaluate Lisp expression and print result");
+        println!("  --script <file>            Run script and exit");
+        println!("  --load <file>              Load file and exit");
+        println!("  --explain-opt              Print rustc-style optimization notes to stderr");
+        println!("  --explain-opt-json         Print optimization notes as JSON to stderr");
+        println!("  --agent-eval <expr>        Evaluate in JSON sandbox mode");
+        println!("  --slynk [port]             Start Slynk/Swank TCP server (default 4005)");
+        println!("  mcp                        Start Model Context Protocol server");
+        println!("  ruclo <cmd|file.asd>       Manage RUCL projects (new|add|check|test|run|build|lock|install|update)");
+        println!("  rucll [--fix] <code>       Lint or auto-fix Common Lisp code");
         println!("  --help, -h            Show this help message");
         println!("  --version, -v         Show version");
         return;
@@ -223,10 +274,134 @@ fn main() {
 
     if !rest.is_empty() && rest[0] == "ruclo" {
         if rest.len() < 2 {
-            eprintln!("error: 'ruclo' requires a subcommand (install <sys>, update) or .asd file path");
+            eprintln!("error: 'ruclo' requires a subcommand (new, add, check, test, run, build, lock, install, update) or .asd file");
             std::process::exit(1);
         }
         match rest[1].as_str() {
+            "new" => {
+                let target = rest.get(2).map_or(".", String::as_str);
+                let dir = std::path::Path::new(target);
+                let proj_name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("rucl-app");
+                match RucloManifest::scaffold_new(dir, proj_name) {
+                    Ok(()) => println!("Created RUCL project `{proj_name}` at {}", dir.display()),
+                    Err(e) => {
+                        eprintln!("ruclo new error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "add" => {
+                let Some(dep) = rest.get(2) else {
+                    eprintln!("error: 'ruclo add' requires a dependency name");
+                    std::process::exit(1);
+                };
+                let dir = std::path::Path::new(rest.get(3).map_or(".", String::as_str));
+                match RucloManifest::add_dependency(dir, dep) {
+                    Ok(()) => println!("Added `{dep}` to {} and updated ruclo.lock", dir.display()),
+                    Err(e) => {
+                        eprintln!("ruclo add error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "check" => {
+                let dir = std::path::Path::new(rest.get(2).map_or(".", String::as_str));
+                match RucloManifest::check_project(dir) {
+                    Ok(all) => {
+                        let mut total_diags = 0_usize;
+                        for (file, diags) in all {
+                            for d in diags {
+                                eprintln!("{file}: {d}");
+                                total_diags += 1;
+                            }
+                        }
+                        if total_diags > 0 {
+                            std::process::exit(1);
+                        }
+                        println!("ruclo check: 0 issues found");
+                    }
+                    Err(e) => {
+                        eprintln!("ruclo check error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "test" => {
+                let dir = std::path::Path::new(rest.get(2).map_or(".", String::as_str));
+                match RucloManifest::run_project_tests(dir) {
+                    Ok((count, summary)) => {
+                        println!("ruclo test: {count} test file(s) passed ({summary})");
+                    }
+                    Err(e) => {
+                        eprintln!("ruclo test error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "run" => {
+                let dir = std::path::Path::new(rest.get(2).map_or(".", String::as_str));
+                match RucloManifest::run_project(dir) {
+                    Ok(out) => print!("{out}"),
+                    Err(e) => {
+                        eprintln!("ruclo run error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "build" => {
+                let mut dir_str = ".";
+                let mut out_opt: Option<&str> = None;
+                let mut i = 2;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--output" | "-o" if i + 1 < rest.len() => {
+                            out_opt = Some(rest[i + 1].as_str());
+                            i += 2;
+                        }
+                        other if !other.starts_with('-') => {
+                            dir_str = other;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let dir = std::path::Path::new(dir_str);
+                let default_out = match RucloManifest::load_from_dir(dir) {
+                    Ok((m, _)) => dir.join("target").join(m.name),
+                    Err(e) => {
+                        eprintln!("ruclo build error: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let out_path = out_opt.map_or(default_out, std::path::PathBuf::from);
+                let rt_exe = env::current_exe().ok();
+                match RucloManifest::build_executable(dir, &out_path, rt_exe.as_deref()) {
+                    Ok(sz) => println!("Built executable {} ({sz} bytes)", out_path.display()),
+                    Err(e) => {
+                        eprintln!("ruclo build error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "lock" => {
+                let dir = std::path::Path::new(rest.get(2).map_or(".", String::as_str));
+                match RucloManifest::load_from_dir(dir) {
+                    Ok((m, _)) => {
+                        if let Err(e) = std::fs::write(dir.join("ruclo.lock"), m.generate_lockfile()) {
+                            eprintln!("ruclo lock error: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("Generated {}", dir.join("ruclo.lock").display());
+                    }
+                    Err(e) => {
+                        eprintln!("ruclo lock error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "update" => match ruclo::quicklisp::update_quicklisp_dist() {
                 Ok(info) => println!("Updated Quicklisp dist '{}' (version {})", info.name, info.version),
                 Err(e) => {
