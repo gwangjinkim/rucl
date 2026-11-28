@@ -356,3 +356,81 @@ fn differential_loop_sequences_hashtables_clos_and_conditions() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn differential_oracle_sbcl_compat_clos_and_compiler() {
+    if !sbcl_available() {
+        eprintln!("Skipping SBCL compat differential oracle: sbcl not found in PATH");
+        return;
+    }
+
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cases = [
+                // CLOS :before / :after / :around + call-next-method
+                "(let ((events nil))
+                   (defclass dc-item ()
+                     ((n :initarg :n :accessor dc-n)))
+                   (defgeneric dc-run (obj x))
+                   (defmethod dc-run ((obj dc-item) x)
+                     (push :primary events)
+                     (+ (dc-n obj) x))
+                   (defmethod dc-run :before ((obj dc-item) x)
+                     (declare (ignore obj x))
+                     (push :before events))
+                   (defmethod dc-run :after ((obj dc-item) x)
+                     (declare (ignore obj x))
+                     (push :after events))
+                   (defmethod dc-run :around ((obj dc-item) x)
+                     (push :around-in events)
+                     (let ((r (+ 100 (call-next-method))))
+                       (push :around-out events)
+                       r))
+                   (let* ((obj (make-instance 'dc-item :n 5))
+                          (val (dc-run obj 7)))
+                     (list val (nreverse events))))",
+                // SB-EXT UTF-8 octet conversions
+                "(let ((octs (sb-ext:string-to-octets \"hello-rucl\" :external-format :utf-8)))
+                   (list (length octs)
+                         (aref octs 0)
+                         (sb-ext:octets-to-string octs :external-format :utf-8)))",
+                // SB-THREAD mutex + make-thread + join-thread
+                "(let ((lk (sb-thread:make-mutex :name \"diff-lk\"))
+                       (th (sb-thread:make-thread (lambda () (* 6 7)) :name \"diff-th\")))
+                   (sb-thread:with-mutex (lk)
+                     (list (sb-thread:thread-name th)
+                           (sb-thread:join-thread th))))",
+                // DECLAIM FTYPE, INLINE, PROCLAIM, DEFINE-COMPILER-MACRO
+                "(progn
+                   (declaim (ftype (function (fixnum fixnum) fixnum) dc-add))
+                   (declaim (inline dc-add))
+                   (defun dc-add (a b) (+ a b))
+                   (define-compiler-macro dc-double (x) `(* 2 ,x))
+                   (defun dc-double (x) (+ x x))
+                   (proclaim '(optimize (speed 3)))
+                   (defun dc-driver (n)
+                     (+ (dc-add n 1) (dc-double n)))
+                   (dc-driver 10))",
+                // HANDLER-BIND + RESTART-CASE + INVOKE-RESTART
+                "(handler-bind ((simple-error
+                                 (lambda (c)
+                                   (declare (ignore c))
+                                   (invoke-restart 'use-value 99))))
+                   (restart-case (error \"fail\")
+                     (use-value (v) (+ v 1))))",
+            ];
+
+            for (idx, expr) in cases.iter().enumerate() {
+                let sbcl_out = eval_sbcl(&format!("sbcl_compat_{idx}"), expr);
+                let rucl_out = eval_rucl(expr);
+                assert_eq!(
+                    rucl_out, sbcl_out,
+                    "SBCL compat differential mismatch on case #{idx}:\n{expr}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -854,7 +854,7 @@ impl Vm {
             Ok(Value::NIL)
         });
 
-        self.def_builtin_in_pkg("SB-MOP", "CLASS-SLOTS", |vm, args| {
+        let class_slots_fn: crate::BuiltinFn = |vm, args| {
             let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL))
             else {
                 return Ok(Value::NIL);
@@ -864,7 +864,9 @@ impl Vm {
                 defs.push(vm.make_slot_def(s_name, initarg, initform));
             }
             Ok(vm.heap.list(&defs))
-        });
+        };
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-SLOTS", class_slots_fn);
+        self.def_builtin_in_pkg("SB-MOP", "COMPUTE-SLOTS", class_slots_fn);
         self.def_builtin_in_pkg("SB-MOP", "CLASS-DIRECT-SLOTS", |vm, args| {
             let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL))
             else {
@@ -908,7 +910,7 @@ impl Vm {
             }
             Ok(Value::NIL)
         });
-        self.def_builtin_in_pkg("SB-MOP", "CLASS-PRECEDENCE-LIST", |vm, args| {
+        let cpl_fn: crate::BuiltinFn = |vm, args| {
             let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL))
             else {
                 return Ok(Value::NIL);
@@ -920,6 +922,21 @@ impl Vm {
                 .map(|m| Value::from_symbol_raw(m.name.0))
                 .collect();
             Ok(vm.heap.list(&cpl_vals))
+        };
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-PRECEDENCE-LIST", cpl_fn);
+        self.def_builtin_in_pkg("SB-MOP", "COMPUTE-CLASS-PRECEDENCE-LIST", cpl_fn);
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-DIRECT-SUBCLASSES", |vm, args| {
+            let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL))
+            else {
+                return Ok(Value::NIL);
+            };
+            let subs: Vec<Value> = vm
+                .classes
+                .iter()
+                .filter(|c| c.id != meta.id && c.cpl.get(1) == Some(&meta.id))
+                .map(|c| Value::from_symbol_raw(c.name.0))
+                .collect();
+            Ok(vm.heap.list(&subs))
         });
         self.def_builtin_in_pkg("SB-MOP", "CLASS-DIRECT-SUPERCLASSES", |vm, args| {
             let Some(meta) = vm.resolve_class_meta(args.first().copied().unwrap_or(Value::NIL))
