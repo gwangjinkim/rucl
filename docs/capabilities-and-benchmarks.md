@@ -1,68 +1,65 @@
 # RUCL Capabilities, Compiler Pipeline & Benchmarks
 
-This document summarizes the implemented and verified capabilities of **RUCL** across its runtime, compiler, binary `.fasl`/`.core` toolchain, ASDF/SBCL compatibility layer, and test/benchmark suites.
+This document summarizes the implemented and verified capabilities of **RUCL** across Phases 1–6 (runtime, compiler elaboration, dual-arch JIT, CLISP+SLY REPL, MCP time-travel server, SBCL/OS integration, and standalone project toolchain).
 
 ---
 
 ## 1. Execution & Memory Architecture
 
-- **Safe Rust Workspace**: All 8 crates in `Cargo.toml` use Rust Edition 2024 with `unsafe_code = "forbid"` and `clippy::all = "deny"`.
-- **Tagged 64-bit `Value` (`rucl-core`)**: Fixnums (60-bit inline), characters, `NIL`/`T`/symbols, floats (`f32` inline / `f64` arena), bignums, exact rationals, strings, vectors, hash tables, structs, CLOS instances, and functions/closures.
-- **L2-Cache Nursery + `Vec<Cons>` Arena (`rucl-core`)**:
-  - Fast bump-allocated nursery with generational minor GC (`10,000,000 cons + 76 minor GCs` in `8.02 ms`, `0.80 ns/cons`).
-  - Copy-on-Write `snapshot()` / `rollback()` for speculative AI-agent heap branching.
+- **Safe Rust Core (`Cargo.toml`)**: 9 workspace crates on Rust Edition 2024 with `unsafe_code = "forbid"` at workspace level (`rucl-jit` isolates executable JIT `mmap`/`mprotect` pages) and `clippy::all = "deny"`.
+- **Tagged 64-bit `Value` (`rucl-core`)**: 61-bit inline fixnums, Unicode chars, `NIL`/`T`/symbols, short inline strings (`<= 6` UTF-8 bytes), inline `f32`, heap `f64`, bignums, exact rationals, complex numbers, specialized vectors, hash tables, structs, CLOS instances with 24-bit inline `ClassId`, and closures.
+- **L2-Cache Nursery + Mark-Sweep Major GC (`rucl-core`, `rucl-vm`)**:
+  - Fast bump-allocated nursery with generational minor GC (`10,000,000 cons + 76 minor GCs` in `7.93 ms`, `0.79 ns/cons`).
+  - Full Major GC reclaiming old-gen conses, vectors/strings, heap numbers, CLOS instances, and unreachable closures/bytecode chunks; supports `SB-EXT:MAKE-WEAK-POINTER`, weak hash tables (`:weakness :key/:value/:key-or-value`), and `SB-EXT:FINALIZE`.
+  - Complete `VmSnapshot` (`timeline.rs`) capturing heap, closures, bytecode chunks, CLOS classes, generics, lexical cells, and FFI buffers for agent branching and time travel.
 - **Three-Tier Execution (`rucl-vm`, `rucl-jit`)**:
   - **Tier-0**: AST/closure evaluator (`:INTERPRET`).
-  - **Tier-1**: Bytecode compiler & flat stack/register VM (`Op` ISA with specialized arithmetic, local/const superinstructions, `TailCallSelf`, and `BlockExit` non-local unwinding).
-  - **Tier-2**: Native ARM64 JIT (`rucl-jit`) with automatic promotion (`:AUTO`, threshold 128 or loop) and eager compilation (`:COMPILE`, threshold 2).
+  - **Tier-1**: Bytecode compiler & flat stack/register VM with flow-sensitive interval/union type inference (`compiler_opt.rs`), global `DECLAIM INLINE`/`FTYPE`/`NOTINLINE`, constant folding, superinstructions, and `TailCallSelf`.
+  - **Tier-2**: Native ARM64 (`aarch64`) and System V AMD64 (`x86_64`) JIT machine code emitters in `rucl-jit` with `(optimize (safety 0))` tag-check elision and `rustc`-style `--explain-opt` / `--explain-opt-json` diagnostics.
 
 ---
 
-## 2. Upfront Compilation, Optimization & Static Checks
+## 2. Human Debugger, Slynk & Agentic Time-Travel Engine
 
-### Binary `.fasl` Pipeline (`crates/rucl-vm/src/fasl.rs`)
-- `(compile-file "foo.lisp" &key output-file)` -> `(values truename warnings-p failure-p)`
-- `(compile-file-pathname "foo.lisp" &key output-file)` -> default `.fasl` pathname
-- `(load "foo.fasl")`: Automatically detects the `RUCLFASL` v1 magic header in `load_file_with_context` and installs `FaslRecord::Defun` (including `(setf sym)` functions), runs compiled `EvalChunk` top-level code, and evaluates `EvalForm` declarations (`defpackage`, `in-package`, `defmacro`, `defvar`, `defparameter`, `defconstant`, `defstruct`, `defclass`, `defgeneric`, `defmethod`, `export`).
-
-### Compile-Time Optimizer (`optimize_chunk_with` in `crates/rucl-vm/src/bytecode.rs`)
-- **Constant Folding**:
-  - Fixnum binary ops: `+`, `-`, `*`, `mod`, `rem`, `logand`, `logior`, `logxor`, `ash`, `<`, `<=`, `>`, `>=`, `=`, `eq`, `eql` (with 60-bit fixnum range guards; `truncate`/`floor` preserved for 2-value returns).
-  - Unary ops: `not`, `zerop`, `minusp`, `plusp`, `abs`, `integerp`, `symbolp`, `consp`, `listp`, `atom`.
-- **Dead-Branch Elimination**: Constant `JumpIfNil` / `JumpIfTruthy` folding followed by `strip_unreachable` removes dead branches before static checking, `.fasl` serialization, or JIT compilation.
-- **Control & Superinstruction Peepholes**: `TailCallSelf` conversion, jump threading, jump-to-return, and `AddAssignLocal` / `AddConstAssignLocal` / `SubConstAssignLocal` / `JumpIfNot*Local*` fusion.
-
-### Upfront Static Diagnostics (`compile_file_to_fasl` & `WITH-COMPILATION-UNIT`)
-- **Undefined Global Function Detection**: Traverses `BytecodeChunk`s and nested `closure_protos` for `Op::CallGlobal` targeting unbound symbols (`warnings-p = T`).
-- **Whole-Unit Forward-Reference Resolution**: `WITH-COMPILATION-UNIT` (`%BEGIN-COMPILATION-UNIT` / `%END-COMPILATION-UNIT` via `unwind-protect`) tracks deferred undefined calls across multiple `compile-file` invocations and prunes warnings for functions defined later in the unit.
-- **Static Arity Checking**: Validates `Op::CallGlobal { sym, argc }` against known `BytecodeChunk` (`param_spec` or fixed `arity`) and `Closure` lambda-list bounds (`warnings-p = T`, `failure-p = T`).
-- **Static Type Checking**: Infers static types (`FIXNUM`, `INTEGER`, `FLOAT`, `NUMBER`, `STRING`, `CHARACTER`, `SYMBOL`, `BOOLEAN`, `CONS`, `LIST`, `NULL`) and checks `(the <type> <expr>)` plus `setq` assignments to variables declared via `(declare (type <type> ...))` or `(declare (<type> ...))` (`warnings-p = T`, `failure-p = T`).
-- **Diagnostic Query**: `(rucl::last-compile-warnings)` returns the list of diagnostic strings.
+- **CLISP + SLY Interactive REPL (`crates/rucl-repl`)**:
+  - Suspended-stack live debugger (`:bt`, `:u`/`:d`, `:l`, `:in`, `:r`, `:ret`, `:i`, `TRACE`, `STEP`, breakpoints, stickers) keeping live lexical & boxed cells inspectable/mutable.
+  - Built-in **Slynk/Swank TCP server** (`--slynk [port]`) compatible with Emacs SLY/SLIME.
+- **Time-Travel Recorder & JSON-RPC 2.0 MCP Server (`crates/rucl-vm/src/timeline.rs`, `crates/rucl-mcp`)**:
+  - Deterministic step recording (`trace_record`), `timeline_goto`, `timeline_step_back`, `timeline_step_forward`, `timeline_reverse_watch`, speculative `timeline_fork_and_replay`, `commit_branch`, and `discard_branch`.
+  - Span-preserving AST patcher (`patch_sexp`), live-VM linter (`lint_and_fix`), 5ms micro-fuzz contract verifier (`verify_contract`), `xref`, and `disassemble`.
 
 ---
 
-## 3. Core Images (`SB-EXT:SAVE-LISP-AND-DIE`)
+## 3. Production SBCL Compatibility & Standalone Toolchain
 
-- `(sb-ext:save-lisp-and-die path &key toplevel)` writes a `RUCLCORE` v1 binary delta image containing user packages (nicknames, use-lists, exports), global/special variables, compiled bytecode functions and macros, `(setf ...)` functions, `asdf_loaded` system names, current package, and an optional `:toplevel` entrypoint.
-- `Vm::load_core_file(path)` and `rucl --core <file>` restore the full VM state and invoke the saved `:toplevel` function.
-
----
-
-## 4. ASDF, UIOP & Quicklisp
-
-- `ASDF:DEFSYSTEM`, `ASDF:LOAD-SYSTEM` (with `:FORCE T`), `ASDF:COMPILE-SYSTEM`, `ASDF:TEST-SYSTEM`, `ASDF:OPERATE` / `ASDF:OOS` (`LOAD-OP`, `COMPILE-OP`, `TEST-OP`), `ASDF:SYSTEM-RELATIVE-PATHNAME`, `ASDF:SYSTEM-SOURCE-DIRECTORY`, and `QL:QUICKLOAD`.
-- Automatic mtime-checked `.fasl` caching on component loads, with fallback to source load if compilation fails.
-- Out-of-tree `.fasl` cache mirroring via `RUCL_FASL_CACHE` / `Vm::asdf_fasl_cache_dir` and `UIOP:COMPILE-FILE-PATHNAME*`.
+- **OS, Concurrency & FFI (`crates/rucl-vm/src/os_compat.rs`, `threads.rs`, `sbcl.rs`)**:
+  - Real `std::thread`-backed `SB-THREAD`, `SB-CONCURRENCY`, and `BORDEAUX-THREADS`/`BT`.
+  - `SB-EXT:RUN-PROGRAM`, `SB-POSIX`, `SB-BSD-SOCKETS` (`FD-STREAM`), `SB-GRAY` (`TRIVIAL-GRAY-STREAMS`), `SB-MOP` (`CLOSER-MOP`), `SB-CLTL2`, `SB-SPROF`, `SB-INTROSPECT`, `SB-SYS`, `SB-ALIEN`, and `CFFI`.
+- **`ruclo` Project Manager & Executables (`crates/ruclo`, `crates/rucl-cli`, `crates/rucl-vm/src/fasl.rs`)**:
+  - `SB-EXT:SAVE-LISP-AND-DIE :executable t` embeds compiled `RUCLCORE` payloads cleanly into runnable standalone executables.
+  - `rucl ruclo new|add|check|test|run|build|lock|install|update` manages `ruclo.toml`, `.asd`, and `ruclo.lock` end-to-end.
 
 ---
 
-## 5. Verification & Test Suites
+## 4. Benchmarks & Verification (Apple Silicon ARM64, `2026-11-28`)
+
+### Head-to-Head vs SBCL 2.6.9 (`./scripts/bench_vs_sbcl.sh`, median of 3 runs)
+
+| Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
+| :--- | ---: | ---: | ---: |
+| Gabriel + Fib + Rationals (`benches/gabriel_bench.lisp`) | 9.67 ms | 18.39 ms | 1.90x |
+| Wouldwork AI Planner (`benches/wouldwork_bench.lisp`) | 37.66 ms | 72.28 ms | 1.92x |
+| Real-World App Suite (`benches/realworld_app_bench.lisp`) | 24.47 ms | 79.06 ms | 3.23x |
+| Cold Start (`(+ 1 2)`) | 5.93 ms | 11.65 ms | 1.97x |
+| Ecosystem Suite (`benches/ecosystem_packages_bench.lisp`) | 166.55 ms | 66.02 ms | 0.40x |
+
+### Test & Lint Gates
 
 | Suite | Scope | Status |
 | :--- | :--- | :--- |
 | `make check` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| `make test-ansi` | ANSI X3.226-1994 compliance suite (`ansi_compliance.rs`) | 127 / 127 passing |
-| `compile_file_fasl.rs` | `.fasl` compile/load, arity/type checks, constant folding, `with-compilation-unit`, ASDF cache, out-of-tree cache, `save-lisp-and-die` | 11 / 11 passing |
-| `sbcl_differential.rs` | Differential oracle comparing RUCL vs SBCL 2.6.9 (control flow, closures, numeric tower, macros, `.fasl` roundtrip) | 2 / 2 passing |
-| `bytecode_and_jit.rs` | Tier-1 bytecode & Tier-2 ARM64 JIT suite | 17 / 17 passing |
-| `make test` | Full workspace unit + integration tests | 100% passing |
+| `make test-ansi` | ANSI X3.226-1994 compliance suite (`ansi_compliance.rs`) | 136 / 136 passing |
+| `quicklisp_top20_gate.rs` | Top-20 Quicklisp / SBCL idioms (Alexandria, Gray, Babel, MOP, CFFI, BT, Sockets, Sprof) | 4 / 4 passing |
+| `sbcl_differential.rs` | Live differential oracle vs SBCL 2.6.9 across tiers, CLOS, compiler, restarts & threads | 6 / 6 passing |
+| `launch_agent_debugger_gate.rs` | Full autonomous MCP JSON-RPC 2.0 time-travel debug/patch/replay/commit workflow | 1 / 1 passing (`< 50ms`) |
+| `make test` | Full 9-crate workspace unit & integration suite | 100% passing |
