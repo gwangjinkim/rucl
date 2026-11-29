@@ -34,20 +34,18 @@ Measured via `./scripts/bench_vs_sbcl.sh` (median of 3 whole-process invocations
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **9.67 ms** | 18.39 ms | **1.90x faster** |
-| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **37.66 ms** | 72.28 ms | **1.92x faster** |
-| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **24.47 ms** | 79.06 ms | **3.23x faster** |
-| **Cold Start (`(+ 1 2)`)** | **5.93 ms** | 11.65 ms | **1.97x faster** |
-| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`)* | 166.55 ms | 66.02 ms | 0.40x |
-
-*\*Note: `ecosystem_packages_bench.lisp` spawns full isolated OS worker VMs (`SB-THREAD` via `std::thread::spawn` + in-memory `RUCLCORE` snapshots) rather than sharing a single heap, so thread-spawn overhead dominates this specific script.*
+| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.41 ms** | 17.23 ms | **2.05x faster** |
+| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **37.42 ms** | 71.61 ms | **1.91x faster** |
+| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **34.74 ms** | 69.64 ms | **2.00x faster** |
+| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **26.56 ms** | 81.01 ms | **3.05x faster** |
+| **Cold Start (`(+ 1 2)`)** | **5.92 ms** | 12.11 ms | **2.04x faster** |
 
 **Core Microbenchmarks (`make bench`)**:
-- `10,000,000 cons + 76 minor GCs`: **7.93 ms** (**0.79 ns/cons**, `old_len: 304`)
-- `Gabriel TAK(18,12,6)` (63,609 calls, Tier-1 Bytecode): **250.17 µs** (**3.9 ns/call**)
-- `1,000,000 Loop Iterations` (Tier-1 Bytecode): **559.92 µs** (**0.56 ns/iter**)
-- `10,000 Heap Snapshot + Rollback cycles`: **1.224 s** (**122.4 µs/cycle**)
-- `50-fn module`: `COMPILE-FILE` = **701.7 µs**, `LOAD .lisp` = **410.5 µs**, `LOAD .fasl` = **71.2 µs** (**5.8x faster** than source load)
+- `10,000,000 cons + 76 minor GCs`: **7.86 ms** (**0.79 ns/cons**, `old_len: 304`)
+- `Gabriel TAK(18,12,6)` (63,609 calls, Tier-1 Bytecode): **270.3 µs** (**4.2 ns/call**)
+- `1,000,000 Loop Iterations` (Tier-1 Bytecode): **749.7 µs** (**0.75 ns/iter**)
+- `10,000 Heap Snapshot + Rollback cycles`: **1.241 s** (**124.1 µs/cycle**)
+- `50-fn module`: `COMPILE-FILE` = **689.6 µs**, `LOAD .lisp` = **415.6 µs**, `LOAD .fasl` = **68.6 µs** (**6.1x faster** than source load)
 
 ---
 

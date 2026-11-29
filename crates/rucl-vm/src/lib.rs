@@ -28,7 +28,7 @@ pub mod threads;
 pub mod timeline;
 use os_compat::{OsCompatIds, OsRuntimeState};
 pub use sbcl::FfiRegistry;
-use threads::{OsSyncRegistry, ProfilerState};
+use threads::{CachedCoreImage, OsSyncRegistry, PortableValue, ProfilerState};
 pub use bytecode::{BytecodeChunk, Op};
 pub use compiler_opt::{DeclaredFtype, InferredType, OptimizationNote, OptimizePolicy};
 pub use debug::{
@@ -100,6 +100,15 @@ impl LexicalEnv {
         for (s, cell) in self.vars.iter().rev() {
             if *s == sym {
                 return Some(*cell.borrow());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn lookup_var_cell(&self, sym: SymbolId) -> Option<&Rc<RefCell<Value>>> {
+        for (s, cell) in self.vars.iter().rev() {
+            if *s == sym {
+                return Some(cell);
             }
         }
         None
@@ -977,6 +986,20 @@ pub struct Vm {
     pub(crate) os_ids: OsCompatIds,
     /// Thread synchronization registry shared across parent and spawned worker VMs.
     pub(crate) sync_registry: Arc<OsSyncRegistry>,
+    /// Shared mutable captured lexical cell mapping: local `lexical_cells` idx -> shared registry cell id.
+    pub(crate) shared_lexical_cells: HashMap<u32, u64>,
+    /// Shared mutable Tier-0 lexical cell mapping: `Rc::as_ptr` -> `(Rc, shared registry cell id)`.
+    pub(crate) shared_env_cells: HashMap<usize, (Rc<RefCell<Value>>, u64)>,
+    /// Last synced value per shared cell id (local fast equality skip + portable equality check).
+    pub(crate) last_synced_cells: HashMap<u64, (Value, PortableValue)>,
+    /// Last synced value per special global symbol (dirty-only push).
+    pub(crate) last_synced_globals: HashMap<SymbolId, (Value, PortableValue)>,
+    /// Last observed `OsSyncRegistry::shared_globals_epoch`.
+    pub(crate) seen_globals_epoch: u64,
+    /// Last observed `OsSyncRegistry::shared_cells_epoch`.
+    pub(crate) seen_cells_epoch: u64,
+    /// Cached serialized `RUCLCORE` image keyed by `(core_image_fingerprint, core_epoch, bytes)`.
+    pub(crate) cached_core_image: Option<CachedCoreImage>,
     /// Statistical/call profiler state for `SB-SPROF` (`DEBUG_FLAG_PROFILE`).
     pub(crate) profiler: Rc<RefCell<ProfilerState>>,
     /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
@@ -1134,6 +1157,13 @@ impl Vm {
             os_state: Rc::new(RefCell::new(OsRuntimeState::default())),
             os_ids: OsCompatIds::default(),
             sync_registry,
+            shared_lexical_cells: HashMap::new(),
+            shared_env_cells: HashMap::new(),
+            last_synced_cells: HashMap::new(),
+            last_synced_globals: HashMap::new(),
+            seen_globals_epoch: 0,
+            seen_cells_epoch: 0,
+            cached_core_image: None,
             profiler: Rc::new(RefCell::new(ProfilerState::default())),
             ffi_meta: FfiRegistry::default(),
         };
