@@ -9,7 +9,7 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 - **Safe Rust Core (`Cargo.toml`)**: 9 workspace crates on Rust Edition 2024 with `unsafe_code = "forbid"` at workspace level (`rucl-jit` isolates executable JIT `mmap`/`mprotect` pages) and `clippy::all = "deny"`.
 - **Tagged 64-bit `Value` (`rucl-core`)**: 61-bit inline fixnums, Unicode chars, `NIL`/`T`/symbols, short inline strings (`<= 6` UTF-8 bytes), inline `f32`, heap `f64`, bignums, exact rationals, complex numbers, specialized vectors, hash tables, structs, CLOS instances with 24-bit inline `ClassId`, and closures.
 - **L2-Cache Nursery + Mark-Sweep Major GC (`rucl-core`, `rucl-vm`)**:
-  - Fast bump-allocated nursery with generational minor GC (`10,000,000 cons + 76 minor GCs` in `7.93 ms`, `0.79 ns/cons`).
+  - Fast bump-allocated nursery with generational minor GC (`10,000,000 cons + 76 minor GCs` in `7.86 ms`, `0.79 ns/cons`).
   - Full Major GC reclaiming old-gen conses, vectors/strings, heap numbers, CLOS instances, and unreachable closures/bytecode chunks; supports `SB-EXT:MAKE-WEAK-POINTER`, weak hash tables (`:weakness :key/:value/:key-or-value`), and `SB-EXT:FINALIZE`.
   - Complete `VmSnapshot` (`timeline.rs`) capturing heap, closures, bytecode chunks, CLOS classes, generics, lexical cells, and FFI buffers for agent branching and time travel.
 - **Three-Tier Execution (`rucl-vm`, `rucl-jit`)**:
@@ -33,7 +33,7 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 ## 3. Production SBCL Compatibility & Standalone Toolchain
 
 - **OS, Concurrency & FFI (`crates/rucl-vm/src/os_compat.rs`, `threads.rs`, `sbcl.rs`)**:
-  - Real `std::thread`-backed `SB-THREAD`, `SB-CONCURRENCY`, and `BORDEAUX-THREADS`/`BT`.
+  - Real `std::thread`-backed `SB-THREAD`, `SB-CONCURRENCY`, and `BORDEAUX-THREADS`/`BT` with a pooled worker VM runtime, fingerprinted `RUCLCORE` image cache, dirty-tracked globals, and cross-thread shared mutable lexical closure cells.
   - `SB-EXT:RUN-PROGRAM`, `SB-POSIX`, `SB-BSD-SOCKETS` (`FD-STREAM`), `SB-GRAY` (`TRIVIAL-GRAY-STREAMS`), `SB-MOP` (`CLOSER-MOP`), `SB-CLTL2`, `SB-SPROF`, `SB-INTROSPECT`, `SB-SYS`, `SB-ALIEN`, and `CFFI`.
 - **`ruclo` Project Manager & Executables (`crates/ruclo`, `crates/rucl-cli`, `crates/rucl-vm/src/fasl.rs`)**:
   - `SB-EXT:SAVE-LISP-AND-DIE :executable t` embeds compiled `RUCLCORE` payloads cleanly into runnable standalone executables.
@@ -41,17 +41,17 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 
 ---
 
-## 4. Benchmarks & Verification (Apple Silicon ARM64, `2026-11-28`)
+## 4. Benchmarks & Verification (Apple Silicon ARM64, `2026-11-29`)
 
 ### Head-to-Head vs SBCL 2.6.9 (`./scripts/bench_vs_sbcl.sh`, median of 3 runs)
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Gabriel + Fib + Rationals (`benches/gabriel_bench.lisp`) | 9.67 ms | 18.39 ms | 1.90x |
-| Wouldwork AI Planner (`benches/wouldwork_bench.lisp`) | 37.66 ms | 72.28 ms | 1.92x |
-| Real-World App Suite (`benches/realworld_app_bench.lisp`) | 24.47 ms | 79.06 ms | 3.23x |
-| Cold Start (`(+ 1 2)`) | 5.93 ms | 11.65 ms | 1.97x |
-| Ecosystem Suite (`benches/ecosystem_packages_bench.lisp`) | 166.55 ms | 66.02 ms | 0.40x |
+| Gabriel + Fib + Rationals (`benches/gabriel_bench.lisp`) | 8.41 ms | 17.23 ms | 2.05x |
+| Wouldwork AI Planner (`benches/wouldwork_bench.lisp`) | 37.42 ms | 71.61 ms | 1.91x |
+| Ecosystem Suite (`benches/ecosystem_packages_bench.lisp`) | 34.74 ms | 69.64 ms | 2.00x |
+| Real-World App Suite (`benches/realworld_app_bench.lisp`) | 26.56 ms | 81.01 ms | 3.05x |
+| Cold Start (`(+ 1 2)`) | 5.92 ms | 12.11 ms | 2.04x |
 
 ### Test & Lint Gates
 

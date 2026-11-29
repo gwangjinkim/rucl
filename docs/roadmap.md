@@ -75,7 +75,7 @@ Every milestone is developed on its own focused Git branch following TDD (`make 
   - `with-open-file`, `probe-file`, `load`, `compile-file`, deterministic `ruclo.lock` generation, and `RucloManifest::build_and_load_system` loading multi-file `.asd` systems into a live `Vm`.
 
 ## Phase 30: Native Safe-Rust Ecosystem Intrinsics (`crates/rucl-vm`)
-- [ ] **Branch `feat/p30-ecosystem-intrinsics`:**
+- [x] **Branch `feat/p30-ecosystem-intrinsics`:**
   - Native safe-Rust intrinsics for high-volume Quicklisp packages: `CL-BASE64`, `PARSE-NUMBER`, `CL-UTILITIES`, and `GEOHASH`.
   - Non-shadowing package isolation (`is_protected_intrinsic`) so loaded Lisp source code never clobbers fast native intrinsics.
   - Full ANSI/library condition compliance (`PARSE-ERROR`, `TYPE-ERROR`) and multi-value returns.

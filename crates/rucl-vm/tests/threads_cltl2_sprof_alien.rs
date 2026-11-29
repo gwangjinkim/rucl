@@ -270,3 +270,73 @@ fn upgraded_sb_sys_sb_alien_cffi_and_quicklisp_idiom_gate() {
         "((250 -6 50000 123456 -42) (11 31 7 T T T) (2 :BLUE 6 42 4 T \"rucl-ffi\" 5) T 21)"
     );
 }
+
+#[test]
+fn os_threads_share_mutable_lexical_cells_compile_and_interpret() {
+    for mode in [":COMPILE", ":INTERPRET"] {
+        let mut vm = Vm::new();
+        let code = format!(
+            r#"(progn
+                 (setq sb-ext:*evaluator-mode* {mode})
+                 (let ((lock (bt:make-lock "lex-lock"))
+                       (counter 0))
+                   (dotimes (j 20)
+                     (let ((th (bt:make-thread
+                                 (lambda ()
+                                   (bt:with-lock-held (lock)
+                                     (incf counter 1)))
+                                 :name "lex-seq-worker")))
+                       (bt:join-thread th)))
+                   counter))"#
+        );
+        let res = vm.eval_str(&code).unwrap();
+        assert_eq!(res.as_fixnum(), Some(20), "mode {mode} failed");
+    }
+}
+
+#[test]
+fn os_threads_concurrent_contention_on_shared_lexical_cell() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(let ((lock (bt:make-lock "conc-lex-lock"))
+                     (counter 0))
+                 (let ((workers
+                         (loop repeat 4
+                               collect (bt:make-thread
+                                        (lambda ()
+                                          (dotimes (i 25)
+                                            (bt:with-lock-held (lock)
+                                              (incf counter 1))))
+                                        :name "conc-lex-worker"))))
+                   (dolist (w workers)
+                     (bt:join-thread w))
+                   counter))"#,
+        )
+        .unwrap();
+    assert_eq!(res.as_fixnum(), Some(100));
+}
+
+#[test]
+fn worker_pool_invalidates_core_cache_on_redefinition_and_repeats_cleanly() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun helper-v1 () 10)
+                 (let ((r1 (bt:join-thread (bt:make-thread (lambda () (helper-v1))))))
+                   (defun helper-v1 () 99)
+                   (let ((r2 (bt:join-thread (bt:make-thread (lambda () (helper-v1)))))
+                         (lock (bt:make-lock "rep-lock"))
+                         (acc 0))
+                     (dotimes (i 50)
+                       (bt:join-thread
+                         (bt:make-thread
+                           (lambda ()
+                             (bt:with-lock-held (lock)
+                               (incf acc 1))))))
+                     (list r1 r2 acc))))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(10 99 50)");
+}

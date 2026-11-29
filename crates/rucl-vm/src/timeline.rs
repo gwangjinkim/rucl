@@ -516,6 +516,13 @@ impl Vm {
         self.next_method_stack.clear();
         self.active_handler_case_types.clear();
         self.debug_unwinding = false;
+        self.shared_lexical_cells.clear();
+        self.shared_env_cells.clear();
+        self.last_synced_cells.clear();
+        self.last_synced_globals.clear();
+        self.seen_globals_epoch = 0;
+        self.seen_cells_epoch = 0;
+        self.cached_core_image = None;
     }
 
     /// Compute structural world differences between current live VM and an earlier `VmSnapshot`.
