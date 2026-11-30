@@ -14033,15 +14033,19 @@ impl crate::Vm {
                     if pc + 8 < chunk.code.len()
                         && (1..=8).all(|k| !is_chunk_target[pc + k])
                         && matches!(chunk.code[pc + 1], Op::Consp)
+                        && matches!(chunk.code[pc + 2], Op::JumpIfNil(_))
                         && matches!(chunk.code[pc + 3], Op::GetLocal(c2) if c2 == cur_slot)
                         && matches!(chunk.code[pc + 4], Op::Car)
+                        && matches!(chunk.code[pc + 5], Op::PopSetLocal(vs) if vs != cur_slot)
                         && matches!(chunk.code[pc + 6], Op::GetLocal(c3) if c3 == cur_slot)
                         && matches!(chunk.code[pc + 7], Op::Cdr)
-                        && matches!(chunk.code[pc + 8], Op::PopSetLocal(c4) if c4 == cur_slot)
-                        && let Op::JumpIfNil(end_pc) = chunk.code[pc + 2]
-                        && let Op::PopSetLocal(var_slot) = chunk.code[pc + 5]
-                        && var_slot != cur_slot =>
+                        && matches!(chunk.code[pc + 8], Op::PopSetLocal(c4) if c4 == cur_slot) =>
                 {
+                    let (Op::JumpIfNil(end_pc), Op::PopSetLocal(var_slot)) =
+                        (chunk.code[pc + 2], chunk.code[pc + 5])
+                    else {
+                        unreachable!();
+                    };
                     let out_idx = out_ops.len();
                     out_ops.push(JitOp::ConsStep {
                         cur_slot,
@@ -14055,16 +14059,29 @@ impl crate::Vm {
                 Op::GetLocal(acc)
                     if pc + 9 < chunk.code.len()
                         && (1..=9).all(|k| !is_chunk_target[pc + k])
-                        && let Op::GetLocal(vec_a) = chunk.code[pc + 1]
-                        && let Op::GetLocal(idx) = chunk.code[pc + 2]
+                        && matches!(chunk.code[pc + 1], Op::GetLocal(_))
+                        && matches!(chunk.code[pc + 2], Op::GetLocal(_))
                         && matches!(chunk.code[pc + 3], Op::Aref)
-                        && let Op::GetLocal(vec_b) = chunk.code[pc + 4]
-                        && matches!(chunk.code[pc + 5], Op::GetLocal(i2) if i2 == idx)
+                        && matches!(chunk.code[pc + 4], Op::GetLocal(_))
+                        && matches!(chunk.code[pc + 5], Op::GetLocal(_))
                         && matches!(chunk.code[pc + 6], Op::Aref)
                         && matches!(chunk.code[pc + 7], Op::Mul2)
                         && matches!(chunk.code[pc + 8], Op::Add2)
-                        && matches!(chunk.code[pc + 9], Op::PopSetLocal(a2) if a2 == acc) =>
+                        && matches!(chunk.code[pc + 9], Op::PopSetLocal(a2) if a2 == acc)
+                        && {
+                            matches!(
+                                (chunk.code[pc + 2], chunk.code[pc + 5]),
+                                (Op::GetLocal(i1), Op::GetLocal(i2)) if i1 == i2
+                            )
+                        } =>
                 {
+                    let (Op::GetLocal(vec_a), Op::GetLocal(idx), Op::GetLocal(vec_b)) = (
+                        chunk.code[pc + 1],
+                        chunk.code[pc + 2],
+                        chunk.code[pc + 4],
+                    ) else {
+                        unreachable!();
+                    };
                     out_ops.push(JitOp::FusedArefMulAddLocal {
                         acc,
                         vec_a,

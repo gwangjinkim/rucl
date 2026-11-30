@@ -66,17 +66,21 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 | `HASH-TABLE-100K` | 5.09 ms | 3.12 ms | 0.61x |
 | `CLOS-DISPATCH-500K` | 8.31 ms | 4.34 ms | 0.52x |
 
-Geometric mean steady-state speed across all 8 kernels vs SBCL: **`0.62x`**.
+Geometric mean steady-state speed across all 8 kernels vs SBCL: **`0.62x`**. See [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md) for the source- and disassembly-level breakdown comparing SBCL 2.6.9 vs RUCL (`DFLOAT-LOOP-20M`, hash tables, vectors, CLOS, and cons traversal).
 
-### Test & Real-World Corpus Gates
+### Test & Real-World Corpus Gates (Tiers 1–6)
 
 | Suite | Scope | Status |
 | :--- | :--- | :--- |
 | `make check` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| `make test-ansi` | Internal ANSI X3.226-1994 suite (`ansi_compliance.rs`) | 147 / 147 passing |
+| `make test-ansi` | Internal ANSI X3.226-1994 suite (`ansi_compliance.rs`) | 147 / 147 passing (`aarch64` & `x86_64` Rosetta 2) |
 | `scripts/run_upstream_ansi_test.py --all` | Upstream Paul Dietz `ansi-test` (24 chapters) | `711/712` files OK, `18,332 / 21,907` (`83.7%`, `0` crashes) |
 | `scripts/run_real_quicklisp_matrix.py` | 10 unmodified upstream Quicklisp repos via ASDF | `9/10` loaded, `8/10` smoke PASS, `3` upstream test suites PASS |
 | `quicklisp_top20_gate.rs` | Top-20 Quicklisp / SBCL idioms | 4 / 4 passing |
 | `sbcl_differential.rs` | Live differential oracle vs SBCL 2.6.9 across tiers, CLOS, compiler, restarts & threads | 6 / 6 passing |
 | `launch_agent_debugger_gate.rs` | Full autonomous MCP JSON-RPC 2.0 time-travel debug/patch/replay/commit workflow | 1 / 1 passing |
+| `scripts/run_tier4_stress.py` (`--stress` & `--http`) | 10,000 Quicklisp request cycles across 5 Major-GC epochs + 4 Bordeaux-Threads CLOS workers + 200 HTTP loopback requests | `1.07s`, constant `157,772` old conses & `244` CLOS instances, `THREADS_OK`, `HTTP_LOOPBACK_OK count=200` |
+| `native_ffi_tier5.rs` (`dlopen`/`dlsym`) | Dynamic C ABI FFI against system `libsqlite3`, `libz`, `libc`, `libm` | 1 / 1 passing (`aarch64` & `x86_64` Rosetta 2) |
+| `scripts/run_tier5_sly_test.py` | Live `/opt/homebrew/bin/emacs --batch` TCP Slynk session + debugger inspection & recovery | All 9 Slynk RPC checks passing |
+| `x86_64-apple-darwin` Rosetta 2 | Live cross-compiled `x86_64` native JIT (`rucl-jit`), `ansi_compliance`, `bytecode_and_jit`, `native_ffi_tier5` | 100% passing (`7+4`, `147/147`, `20/20`, `1/1`) |
 | `make test` | Full 9-crate workspace unit & integration suite | 100% passing |

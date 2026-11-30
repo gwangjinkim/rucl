@@ -1,4 +1,4 @@
-name: RUCL Dual-Arch CI
+name: RUCL Tri-Target CI
 
 on:
   push:
@@ -16,12 +16,17 @@ jobs:
             arch: aarch64
           - os: ubuntu-latest
             arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install native C libraries (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev zlib1g-dev
       - name: Typecheck & Clippy
         run: make check
       - name: Workspace Unit & Integration Tests
@@ -30,3 +35,5 @@ jobs:
         run: make test-ansi
       - name: Architecture-Specific JIT Parity Tests
         run: cargo test -p rucl-jit
+      - name: Native Shared-Library CFFI Gate (Tier 5)
+        run: cargo test -p rucl-vm --test native_ffi_tier5
