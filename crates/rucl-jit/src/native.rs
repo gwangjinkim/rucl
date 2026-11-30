@@ -367,6 +367,12 @@ pub enum JitOp {
     SetElem(u8),
     FillPointer,
     InstanceSlotGet(u16),
+    ClosSlotRead {
+        slot_idx: u16,
+        expected_cid0: u32,
+        expected_cid1: u32,
+        sym_raw: u32,
+    },
     InstanceSlotSet {
         slot_idx: u16,
         expected_cid: u32,
@@ -567,6 +573,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Consp
         | JitOp::Listp
         | JitOp::InstanceSlotGet(_)
+        | JitOp::ClosSlotRead { .. }
         | JitOp::InstanceOfP(_)
         | JitOp::JumpIfNil(_)
         | JitOp::JumpIfTruthy(_)
@@ -846,6 +853,7 @@ fn run_forward_masks(
             }
             JitOp::BindMV1
             | JitOp::InstanceSlotGet(_)
+        | JitOp::ClosSlotRead { .. }
             | JitOp::InstanceOfP(_)
             | JitOp::Not
             | JitOp::Consp
@@ -1409,6 +1417,7 @@ pub fn verify_layout_with_declared(
             | JitOp::FillPointer
             | JitOp::Nreverse
             | JitOp::InstanceSlotGet(_)
+        | JitOp::ClosSlotRead { .. }
             | JitOp::InstanceOfP(_)
             | JitOp::Zerop
             | JitOp::Minusp

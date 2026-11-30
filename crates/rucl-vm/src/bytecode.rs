@@ -3961,10 +3961,30 @@ impl Vm {
         match op {
             RmwOp::Set(val_expr) => {
                 self.compile_expr(val_expr, chunk, scope, macro_env)?;
-                let val_slot = scope.stack_depth - 1;
-                self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
-                chunk.emit(Op::TrimLocals(base_depth));
-                scope.stack_depth = base_depth + 1;
+                match &plan {
+                    PlacePlan::Elem { kind, .. } if sub_slots.len() == 2 => {
+                        chunk.emit(Op::SetElem(*kind));
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    PlacePlan::Gethash { .. } if sub_slots.len() == 2 => {
+                        chunk.emit(Op::SetGethash);
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    PlacePlan::Car { is_car, .. } if sub_slots.len() == 1 => {
+                        chunk.emit(if *is_car { Op::SetCar } else { Op::SetCdr });
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    PlacePlan::SlotValue { .. } if sub_slots.len() == 2 => {
+                        chunk.emit(Op::SetSlotDynamic);
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    _ => {
+                        let val_slot = scope.stack_depth - 1;
+                        self.emit_write_planned_place(&plan, &sub_slots, val_slot, chunk, scope);
+                        chunk.emit(Op::TrimLocals(base_depth));
+                        scope.stack_depth = base_depth + 1;
+                    }
+                }
             }
             RmwOp::Add(delta_opt) => {
                 self.emit_read_planned_place(&plan, &sub_slots, chunk, scope);
@@ -13545,6 +13565,60 @@ impl crate::Vm {
         }
     }
 
+    fn detect_clos_reader_slot(&self, gf_tgt: &GfTargets) -> Option<u16> {
+        if !self.changed_instance_classes.is_empty() || gf_tgt.count == 0 {
+            return None;
+        }
+        let cl_pkg = self.heap.symbols.cl_pkg;
+        let mut common_slot: Option<u16> = None;
+        for &(cid, callee_bc) in &gf_tgt.pairs[..gf_tgt.count] {
+            let chunk = self.bytecode_chunks.get(callee_bc as usize)?;
+            if chunk.arity != 1 || chunk.param_spec.is_some() || chunk.code.len() != 4 {
+                return None;
+            }
+            let Op::GetLocal(0) = chunk.code[0] else {
+                return None;
+            };
+            let Op::Const(c_idx) = chunk.code[1] else {
+                return None;
+            };
+            let Op::CallGlobal {
+                sym: sv_sym,
+                argc: 2,
+            } = chunk.code[2]
+            else {
+                return None;
+            };
+            if !matches!(chunk.code[3], Op::Return) {
+                return None;
+            }
+            let sv_info = self.heap.symbols.get(sv_sym);
+            if sv_info.package != cl_pkg || sv_info.name != "SLOT-VALUE" {
+                return None;
+            }
+            let slot_sym_raw = chunk.consts.get(c_idx as usize)?.as_symbol_raw()?;
+            let slot_sym = SymbolId(slot_sym_raw);
+            let cls = self.classes.get(cid as usize)?;
+            let slot_idx = cls.slots.iter().position(|(sn, _, _)| *sn == slot_sym)?;
+            if cls
+                .slot_class_owner
+                .get(slot_idx)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                return None;
+            }
+            let idx_u16 = u16::try_from(slot_idx).ok()?;
+            match common_slot {
+                None => common_slot = Some(idx_u16),
+                Some(prev) if prev == idx_u16 => {}
+                Some(_) => return None,
+            }
+        }
+        common_slot
+    }
+
     fn pick_gf_targets(&mut self, gf_idx: u32, argc: u8) -> Option<GfTargets> {
         let mut raw_targets: Vec<(u32, Value)> = Vec::with_capacity(2);
         let gf_epoch = {
@@ -13967,6 +14041,24 @@ impl crate::Vm {
                     && let Some((3, gf_idx)) = fn_val.as_function()
                     && let Some(gf_tgt) = self.pick_gf_targets(gf_idx, argc)
                 {
+                    if cfg!(target_arch = "aarch64")
+                        && argc == 1
+                        && let Some(slot_idx) = self.detect_clos_reader_slot(&gf_tgt)
+                    {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
+                        merge_gfs(&mut gfs, &[(gf_idx, gf_tgt.epoch)]);
+                        out_ops.push(JitOp::ClosSlotRead {
+                            slot_idx,
+                            expected_cid0: gf_tgt.pairs[0].0,
+                            expected_cid1: if gf_tgt.count > 1 {
+                                gf_tgt.pairs[1].0
+                            } else {
+                                u32::MAX
+                            },
+                            sym_raw: sym.0,
+                        });
+                        continue;
+                    }
                     let mut all_ok = true;
                     for &(_, callee_bc) in &gf_tgt.pairs[..gf_tgt.count] {
                         if !self.compile_and_merge_jit_callee(

@@ -57,16 +57,16 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 
 | Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `FIB-35` | 39.33 ms | 59.24 ms | **1.51x** |
-| `TAK-200` | 15.84 ms | 16.66 ms | **1.05x** |
-| `FIXNUM-LOOP-50M` | 40.45 ms | 40.12 ms | **0.99x** |
-| `DFLOAT-LOOP-20M` (boxed scalar `f64`) | 151.89 ms | 13.17 ms | 0.09x (11.5x slower) |
-| `CONS-TRAV-5M` | 6.24 ms | 5.32 ms | 0.85x |
-| `VECTOR-SIEVE-100K` | 5.37 ms | 3.22 ms | 0.60x |
-| `HASH-TABLE-100K` | 5.09 ms | 3.12 ms | 0.61x |
-| `CLOS-DISPATCH-500K` | 8.31 ms | 4.34 ms | 0.52x |
+| `CLOS-DISPATCH-500K` | 1.69 ms | 4.39 ms | **2.60x** |
+| `FIB-35` | 39.89 ms | 59.99 ms | **1.50x** |
+| `TAK-200` | 15.89 ms | 16.83 ms | **1.06x** |
+| `FIXNUM-LOOP-50M` | 40.84 ms | 40.34 ms | **0.99x** |
+| `CONS-TRAV-5M` | 6.36 ms | 5.31 ms | 0.83x |
+| `VECTOR-SIEVE-100K` | 5.28 ms | 3.19 ms | 0.60x |
+| `HASH-TABLE-100K` | 5.28 ms | 2.79 ms | 0.53x |
+| `DFLOAT-LOOP-20M` (unboxed `D8`–`D15`) | 37.60 ms | 13.27 ms | 0.35x (2.8x slower; 4.0x faster than boxed) |
 
-Geometric mean steady-state speed across all 8 kernels vs SBCL: **`0.62x`**. See [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md) for the source- and disassembly-level breakdown comparing SBCL 2.6.9 vs RUCL (`DFLOAT-LOOP-20M`, hash tables, vectors, CLOS, and cons traversal).
+Geometric mean steady-state speed across all 8 kernels vs SBCL: **`0.89x`**. See [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md) for the source- and disassembly-level breakdown comparing SBCL 2.6.9 vs RUCL (`DFLOAT-LOOP-20M`, hash tables, vectors, CLOS, and cons traversal).
 
 ### Test & Real-World Corpus Gates (Tiers 1–6)
 
