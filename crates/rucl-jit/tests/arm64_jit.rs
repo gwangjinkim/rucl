@@ -1,3 +1,5 @@
+#![cfg(target_arch = "aarch64")]
+
 use rucl_core::Value;
 use rucl_jit::{JitCmp, JitOp, JitProgram, compile_jit};
 
@@ -1052,7 +1054,7 @@ fn jit_large_frame_over_60_slots() {
 
 #[test]
 fn jit_inline_aref_schar_length_and_set_elem_fast_paths() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, JitVecDesc, host_op};
 
     struct CountedHost {
@@ -2394,7 +2396,7 @@ fn inline_clear_mv_bind_mv_1_and_nursery_set_car_cdr() {
 
 #[test]
 fn jit_indirect_closure_dispatch_and_ctx_save_restore() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
 
     struct ClosureHost {
@@ -2540,7 +2542,7 @@ fn jit_indirect_closure_dispatch_and_ctx_save_restore() {
 
 #[test]
 fn inline_lexical_cells_and_upvals() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
 
     struct UpvalHost {
@@ -2650,7 +2652,7 @@ fn inline_lexical_cells_and_upvals() {
 
 #[test]
 fn jit_2arg_batch_and_inline_str_eq2() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{JitHost, JitHostCallResult, JitRuntimeCtx, host_op};
 
     struct StrBatchHost {
@@ -2893,7 +2895,7 @@ fn jit_nth_and_last1_fast_path() {
 
 #[test]
 fn jit_safety_zero_elides_fixnum_tag_checks() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{JitHostCallResult, JitRuntimeCtx, compile_jit_with_opts};
 
     struct NoHost;
@@ -2941,7 +2943,7 @@ fn jit_safety_zero_elides_fixnum_tag_checks() {
 
 #[test]
 fn jit_return_type_derivation_known_host_ops() {
-    use rucl_core::Value;
+use rucl_core::Value;
     use rucl_jit::{host_op, verify_layout};
 
     let prog = JitProgram {

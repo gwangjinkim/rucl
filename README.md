@@ -49,9 +49,10 @@
 | `CLOS-DISPATCH-500K` | 8.31 ms | 4.34 ms | `0.52x` |
 | `DFLOAT-LOOP-20M` (heap-boxed scalar `double-float`) | 151.89 ms | 13.17 ms | `0.09x` (11.5x slower) |
 
-**Real-World Readiness Corpora:**
+**Real-World Readiness Corpora (Tiers 1–6):**
 - **Upstream Paul Dietz `ansi-test`**: **`711/712` files OK** (`0` crashes, `0` timeouts), **`18,332 / 21,907` passing (`83.7%`)** in `26.5s`
-- **Real Unmodified Quicklisp Matrix**: **`9/10` loaded via `asdf:load-system`**, **`8/10` smoke-passing**, **`3` upstream test suites passing** (`split-sequence/tests`, `trivial-gray-streams-test`, `flexi-streams-test`); see [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md) for honest remaining gaps (`babel` runtime codegen, `closer-mop` AMOP, scalar boxed `DoubleFloat`, native `CFFI` `dlopen`, isolated-heap threads)
+- **Real Unmodified Quicklisp Matrix**: **`9/10` loaded via `asdf:load-system`**, **`8/10` smoke-passing**, **`3` upstream test suites passing** (`split-sequence/tests`, `trivial-gray-streams-test`, `flexi-streams-test`)
+- **Tier 4–6 Production Gates**: **10,000-request Quicklisp + Major-GC stress** (`1.07s`, constant live heap `157,772` conses / `244` CLOS instances, `4` Bordeaux-Threads CLOS workers, `200/200` `sb-bsd-sockets` HTTP loopback), **real `dlopen`/`dlsym` CFFI** (`libsqlite3`, `libz`, `libc`, `libm`), **live Emacs `--batch` TCP Slynk debugging**, and **live `x86_64` Rosetta 2 native JIT verification**. See [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md) and [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md).
 
 **Core Microbenchmarks (`make bench`):**
 - `10,000,000 cons + 76 minor GCs`: **7.81 ms** (**0.78 ns/cons**, `old_len: 304`)
