@@ -481,11 +481,18 @@ impl AbstractState {
         if slot >= self.locals.len() {
             self.locals.resize(slot + 1, InferredType::Any);
         }
-        self.locals[slot] = ty;
+        self.locals[slot] = ty.clone();
+        if slot < self.stack.len() {
+            self.stack[slot] = ty;
+        }
     }
 
     fn local_ty(&self, slot: usize) -> InferredType {
-        self.locals.get(slot).cloned().unwrap_or(InferredType::Any)
+        if slot < self.stack.len() {
+            self.stack[slot].clone()
+        } else {
+            self.locals.get(slot).cloned().unwrap_or(InferredType::Any)
+        }
     }
 }
 

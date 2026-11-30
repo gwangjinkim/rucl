@@ -30,22 +30,35 @@
 
 ## Observed Performance (Apple Silicon ARM64, Release Build vs SBCL 2.6.9)
 
-Measured via `./scripts/bench_vs_sbcl.sh` (median of 3 whole-process invocations):
+### End-to-End Script Runs (`./scripts/bench_vs_sbcl.sh`, median of 3 runs)
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.41 ms** | 17.23 ms | **2.05x faster** |
-| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **37.42 ms** | 71.61 ms | **1.91x faster** |
-| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **34.74 ms** | 69.64 ms | **2.00x faster** |
-| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **26.56 ms** | 81.01 ms | **3.05x faster** |
-| **Cold Start (`(+ 1 2)`)** | **5.92 ms** | 12.11 ms | **2.04x faster** |
+| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.58 ms** | 16.94 ms | **1.97x faster** |
+| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **37.83 ms** | 71.65 ms | **1.89x faster** |
+| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **35.71 ms** | 66.34 ms | **1.86x faster** |
+| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **25.85 ms** | 78.97 ms | **3.05x faster** |
+| **Cold Start (`(+ 1 2)`)** | **6.14 ms** | 13.11 ms | **2.14x faster** |
 
-**Core Microbenchmarks (`make bench`)**:
-- `10,000,000 cons + 76 minor GCs`: **7.86 ms** (**0.79 ns/cons**, `old_len: 304`)
-- `Gabriel TAK(18,12,6)` (63,609 calls, Tier-1 Bytecode): **270.3 µs** (**4.2 ns/call**)
-- `1,000,000 Loop Iterations` (Tier-1 Bytecode): **749.7 µs** (**0.75 ns/iter**)
-- `10,000 Heap Snapshot + Rollback cycles`: **1.241 s** (**124.1 µs/cycle**)
-- `50-fn module`: `COMPILE-FILE` = **689.6 µs**, `LOAD .lisp` = **415.6 µs**, `LOAD .fasl` = **68.6 µs** (**6.1x faster** than source load)
+### Pure In-Process Steady-State Compute (`./scripts/bench_steady_state_vs_sbcl.sh`, excl. startup & compile)
+
+| Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
+| :--- | ---: | ---: | ---: |
+| `FIB-35` / `TAK-200` / `FIXNUM-LOOP-50M` | 39.33 / 15.84 / 40.45 | 59.24 / 16.66 / 40.12 | **1.51x / 1.05x / 0.99x** |
+| `CONS-TRAV-5M` / `VECTOR-SIEVE-100K` / `HASH-TABLE-100K` | 6.24 / 5.37 / 5.09 | 5.32 / 3.22 / 3.12 | `0.85x / 0.60x / 0.61x` |
+| `CLOS-DISPATCH-500K` | 8.31 ms | 4.34 ms | `0.52x` |
+| `DFLOAT-LOOP-20M` (heap-boxed scalar `double-float`) | 151.89 ms | 13.17 ms | `0.09x` (11.5x slower) |
+
+**Real-World Readiness Corpora:**
+- **Upstream Paul Dietz `ansi-test`**: **`711/712` files OK** (`0` crashes, `0` timeouts), **`18,332 / 21,907` passing (`83.7%`)** in `26.5s`
+- **Real Unmodified Quicklisp Matrix**: **`9/10` loaded via `asdf:load-system`**, **`8/10` smoke-passing**, **`3` upstream test suites passing** (`split-sequence/tests`, `trivial-gray-streams-test`, `flexi-streams-test`); see [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md) for honest remaining gaps (`babel` runtime codegen, `closer-mop` AMOP, scalar boxed `DoubleFloat`, native `CFFI` `dlopen`, isolated-heap threads)
+
+**Core Microbenchmarks (`make bench`):**
+- `10,000,000 cons + 76 minor GCs`: **7.81 ms** (**0.78 ns/cons**, `old_len: 304`)
+- `Gabriel TAK(18,12,6)` (63,609 calls, Tier-1 Bytecode): **325.2 µs** (**5.1 ns/call**)
+- `1,000,000 Loop Iterations` (Tier-1 Bytecode): **834.6 µs** (**0.83 ns/iter**)
+- `10,000 Heap Snapshot + Rollback cycles`: **1.370 s** (**137.0 µs/cycle**)
+- `50-fn module`: `COMPILE-FILE` = **781.7 µs**, `LOAD .lisp` = **445.0 µs**, `LOAD .fasl` = **77.9 µs** (**5.7x faster** than source load)
 
 ---
 

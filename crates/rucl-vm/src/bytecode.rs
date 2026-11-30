@@ -13384,6 +13384,12 @@ fn try_splice_pure_expr_inline(
     true
 }
 
+struct GfTargets {
+    pairs: [(u32, u32); 2],
+    count: usize,
+    epoch: u64,
+}
+
 /// Splice lowered acyclic callee ops inline into `out_ops`, shifting locals by `base`,
 /// rewriting `Return` to `TrimLocals(base)` + exit branch, and relocating internal branches.
 fn splice_inlined_jit_ops(sub_ops: &[JitOp], base: u16, out_ops: &mut Vec<JitOp>) -> Option<()> {
@@ -13538,41 +13544,85 @@ impl crate::Vm {
         }
     }
 
-    fn pick_monomorphic_gf1_target(&mut self, gf_idx: u32) -> Option<(u32, u32, u64)> {
-        let candidate = {
+    fn pick_gf_targets(&mut self, gf_idx: u32, argc: u8) -> Option<GfTargets> {
+        let mut raw_targets: Vec<(u32, Value)> = Vec::with_capacity(2);
+        let gf_epoch = {
             let gf = &self.generics[gf_idx as usize];
-            if gf.has_eql_specializers || gf.max_spec_len > 1 {
+            let only_arg0_specialized = !gf.methods.is_empty()
+                && gf.methods.iter().all(|m| {
+                    m.specializers.len() <= usize::from(argc)
+                        && m.specializers
+                            .get(1..)
+                            .is_none_or(|rest| rest.iter().all(Option::is_none))
+                });
+            if gf.has_eql_specializers || !only_arg0_specialized || gf.method_combination.is_some() {
                 return None;
             }
-            let cached = gf.dispatch_cache.iter().rev().find_map(|entry| {
-                if entry.key_len == 1
+            for entry in gf.dispatch_cache.iter().rev() {
+                if entry.key_len >= 1
                     && entry.key[0] != u32::MAX
                     && let crate::CachedDispatch::SinglePrimary(m_fn) = entry.plan
+                    && !raw_targets.iter().any(|&(c, _)| c == entry.key[0])
                 {
-                    Some((entry.key[0], m_fn, gf.gf_epoch))
-                } else {
-                    None
+                    raw_targets.push((entry.key[0], m_fn));
+                    if raw_targets.len() == 2 {
+                        break;
+                    }
                 }
-            });
-            cached.or_else(|| {
-                if gf.methods.len() == 1
-                    && gf.methods[0].qualifier == crate::MethodQualifier::Primary
-                    && gf.methods[0].specializers.len() == 1
-                    && let Some(req_cid) = gf.methods[0].specializers[0]
-                {
-                    Some((req_cid.0, gf.methods[0].closure, gf.gf_epoch))
-                } else {
-                    None
+            }
+            if raw_targets.len() < 2
+                && gf.methods.iter().all(|m| {
+                    m.qualifier == crate::MethodQualifier::Primary
+                        && m.specializers.first().copied().flatten().is_some()
+                })
+            {
+                for m in &gf.methods {
+                    if let Some(req_cid) = m.specializers.first().copied().flatten()
+                        && !raw_targets.iter().any(|&(c, _)| c == req_cid.0)
+                    {
+                        raw_targets.push((req_cid.0, m.closure));
+                        if raw_targets.len() == 2 {
+                            break;
+                        }
+                    }
                 }
-            })
-        }?;
-        let callee_bc = self.resolve_direct_bc_idx(candidate.1)?;
-        let _ = u16::try_from(callee_bc).ok()?;
-        let (c_min, c_max) = jit_min_max_arity(&self.bytecode_chunks[callee_bc as usize])?;
-        if c_min <= 1 && c_max == 1 {
-            Some((candidate.0, callee_bc, candidate.2))
-        } else {
+                if raw_targets.len() == 1 && gf.methods.len() == 1 {
+                    let base_cid = rucl_core::ClassId(raw_targets[0].0);
+                    let m_fn = raw_targets[0].1;
+                    for cls in &self.classes {
+                        if cls.id != base_cid && cls.cpl.contains(&base_cid) {
+                            raw_targets.push((cls.id.0, m_fn));
+                            break;
+                        }
+                    }
+                }
+            }
+            gf.gf_epoch
+        };
+        if raw_targets.is_empty() {
+            return None;
+        }
+        let mut resolved = [(u32::MAX, 0_u32); 2];
+        let mut count = 0usize;
+        for &(cid, m_fn) in raw_targets.iter().take(2) {
+            let callee_bc = self.resolve_direct_bc_idx(m_fn)?;
+            if u16::try_from(callee_bc).is_err() {
+                continue;
+            }
+            let (c_min, c_max) = jit_min_max_arity(&self.bytecode_chunks[callee_bc as usize])?;
+            if c_min <= u16::from(argc) && u16::from(argc) <= c_max {
+                resolved[count] = (cid, callee_bc);
+                count += 1;
+            }
+        }
+        if count == 0 {
             None
+        } else {
+            Some(GfTargets {
+                pairs: resolved,
+                count,
+                epoch: gf_epoch,
+            })
         }
     }
 
@@ -13912,27 +13962,43 @@ impl crate::Vm {
                         continue;
                     }
                 }
-                if argc == 1
+                if (1..=8).contains(&argc)
                     && let Some((3, gf_idx)) = fn_val.as_function()
-                    && let Some((expected_cid, callee_bc, gf_epoch)) =
-                        self.pick_monomorphic_gf1_target(gf_idx)
+                    && let Some(gf_tgt) = self.pick_gf_targets(gf_idx, argc)
                 {
-                    let compiled = self.compile_and_merge_jit_callee(
-                        callee_bc,
-                        visiting,
-                        &mut callees,
-                        &mut gfs,
-                        &mut uses_cons,
-                        &mut uses_floats,
-                    );
-                    if compiled {
+                    let mut all_ok = true;
+                    for &(_, callee_bc) in &gf_tgt.pairs[..gf_tgt.count] {
+                        if !self.compile_and_merge_jit_callee(
+                            callee_bc,
+                            visiting,
+                            &mut callees,
+                            &mut gfs,
+                            &mut uses_cons,
+                            &mut uses_floats,
+                        ) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
                         merge_callees(&mut callees, &[(sym, fn_val)]);
-                        merge_gfs(&mut gfs, &[(gf_idx, gf_epoch)]);
+                        merge_gfs(&mut gfs, &[(gf_idx, gf_tgt.epoch)]);
                         uses_cons = true;
                         uses_floats = true;
-                        out_ops.push(JitOp::CallGeneric1 {
-                            expected_cid,
-                            callee_bc: callee_bc as u16,
+                        out_ops.push(JitOp::CallGeneric {
+                            argc,
+                            expected_cid0: gf_tgt.pairs[0].0,
+                            callee_bc0: gf_tgt.pairs[0].1 as u16,
+                            expected_cid1: if gf_tgt.count > 1 {
+                                gf_tgt.pairs[1].0
+                            } else {
+                                u32::MAX
+                            },
+                            callee_bc1: if gf_tgt.count > 1 {
+                                gf_tgt.pairs[1].1 as u16
+                            } else {
+                                0
+                            },
                             sym_raw: sym.0,
                         });
                         continue;
