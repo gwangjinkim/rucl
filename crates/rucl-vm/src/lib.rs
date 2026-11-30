@@ -427,6 +427,7 @@ pub struct ActiveRestart {
     pub unwinds: bool,
     pub func: Value,
     pub test_fn: Option<Value>,
+    pub associated_conditions: Vec<Value>,
 }
 
 /// Machine-readable ANSI Common Lisp Condition & Restart payload.
@@ -829,6 +830,8 @@ pub struct Vm {
     pub active_restarts: Vec<RestartOption>,
     /// Active dynamic restart stack with invocation targets (`restart-case`, `restart-bind`, `with-simple-restart`).
     pub restart_stack: Vec<ActiveRestart>,
+    /// Floor into `restart_stack` when `restart-case` wraps a direct `signal`/`error`/`cerror`/`warn`.
+    pub(crate) pending_restart_assoc: Option<usize>,
     /// Active dynamic condition handlers (`handler-bind`).
     pub handler_stack: Vec<ActiveHandler>,
     next_restart_id: u64,
@@ -1065,6 +1068,7 @@ impl Vm {
                 },
             ],
             restart_stack: Vec::new(),
+            pending_restart_assoc: None,
             handler_stack: Vec::new(),
             next_restart_id: 1,
             eval_depth: 0,
@@ -6629,18 +6633,34 @@ impl Vm {
         rep: &mut ConditionReport,
         start_floor: usize,
     ) -> Result<(), ControlSignal> {
+        let cond_val = self.condition_value_for_report(rep);
+        if rep.instance == Value::UNBOUND {
+            rep.instance = cond_val;
+        }
+        if let Some(floor) = self.pending_restart_assoc.take() {
+            for r in self.restart_stack.iter_mut().skip(floor) {
+                r.associated_conditions.push(cond_val);
+            }
+        }
         if rep.handlers_invoked || self.handler_stack.len() <= start_floor {
             return Ok(());
         }
-        rep.handlers_invoked = true;
-        let cond_val = self.condition_value_for_report(rep);
+        if start_floor == 0 {
+            rep.handlers_invoked = true;
+        }
         let mut idx = self.handler_stack.len();
         while idx > start_floor {
             idx -= 1;
             let handler = self.handler_stack[idx].clone();
             if self.condition_matches_type(rep, handler.type_spec)? {
+                // Temporarily hide this handler and any deeper frames while executing it so
+                // re-signaling a condition from inside the handler propagates outward instead
+                // of re-entering the same handler indefinitely.
+                let hidden = self.handler_stack.split_off(idx);
                 let mut tmp_env = LexicalEnv::new();
-                let _ = self.apply_function(handler.func, &[cond_val], &mut tmp_env)?;
+                let call_res = self.apply_function(handler.func, &[cond_val], &mut tmp_env);
+                self.handler_stack.extend(hidden);
+                let _ = call_res?;
             }
         }
         Ok(())
@@ -6705,6 +6725,15 @@ impl Vm {
     }
 
     fn restart_visible(&mut self, r: &ActiveRestart, cond: Option<Value>) -> bool {
+        if let Some(c) = cond
+            && !r.associated_conditions.is_empty()
+            && !r
+                .associated_conditions
+                .iter()
+                .any(|&ac| self.values_eql(ac, c))
+        {
+            return false;
+        }
         let Some(test_fn) = r.test_fn else {
             return true;
         };
@@ -6864,43 +6893,44 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
         let saved_len = self.handler_stack.len();
+        let mut evaluated_clauses = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let parts = self
                 .heap
                 .list_to_vec(binding)
                 .map_err(|m| self.make_error("PROGRAM-ERROR", &m, binding))?;
             if parts.len() != 2 {
-                self.handler_stack.truncate(saved_len);
                 return Err(self.make_error(
                     "PROGRAM-ERROR",
                     "HANDLER-BIND clause must be (type handler-form)",
                     binding,
                 ));
             }
-            let fn_val = match self.eval(parts[1], env) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.handler_stack.truncate(saved_len);
-                    return Err(e);
-                }
-            };
-            self.handler_stack.push(ActiveHandler {
+            let fn_val = self.eval(parts[1], env)?;
+            evaluated_clauses.push(ActiveHandler {
                 type_spec: parts[0],
                 func: fn_val,
             });
         }
+        // Push in reverse order so `.rev()` searches clauses left-to-right within one `handler-bind`.
+        for h in evaluated_clauses.into_iter().rev() {
+            self.handler_stack.push(h);
+        }
         let res = self.eval_body(&args[1..], env);
-        let final_res = match res {
-            Err(ControlSignal::Condition(mut rep)) if !rep.handlers_invoked => {
-                match self.invoke_dynamic_handlers(&mut rep, saved_len) {
-                    Ok(()) => Err(ControlSignal::Condition(rep)),
-                    Err(sig) => Err(sig),
+        let my_handlers = self.handler_stack.split_off(saved_len);
+        match res {
+            Err(ControlSignal::Condition(rep)) if !rep.handlers_invoked => {
+                let cond_val = self.condition_value_for_report(&rep);
+                for handler in my_handlers.iter().rev() {
+                    if self.condition_matches_type(&rep, handler.type_spec)? {
+                        let mut tmp_env = LexicalEnv::new();
+                        let _ = self.apply_function(handler.func, &[cond_val], &mut tmp_env)?;
+                    }
                 }
+                Err(ControlSignal::Condition(rep))
             }
             other => other,
-        };
-        self.handler_stack.truncate(saved_len);
-        final_res
+        }
     }
 
     fn eval_restart_case(
@@ -6977,10 +7007,19 @@ impl Vm {
                     unwinds: true,
                     func: closure_val,
                     test_fn,
+                    associated_conditions: Vec::new(),
                 });
             }
         }
+        let assoc_floor = if self.restart_case_signals_directly(args[0], env) {
+            Some(saved_stack_len)
+        } else {
+            None
+        };
+        let prev_pending = self.pending_restart_assoc;
+        self.pending_restart_assoc = assoc_floor;
         let mut res = self.eval(args[0], env);
+        self.pending_restart_assoc = prev_pending;
         if matches!(
             res,
             Err(ControlSignal::Condition(ref rep)) if !rep.handlers_invoked
@@ -7009,6 +7048,30 @@ impl Vm {
             }
             other => other,
         }
+    }
+
+    fn restart_case_signals_directly(&mut self, mut expr: Value, env: &mut LexicalEnv) -> bool {
+        for _ in 0..16 {
+            let Ok((expanded, did)) = self.macroexpand_1_step(expr, env) else {
+                break;
+            };
+            expr = expanded;
+            if !did {
+                break;
+            }
+        }
+        let Some(cid) = expr.as_cons() else {
+            return false;
+        };
+        let Some(sr) = self.heap.conses.car(cid).as_symbol_raw() else {
+            return false;
+        };
+        let sym = SymbolId(sr);
+        self.heap.symbols.get(sym).package == self.heap.symbols.cl_pkg
+            && matches!(
+                self.heap.symbols.name(sym),
+                "SIGNAL" | "ERROR" | "CERROR" | "WARN"
+            )
     }
 
     fn eval_restart_bind(
@@ -7085,6 +7148,7 @@ impl Vm {
                 unwinds: false,
                 func,
                 test_fn,
+                associated_conditions: Vec::new(),
             });
         }
         let res = self.eval_body(&args[1..], env);
@@ -7155,6 +7219,7 @@ impl Vm {
             unwinds: true,
             func: Value::NIL,
             test_fn: None,
+            associated_conditions: Vec::new(),
         });
         let res = self.eval_body(&args[1..], env);
         self.active_restarts.truncate(saved_active_len);
@@ -11176,11 +11241,30 @@ impl Vm {
                 if !self.is_vector_or_str(val) {
                     return Ok(false);
                 }
+                let is_simple = val.tag() == Tag::ShortStr
+                    || (self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                        && val.as_vector().is_none_or(|(_, idx)| {
+                            self.heap
+                                .vector_meta
+                                .get(&idx)
+                                .is_none_or(|m| m.displaced_to.is_none())
+                        }));
+                if (head_name == "SIMPLE-VECTOR" || head_name == "SIMPLE-ARRAY") && !is_simple {
+                    return Ok(false);
+                }
                 let Some(actual_len_usize) = self.heap.vector_total_size(val) else {
                     return Ok(false);
                 };
                 let actual_len = actual_len_usize as i128;
+                let actual_dims: Vec<usize> = self
+                    .heap
+                    .vector_dimensions(val)
+                    .map_or_else(|| vec![actual_len_usize], <[usize]>::to_vec);
                 if head_name == "SIMPLE-VECTOR" {
+                    if actual_dims.len() != 1 || val.as_vector().is_none_or(|(sub, _)| sub != 0) {
+                        return Ok(false);
+                    }
                     if let Some(&len_v) = args.first()
                         && !self.is_wildcard_type(len_v)
                     {
@@ -11190,30 +11274,63 @@ impl Vm {
                 }
                 if let Some(&et) = args.first()
                     && !self.is_wildcard_type(et)
-                    && let Some(es) = et.as_symbol_raw()
                 {
-                    let ename = self.heap.symbols.name(SymbolId(es));
-                    if matches!(ename, "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
-                        && self.heap.get_str(val).is_none()
-                    {
+                    if et.is_nil() {
                         return Ok(false);
                     }
-                    if ename == "DOUBLE-FLOAT" && val.as_vector().is_none_or(|(sub, _)| sub != 2) {
-                        return Ok(false);
+                    if let Some(es) = et.as_symbol_raw() {
+                        let ename = self.heap.symbols.name(SymbolId(es));
+                        if matches!(ename, "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR")
+                            && self.heap.get_str(val).is_none()
+                        {
+                            return Ok(false);
+                        }
+                        if ename == "DOUBLE-FLOAT"
+                            && val.as_vector().is_none_or(|(sub, _)| sub != 2)
+                        {
+                            return Ok(false);
+                        }
+                        if ename == "BIT" && val.as_vector().is_none_or(|(sub, _)| sub != 5) {
+                            return Ok(false);
+                        }
                     }
                 }
                 if let Some(&dim_v) = args.get(1)
                     && !self.is_wildcard_type(dim_v)
                 {
-                    if let Some(d) = self.heap.get_int(dim_v) {
-                        return Ok(actual_len == d);
+                    if head_name == "VECTOR" {
+                        if actual_dims.len() != 1 {
+                            return Ok(false);
+                        }
+                        if let Some(d) = self.heap.get_int(dim_v) {
+                            return Ok(actual_len == d);
+                        }
+                        return Ok(false);
                     }
-                    if let Ok(dims) = self.heap.list_to_vec(dim_v)
-                        && dims.len() == 1
-                        && !self.is_wildcard_type(dims[0])
-                    {
-                        return Ok(self.heap.get_int(dims[0]) == Some(actual_len));
+                    // ARRAY / SIMPLE-ARRAY: second specifier is NIL (rank 0), an integer rank,
+                    // or a list of dimension sizes / wildcards.
+                    if dim_v.is_nil() {
+                        return Ok(actual_dims.is_empty());
                     }
+                    if let Some(rank_int) = self.heap.get_int(dim_v) {
+                        return Ok(actual_dims.len() as i128 == rank_int);
+                    }
+                    if let Ok(spec_dims) = self.heap.list_to_vec(dim_v) {
+                        if spec_dims.len() != actual_dims.len() {
+                            return Ok(false);
+                        }
+                        for (&sd, &ad) in spec_dims.iter().zip(actual_dims.iter()) {
+                            if !self.is_wildcard_type(sd) && self.heap.get_int(sd) != Some(ad as i128)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                if head_name == "VECTOR" && actual_dims.len() != 1 {
+                    return Ok(false);
                 }
                 Ok(true)
             }
@@ -12999,7 +13116,7 @@ impl Vm {
     }
 
     #[inline]
-    pub(crate) fn is_builtin_cl_macro(&self, sym: SymbolId) -> bool {
+    pub fn is_builtin_cl_macro(&self, sym: SymbolId) -> bool {
         let entry = self.heap.symbols.get(sym);
         if entry.package != self.heap.symbols.cl_pkg {
             return false;
@@ -14148,6 +14265,55 @@ impl Vm {
         self.make_error("SIMPLE-ERROR", "Error signaled", form)
     }
 
+    pub(crate) fn assert_signal_with_continue(
+        &mut self,
+        form: Value,
+        expr_or_datum: Result<&[Value], Value>,
+    ) -> Result<bool, ControlSignal> {
+        let saved_active_len = self.active_restarts.len();
+        let saved_stack_len = self.restart_stack.len();
+        let id = self.next_restart_id;
+        self.next_restart_id += 1;
+        let cont_sym = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.cl_pkg, "CONTINUE");
+        let stub_fn = self.alloc_closure_from_parts(None, LambdaList::default(), vec![Value::NIL]);
+        self.active_restarts.push(RestartOption {
+            name: "CONTINUE".to_string(),
+            description: "Retry assertion".to_string(),
+        });
+        self.restart_stack.push(ActiveRestart {
+            id,
+            name: Some(cont_sym),
+            report: "Retry assertion".to_string(),
+            unwinds: true,
+            func: stub_fn,
+            test_fn: None,
+            associated_conditions: Vec::new(),
+        });
+        let sig_res = match expr_or_datum {
+            Err(expr) => {
+                let msg = format!("The assertion {} failed.", self.heap.prin1(expr));
+                match self.make_error("SIMPLE-ERROR", &msg, form) {
+                    ControlSignal::Condition(rep) => {
+                        self.debug_unwinding = false;
+                        self.maybe_debug_condition(rep).map(|_| ())
+                    }
+                    other => Err(other),
+                }
+            }
+            Ok(datum_args) => self.dispatch_error_datum(datum_args, form),
+        };
+        self.active_restarts.truncate(saved_active_len);
+        self.restart_stack.truncate(saved_stack_len);
+        match sig_res {
+            Ok(()) => Ok(false),
+            Err(ControlSignal::InvokeRestart { restart_id, .. }) if restart_id == id => Ok(true),
+            Err(other) => Err(other),
+        }
+    }
+
     fn eval_assert(
         &mut self,
         tail: Value,
@@ -14161,28 +14327,24 @@ impl Vm {
         if parts.is_empty() {
             return Err(self.make_error("PROGRAM-ERROR", "ASSERT requires test-form", form));
         }
-        let test_val = self.eval(parts[0], env)?;
-        if test_val.is_truthy() {
-            return Ok(Value::NIL);
-        }
-        if parts.len() <= 2 {
-            let msg = format!("The assertion {} failed.", self.heap.prin1(parts[0]));
-            let sig = self.make_error("SIMPLE-ERROR", &msg, form);
-            return match sig {
-                ControlSignal::Condition(rep) => {
-                    self.debug_unwinding = false;
-                    let _ = self.maybe_debug_condition(rep)?;
-                    Ok(Value::NIL)
+        loop {
+            let test_val = self.eval(parts[0], env)?;
+            if test_val.is_truthy() {
+                return Ok(Value::NIL);
+            }
+            let retry = if parts.len() <= 2 {
+                self.assert_signal_with_continue(form, Err(parts[0]))?
+            } else {
+                let mut datum_args = Vec::with_capacity(parts.len() - 2);
+                for &expr in &parts[2..] {
+                    datum_args.push(self.eval(expr, env)?);
                 }
-                other => Err(other),
+                self.assert_signal_with_continue(form, Ok(&datum_args))?
             };
+            if !retry {
+                return Ok(Value::NIL);
+            }
         }
-        let mut datum_args = Vec::with_capacity(parts.len() - 2);
-        for &expr in &parts[2..] {
-            datum_args.push(self.eval(expr, env)?);
-        }
-        self.dispatch_error_datum(&datum_args, form)?;
-        Ok(Value::NIL)
     }
 
     fn eval_do_symbols(
@@ -19156,6 +19318,7 @@ impl Vm {
                 unwinds: true,
                 func: Value::NIL,
                 test_fn: None,
+                associated_conditions: Vec::new(),
             });
             let res = vm.dispatch_condition_signal(sig);
             vm.active_restarts.truncate(saved_active);
@@ -19205,6 +19368,7 @@ impl Vm {
                 unwinds: true,
                 func: Value::NIL,
                 test_fn: None,
+                associated_conditions: Vec::new(),
             });
             let res = vm.dispatch_error_datum(&args[1..], Value::NIL);
             vm.active_restarts.truncate(saved_active);

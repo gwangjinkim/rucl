@@ -10,6 +10,39 @@ use crate::{SpecializedVector, Vm};
 use rucl_core::{BigInt, SymbolId, Tag, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Returns true if `name` is one of the 25 ANSI Common Lisp special operators.
+#[inline]
+pub fn is_ansi_special_operator_name(name: &str) -> bool {
+    matches!(
+        name,
+        "BLOCK"
+            | "CATCH"
+            | "EVAL-WHEN"
+            | "FLET"
+            | "FUNCTION"
+            | "GO"
+            | "IF"
+            | "LABELS"
+            | "LET"
+            | "LET*"
+            | "LOAD-TIME-VALUE"
+            | "LOCALLY"
+            | "MACROLET"
+            | "MULTIPLE-VALUE-CALL"
+            | "MULTIPLE-VALUE-PROG1"
+            | "PROGN"
+            | "PROGV"
+            | "QUOTE"
+            | "RETURN-FROM"
+            | "SETQ"
+            | "SYMBOL-MACROLET"
+            | "TAGBODY"
+            | "THE"
+            | "THROW"
+            | "UNWIND-PROTECT"
+    )
+}
+
 fn next_random_u64() -> u64 {
     static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     loop {
@@ -2916,8 +2949,11 @@ impl Vm {
             let fbound = if is_setf {
                 vm.setf_functions.contains_key(&base_sym)
             } else {
-                vm.heap.symbols.get(base_sym).function != Value::UNBOUND
+                let entry = vm.heap.symbols.get(base_sym);
+                entry.function != Value::UNBOUND
                     || vm.is_builtin_cl_macro(base_sym)
+                    || (entry.package == vm.heap.symbols.cl_pkg
+                        && is_ansi_special_operator_name(&entry.name))
             };
             Ok(if fbound { Value::T } else { Value::NIL })
         });
@@ -3071,34 +3107,7 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "SPECIAL-OPERATOR-P expects SYMBOL", args[0]));
             };
             let name = vm.heap.symbols.name(SymbolId(sr));
-            let is_special = matches!(
-                name,
-                "BLOCK"
-                    | "CATCH"
-                    | "EVAL-WHEN"
-                    | "FLET"
-                    | "FUNCTION"
-                    | "GO"
-                    | "IF"
-                    | "LABELS"
-                    | "LET"
-                    | "LET*"
-                    | "LOAD-TIME-VALUE"
-                    | "LOCALLY"
-                    | "MACROLET"
-                    | "MULTIPLE-VALUE-CALL"
-                    | "MULTIPLE-VALUE-PROG1"
-                    | "PROGN"
-                    | "PROGV"
-                    | "QUOTE"
-                    | "RETURN-FROM"
-                    | "SETQ"
-                    | "SYMBOL-MACROLET"
-                    | "TAGBODY"
-                    | "THE"
-                    | "THROW"
-                    | "UNWIND-PROTECT"
-            );
+            let is_special = is_ansi_special_operator_name(name);
             Ok(if is_special { Value::T } else { Value::NIL })
         });
         self.def_builtin("GENSYM", |vm, args| {
@@ -5835,14 +5844,22 @@ impl Vm {
                         return va.get(..len_a) == vb.get(..len_b);
                     }
                 }
-                if let (Some((sub_a, idx_a)), Some((sub_b, idx_b))) = (a.as_vector(), b.as_vector())
-                    && sub_a != 9
-                    && sub_b != 9
-                    && vm.stream_compound_kind(a).is_none()
-                    && vm.stream_compound_kind(b).is_none()
+                fn seq_shape(vm: &Vm, v: Value) -> Option<(u8, u32, usize)> {
+                    if vm.is_real_str(v) {
+                        let len = vm.heap.with_str(v, |s| s.chars().count()).unwrap_or(0);
+                        let (sub, idx) = v.as_vector().unwrap_or((4, u32::MAX));
+                        return Some((sub, idx, len));
+                    }
+                    let (sub, idx) = v.as_vector()?;
+                    if sub == 9 || vm.stream_compound_kind(v).is_some() {
+                        return None;
+                    }
+                    let len = vm.heap.vector_active_len(v).unwrap_or(0);
+                    Some((sub, idx, len))
+                }
+                if let (Some((sub_a, idx_a, len_a)), Some((sub_b, idx_b, len_b))) =
+                    (seq_shape(vm, a), seq_shape(vm, b))
                 {
-                    let len_a = vm.heap.vector_active_len(a).unwrap_or(0);
-                    let len_b = vm.heap.vector_active_len(b).unwrap_or(0);
                     let dims_a = vm.heap.vector_dimensions(a);
                     let dims_b = vm.heap.vector_dimensions(b);
                     let same_shape = match (dims_a, dims_b) {
@@ -5861,8 +5878,8 @@ impl Vm {
                             if vm.is_real_str(v) {
                                 return vm
                                     .heap
-                                    .get_str(v)
-                                    .and_then(|s| s.chars().nth(i))
+                                    .with_str(v, |s| s.chars().nth(i))
+                                    .flatten()
                                     .map(|ch| EqElem::Val(Value::from_char(ch)));
                             }
                             match vm.heap.vectors.get(idx as usize)? {
@@ -6139,12 +6156,23 @@ impl Vm {
                                (t node))))
                 (walk tree)))
 
-            (defun sublis (alist tree)
-              (let ((hit (assoc tree alist)))
-                (cond (hit (cdr hit))
-                      ((consp tree) (cons (sublis alist (car tree))
-                                          (sublis alist (cdr tree))))
-                      (t tree))))
+            (defun sublis (alist tree &key (test #'eql) test-not key)
+              (labels ((find-pair (node)
+                         (let ((probe (if key (funcall key node) node)))
+                           (dolist (entry alist nil)
+                             (when entry
+                               (unless (consp entry)
+                                 (error 'type-error :datum entry :expected-type 'cons))
+                               (let ((hit (if test-not
+                                              (not (funcall test-not probe (car entry)))
+                                              (funcall test probe (car entry)))))
+                                 (when hit (return entry)))))))
+                       (walk (node)
+                         (let ((hit (find-pair node)))
+                           (cond (hit (cdr hit))
+                                 ((consp node) (cons (walk (car node)) (walk (cdr node))))
+                                 (t node)))))
+                (walk tree)))
 
             (defun adjoin (item list &rest keys)
               (let* ((k-tail (member :key keys))
@@ -6227,7 +6255,7 @@ impl Vm {
             (defun nsubst-if-not (new pred tree &key key)
               (subst-if-not new pred tree :key key))
             (defun nsublis (alist tree &rest keys)
-              (sublis alist tree))
+              (apply #'sublis alist tree keys))
 
             (defun rassoc (item alist &key (test #'eql) test-not key)
               (dolist (entry alist nil)
@@ -6448,11 +6476,23 @@ impl Vm {
               `(block nil (let* ,vars (tagbody ,@body))))
 
             (defmacro check-type (place typespec &optional string)
-              (let ((val (gensym "VAL")))
-                `(let ((,val ,place))
-                   (unless (typep ,val ',typespec)
-                     (error 'type-error :datum ,val :expected-type ',typespec))
-                   nil)))
+              (let ((val (gensym "VAL"))
+                    (retry (gensym "RETRY"))
+                    (new-val (gensym "NEWVAL")))
+                `(block nil
+                   (tagbody
+                     ,retry
+                     (let ((,val ,place))
+                       (when (typep ,val ',typespec)
+                         (return nil))
+                       (restart-case
+                           (error 'type-error :datum ,val :expected-type ',typespec)
+                         (store-value (,new-val)
+                           :report (lambda (s)
+                                     (format s "Supply a new value for ~A"
+                                             ,(or string `',place)))
+                           (setf ,place ,new-val)
+                           (go ,retry))))))))
 
             (defvar *method-combinations* (make-hash-table :test 'eq))
             (defmacro define-method-combination (name &rest args)
@@ -6691,13 +6731,90 @@ impl Vm {
                     *query-io* s
                     *debug-io* s
                     *terminal-io* s))
+
+            (defun function-lambda-expression (fn)
+              (declare (ignore fn))
+              (values nil t nil))
+
+            (defun stream-external-format (stream)
+              (unless (streamp stream)
+                (error 'type-error :datum stream :expected-type 'stream))
+              :utf-8)
+
+            (defun translate-pathname (source from-wildname to-wildname &key)
+              (let* ((s (namestring (pathname source)))
+                     (f (namestring (pathname from-wildname)))
+                     (tpat (namestring (pathname to-wildname)))
+                     (fstar (position #\* f))
+                     (tstar (position #\* tpat)))
+                (if (and fstar tstar)
+                    (let* ((prefix (subseq f 0 fstar))
+                           (suffix (subseq f (1+ fstar)))
+                           (end-pos (- (length s) (length suffix)))
+                           (mid (if (and (>= end-pos fstar)
+                                         (string= prefix (subseq s 0 (min (length s) fstar)))
+                                         (string= suffix (subseq s (max 0 end-pos))))
+                                    (subseq s fstar end-pos)
+                                    (pathname-name (pathname source)))))
+                      (pathname (concatenate 'string
+                                             (subseq tpat 0 tstar)
+                                             (or mid "")
+                                             (subseq tpat (1+ tstar)))))
+                    (pathname tpat))))
+
+            (defun invalid-method-error (method format-control &rest args)
+              (apply #'error
+                     (concatenate 'string "Invalid method ~S: " format-control)
+                     method
+                     args))
+
+            (defun method-combination-error (format-control &rest args)
+              (apply #'error format-control args))
+
+            (defun dribble (&optional pathname)
+              (declare (ignore pathname))
+              nil)
+
+            (defun ed (&optional x)
+              (declare (ignore x))
+              (error 'undefined-function :name 'ed))
+
+            (defun y-or-n-p (&optional control &rest arguments)
+              (loop
+                (fresh-line *query-io*)
+                (when control
+                  (apply #'format *query-io* control arguments))
+                (write-string " (y or n) " *query-io*)
+                (finish-output *query-io*)
+                (let ((line (read-line *query-io* nil nil)))
+                  (when (null line)
+                    (return nil))
+                  (let ((trimmed (string-trim '(#\Space #\Tab) line)))
+                    (when (> (length trimmed) 0)
+                      (let ((ch (char-upcase (char trimmed 0))))
+                        (cond ((char= ch #\Y) (return t))
+                              ((char= ch #\N) (return nil)))))))))
+
+            (defun yes-or-no-p (&optional control &rest arguments)
+              (loop
+                (fresh-line *query-io*)
+                (when control
+                  (apply #'format *query-io* control arguments))
+                (write-string " (yes or no) " *query-io*)
+                (finish-output *query-io*)
+                (let ((line (read-line *query-io* nil nil)))
+                  (when (null line)
+                    (return nil))
+                  (let ((trimmed (string-upcase (string-trim '(#\Space #\Tab) line))))
+                    (cond ((string= trimmed "YES") (return t))
+                          ((string= trimmed "NO") (return nil)))))))
         "#;
         self.eval_str(extra_boot)
             .expect("ANSI 978 extended stdlib must compile and load cleanly");
 
-        // 6. Bind any remaining symbol in `ANSI_CL_978_SYMBOLS` that is not yet defined
-        //    so `fboundp`/`boundp` reflect the catalog, while failing loudly with the
-        //    exact operator name on accidental calls instead of silently returning `args[0]`.
+        // 6. Bind only variable/constant entries that were not yet bound; leave
+        //    non-operator type, class, condition, and declaration symbols exported in CL
+        //    with `fboundp` = NIL as required by ANSI CL.
         for &sym_name in &ANSI_CL_978_SYMBOLS {
             if sym_name.starts_with('&')
                 || matches!(
@@ -6709,19 +6826,16 @@ impl Vm {
             }
             let sym_id = self.heap.symbols.intern_in(cl_pkg, sym_name);
             let entry = self.heap.symbols.get(sym_id);
-            if entry.value == Value::UNBOUND && entry.function == Value::UNBOUND {
-                if sym_name.starts_with('*')
+            if entry.value == Value::UNBOUND
+                && entry.function == Value::UNBOUND
+                && (sym_name.starts_with('*')
                     || sym_name.contains("-FLOAT")
                     || sym_name.contains("-EPSILON")
-                    || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///")
-                {
-                    let entry = self.heap.symbols.get_mut(sym_id);
-                    entry.value = Value::NIL;
-                    entry.is_special = true;
-                } else {
-                    let fn_val = self.alloc_native_closure(crate::NativeClosure::UnimplementedAnsi(sym_id));
-                    self.heap.symbols.get_mut(sym_id).function = fn_val;
-                }
+                    || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///"))
+            {
+                let entry = self.heap.symbols.get_mut(sym_id);
+                entry.value = Value::NIL;
+                entry.is_special = true;
             }
         }
     }

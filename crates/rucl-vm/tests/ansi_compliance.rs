@@ -759,6 +759,8 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
 
     let mut vm = Vm::new();
     let cl_pkg = vm.heap.symbols.cl_pkg;
+    let mut missing_syms = Vec::new();
+    let mut bogus_fboundp = Vec::new();
     for &sym_name in &ANSI_CL_978_SYMBOLS {
         let sym_id = vm.heap.symbols.intern_in(cl_pkg, sym_name);
         let entry = vm.heap.symbols.get(sym_id);
@@ -772,19 +774,136 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
                 "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
             );
         if ansi_unbound {
-            assert!(
-                entry.value == rucl_core::Value::UNBOUND
-                    && entry.function == rucl_core::Value::UNBOUND,
-                "ANSI CL symbol {sym_name} must remain unbound and fbound-free per BOUNDP.5"
-            );
+            if entry.value != rucl_core::Value::UNBOUND
+                || entry.function != rucl_core::Value::UNBOUND
+            {
+                bogus_fboundp.push(sym_name);
+            }
         } else {
-            assert!(
-                entry.function != rucl_core::Value::UNBOUND
-                    || entry.value != rucl_core::Value::UNBOUND,
-                "ANSI CL symbol {sym_name} must be bound to a function, macro, special operator, or value"
+            let is_pure_non_operator_cl_symbol = matches!(
+                sym_name,
+                "ARRAY"
+                    | "BASE-CHAR"
+                    | "BASE-STRING"
+                    | "BIGNUM"
+                    | "BIT-VECTOR"
+                    | "BOOLEAN"
+                    | "BROADCAST-STREAM"
+                    | "BUILT-IN-CLASS"
+                    | "CALL-METHOD"
+                    | "CLASS"
+                    | "COMPILATION-SPEED"
+                    | "COMPILED-FUNCTION"
+                    | "COMPILER-MACRO"
+                    | "CONCATENATED-STREAM"
+                    | "CONDITION"
+                    | "CONTROL-ERROR"
+                    | "DEBUG"
+                    | "DECLARATION"
+                    | "DECLARE"
+                    | "DYNAMIC-EXTENT"
+                    | "ECHO-STREAM"
+                    | "END-OF-FILE"
+                    | "EXTENDED-CHAR"
+                    | "FILE-ERROR"
+                    | "FILE-STREAM"
+                    | "FIXNUM"
+                    | "FLOATING-POINT-INEXACT"
+                    | "FLOATING-POINT-INVALID-OPERATION"
+                    | "FLOATING-POINT-OVERFLOW"
+                    | "FLOATING-POINT-UNDERFLOW"
+                    | "FTYPE"
+                    | "GENERIC-FUNCTION"
+                    | "HASH-TABLE"
+                    | "IGNORABLE"
+                    | "IGNORE"
+                    | "INLINE"
+                    | "INTEGER"
+                    | "KEYWORD"
+                    | "MAKE-METHOD"
+                    | "METHOD"
+                    | "METHOD-COMBINATION"
+                    | "NOTINLINE"
+                    | "NUMBER"
+                    | "OPTIMIZE"
+                    | "OTHERWISE"
+                    | "PACKAGE-ERROR"
+                    | "PARSE-ERROR"
+                    | "PPRINT-EXIT-IF-LIST-EXHAUSTED"
+                    | "PPRINT-POP"
+                    | "PRINT-NOT-READABLE"
+                    | "PROGRAM-ERROR"
+                    | "RANDOM-STATE"
+                    | "RATIO"
+                    | "READER-ERROR"
+                    | "READTABLE"
+                    | "REAL"
+                    | "RESTART"
+                    | "SAFETY"
+                    | "SATISFIES"
+                    | "SEQUENCE"
+                    | "SERIOUS-CONDITION"
+                    | "SIGNED-BYTE"
+                    | "SIMPLE-ARRAY"
+                    | "SIMPLE-BASE-STRING"
+                    | "SIMPLE-BIT-VECTOR"
+                    | "SIMPLE-CONDITION"
+                    | "SIMPLE-ERROR"
+                    | "SIMPLE-STRING"
+                    | "SIMPLE-TYPE-ERROR"
+                    | "SIMPLE-VECTOR"
+                    | "SIMPLE-WARNING"
+                    | "SPACE"
+                    | "SPECIAL"
+                    | "SPEED"
+                    | "STANDARD"
+                    | "STANDARD-CHAR"
+                    | "STANDARD-CLASS"
+                    | "STANDARD-GENERIC-FUNCTION"
+                    | "STANDARD-METHOD"
+                    | "STANDARD-OBJECT"
+                    | "STORAGE-CONDITION"
+                    | "STREAM"
+                    | "STREAM-ERROR"
+                    | "STRING-STREAM"
+                    | "STRUCTURE"
+                    | "STRUCTURE-CLASS"
+                    | "STRUCTURE-OBJECT"
+                    | "STYLE-WARNING"
+                    | "SYNONYM-STREAM"
+                    | "TWO-WAY-STREAM"
+                    | "TYPE"
+                    | "TYPE-ERROR"
+                    | "UNBOUND-SLOT"
+                    | "UNBOUND-VARIABLE"
+                    | "UNDEFINED-FUNCTION"
+                    | "UNSIGNED-BYTE"
+                    | "VARIABLE"
+                    | "WARNING"
             );
+            if is_pure_non_operator_cl_symbol {
+                if entry.function != rucl_core::Value::UNBOUND {
+                    bogus_fboundp.push(sym_name);
+                }
+            } else if entry.function == rucl_core::Value::UNBOUND
+                && entry.value == rucl_core::Value::UNBOUND
+                && !vm.is_builtin_cl_macro(sym_id)
+                && !rucl_vm::ansi_symbols::is_ansi_special_operator_name(sym_name)
+                && !vm.class_by_name.contains_key(&sym_id)
+                && !vm.deftypes.contains_key(&sym_id)
+            {
+                missing_syms.push(sym_name);
+            }
         }
     }
+    assert!(
+        bogus_fboundp.is_empty(),
+        "ANSI CL non-operator symbols must NOT be falsely fboundp: {bogus_fboundp:?}"
+    );
+    assert!(
+        missing_syms.is_empty(),
+        "ANSI CL operator/variable/type symbols missing binding: {missing_syms:?}"
+    );
 }
 
 deftest_ansi!(
@@ -4373,4 +4492,136 @@ deftest_ansi!(
                  (null (symbol-package dl-var))
                  (null (symbol-package dt-var))))))",
     "(10 42 (7 2) (NIL ((1 A) (1 B) (2 A) (2 B))) (3 138) 0 (T T T T))"
+);
+
+deftest_ansi!(
+    ansi_nested_handler_bind_outer_catches_builtin_error,
+    "(list
+       ;; Non-matching inner handler-bind must allow outer handler-bind to catch builtin TYPE-ERROR/PROGRAM-ERROR
+       (block done
+         (handler-bind ((error (lambda (c) (return-from done (list :outer (type-of c))))))
+           (handler-bind ((style-warning (lambda (c) (declare (ignore c)) :ignored)))
+             (car 42))))
+       ;; Declining inner matching handler must allow outer handler-bind to handle it, without re-triggering inner
+       (let ((calls nil))
+         (list
+           (block done
+             (handler-bind ((error (lambda (c)
+                                     (push :outer calls)
+                                     (return-from done (list :caught (type-of c))))))
+               (handler-bind ((error (lambda (c)
+                                       (declare (ignore c))
+                                       (push :inner calls)
+                                       nil)))
+                 (+ 1 :not-a-number))))
+           (nreverse calls))))",
+    "((:OUTER TYPE-ERROR) ((:CAUGHT TYPE-ERROR) (:INNER :OUTER)))"
+);
+
+deftest_ansi!(
+    ansi_tier1_handler_bind_resignal_no_overflow_and_order,
+    "(list
+       ;; Re-signaling from inside a handler must NOT re-trigger the same handler (must hit outer handler)
+       (block top
+         (handler-bind ((error (lambda (c) (declare (ignore c)) (return-from top :outer-ok))))
+           (handler-bind ((error (lambda (c) (declare (ignore c)) (error \"Blah\"))))
+             (restart-case
+               (restart-case
+                 (error \"Boo\")
+                 (foo () 'bad))
+               (foo () 'good)))))
+       ;; Actually invoking outer restart from re-signal (restart-case.25)
+       (handler-bind
+         ((error #'(lambda (c2) (invoke-restart (find-restart 'foo c2)))))
+         (handler-bind
+           ((error #'(lambda (c) (declare (ignore c)) (error \"Blah\"))))
+           (restart-case
+             (restart-case
+               (error \"Boo!\")
+               (foo () 'bad))
+             (foo () 'good))))
+       ;; Left-to-right clause priority inside one handler-bind
+       (let ((order nil))
+         (block done
+           (handler-bind ((simple-error (lambda (c) (declare (ignore c)) (push :first order) nil))
+                          (error (lambda (c) (declare (ignore c)) (push :second order) (return-from done (nreverse order)))))
+             (error \"boom\")))))",
+    "(:OUTER-OK GOOD (:FIRST :SECOND))"
+);
+
+deftest_ansi!(
+    ansi_tier1_loop_finish_named_finally_and_array_rank_types,
+    "(list
+       (loop named foo do (loop-finish) finally (return-from foo :good))
+       (let ()
+         (defun tier1-lf-fn ()
+           (loop named foo
+                 for x from 1 to 10
+                 when (= x 3) do (loop-finish)
+                 finally (return-from foo (+ x 100))))
+         (compile 'tier1-lf-fn)
+         (tier1-lf-fn))
+       (typep #(1 2 3) '(array * nil))
+       (typep (make-array nil :initial-element 7) '(array * nil))
+       (typep (make-array nil :initial-element 7) '(array * 0))
+       (typep #(1 2 3) '(array * 0))
+       (typep #(1 2 3) '(array * 1))
+       (typep #2A((1 2) (3 4)) '(array * (2 2)))
+       (typep #2A((1 2) (3 4)) '(array * (* 2)))
+       (typep #2A((1 2) (3 4)) '(array * 1))
+       (typep #(1 2 3) '(vector * 3))
+       (typep #(1 2 3) '(vector * 4)))",
+    "(:GOOD 103 NIL T T NIL T T T NIL T NIL)"
+);
+
+deftest_ansi!(
+    ansi_tier1_equalp_shortstr_vector_and_sublis_keys,
+    "(list
+       (equalp \"ab\" #(#\\a #\\b))
+       (equalp \"AB\" #(#\\a #\\b))
+       (equalp #(#\\A #\\B) \"ab\")
+       (equalp \"hello world\" #(#\\H #\\e #\\L #\\l #\\O #\\Space #\\W #\\O #\\R #\\L #\\D))
+       (sublis '(((a b) . (x y))) '(1 (a b) 2) :test #'equal)
+       (nsublis '(((a b) . (x y))) (copy-tree '(1 (a b) 2)) :test #'equal)
+       (sublis '((10 . :ten)) '((1 . 10) (2 . 20)) :key (lambda (x) (when (consp x) (cdr x)))))",
+    "(T T T T (1 (X Y) 2) (1 (X Y) 2) (:TEN (2 . 20)))"
+);
+
+deftest_ansi!(
+    ansi_tier1_assert_continue_and_check_type_store_value,
+    "(list
+       (let ((x 0))
+         (handler-bind ((type-error (lambda (c) (incf x) (continue c))))
+           (assert (> x 5) nil 'type-error))
+         x)
+       (let ((y nil))
+         (handler-bind ((error (lambda (c)
+                                 (setq y 17)
+                                 (let ((r (find-restart 'continue c)))
+                                   (when r (invoke-restart r))))))
+           (assert y)
+           y))
+       (let ((z 'a))
+         (handler-bind ((type-error (lambda (c) (store-value 15 c))))
+           (list (check-type z number) z))))",
+    "(6 17 (NIL 15))"
+);
+
+deftest_ansi!(
+    ansi_tier1_non_operator_symbols_not_fbound_and_cl_ops_work,
+    "(list
+       (fboundp 'bignum)
+       (fboundp 'array)
+       (fboundp 'class)
+       (fboundp 'condition)
+       (fboundp 'declare)
+       (fboundp 'fixnum)
+       (fboundp 'simple-error)
+       (fboundp 'type-error)
+       (not (null (multiple-value-list (function-lambda-expression #'car))))
+       (not (null (stream-external-format *standard-output*)))
+       (pathnamep (translate-pathname \"foo.lisp\" \"*.lisp\" \"*.fasl\"))
+       (handler-case (progn (invalid-method-error nil \"bad ~S\" 1) :no) (error () :signaled))
+       (handler-case (progn (method-combination-error \"bad ~S\" 2) :no) (error () :signaled)))",
+    "(NIL NIL NIL NIL NIL NIL NIL NIL T T T :SIGNALED :SIGNALED)"
 );

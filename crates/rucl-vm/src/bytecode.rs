@@ -5327,6 +5327,7 @@ impl Vm {
                             ));
                         }
                         let base_depth = scope.stack_depth;
+                        let retry_pc = chunk.code.len() as u32;
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         let j_ok = chunk.emit(Op::JumpIfTruthy(0));
                         scope.stack_depth = base_depth;
@@ -5339,6 +5340,7 @@ impl Vm {
                             }
                             chunk.emit(Op::SignalCondition((items.len() - 3) as u8));
                         }
+                        chunk.emit(Op::JumpIfTruthy(retry_pc));
                         let ok_pc = chunk.code.len() as u32;
                         chunk.code[j_ok] = Op::JumpIfTruthy(ok_pc);
                         chunk.emit(Op::Nil);
@@ -8941,15 +8943,13 @@ impl Vm {
                 let bc = (op_arg >> 32) as usize;
                 let idx = (op_arg & 0xFFFF_FFFF) as usize;
                 let expr = self.bytecode_chunks[bc].consts[idx];
-                let msg = format!("The assertion {} failed.", self.heap.prin1(expr));
-                let sig = self.make_error("SIMPLE-ERROR", &msg, expr);
-                let rep = self.dispatch_condition_signal(sig)?;
-                Err(ControlSignal::Condition(rep))
+                let retry = self.assert_signal_with_continue(expr, Err(expr))?;
+                Ok(if retry { Value::T } else { Value::NIL })
             }
             host_op::SIGNAL_CONDITION => {
-                self.dispatch_error_datum(args, Value::NIL)?;
+                let retry = self.assert_signal_with_continue(Value::NIL, Ok(args))?;
                 self.clear_stale_mv();
-                Ok(Value::NIL)
+                Ok(if retry { Value::T } else { Value::NIL })
             }
             host_op::BIND_DYNAMIC => {
                 let sym = SymbolId(op_arg as u32);
@@ -12070,16 +12070,17 @@ impl Vm {
                 Op::AssertFail(form_const_idx) => {
                     let expr =
                         chunk_const(&self.bytecode_chunks, root_chunk, cur_slot, form_const_idx);
-                    let msg = format!("The assertion {} failed.", self.heap.prin1(expr));
-                    let sig = self.make_error("SIMPLE-ERROR", &msg, expr);
-                    let rep = bc_stash_call!(self.dispatch_condition_signal(sig));
-                    return Err(ControlSignal::Condition(rep));
+                    let retry = bc_stash_call!(self.assert_signal_with_continue(expr, Err(expr)));
+                    stack.push(if retry { Value::T } else { Value::NIL });
                 }
                 Op::SignalCondition(argc) => {
                     let start = stack.len() - argc as usize;
                     let datum_args: Vec<Value> = stack.drain(start..).collect();
-                    bc_stash_call!(self.dispatch_error_datum(&datum_args, Value::NIL));
+                    let retry = bc_stash_call!(
+                        self.assert_signal_with_continue(Value::NIL, Ok(&datum_args))
+                    );
                     self.clear_stale_mv();
+                    stack.push(if retry { Value::T } else { Value::NIL });
                 }
                 Op::BindDynamic(sym) => {
                     let val = stack.pop().unwrap_or(Value::NIL);
@@ -12741,7 +12742,8 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::GetGlobalFn(_)
             | Op::GetSetfFn(_)
             | Op::GetUpval(_)
-            | Op::MakeClosure(_) => {
+            | Op::MakeClosure(_)
+            | Op::AssertFail(_) => {
                 visit(pc + 1, d + 1, &mut depths, &mut work)?;
             }
             Op::Pop | Op::PopSetLocal(_) | Op::BindDynamic(_) => {
@@ -12933,7 +12935,6 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
                 let nd = d.checked_sub(pops)? + 1;
                 visit(pc + 1, nd, &mut depths, &mut work)?;
             }
-            Op::AssertFail(_) => {}
         }
     }
     Some(depths)
@@ -14206,11 +14207,9 @@ impl crate::Vm {
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::ASSERT_FAIL as u16,
                         argc: 0,
-                        pushes: 0,
+                        pushes: 1,
                         arg: (u64::from(bc_idx) << 32) | u64::from(idx),
                     });
-                    out_ops.push(JitOp::Nil);
-                    out_ops.push(JitOp::Return);
                 }
                 Op::SignalCondition(argc) => {
                     if argc > 16 {
@@ -14219,11 +14218,9 @@ impl crate::Vm {
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::SIGNAL_CONDITION as u16,
                         argc,
-                        pushes: 0,
+                        pushes: 1,
                         arg: 0,
                     });
-                    out_ops.push(JitOp::Nil);
-                    out_ops.push(JitOp::Return);
                 }
                 Op::BindDynamic(sym) => out_ops.push(JitOp::HostCall {
                     kind: host_op::BIND_DYNAMIC as u16,
