@@ -62,6 +62,7 @@ pub mod host_op {
     pub const NREVERSE: u32 = 52;
     pub const REVERSE: u32 = 53;
     pub const COPY_LIST: u32 = 54;
+    pub const BOX_F64: u32 = 55;
 
     pub const FALLBACK_ADD2: u32 = 0x8001;
     pub const FALLBACK_SUB2: u32 = 0x8002;
@@ -172,6 +173,7 @@ pub mod host_op {
                 | NREVERSE
                 | REVERSE
                 | COPY_LIST
+                | BOX_F64
                 | VECTOR_PUSH2
                 | VECTOR_PUSH_EXTEND
                 | FALLBACK_ADD2
@@ -433,6 +435,7 @@ pub struct VerifiedLayout {
     pub fixnum_masks: Vec<u64>,
     pub non_nil_masks: Vec<u64>,
     pub cons_masks: Vec<u64>,
+    pub f64_masks: Vec<u64>,
     pub preheader_fixnum_guards: Vec<u64>,
 }
 
@@ -441,6 +444,7 @@ struct TypeMasks {
     fixnum: u64,
     non_nil: u64,
     cons: u64,
+    f64: u64,
 }
 
 impl TypeMasks {
@@ -471,6 +475,11 @@ impl TypeMasks {
         } else {
             self.cons &= !db;
         }
+        if (self.f64 & sb) != 0 {
+            self.f64 |= db;
+        } else {
+            self.f64 &= !db;
+        }
     }
 
     #[inline]
@@ -479,6 +488,7 @@ impl TypeMasks {
         self.fixnum &= b;
         self.non_nil &= b;
         self.cons &= b;
+        self.f64 &= b;
     }
 
     #[inline]
@@ -491,6 +501,7 @@ impl TypeMasks {
         self.fixnum &= keep;
         self.non_nil &= keep;
         self.cons &= keep;
+        self.f64 &= keep;
     }
 
     #[inline]
@@ -499,6 +510,7 @@ impl TypeMasks {
             fixnum: self.fixnum & other.fixnum,
             non_nil: self.non_nil & other.non_nil,
             cons: self.cons & other.cons,
+            f64: self.f64 & other.f64,
         }
     }
 }
@@ -630,6 +642,7 @@ fn run_forward_masks(
         fixnum: extra_fixnum[0],
         non_nil: extra_fixnum[0],
         cons: 0,
+        f64: 0,
     });
     let mut work = vec![0_usize];
 
@@ -699,6 +712,9 @@ fn run_forward_masks(
                 if v.as_cons().is_some() {
                     st.cons |= b;
                 }
+                if matches!(v.as_heap_number(), Some((0, _))) {
+                    st.f64 |= b;
+                }
                 push_edge(pc + 1, st);
             }
             JitOp::Nil
@@ -739,10 +755,14 @@ fn run_forward_masks(
                 let b_lhs = TypeMasks::bit(d - 2);
                 let b_rhs = TypeMasks::bit(d - 1);
                 let is_fix = (st.fixnum & b_lhs) != 0 && (st.fixnum & b_rhs) != 0;
+                let is_f64 = ((st.f64 & b_lhs) != 0 && ((st.f64 | st.fixnum) & b_rhs) != 0)
+                    || ((st.f64 & b_rhs) != 0 && ((st.f64 | st.fixnum) & b_lhs) != 0);
                 st.clear_slot(d - 2);
                 st.non_nil |= b_lhs;
                 if is_fix {
                     st.fixnum |= b_lhs;
+                } else if is_f64 {
+                    st.f64 |= b_lhs;
                 }
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
@@ -881,33 +901,49 @@ fn run_forward_masks(
                 push_edge(pc + 1, st);
             }
             JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs } => {
-                let known_fix = (st.fixnum & TypeMasks::bit(lhs)) != 0
-                    && (st.fixnum & TypeMasks::bit(rhs)) != 0;
-                st.non_nil |= TypeMasks::bit(lhs) | TypeMasks::bit(rhs);
+                let bl = TypeMasks::bit(lhs);
+                let br = TypeMasks::bit(rhs);
+                let known_fix = (st.fixnum & bl) != 0 && (st.fixnum & br) != 0;
+                let known_f64 = ((st.f64 & bl) != 0 && ((st.f64 | st.fixnum) & br) != 0)
+                    || ((st.f64 & br) != 0 && ((st.f64 | st.fixnum) & bl) != 0);
+                st.non_nil |= bl | br;
                 st.clear_slot(d);
                 st.non_nil |= TypeMasks::bit(d);
                 if known_fix {
                     st.fixnum |= TypeMasks::bit(d);
+                } else if known_f64 {
+                    st.f64 |= TypeMasks::bit(d);
                 }
                 push_edge(pc + 1, st);
             }
             JitOp::AddLocalConst { slot, imm } | JitOp::SubLocalConst { slot, imm } => {
-                let known_fix =
-                    imm.as_fixnum().is_some() && (st.fixnum & TypeMasks::bit(slot)) != 0;
+                let bs = TypeMasks::bit(slot);
+                let imm_fix = imm.as_fixnum().is_some();
+                let imm_f64 = matches!(imm.as_heap_number(), Some((0, _)));
+                let known_fix = imm_fix && (st.fixnum & bs) != 0;
+                let known_f64 = ((st.f64 & bs) != 0 && (imm_f64 || imm_fix))
+                    || ((st.fixnum & bs) != 0 && imm_f64);
                 st.clear_slot(d);
-                st.non_nil |= TypeMasks::bit(d) | TypeMasks::bit(slot);
+                st.non_nil |= TypeMasks::bit(d) | bs;
                 if known_fix {
                     st.fixnum |= TypeMasks::bit(d);
+                } else if known_f64 {
+                    st.f64 |= TypeMasks::bit(d);
                 }
                 push_edge(pc + 1, st);
             }
             JitOp::AddAssignLocal { dst, rhs } => {
-                let known_fix = (st.fixnum & TypeMasks::bit(dst)) != 0
-                    && (st.fixnum & TypeMasks::bit(rhs)) != 0;
+                let bd = TypeMasks::bit(dst);
+                let br = TypeMasks::bit(rhs);
+                let known_fix = (st.fixnum & bd) != 0 && (st.fixnum & br) != 0;
+                let known_f64 = ((st.f64 & bd) != 0 && ((st.f64 | st.fixnum) & br) != 0)
+                    || ((st.f64 & br) != 0 && ((st.f64 | st.fixnum) & bd) != 0);
                 st.clear_slot(dst);
-                st.non_nil |= TypeMasks::bit(dst) | TypeMasks::bit(rhs);
+                st.non_nil |= bd | br;
                 if known_fix {
-                    st.fixnum |= TypeMasks::bit(dst);
+                    st.fixnum |= bd;
+                } else if known_f64 {
+                    st.f64 |= bd;
                 }
                 push_edge(pc + 1, st);
             }
@@ -920,11 +956,18 @@ fn run_forward_masks(
                 push_edge(pc + 1, st);
             }
             JitOp::AddConstAssignLocal { dst, imm } | JitOp::SubConstAssignLocal { dst, imm } => {
-                let known_fix = imm.as_fixnum().is_some() && (st.fixnum & TypeMasks::bit(dst)) != 0;
+                let bd = TypeMasks::bit(dst);
+                let imm_fix = imm.as_fixnum().is_some();
+                let imm_f64 = matches!(imm.as_heap_number(), Some((0, _)));
+                let known_fix = imm_fix && (st.fixnum & bd) != 0;
+                let known_f64 = ((st.f64 & bd) != 0 && (imm_f64 || imm_fix))
+                    || ((st.fixnum & bd) != 0 && imm_f64);
                 st.clear_slot(dst);
-                st.non_nil |= TypeMasks::bit(dst);
+                st.non_nil |= bd;
                 if known_fix {
-                    st.fixnum |= TypeMasks::bit(dst);
+                    st.fixnum |= bd;
+                } else if known_f64 {
+                    st.f64 |= bd;
                 }
                 push_edge(pc + 1, st);
             }
@@ -1160,11 +1203,19 @@ fn compute_preheader_guards(
     guards
 }
 
+struct DataflowResult {
+    fixnum_masks: Vec<u64>,
+    non_nil_masks: Vec<u64>,
+    cons_masks: Vec<u64>,
+    f64_masks: Vec<u64>,
+    preheader_fixnum_guards: Vec<u64>,
+}
+
 fn analyze_dataflow(
     program: &JitProgram,
     depths: &[Option<u16>],
     declared_fixnum_params: u64,
-) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+) -> DataflowResult {
     let len = program.ops.len();
     let mut branch_targets = vec![false; len];
     for (src, &op) in program.ops.iter().enumerate() {
@@ -1196,12 +1247,14 @@ fn analyze_dataflow(
     let fixnum_masks = final_masks.iter().map(|m| m.fixnum).collect();
     let non_nil_masks = final_masks.iter().map(|m| m.non_nil).collect();
     let cons_masks = final_masks.iter().map(|m| m.cons).collect();
-    (
+    let f64_masks = final_masks.iter().map(|m| m.f64).collect();
+    DataflowResult {
         fixnum_masks,
         non_nil_masks,
         cons_masks,
+        f64_masks,
         preheader_fixnum_guards,
-    )
+    }
 }
 
 /// Compute static stack depths across branches and fail cleanly on uneven joins or invalid stacks.
@@ -1532,15 +1585,15 @@ pub fn verify_layout_with_declared(
     if max_slots > 450 {
         return None;
     }
-    let (fixnum_masks, non_nil_masks, cons_masks, preheader_fixnum_guards) =
-        analyze_dataflow(program, &depths, declared_fixnum_params);
+    let df = analyze_dataflow(program, &depths, declared_fixnum_params);
     Some(VerifiedLayout {
         depths,
         max_slots,
-        fixnum_masks,
-        non_nil_masks,
-        cons_masks,
-        preheader_fixnum_guards,
+        fixnum_masks: df.fixnum_masks,
+        non_nil_masks: df.non_nil_masks,
+        cons_masks: df.cons_masks,
+        f64_masks: df.f64_masks,
+        preheader_fixnum_guards: df.preheader_fixnum_guards,
     })
 }
 

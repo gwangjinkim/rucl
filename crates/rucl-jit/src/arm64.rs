@@ -178,6 +178,7 @@ impl JitCmp {
 enum BranchTarget {
     Op(u32),
     Cold(usize),
+    Word(usize),
     InternalLoop,
     InternalEntry,
     Deopt,
@@ -257,6 +258,11 @@ enum ColdStub {
         vec_b: u16,
         idx: u16,
         return_pc: u32,
+    },
+    BoxF64 {
+        d_reg: u8,
+        dst_slot: u16,
+        resume_word: usize,
     },
 }
 
@@ -632,6 +638,28 @@ mod enc {
     #[inline]
     pub fn movi_v_zero(vd: u8) -> u32 {
         0x6f00_e400 | u32::from(vd)
+    }
+
+    #[inline]
+    pub fn fmov_d(dd: u8, dn: u8) -> u32 {
+        0x1e60_4000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31)
+    }
+
+    #[inline]
+    pub fn fmov_x_from_d(xd: u8, dn: u8) -> u32 {
+        0x9e66_0000 | (u32::from(dn & 31) << 5) | u32::from(xd & 31)
+    }
+
+    #[inline]
+    pub fn stp_d_sp(dt1: u8, dt2: u8, byte_off: u16) -> u32 {
+        let imm7 = u32::from(byte_off / 8) & 0x7f;
+        0x6d00_0000 | (imm7 << 15) | (u32::from(dt2 & 31) << 10) | (31 << 5) | u32::from(dt1 & 31)
+    }
+
+    #[inline]
+    pub fn ldp_d_sp(dt1: u8, dt2: u8, byte_off: u16) -> u32 {
+        let imm7 = u32::from(byte_off / 8) & 0x7f;
+        0x6d40_0000 | (imm7 << 15) | (u32::from(dt2 & 31) << 10) | (31 << 5) | u32::from(dt1 & 31)
     }
 
     #[inline]
@@ -3376,8 +3404,371 @@ impl Arm64Assembler {
                 self.store_slot(acc, 0);
                 self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
             }
+            ColdStub::BoxF64 {
+                d_reg,
+                dst_slot,
+                resume_word,
+            } => {
+                self.emit(enc::ldr_uimm(15, 28, 64)); // ctx.host_fn
+                self.emit(enc::cmp_imm12(15, 0));
+                self.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Deopt);
+                self.emit(enc::fmov_x_from_d(9, d_reg));
+                self.emit(enc::str_uimm(9, 31, self.host_args_base));
+                self.emit(enc::mov_reg(0, 28));
+                self.emit_mov_imm64(1, u64::from(host_op::BOX_F64));
+                self.emit_mov_imm64(2, 0);
+                self.emit(enc::add_x_imm12(3, 31, self.host_args_base));
+                self.emit(enc::movz(4, 1, 0));
+                self.emit(enc::add_x_imm12(5, 31, self.host_out_off));
+                self.emit(enc::ldr_uimm(15, 28, 64));
+                self.emit(enc::blr_reg(15));
+                self.emit(enc::cmp_w_imm12(0, 0));
+                self.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Deopt);
+                self.emit(enc::ldr_uimm(0, 31, self.host_out_off));
+                self.store_slot(dst_slot, 0);
+                self.emit_branch(BranchKind::UncondB, BranchTarget::Word(resume_word));
+            }
         }
     }
+
+    fn emit_box_f64_to_slot(&mut self, d_reg: u8, dst_slot: u16) {
+        self.emit(enc::ldr_w_uimm(11, 28, 48)); // floats_len
+        self.emit(enc::ldr_w_uimm(12, 28, 52)); // floats_cap
+        self.emit(enc::cmp_w_reg(11, 12));
+        let br_cold = self.here();
+        self.emit(0);
+        self.emit(enc::ldr_uimm(13, 28, 40)); // floats_ptr
+        self.emit(enc::add_lsl(13, 13, 11, 3));
+        self.emit(enc::str_d_uimm(d_reg, 13, 0));
+        self.emit(enc::add_w_imm12(12, 11, 1));
+        self.emit(enc::str_w_uimm(12, 28, 48));
+        let rd = self.dst_reg(dst_slot, 11);
+        self.emit(enc::lsl_32(11, 11));
+        self.emit(enc::add_x_imm12(rd, 11, 0x0007));
+        self.finish_slot_write(dst_slot, rd);
+        let resume_word = self.here();
+        let cold_id = self.push_cold(ColdStub::BoxF64 {
+            d_reg,
+            dst_slot,
+            resume_word,
+        });
+        self.patches.push(BranchPatch {
+            word_idx: br_cold,
+            kind: BranchKind::Cond(Cond::Hs),
+            target: BranchTarget::Cold(cold_id),
+        });
+    }
+
+    fn emit_box_f64_mask(&mut self, mask: u64, slot_to_dreg: &[Option<u8>]) {
+        let mut m = mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some(&Some(dr)) = slot_to_dreg.get(s) {
+                self.emit_box_f64_to_slot(dr, s as u16);
+            }
+        }
+    }
+
+    fn emit_load_f64_const_to_dreg(&mut self, val: Value, dd: u8) {
+        let idx = (val.0 >> 32) as u32;
+        self.emit_mov_imm64(14, u64::from(idx));
+        self.emit(enc::ldr_uimm(15, 28, 40)); // floats_ptr
+        self.emit(enc::add_lsl(15, 15, 14, 3));
+        self.emit(enc::ldr_d_uimm(dd, 15, 0));
+    }
+
+    fn emit_load_operand_as_unboxed_f64(
+        &mut self,
+        slot: u16,
+        cur_f64: u64,
+        slot_to_dreg: &[Option<u8>],
+        dd: u8,
+    ) -> u8 {
+        if slot < 64
+            && (cur_f64 & (1_u64 << slot)) != 0
+            && let Some(&Some(dr)) = slot_to_dreg.get(usize::from(slot))
+        {
+            return dr;
+        }
+        // Guaranteed fixnum by dataflow when paired with an f64 operand.
+        let rx = self.load_slot(slot, 9);
+        self.emit(enc::asr_imm(14, rx, 3));
+        self.emit(enc::scvtf_d_from_x(dd, 14));
+        dd
+    }
+
+    fn emit_box_f64_inputs_for_op(
+        &mut self,
+        op: JitOp,
+        d: u16,
+        cur_f64: u64,
+        slot_to_dreg: &[Option<u8>],
+    ) {
+        if cur_f64 == 0 {
+            return;
+        }
+        let mut read_mask = 0_u64;
+        let mut mark = |s: u16| {
+            if s < 64 {
+                read_mask |= 1_u64 << s;
+            }
+        };
+        match op {
+            JitOp::Const(_)
+            | JitOp::Nil
+            | JitOp::True
+            | JitOp::Pop
+            | JitOp::Truncate(_)
+            | JitOp::Jump(_)
+            | JitOp::GetGlobal(_)
+            | JitOp::GetUpval(_)
+            | JitOp::AddConstUpval { .. }
+            | JitOp::ClearMV
+            | JitOp::BindMV1 => {}
+            JitOp::Dup
+            | JitOp::SetLocal(_)
+            | JitOp::PopSetLocal(_)
+            | JitOp::SetCellLocal(_)
+            | JitOp::SetUpval(_)
+            | JitOp::SetGlobal(_)
+            | JitOp::JumpIfNil(_)
+            | JitOp::JumpIfTruthy(_)
+            | JitOp::Zerop
+            | JitOp::Minusp
+            | JitOp::Plusp
+            | JitOp::Abs
+            | JitOp::Integerp
+            | JitOp::Car
+            | JitOp::Cdr
+            | JitOp::Cadr
+            | JitOp::Caddr
+            | JitOp::Consp
+            | JitOp::Listp
+            | JitOp::Length
+            | JitOp::FillPointer
+            | JitOp::CharCode
+            | JitOp::CodeChar
+            | JitOp::CharCase { .. }
+            | JitOp::Nreverse
+            | JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceOfP(_)
+            | JitOp::Last1
+            | JitOp::Not
+            | JitOp::Atom
+            | JitOp::Symbolp
+            | JitOp::TrimLocals(_)
+            | JitOp::Return => {
+                if d >= 1 {
+                    mark(d - 1);
+                }
+            }
+            JitOp::GetLocal(s)
+            | JitOp::GetCellLocal(s)
+            | JitOp::JumpIfBound { slot: s, .. }
+            | JitOp::AddLocalConst { slot: s, .. }
+            | JitOp::SubLocalConst { slot: s, .. }
+            | JitOp::AddConstAssignLocal { dst: s, .. }
+            | JitOp::SubConstAssignLocal { dst: s, .. }
+            | JitOp::JumpIfNotCmpLocalConst { lhs: s, .. }
+            | JitOp::ConsStep { cur_slot: s, .. } => {
+                mark(s);
+            }
+            JitOp::AddLocalLocal { lhs, rhs }
+            | JitOp::SubLocalLocal { lhs, rhs }
+            | JitOp::AddAssignLocal { dst: lhs, rhs }
+            | JitOp::JumpIfNotCmpLocal { lhs, rhs, .. } => {
+                mark(lhs);
+                mark(rhs);
+            }
+            JitOp::FusedArefMulAddLocal {
+                acc,
+                vec_a,
+                vec_b,
+                idx,
+            } => {
+                mark(acc);
+                mark(vec_a);
+                mark(vec_b);
+                mark(idx);
+            }
+            JitOp::Add2
+            | JitOp::Sub2
+            | JitOp::Mul2
+            | JitOp::Div2
+            | JitOp::Ash
+            | JitOp::Logand2
+            | JitOp::Logior2
+            | JitOp::Logxor2
+            | JitOp::Mod2
+            | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2
+            | JitOp::Max2
+            | JitOp::Min2
+            | JitOp::Schar
+            | JitOp::Aref
+            | JitOp::InstanceSlotSet { .. }
+            | JitOp::SetCar
+            | JitOp::SetCdr
+            | JitOp::Cmp2(_)
+            | JitOp::Eq2
+            | JitOp::Logbitp
+            | JitOp::Eql2
+            | JitOp::CharEq2
+            | JitOp::StrEq2
+            | JitOp::Position2
+            | JitOp::Member2
+            | JitOp::Assoc
+            | JitOp::RassocEqP
+            | JitOp::Nth
+            | JitOp::Cons => {
+                if d >= 2 {
+                    mark(d - 2);
+                    mark(d - 1);
+                }
+            }
+            JitOp::SetElem(_) => {
+                if d >= 3 {
+                    mark(d - 3);
+                    mark(d - 2);
+                    mark(d - 1);
+                }
+            }
+            JitOp::Subseq { has_end } => {
+                let n = if has_end { 3 } else { 2 };
+                for k in 1..=n {
+                    if d >= k {
+                        mark(d - k);
+                    }
+                }
+            }
+            JitOp::CallIndirect(argc) => {
+                let n = u16::from(argc) + 1;
+                for k in 1..=n {
+                    if d >= k {
+                        mark(d - k);
+                    }
+                }
+            }
+            JitOp::CallSelf(argc)
+            | JitOp::TailCallSelf(argc)
+            | JitOp::CallExtern { argc, .. }
+            | JitOp::CallExternPadded { argc, .. }
+            | JitOp::HostCall { argc, .. }
+            | JitOp::CallGeneric { argc, .. } => {
+                let n = u16::from(argc);
+                for k in 1..=n {
+                    if d >= k {
+                        mark(d - k);
+                    }
+                }
+            }
+        }
+        let to_box = cur_f64 & read_mask;
+        if to_box != 0 {
+            self.emit_box_f64_mask(to_box, slot_to_dreg);
+        }
+    }
+}
+
+fn depth_mask(depth: Option<u16>) -> u64 {
+    let Some(d) = depth else {
+        return 0;
+    };
+    if d >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << d) - 1
+    }
+}
+
+fn compute_unboxed_f64_plan(
+    program: &JitProgram,
+    layout: &VerifiedLayout,
+) -> (Vec<Option<u8>>, u16, Vec<u64>) {
+    let n_slots = usize::from(layout.max_slots);
+    let n_ops = program.ops.len();
+    let union_f64 = layout.f64_masks.iter().fold(0_u64, |acc, &m| acc | m);
+    if union_f64 == 0 {
+        return (vec![None; n_slots], 0, vec![0_u64; n_ops]);
+    }
+
+    // Count occurrences of each f64 slot and keep up to 8 slots in D8..D15.
+    let mut counts: Vec<(usize, u16)> = Vec::new();
+    for s in 0..n_slots.min(64) {
+        let bit = 1_u64 << s;
+        if (union_f64 & bit) != 0 {
+            let cnt = layout
+                .f64_masks
+                .iter()
+                .filter(|&&m| (m & bit) != 0)
+                .count();
+            counts.push((cnt, s as u16));
+        }
+    }
+    counts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut allowed_mask = 0_u64;
+    for &(_, s) in counts.iter().take(8) {
+        allowed_mask |= 1_u64 << s;
+    }
+
+    let mut active_f64: Vec<u64> = layout
+        .f64_masks
+        .iter()
+        .map(|&m| m & allowed_mask)
+        .collect();
+
+    // Ensure no conditional branch ever requires boxing on a taken/fallthrough edge.
+    for _ in 0..9 {
+        let mut bad = 0_u64;
+        for (pc, &op) in program.ops.iter().enumerate() {
+            let Some(d) = layout.depths[pc] else {
+                continue;
+            };
+            let cur = active_f64[pc];
+            if cur == 0 {
+                continue;
+            }
+            match op {
+                JitOp::JumpIfNil(t) | JitOp::JumpIfTruthy(t) => {
+                    let live = cur & depth_mask(Some(d.saturating_sub(1)));
+                    bad |= live & !active_f64[t as usize] & depth_mask(layout.depths[t as usize]);
+                    if pc + 1 < n_ops {
+                        bad |= live & !active_f64[pc + 1] & depth_mask(layout.depths[pc + 1]);
+                    }
+                }
+                JitOp::JumpIfNotCmpLocal { target: t, .. }
+                | JitOp::JumpIfNotCmpLocalConst { target: t, .. }
+                | JitOp::JumpIfBound { target: t, .. }
+                | JitOp::ConsStep { target: t, .. } => {
+                    bad |= cur & !active_f64[t as usize] & depth_mask(layout.depths[t as usize]);
+                    if pc + 1 < n_ops {
+                        bad |= cur & !active_f64[pc + 1] & depth_mask(layout.depths[pc + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad == 0 {
+            break;
+        }
+        allowed_mask &= !bad;
+        for (dst, &src) in active_f64.iter_mut().zip(layout.f64_masks.iter()) {
+            *dst = src & allowed_mask;
+        }
+    }
+
+    let mut slot_to_dreg = vec![None; n_slots];
+    let mut next_dreg = 8_u8;
+    for (s, slot_dreg) in slot_to_dreg.iter_mut().enumerate().take(n_slots.min(64)) {
+        if (allowed_mask & (1_u64 << s)) != 0 {
+            *slot_dreg = Some(next_dreg);
+            next_dreg += 1;
+        }
+    }
+    let used_dregs = u16::from(next_dreg - 8);
+    (slot_to_dreg, used_dregs, active_f64)
 }
 
 fn compute_slot_allocation(
@@ -4422,9 +4813,13 @@ pub(crate) fn compile_arm64(
         .unwrap_or(0)
         .max(2);
 
+    let (f64_slot_to_dreg, used_dregs, active_f64) = compute_unboxed_f64_plan(program, layout);
+    let d_save_pairs = used_dregs.div_ceil(2);
+
     let reg_slots = layout.max_slots.min(9);
     let save_pairs = reg_slots.div_ceil(2);
-    let host_out_off = 16 + save_pairs * 16;
+    let d_save_base = 16 + save_pairs * 16;
+    let host_out_off = d_save_base + d_save_pairs * 16;
     let host_args_base = host_out_off + 16;
     let host_args_bytes = (max_host_argc * 8).next_multiple_of(16);
     let spill_base = host_args_base + host_args_bytes;
@@ -4499,6 +4894,11 @@ pub(crate) fn compile_arm64(
         let r2 = r1 + 1;
         asm.emit(enc::stp_sp(r1, r2, 16 + p * 16));
     }
+    for p in 0..d_save_pairs {
+        let d1 = 8 + (p * 2) as u8;
+        let d2 = d1 + 1;
+        asm.emit(enc::stp_d_sp(d1, d2, d_save_base + p * 16));
+    }
     if clear_mv_on_entry {
         asm.emit(enc::str_w_uimm(31, 28, 76)); // ctx.mv_active = 0 on entry
     }
@@ -4561,7 +4961,268 @@ pub(crate) fn compile_arm64(
         };
         let non_nil_mask = layout.non_nil_masks[pc];
         let cons_mask = layout.cons_masks[pc];
+        let cur_f64 = active_f64[pc];
+        let next_f64 = active_f64.get(pc + 1).copied().unwrap_or(0);
+        let next_d_mask = depth_mask(layout.depths.get(pc + 1).copied().flatten());
         let next_pc = (pc + 1) as u32;
+
+        if cur_f64 != 0 || next_f64 != 0 {
+            let mut handled_f64 = false;
+            match op {
+                JitOp::Const(v)
+                    if matches!(v.as_heap_number(), Some((0, _)))
+                        && d < 64
+                        && (next_f64 & (1_u64 << d)) != 0 =>
+                {
+                    let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
+                    asm.emit_load_f64_const_to_dreg(v, dd);
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << d);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::GetLocal(slot) if slot < 64 && (cur_f64 & (1_u64 << slot)) != 0 => {
+                    let ds = f64_slot_to_dreg[usize::from(slot)].unwrap();
+                    if d < 64 && (next_f64 & (1_u64 << d)) != 0 {
+                        let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
+                        if dd != ds {
+                            asm.emit(enc::fmov_d(dd, ds));
+                        }
+                    } else {
+                        asm.emit_box_f64_to_slot(ds, d);
+                    }
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask)
+                        & !(if d < 64 { 1_u64 << d } else { 0 });
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::Dup if d >= 1 && (d - 1) < 64 && (cur_f64 & (1_u64 << (d - 1))) != 0 => {
+                    let ds = f64_slot_to_dreg[usize::from(d - 1)].unwrap();
+                    if d < 64 && (next_f64 & (1_u64 << d)) != 0 {
+                        let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
+                        if dd != ds {
+                            asm.emit(enc::fmov_d(dd, ds));
+                        }
+                    } else {
+                        asm.emit_box_f64_to_slot(ds, d);
+                    }
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask)
+                        & !(if d < 64 { 1_u64 << d } else { 0 });
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::SetLocal(slot) | JitOp::PopSetLocal(slot)
+                    if d >= 1 && (d - 1) < 64 && (cur_f64 & (1_u64 << (d - 1))) != 0 =>
+                {
+                    let ds = f64_slot_to_dreg[usize::from(d - 1)].unwrap();
+                    if slot < 64 && (next_f64 & (1_u64 << slot)) != 0 {
+                        let dd = f64_slot_to_dreg[usize::from(slot)].unwrap();
+                        if dd != ds {
+                            asm.emit(enc::fmov_d(dd, ds));
+                        }
+                    } else {
+                        asm.emit_box_f64_to_slot(ds, slot);
+                    }
+                    if matches!(op, JitOp::SetLocal(_)) {
+                        asm.clear_mv_if_needed();
+                    }
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask)
+                        & !(if slot < 64 { 1_u64 << slot } else { 0 });
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::TrimLocals(keep)
+                    if d >= 1 && (d - 1) < 64 && (cur_f64 & (1_u64 << (d - 1))) != 0 =>
+                {
+                    let ds = f64_slot_to_dreg[usize::from(d - 1)].unwrap();
+                    if keep < 64 && (next_f64 & (1_u64 << keep)) != 0 {
+                        let dd = f64_slot_to_dreg[usize::from(keep)].unwrap();
+                        if dd != ds {
+                            asm.emit(enc::fmov_d(dd, ds));
+                        }
+                    } else {
+                        asm.emit_box_f64_to_slot(ds, keep);
+                    }
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask)
+                        & !(if keep < 64 { 1_u64 << keep } else { 0 });
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2
+                    if d >= 2 && (d - 2) < 64 && (next_f64 & (1_u64 << (d - 2))) != 0 =>
+                {
+                    let da = asm.emit_load_operand_as_unboxed_f64(
+                        d - 2,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        0,
+                    );
+                    let db = asm.emit_load_operand_as_unboxed_f64(
+                        d - 1,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        1,
+                    );
+                    let dd = f64_slot_to_dreg[usize::from(d - 2)].unwrap();
+                    asm.emit(match op {
+                        JitOp::Add2 => enc::fadd_d(dd, da, db),
+                        JitOp::Sub2 => enc::fsub_d(dd, da, db),
+                        JitOp::Mul2 => enc::fmul_d(dd, da, db),
+                        _ => unreachable!(),
+                    });
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << (d - 2));
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::AddLocalLocal { lhs, rhs } | JitOp::SubLocalLocal { lhs, rhs }
+                    if d < 64 && (next_f64 & (1_u64 << d)) != 0 =>
+                {
+                    let da = asm.emit_load_operand_as_unboxed_f64(
+                        lhs,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        0,
+                    );
+                    let db = asm.emit_load_operand_as_unboxed_f64(
+                        rhs,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        1,
+                    );
+                    let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
+                    asm.emit(match op {
+                        JitOp::AddLocalLocal { .. } => enc::fadd_d(dd, da, db),
+                        JitOp::SubLocalLocal { .. } => enc::fsub_d(dd, da, db),
+                        _ => unreachable!(),
+                    });
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << d);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::AddAssignLocal { dst, rhs }
+                    if dst < 64 && (next_f64 & (1_u64 << dst)) != 0 =>
+                {
+                    let da = asm.emit_load_operand_as_unboxed_f64(
+                        dst,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        0,
+                    );
+                    let db = asm.emit_load_operand_as_unboxed_f64(
+                        rhs,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        1,
+                    );
+                    let dd = f64_slot_to_dreg[usize::from(dst)].unwrap();
+                    asm.emit(enc::fadd_d(dd, da, db));
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << dst);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::AddLocalConst { slot, imm } | JitOp::SubLocalConst { slot, imm }
+                    if d < 64 && (next_f64 & (1_u64 << d)) != 0 =>
+                {
+                    let da = asm.emit_load_operand_as_unboxed_f64(
+                        slot,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        0,
+                    );
+                    if matches!(imm.as_heap_number(), Some((0, _))) {
+                        asm.emit_load_f64_const_to_dreg(imm, 1);
+                    } else {
+                        asm.emit_mov_imm64(14, imm.as_fixnum().unwrap_or(0) as u64);
+                        asm.emit(enc::scvtf_d_from_x(1, 14));
+                    }
+                    let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
+                    asm.emit(match op {
+                        JitOp::AddLocalConst { .. } => enc::fadd_d(dd, da, 1),
+                        JitOp::SubLocalConst { .. } => enc::fsub_d(dd, da, 1),
+                        _ => unreachable!(),
+                    });
+                    asm.clear_mv_if_needed();
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << d);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::AddConstAssignLocal { dst, imm } | JitOp::SubConstAssignLocal { dst, imm }
+                    if dst < 64 && (next_f64 & (1_u64 << dst)) != 0 =>
+                {
+                    let da = asm.emit_load_operand_as_unboxed_f64(
+                        dst,
+                        cur_f64,
+                        &f64_slot_to_dreg,
+                        0,
+                    );
+                    if matches!(imm.as_heap_number(), Some((0, _))) {
+                        asm.emit_load_f64_const_to_dreg(imm, 1);
+                    } else {
+                        asm.emit_mov_imm64(14, imm.as_fixnum().unwrap_or(0) as u64);
+                        asm.emit(enc::scvtf_d_from_x(1, 14));
+                    }
+                    let dd = f64_slot_to_dreg[usize::from(dst)].unwrap();
+                    asm.emit(match op {
+                        JitOp::AddConstAssignLocal { .. } => enc::fadd_d(dd, da, 1),
+                        JitOp::SubConstAssignLocal { .. } => enc::fsub_d(dd, da, 1),
+                        _ => unreachable!(),
+                    });
+                    let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << dst);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    handled_f64 = true;
+                }
+                JitOp::Jump(target) => {
+                    let td_mask = depth_mask(layout.depths[target as usize]);
+                    let to_box = cur_f64 & !active_f64[target as usize] & td_mask;
+                    if to_box != 0 {
+                        asm.emit_box_f64_mask(to_box, &f64_slot_to_dreg);
+                    }
+                    if target as usize != pc + 1 {
+                        asm.emit_branch(BranchKind::UncondB, BranchTarget::Op(target));
+                    }
+                    handled_f64 = true;
+                }
+                _ => {
+                    asm.emit_box_f64_inputs_for_op(op, d, cur_f64, &f64_slot_to_dreg);
+                    if !matches!(
+                        op,
+                        JitOp::Return | JitOp::TailCallSelf(_) | JitOp::Jump(_)
+                    ) {
+                        let drop_box = cur_f64 & !next_f64 & next_d_mask;
+                        if drop_box != 0 {
+                            asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                        }
+                    }
+                }
+            }
+            if handled_f64 {
+                continue;
+            }
+        }
 
         match op {
             JitOp::Const(v) => {
@@ -6534,6 +7195,11 @@ pub(crate) fn compile_arm64(
     asm.emit(enc::movz(0, Value::UNBOUND.0 as u16, 0));
 
     let epilogue_offset = asm.here();
+    for p in 0..d_save_pairs {
+        let d1 = 8 + (p * 2) as u8;
+        let d2 = d1 + 1;
+        asm.emit(enc::ldp_d_sp(d1, d2, d_save_base + p * 16));
+    }
     for p in 0..save_pairs {
         let r1 = 19 + (p * 2) as u8;
         let r2 = r1 + 1;
@@ -6548,6 +7214,7 @@ pub(crate) fn compile_arm64(
         let target_word = match patch.target {
             BranchTarget::Op(t) => *op_offsets.get(t as usize)?,
             BranchTarget::Cold(id) => *cold_offsets.get(id)?,
+            BranchTarget::Word(w) => w,
             BranchTarget::InternalLoop => internal_loop,
             BranchTarget::InternalEntry => internal_entry,
             BranchTarget::Deopt => deopt_offset,

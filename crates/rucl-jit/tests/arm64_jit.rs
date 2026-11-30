@@ -2967,3 +2967,89 @@ use rucl_core::Value;
     assert_eq!(layout.fixnum_masks[4] & 0b1100, 0b1100);
     assert_eq!(layout.non_nil_masks[4] & 0b1100, 0b1100);
 }
+
+#[test]
+fn jit_unboxed_scalar_f64_loop_zero_heap_allocations() {
+    // Mirrors SS-DOUBLE-FLOAT-LOOP:
+    // (defun dfl (n)
+    //   (let ((acc 0.0d0) (step 0.000125d0))
+    //     (dotimes (i n acc)
+    //       (let ((d (if (zerop (logand i 1)) step (- 0 step))))
+    //         (setq acc (+ acc (+ 1.0d0 d)))))))
+    // Floats table has ONLY 3 constants (indices 0, 1, 2) and capacity 4 (room for 1 return box!).
+    let c_zero = Value::from_heap_number(0, 0);
+    let c_step = Value::from_heap_number(0, 1);
+    let c_one = Value::from_heap_number(0, 2);
+    let prog = JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Const(c_zero),               // 0: slot 1 = acc = 0.0d0
+            JitOp::Const(c_step),               // 1: slot 2 = step = 0.000125d0
+            JitOp::GetLocal(0),                 // 2: slot 3 = n
+            JitOp::Const(Value::from_fixnum(0)), // 3: slot 4 = i = 0
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs: 4,
+                rhs: 3,
+                target: 6,
+            },                                  // 4: loop head
+            JitOp::Jump(26),                    // 5: exit
+            JitOp::GetLocal(4),                 // 6: i
+            JitOp::Const(Value::from_fixnum(1)), // 7: 1
+            JitOp::Logand2,                     // 8: (logand i 1)
+            JitOp::Zerop,                       // 9: (zerop ...)
+            JitOp::JumpIfNil(13),               // 10
+            JitOp::GetLocal(2),                 // 11: d = step
+            JitOp::Jump(16),                    // 12
+            JitOp::Const(Value::from_fixnum(0)), // 13: 0
+            JitOp::GetLocal(2),                 // 14: step
+            JitOp::Sub2,                        // 15: d = (- 0 step)
+            JitOp::GetLocal(1),                 // 16: acc
+            JitOp::Const(c_one),                // 17: 1.0d0
+            JitOp::GetLocal(5),                 // 18: d
+            JitOp::Add2,                        // 19: (+ 1.0d0 d)
+            JitOp::Add2,                        // 20: (+ acc ...)
+            JitOp::SetLocal(1),                 // 21: acc = ...
+            JitOp::TrimLocals(5),               // 22
+            JitOp::Pop,                         // 23
+            JitOp::AddConstAssignLocal {
+                dst: 4,
+                imm: Value::from_fixnum(1),
+            },                                  // 24: i += 1
+            JitOp::Jump(4),                     // 25
+            JitOp::GetLocal(1),                 // 26: return acc
+            JitOp::TrimLocals(1),               // 27
+            JitOp::Return,                      // 28
+        ],
+    };
+
+    let code = compile_jit(&prog).expect("aarch64 should compile unboxed f64 loop");
+    let mut nursery = Vec::new();
+    let old = Vec::new();
+    let mut total_cons = 0_u64;
+    let mut floats = Vec::with_capacity(4);
+    floats.push(0.0_f64);
+    floats.push(0.000_125_f64);
+    floats.push(1.0_f64);
+
+    let res = code
+        .call_with_heaps(
+            &[Value::from_fixnum(10_000)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        )
+        .expect("unboxed f64 loop must execute without deopt or float-heap overflow");
+    let (kind, idx) = res.as_heap_number().expect("expected boxed DoubleFloat return");
+    assert_eq!(kind, 0);
+    let val = floats[idx as usize];
+    assert!((val - 10_000.0_f64).abs() < 1e-6, "got {val}");
+    // Zero allocations inside the 10,000-iteration loop (only 3 constants + 1 return box)!
+    assert!(
+        floats.len() <= 4,
+        "expected <= 4 heap floats (zero loop boxing), got {}",
+        floats.len()
+    );
+}
