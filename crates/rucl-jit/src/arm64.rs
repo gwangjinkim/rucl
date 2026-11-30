@@ -3552,6 +3552,7 @@ impl Arm64Assembler {
             | JitOp::CharCase { .. }
             | JitOp::Nreverse
             | JitOp::InstanceSlotGet(_)
+            | JitOp::ClosSlotRead { .. }
             | JitOp::InstanceOfP(_)
             | JitOp::Last1
             | JitOp::Not
@@ -3899,6 +3900,7 @@ fn compute_slot_allocation(
             | JitOp::Symbolp
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
+            | JitOp::ClosSlotRead { .. }
             | JitOp::InstanceOfP(_)
             | JitOp::BindMV1 => add_w(d - 1, w),
             JitOp::CallGeneric { argc, .. } => {
@@ -4092,6 +4094,7 @@ fn compute_slot_allocation(
             | JitOp::Symbolp
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
+            | JitOp::ClosSlotRead { .. }
             | JitOp::InstanceOfP(_)
             | JitOp::BindMV1 => {
                 set_bit(&mut uses, pc, d - 1);
@@ -7036,6 +7039,62 @@ pub(crate) fn compile_arm64(
             }
             JitOp::InstanceSlotGet(slot_idx) => {
                 asm.emit_instance_slot_get(d - 1, slot_idx);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::ClosSlotRead {
+                slot_idx,
+                expected_cid0,
+                expected_cid1,
+                sym_raw,
+            } => {
+                let miss_cold = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::CALL_GLOBAL,
+                    op_arg: u64::from(sym_raw),
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: Some((d - 1, 1)),
+                    dst_slot: Some(d - 1),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                let ra = asm.load_slot(d - 1, 9);
+                asm.emit(enc::mov_w_reg(10, ra));
+                asm.emit_mov_imm64(11, (u64::from(expected_cid0) << 8) | 0x06);
+                asm.emit(enc::cmp_reg(10, 11));
+                if expected_cid1 == u32::MAX {
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                } else {
+                    let br_hit = asm.here();
+                    asm.emit(0);
+                    asm.emit_mov_imm64(11, (u64::from(expected_cid1) << 8) | 0x06);
+                    asm.emit(enc::cmp_reg(10, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    let hit_lbl = asm.here();
+                    asm.code[br_hit] = enc::b_cond_off(Cond::Eq, (hit_lbl - br_hit) as i32);
+                }
+                asm.emit(enc::lsr_32(11, ra));
+                asm.emit(enc::ldr_w_uimm(12, 28, 104)); // ctx.inst_descs_len
+                asm.emit(enc::cmp_w_reg(11, 12));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
+                asm.emit(enc::ldr_uimm(14, 28, 96)); // ctx.inst_descs_ptr
+                asm.emit(enc::add_lsl(14, 14, 11, 4));
+                asm.emit(enc::ldp_base(12, 13, 14, 0)); // x12 = ptr, x13 = len
+                if slot_idx < 4096 {
+                    asm.emit(enc::cmp_imm12(13, slot_idx));
+                } else {
+                    asm.emit_mov_imm64(14, u64::from(slot_idx));
+                    asm.emit(enc::cmp_reg(13, 14));
+                }
+                asm.emit_branch(BranchKind::Cond(Cond::Ls), BranchTarget::Cold(miss_cold));
+                if slot_idx < 4096 {
+                    asm.emit(enc::ldr_uimm(15, 12, slot_idx * 8));
+                } else {
+                    asm.emit_mov_imm64(14, u64::from(slot_idx));
+                    asm.emit(enc::ldr_x_reg_lsl3(15, 12, 14));
+                }
+                asm.emit(enc::cmp_imm12(15, Value::UNBOUND.0 as u16));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+                asm.store_slot(d - 1, 15);
                 asm.clear_mv_if_needed();
             }
             JitOp::InstanceSlotSet {

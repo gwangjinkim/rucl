@@ -1069,3 +1069,52 @@ fn clos_bimorphic_two_arg_dispatch_jit_and_subclass_fallback() {
     // 100 * (3+1 + 10+1 + 7+1) = 100 * 23 = 2300
     assert_eq!(res.as_fixnum(), Some(2300));
 }
+
+#[test]
+fn clos_reader_inline_and_setf_direct_emission() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defclass r-base () ((v :initarg :v :reader r-v)))
+                 (defclass r-a (r-base) ())
+                 (defclass r-b (r-base) ())
+                 (defclass r-other () ((v :initarg :v)))
+                 (defun r-read-loop (obj n)
+                   (let ((s 0))
+                     (dotimes (_ n s)
+                       (incf s (r-v obj)))))
+                 (compile 'r-read-loop)
+                 (let ((a (make-instance 'r-a :v 3))
+                       (b (make-instance 'r-b :v 5))
+                       (u (make-instance 'r-a))
+                       (o (make-instance 'r-other :v 9)))
+                   ;; Warm up bimorphic reader on r-a and r-b
+                   (let ((s1 (r-read-loop a 200))
+                         (s2 (r-read-loop b 200))
+                         (err-other (handler-case (r-read-loop o 1) (error () :no-method)))
+                         (err-unbound (handler-case (r-read-loop u 1) (error () :unbound))))
+                     ;; Redefining method on r-a must invalidate inlined reader!
+                     (defmethod r-v ((x r-a)) (+ (slot-value x 'v) 100))
+                     (let ((s3 (r-read-loop a 2)))
+                       ;; Direct SETF emission without redundant TrimLocals
+                       (defun direct-setf-sv (vec i val) (setf (svref vec i) val))
+                       (defun direct-setf-gh (ht k val) (setf (gethash k ht) val))
+                       (compile 'direct-setf-sv)
+                       (compile 'direct-setf-gh)
+                       (let ((v (vector 0 0 0))
+                             (ht (make-hash-table)))
+                         (list s1 s2 err-other err-unbound s3
+                               (direct-setf-sv v 1 42)
+                               (svref v 1)
+                               (direct-setf-gh ht 'k 99)
+                               (gethash 'k ht)
+                               (not (search "TrimLocals" (disassemble 'direct-setf-sv)))
+                               (not (search "TrimLocals" (disassemble 'direct-setf-gh)))))))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(600 1000 :NO-METHOD :UNBOUND 206 42 42 99 99 T T)"
+    );
+}
