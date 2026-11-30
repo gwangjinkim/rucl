@@ -9305,6 +9305,7 @@ impl Vm {
                 Ok(val)
             }
             host_op::COPY_LIST => Ok(self.copy_list_value(args[0])),
+            host_op::BOX_F64 => Ok(self.heap.alloc_f64(f64::from_bits(args[0].0))),
             host_op::RUCL_INSTANCE_OF_P => {
                 let expected_cid = rucl_core::ClassId(op_arg as u32);
                 let matched = self.instance_class_and_idx(args[0]).is_some_and(|(cid, _)| {
