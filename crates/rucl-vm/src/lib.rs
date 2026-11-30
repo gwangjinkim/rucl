@@ -850,6 +850,10 @@ pub struct Vm {
     pub(crate) base_sym_count: usize,
     pub(crate) base_bc_count: usize,
     pub(crate) base_closure_count: usize,
+    pub(crate) base_class_count: usize,
+    pub(crate) base_generic_count: usize,
+    pub(crate) base_generic_method_counts: Vec<usize>,
+    pub(crate) base_deftype_syms: std::collections::HashSet<SymbolId>,
     /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
     pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
     pub(crate) next_foreign_addr: u64,
@@ -1086,6 +1090,10 @@ impl Vm {
             base_sym_count: 0,
             base_bc_count: 0,
             base_closure_count: 0,
+            base_class_count: 0,
+            base_generic_count: 0,
+            base_generic_method_counts: Vec::new(),
+            base_deftype_syms: std::collections::HashSet::new(),
             foreign_buffers: Vec::new(),
             next_foreign_addr: 0x1000_0000,
             fuel_remaining: None,
@@ -1185,6 +1193,10 @@ impl Vm {
         vm.base_sym_count = vm.heap.symbols.symbol_count();
         vm.base_bc_count = vm.bytecode_chunks.len();
         vm.base_closure_count = vm.closures.len();
+        vm.base_class_count = vm.classes.len();
+        vm.base_generic_count = vm.generics.len();
+        vm.base_generic_method_counts = vm.generics.iter().map(|g| g.methods.len()).collect();
+        vm.base_deftype_syms = vm.deftypes.keys().copied().collect();
         vm
     }
 

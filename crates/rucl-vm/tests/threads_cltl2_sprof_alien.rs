@@ -340,3 +340,41 @@ fn worker_pool_invalidates_core_cache_on_redefinition_and_repeats_cleanly() {
         .unwrap();
     assert_eq!(vm.heap.prin1(res), "(10 99 50)");
 }
+
+#[test]
+fn bordeaux_threads_worker_uses_clos_classes_and_methods() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"
+            (progn
+              (defclass worker-box ()
+                ((val :initarg :val :accessor worker-box-val)))
+              (defclass worker-stream (sb-gray:fundamental-output-stream)
+                ((acc :initform 0 :accessor worker-stream-acc)))
+              (defgeneric worker-combine (box delta))
+              (defmethod worker-combine :before ((box worker-box) delta)
+                (declare (ignore delta))
+                (incf (worker-box-val box) 1))
+              (defmethod worker-combine ((box worker-box) delta)
+                (+ (worker-box-val box) delta))
+              (defmethod sb-gray:stream-write-byte ((s worker-stream) b)
+                (incf (worker-stream-acc s) b)
+                b)
+              (deftype tiny-byte () '(unsigned-byte 8))
+              (bt:join-thread
+                (bt:make-thread
+                  (lambda ()
+                    (let ((b (make-instance 'worker-box :val 10))
+                          (st (make-instance 'worker-stream)))
+                      (setf (worker-box-val b) 20)
+                      (write-byte 7 st)
+                      (list (worker-combine b 5)
+                            (worker-stream-acc st)
+                            (typep 42 'tiny-byte))))
+                  :name "clos-worker")))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(26 7 T)");
+}

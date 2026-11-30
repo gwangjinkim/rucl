@@ -219,3 +219,34 @@ fn room_prints_memory_report_and_returns_zero_values() {
         .unwrap();
     assert_eq!(vm.heap.prin1(res), "(NIL T T)");
 }
+
+#[test]
+fn major_gc_prunes_closed_streams_and_string_stream_side_tables() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"
+            (defclass dummy-stream (sb-gray:fundamental-output-stream) ())
+            ;; Allocate and close several dummy-stream instances and string streams,
+            ;; drop all references, collect full GC, then reallocate reusing indices.
+            (dotimes (_ 16)
+              (let ((inst (make-instance 'dummy-stream))
+                    (ss (make-string-output-stream)))
+                (close inst)
+                (close ss)))
+            (sb-ext:gc :full t)
+            (let ((all-open t)
+                  (any-string-is-stream nil))
+              (dotimes (_ 16)
+                (let ((inst (make-instance 'dummy-stream))
+                      (str (copy-seq "plain-string")))
+                  (unless (open-stream-p inst)
+                    (setf all-open nil))
+                  (when (streamp str)
+                    (setf any-string-is-stream t))))
+              (list all-open any-string-is-stream))
+            "#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(T NIL)");
+}
