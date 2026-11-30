@@ -1112,6 +1112,18 @@ impl Vm {
         self.source_table
             .cons_spans
             .retain(|cid, _| self.heap.is_marked(Value::from_cons(*cid), &marks));
+        self.closed_streams
+            .retain(|&raw| self.heap.is_marked(Value(raw), &marks));
+        self.string_stream_modes
+            .retain(|&idx, _| self.heap.is_marked(Value::from_vector(1, idx), &marks));
+        self.file_streams
+            .retain(|&idx, _| self.heap.is_marked(Value::from_vector(1, idx), &marks));
+        self.file_stream_pathnames
+            .retain(|&idx, _| self.heap.is_marked(Value::from_vector(1, idx), &marks));
+        self.changed_instance_classes.retain(|&idx, _| {
+            self.heap
+                .is_marked(Value::from_instance(rucl_core::ClassId(0), idx), &marks)
+        });
         self.jit_vec_descs.clear();
         self.jit_inst_descs.clear();
         self.next_major_gc_threshold = (self.heap.conses.old_len() * 2).max(65_536);

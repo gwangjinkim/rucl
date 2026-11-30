@@ -9,8 +9,11 @@
 use crate::bytecode::{
     BlockExit, BytecodeChunk, BytecodeParamSpec, CaptureSrc, ClosureProto, Op,
 };
-use crate::{ControlSignal, EvaluatorMode, KeyParam, LambdaList, OptionalParam, ParamPattern, Vm};
-use rucl_core::{BigInt, PackageId, SpecializedVector, SymbolId, Value};
+use crate::{
+    ClassMeta, ControlSignal, EvaluatorMode, GenericFunction, KeyParam, LambdaList, MethodEntry,
+    MethodQualifier, OptionalParam, ParamPattern, Vm,
+};
+use rucl_core::{BigInt, ClassId, PackageId, SpecializedVector, SymbolId, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2798,7 +2801,7 @@ pub fn load_fasl_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<(), ControlSignal> {
 }
 
 const CORE_MAGIC: &[u8; 8] = b"RUCLCORE";
-const CORE_VERSION: u32 = 1;
+const CORE_VERSION: u32 = 2;
 
 struct CorePkgDef {
     name: String,
@@ -2814,6 +2817,268 @@ enum CoreFnBody {
         params: FaslLambdaList,
         body: Vec<FaslVal>,
     },
+    Generic(u32),
+    Builtin(u32),
+}
+
+struct CoreClassDef {
+    id: u32,
+    name: u32,
+    metaclass_name: String,
+    cpl: Vec<u32>,
+    slots: Vec<(u32, Option<u32>, FaslVal)>,
+    slot_initargs: Vec<Vec<u32>>,
+    slot_class_owner: Vec<Option<u32>>,
+    class_slot_values: Vec<(u32, FaslVal)>,
+    slot_initfuncs: Vec<Option<CoreFnBody>>,
+    struct_initforms: Vec<FaslVal>,
+    read_only_slots: Vec<bool>,
+    default_initargs: Vec<(u32, CoreFnBody)>,
+}
+
+struct CoreMethodDef {
+    qualifier: u8,
+    custom_qualifier: Option<u32>,
+    specializers: Vec<Option<u32>>,
+    eql_specializers: Vec<Option<FaslVal>>,
+    closure: CoreFnBody,
+}
+
+struct CoreGfAppend {
+    gf_idx: u32,
+    methods: Vec<CoreMethodDef>,
+}
+
+struct CoreNewGf {
+    gf_idx: u32,
+    name: u32,
+    method_combination: Option<(u32, bool)>,
+    methods: Vec<CoreMethodDef>,
+}
+
+struct CoreDeftypeDef {
+    sym: u32,
+    expander: CoreFnBody,
+}
+
+fn encode_fn_body(vm: &Vm, interner: &mut SymInterner, fn_val: Value) -> Option<CoreFnBody> {
+    let (tag, f_idx) = fn_val.as_function()?;
+    match tag {
+        2 => {
+            let chunk = vm.bytecode_chunks.get(f_idx as usize)?;
+            encode_chunk(vm, interner, chunk).ok().map(CoreFnBody::Chunk)
+        }
+        0 => {
+            let cl = vm.closures.get(f_idx as usize)?;
+            if let Some(bc_idx) = cl.compiled_bc
+                && let Some(chunk) = vm.bytecode_chunks.get(bc_idx as usize)
+                && let Ok(fc) = encode_chunk(vm, interner, chunk)
+            {
+                return Some(CoreFnBody::Chunk(fc));
+            }
+            let params = encode_lambda_list(vm, interner, &cl.params).ok()?;
+            let mut body = Vec::with_capacity(cl.body.len());
+            for &b in cl.body.iter() {
+                body.push(encode_val(vm, interner, b).ok()?);
+            }
+            Some(CoreFnBody::Closure {
+                name: cl.name.map(|s| interner.intern(vm, s)),
+                params,
+                body,
+            })
+        }
+        3 => Some(CoreFnBody::Generic(f_idx)),
+        1 => Some(CoreFnBody::Builtin(f_idx)),
+        _ => None,
+    }
+}
+
+fn write_core_fn_body(w: &mut BinW, body: &CoreFnBody) {
+    match body {
+        CoreFnBody::Chunk(fc) => {
+            w.u8(0);
+            write_chunk(w, fc);
+        }
+        CoreFnBody::Closure { name, params, body } => {
+            w.u8(1);
+            w.opt_u32(*name);
+            write_ll(w, params);
+            w.u32(body.len() as u32);
+            for b in body {
+                write_val(w, b);
+            }
+        }
+        CoreFnBody::Generic(gf_idx) => {
+            w.u8(2);
+            w.u32(*gf_idx);
+        }
+        CoreFnBody::Builtin(b_idx) => {
+            w.u8(3);
+            w.u32(*b_idx);
+        }
+    }
+}
+
+fn read_decode_fn_body(
+    vm: &mut Vm,
+    r: &mut BinR<'_>,
+    syms: &[SymbolId],
+) -> Result<Value, ControlSignal> {
+    let tag = r
+        .u8()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+    match tag {
+        0 => {
+            let fc = read_chunk(r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let bc_idx = decode_chunk(vm, syms, &fc)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            Ok(Value::from_function(2, bc_idx))
+        }
+        1 => {
+            let name = r
+                .opt_u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                .map(|idx| syms[idx as usize]);
+            let fll = read_ll(r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let params = decode_lambda_list(vm, syms, &fll)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let body_n = r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize;
+            let mut body = Vec::with_capacity(body_n);
+            for _ in 0..body_n {
+                let fv = read_val(r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                body.push(
+                    decode_val(vm, syms, &fv)
+                        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+                );
+            }
+            Ok(vm.alloc_closure_from_parts(name, params, body))
+        }
+        2 => {
+            let gf_idx = r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            Ok(Value::from_function(3, gf_idx))
+        }
+        3 => {
+            let b_idx = r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            Ok(Value::from_function(1, b_idx))
+        }
+        other => Err(vm.make_error(
+            "FILE-ERROR",
+            &format!("Unknown core function tag {other}"),
+            Value::NIL,
+        )),
+    }
+}
+
+fn encode_method_def(
+    vm: &Vm,
+    interner: &mut SymInterner,
+    m: &MethodEntry,
+) -> Option<CoreMethodDef> {
+    let closure = encode_fn_body(vm, interner, m.closure)?;
+    let qualifier = match m.qualifier {
+        MethodQualifier::Primary => 0,
+        MethodQualifier::Before => 1,
+        MethodQualifier::After => 2,
+        MethodQualifier::Around => 3,
+    };
+    let custom_qualifier = m.custom_qualifier.map(|s| interner.intern(vm, s));
+    let specializers = m.specializers.iter().map(|s| s.map(|c| c.0)).collect();
+    let eql_specializers = m
+        .eql_specializers
+        .iter()
+        .map(|ev| ev.and_then(|v| encode_val(vm, interner, v).ok()))
+        .collect();
+    Some(CoreMethodDef {
+        qualifier,
+        custom_qualifier,
+        specializers,
+        eql_specializers,
+        closure,
+    })
+}
+
+fn write_core_method_def(w: &mut BinW, m: &CoreMethodDef) {
+    w.u8(m.qualifier);
+    w.opt_u32(m.custom_qualifier);
+    w.u32(m.specializers.len() as u32);
+    for sp in &m.specializers {
+        w.opt_u32(*sp);
+    }
+    w.u32(m.eql_specializers.len() as u32);
+    for ev in &m.eql_specializers {
+        match ev {
+            None => w.u8(0),
+            Some(fv) => {
+                w.u8(1);
+                write_val(w, fv);
+            }
+        }
+    }
+    write_core_fn_body(w, &m.closure);
+}
+
+fn read_decode_method_def(
+    vm: &mut Vm,
+    r: &mut BinR<'_>,
+    syms: &[SymbolId],
+) -> Result<MethodEntry, ControlSignal> {
+    let q_tag = r
+        .u8()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+    let qualifier = match q_tag {
+        1 => MethodQualifier::Before,
+        2 => MethodQualifier::After,
+        3 => MethodQualifier::Around,
+        _ => MethodQualifier::Primary,
+    };
+    let custom_qualifier = r
+        .opt_u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+        .map(|i| syms[i as usize]);
+    let sp_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    let mut specializers = Vec::with_capacity(sp_n);
+    for _ in 0..sp_n {
+        specializers.push(
+            r.opt_u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                .map(ClassId),
+        );
+    }
+    let eq_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    let mut eql_specializers = Vec::with_capacity(eq_n);
+    for _ in 0..eq_n {
+        let has = r
+            .u8()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        if has == 0 {
+            eql_specializers.push(None);
+        } else {
+            let fv = read_val(r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            eql_specializers.push(Some(
+                decode_val(vm, syms, &fv)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            ));
+        }
+    }
+    let closure = read_decode_fn_body(vm, r, syms)?;
+    Ok(MethodEntry {
+        qualifier,
+        custom_qualifier,
+        specializers,
+        eql_specializers,
+        closure,
+    })
 }
 
 struct CoreFnEntry {
@@ -2986,54 +3251,32 @@ fn save_core_bytes_inner(
         if let Some((tag, f_idx)) = fn_val.as_function() {
             match tag {
                 2 if (f_idx as usize) >= vm.base_bc_count => {
-                    let chunk = vm.bytecode_chunks[f_idx as usize].clone();
-                    if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
+                    if let Some(body) = encode_fn_body(vm, &mut interner, fn_val) {
                         fns.push(CoreFnEntry {
                             sym: interner.intern(vm, sid),
                             is_setf: false,
                             is_macro,
-                            body: CoreFnBody::Chunk(fc),
+                            body,
                         });
                     }
                 }
                 0 if (f_idx as usize) >= vm.base_closure_count => {
-                    let cl = vm.closures[f_idx as usize].clone();
-                    if let Some(bc_idx) = cl.compiled_bc {
-                        let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
-                        if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
-                            fns.push(CoreFnEntry {
-                                sym: interner.intern(vm, sid),
-                                is_setf: false,
-                                is_macro,
-                                body: CoreFnBody::Chunk(fc),
-                            });
-                            continue;
-                        }
+                    if let Some(body) = encode_fn_body(vm, &mut interner, fn_val) {
+                        fns.push(CoreFnEntry {
+                            sym: interner.intern(vm, sid),
+                            is_setf: false,
+                            is_macro,
+                            body,
+                        });
                     }
-                    if let Ok(params) = encode_lambda_list(vm, &mut interner, &cl.params) {
-                        let mut body = Vec::with_capacity(cl.body.len());
-                        let mut ok = true;
-                        for &b in cl.body.iter() {
-                            if let Ok(fv) = encode_val(vm, &mut interner, b) {
-                                body.push(fv);
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            fns.push(CoreFnEntry {
-                                sym: interner.intern(vm, sid),
-                                is_setf: false,
-                                is_macro,
-                                body: CoreFnBody::Closure {
-                                    name: cl.name.map(|s| interner.intern(vm, s)),
-                                    params,
-                                    body,
-                                },
-                            });
-                        }
-                    }
+                }
+                3 if (f_idx as usize) >= vm.base_generic_count => {
+                    fns.push(CoreFnEntry {
+                        sym: interner.intern(vm, sid),
+                        is_setf: false,
+                        is_macro,
+                        body: CoreFnBody::Generic(f_idx),
+                    });
                 }
                 _ => {}
             }
@@ -3043,18 +3286,147 @@ fn save_core_bytes_inner(
     let setf_pairs: Vec<(SymbolId, Value)> =
         vm.setf_functions.iter().map(|(&k, &v)| (k, v)).collect();
     for (sid, fn_val) in setf_pairs {
-        if let Some((2, bc_idx)) = fn_val.as_function()
-            && (bc_idx as usize) >= vm.base_bc_count
-        {
-            let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
-            if let Ok(fc) = encode_chunk(vm, &mut interner, &chunk) {
+        if let Some((tag, f_idx)) = fn_val.as_function() {
+            let is_user = match tag {
+                2 => (f_idx as usize) >= vm.base_bc_count,
+                0 => (f_idx as usize) >= vm.base_closure_count,
+                3 => (f_idx as usize) >= vm.base_generic_count,
+                _ => false,
+            };
+            if is_user && let Some(body) = encode_fn_body(vm, &mut interner, fn_val) {
                 fns.push(CoreFnEntry {
                     sym: interner.intern(vm, sid),
                     is_setf: true,
                     is_macro: false,
-                    body: CoreFnBody::Chunk(fc),
+                    body,
                 });
             }
+        }
+    }
+
+    let mut class_defs = Vec::new();
+    for cls in vm.classes.iter().skip(vm.base_class_count) {
+        let metaclass_name = cls
+            .class_object
+            .as_instance()
+            .and_then(|(meta_cid, _)| vm.classes.get(meta_cid.0 as usize))
+            .map_or_else(
+                || "STANDARD-CLASS".to_string(),
+                |c| vm.heap.symbols.name(c.name).to_string(),
+            );
+        let slots = cls
+            .slots
+            .iter()
+            .map(|(sn, ia, val)| {
+                (
+                    interner.intern(vm, *sn),
+                    ia.map(|s| interner.intern(vm, s)),
+                    encode_val(vm, &mut interner, *val).unwrap_or(FaslVal::Nil),
+                )
+            })
+            .collect();
+        let slot_initargs = cls
+            .slot_initargs
+            .iter()
+            .map(|kws| kws.iter().map(|s| interner.intern(vm, *s)).collect())
+            .collect();
+        let slot_class_owner = cls
+            .slot_class_owner
+            .iter()
+            .map(|o| o.map(|c| c.0))
+            .collect();
+        let mut class_slot_values = Vec::new();
+        for (&k, &v) in &cls.class_slot_values {
+            if let Ok(fv) = encode_val(vm, &mut interner, v) {
+                class_slot_values.push((interner.intern(vm, k), fv));
+            }
+        }
+        let slot_initfuncs = cls
+            .slot_initfuncs
+            .iter()
+            .map(|opt_fv| opt_fv.and_then(|fv| encode_fn_body(vm, &mut interner, fv)))
+            .collect();
+        let struct_initforms = cls
+            .struct_initforms
+            .iter()
+            .map(|&v| encode_val(vm, &mut interner, v).unwrap_or(FaslVal::Nil))
+            .collect();
+        let mut default_initargs = Vec::new();
+        for &(k, fv) in &cls.default_initargs {
+            if let Some(body) = encode_fn_body(vm, &mut interner, fv) {
+                default_initargs.push((interner.intern(vm, k), body));
+            }
+        }
+        class_defs.push(CoreClassDef {
+            id: cls.id.0,
+            name: interner.intern(vm, cls.name),
+            metaclass_name,
+            cpl: cls.cpl.iter().map(|c| c.0).collect(),
+            slots,
+            slot_initargs,
+            slot_class_owner,
+            class_slot_values,
+            slot_initfuncs,
+            struct_initforms,
+            read_only_slots: cls.read_only_slots.clone(),
+            default_initargs,
+        });
+    }
+
+    let mut gf_appends = Vec::new();
+    for (gf_idx, gf) in vm
+        .generics
+        .iter()
+        .enumerate()
+        .take(vm.base_generic_count.min(vm.generics.len()))
+    {
+        let start = vm
+            .base_generic_method_counts
+            .get(gf_idx)
+            .copied()
+            .unwrap_or(gf.methods.len());
+        if gf.methods.len() > start {
+            let mut methods = Vec::new();
+            for m in &gf.methods[start..] {
+                if let Some(cm) = encode_method_def(vm, &mut interner, m) {
+                    methods.push(cm);
+                }
+            }
+            if !methods.is_empty() {
+                gf_appends.push(CoreGfAppend {
+                    gf_idx: gf_idx as u32,
+                    methods,
+                });
+            }
+        }
+    }
+
+    let mut new_gfs = Vec::new();
+    for (gf_idx, gf) in vm.generics.iter().enumerate().skip(vm.base_generic_count) {
+        let methods = gf
+            .methods
+            .iter()
+            .filter_map(|m| encode_method_def(vm, &mut interner, m))
+            .collect();
+        new_gfs.push(CoreNewGf {
+            gf_idx: gf_idx as u32,
+            name: interner.intern(vm, gf.name),
+            method_combination: gf
+                .method_combination
+                .map(|(s, rev)| (interner.intern(vm, s), rev)),
+            methods,
+        });
+    }
+
+    let mut deftype_defs = Vec::new();
+    for (&sid, &fn_val) in &vm.deftypes {
+        if !vm.base_deftype_syms.contains(&sid)
+            && let Some(expander) = encode_fn_body(vm, &mut interner, fn_val)
+        {
+            deftype_defs.push(CoreDeftypeDef {
+                sym: interner.intern(vm, sid),
+                expander,
+            });
         }
     }
 
@@ -3125,6 +3497,89 @@ fn save_core_bytes_inner(
 
     write_sym_table(&mut w, &interner.entries);
 
+    w.u32(class_defs.len() as u32);
+    for c in &class_defs {
+        w.u32(c.id);
+        w.u32(c.name);
+        w.str(&c.metaclass_name);
+        w.u32(c.cpl.len() as u32);
+        for &cid in &c.cpl {
+            w.u32(cid);
+        }
+        w.u32(c.slots.len() as u32);
+        for (sn, ia, val) in &c.slots {
+            w.u32(*sn);
+            w.opt_u32(*ia);
+            write_val(&mut w, val);
+        }
+        w.u32(c.slot_initargs.len() as u32);
+        for kws in &c.slot_initargs {
+            w.u32(kws.len() as u32);
+            for &kw in kws {
+                w.u32(kw);
+            }
+        }
+        w.u32(c.slot_class_owner.len() as u32);
+        for o in &c.slot_class_owner {
+            w.opt_u32(*o);
+        }
+        w.u32(c.class_slot_values.len() as u32);
+        for (k, fv) in &c.class_slot_values {
+            w.u32(*k);
+            write_val(&mut w, fv);
+        }
+        w.u32(c.slot_initfuncs.len() as u32);
+        for opt_b in &c.slot_initfuncs {
+            match opt_b {
+                None => w.u8(0),
+                Some(b) => {
+                    w.u8(1);
+                    write_core_fn_body(&mut w, b);
+                }
+            }
+        }
+        w.u32(c.struct_initforms.len() as u32);
+        for fv in &c.struct_initforms {
+            write_val(&mut w, fv);
+        }
+        w.u32(c.read_only_slots.len() as u32);
+        for &ro in &c.read_only_slots {
+            w.bool(ro);
+        }
+        w.u32(c.default_initargs.len() as u32);
+        for (k, b) in &c.default_initargs {
+            w.u32(*k);
+            write_core_fn_body(&mut w, b);
+        }
+    }
+
+    w.u32(gf_appends.len() as u32);
+    for a in &gf_appends {
+        w.u32(a.gf_idx);
+        w.u32(a.methods.len() as u32);
+        for m in &a.methods {
+            write_core_method_def(&mut w, m);
+        }
+    }
+
+    w.u32(new_gfs.len() as u32);
+    for gf in &new_gfs {
+        w.u32(gf.gf_idx);
+        w.u32(gf.name);
+        match gf.method_combination {
+            None => w.u8(0),
+            Some((s, rev)) => {
+                w.u8(1);
+                w.u32(s);
+                w.bool(rev);
+            }
+        }
+        w.u32(gf.methods.len() as u32);
+        for m in &gf.methods {
+            write_core_method_def(&mut w, m);
+        }
+    }
+
     w.u32(vars.len() as u32);
     for var in &vars {
         w.u32(var.sym);
@@ -3138,21 +3593,13 @@ fn save_core_bytes_inner(
         w.u32(f.sym);
         w.bool(f.is_setf);
         w.bool(f.is_macro);
-        match &f.body {
-            CoreFnBody::Chunk(fc) => {
-                w.u8(0);
-                write_chunk(&mut w, fc);
-            }
-            CoreFnBody::Closure { name, params, body } => {
-                w.u8(1);
-                w.opt_u32(*name);
-                write_ll(&mut w, params);
-                w.u32(body.len() as u32);
-                for b in body {
-                    write_val(&mut w, b);
-                }
-            }
-        }
+        write_core_fn_body(&mut w, &f.body);
+    }
+
+    w.u32(deftype_defs.len() as u32);
+    for dt in &deftype_defs {
+        w.u32(dt.sym);
+        write_core_fn_body(&mut w, &dt.expander);
     }
 
     w.u32(asdf_loaded.len() as u32);
@@ -3281,6 +3728,275 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
 
     let syms = read_sym_table(vm, &mut r)?;
 
+    let cls_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..cls_n {
+        let cid_raw = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let name_sym = syms[r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+            as usize];
+        let metaclass_name = r
+            .str()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let cpl_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut cpl = Vec::with_capacity(cpl_n);
+        for _ in 0..cpl_n {
+            cpl.push(ClassId(
+                r.u32()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            ));
+        }
+        let slots_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut slots = Vec::with_capacity(slots_n);
+        for _ in 0..slots_n {
+            let sn = syms[r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize];
+            let ia = r
+                .opt_u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                .map(|i| syms[i as usize]);
+            let fv = read_val(&mut r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let dv = decode_val(vm, &syms, &fv)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            slots.push((sn, ia, dv));
+        }
+        let ia_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut slot_initargs = Vec::with_capacity(ia_n);
+        for _ in 0..ia_n {
+            let kw_n = r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize;
+            let mut kws = Vec::with_capacity(kw_n);
+            for _ in 0..kw_n {
+                kws.push(
+                    syms[r
+                        .u32()
+                        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                        as usize],
+                );
+            }
+            slot_initargs.push(kws);
+        }
+        let own_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut slot_class_owner = Vec::with_capacity(own_n);
+        for _ in 0..own_n {
+            slot_class_owner.push(
+                r.opt_u32()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                    .map(ClassId),
+            );
+        }
+        let cs_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut class_slot_values = HashMap::with_capacity(cs_n);
+        for _ in 0..cs_n {
+            let k = syms[r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize];
+            let fv = read_val(&mut r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            let v = decode_val(vm, &syms, &fv)
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            class_slot_values.insert(k, v);
+        }
+        let sif_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut slot_initfuncs = Vec::with_capacity(sif_n);
+        for _ in 0..sif_n {
+            let has = r
+                .u8()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            if has == 0 {
+                slot_initfuncs.push(None);
+            } else {
+                slot_initfuncs.push(Some(read_decode_fn_body(vm, &mut r, &syms)?));
+            }
+        }
+        let st_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut struct_initforms = Vec::with_capacity(st_n);
+        for _ in 0..st_n {
+            let fv = read_val(&mut r).map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            struct_initforms.push(
+                decode_val(vm, &syms, &fv)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            );
+        }
+        let ro_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut read_only_slots = Vec::with_capacity(ro_n);
+        for _ in 0..ro_n {
+            read_only_slots.push(
+                r.bool()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
+            );
+        }
+        let dia_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut default_initargs = Vec::with_capacity(dia_n);
+        for _ in 0..dia_n {
+            let k = syms[r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize];
+            let v = read_decode_fn_body(vm, &mut r, &syms)?;
+            default_initargs.push((k, v));
+        }
+        let class_id = ClassId(cid_raw);
+        let meta = ClassMeta {
+            id: class_id,
+            name: name_sym,
+            class_object: Value::NIL,
+            cpl,
+            slots,
+            slot_initargs,
+            slot_class_owner,
+            class_slot_values,
+            slot_initfuncs,
+            struct_initforms,
+            read_only_slots,
+            default_initargs,
+        };
+        if (cid_raw as usize) < vm.classes.len() {
+            vm.classes[cid_raw as usize] = meta;
+        } else {
+            while vm.classes.len() < cid_raw as usize {
+                let pad_id = ClassId(vm.classes.len() as u32);
+                vm.classes.push(ClassMeta {
+                    id: pad_id,
+                    name: SymbolId(0),
+                    class_object: Value::NIL,
+                    cpl: vec![pad_id],
+                    slots: Vec::new(),
+                    slot_initargs: Vec::new(),
+                    slot_class_owner: Vec::new(),
+                    class_slot_values: HashMap::new(),
+                    slot_initfuncs: Vec::new(),
+                    struct_initforms: Vec::new(),
+                    read_only_slots: Vec::new(),
+                    default_initargs: Vec::new(),
+                });
+            }
+            vm.classes.push(meta);
+        }
+        vm.class_by_name.insert(name_sym, class_id);
+        let _ = vm.init_class_object(class_id, &metaclass_name);
+    }
+
+    let app_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..app_n {
+        let gf_idx = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let m_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut extra_methods = Vec::with_capacity(m_n);
+        for _ in 0..m_n {
+            extra_methods.push(read_decode_method_def(vm, &mut r, &syms)?);
+        }
+        if let Some(gf) = vm.generics.get_mut(gf_idx) {
+            for m in extra_methods {
+                gf.max_spec_len = gf.max_spec_len.max(m.specializers.len() as u8);
+                if m.eql_specializers.iter().any(Option::is_some) {
+                    gf.has_eql_specializers = true;
+                }
+                gf.methods.push(m);
+            }
+            gf.dispatch_cache.clear();
+            gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
+        }
+    }
+
+    let new_gf_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..new_gf_n {
+        let gf_idx = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let name_sym = syms[r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+            as usize];
+        let mc_tag = r
+            .u8()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let method_combination = if mc_tag == 0 {
+            None
+        } else {
+            let s = syms[r
+                .u32()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
+                as usize];
+            let rev = r
+                .bool()
+                .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+            Some((s, rev))
+        };
+        let m_n = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+        let mut methods = Vec::with_capacity(m_n);
+        let mut max_spec_len = 0_u8;
+        let mut has_eql_specializers = false;
+        for _ in 0..m_n {
+            let m = read_decode_method_def(vm, &mut r, &syms)?;
+            max_spec_len = max_spec_len.max(m.specializers.len() as u8);
+            if m.eql_specializers.iter().any(Option::is_some) {
+                has_eql_specializers = true;
+            }
+            methods.push(m);
+        }
+        let gf = GenericFunction {
+            name: name_sym,
+            methods,
+            max_spec_len,
+            has_eql_specializers,
+            method_combination,
+            dispatch_cache: Vec::new(),
+            gf_epoch: 1,
+        };
+        if gf_idx < vm.generics.len() {
+            vm.generics[gf_idx] = gf;
+        } else {
+            while vm.generics.len() < gf_idx {
+                vm.generics.push(GenericFunction {
+                    name: SymbolId(0),
+                    methods: Vec::new(),
+                    max_spec_len: 0,
+                    has_eql_specializers: false,
+                    method_combination: None,
+                    dispatch_cache: Vec::new(),
+                    gf_epoch: 0,
+                });
+            }
+            vm.generics.push(gf);
+        }
+    }
+
     let var_n = r
         .u32()
         .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
@@ -3318,49 +4034,7 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
         let is_macro = r
             .bool()
             .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-        let tag = r
-            .u8()
-            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-        let fn_val = match tag {
-            0 => {
-                let fc = read_chunk(&mut r)
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-                let bc_idx = decode_chunk(vm, &syms, &fc)
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-                Value::from_function(2, bc_idx)
-            }
-            1 => {
-                let name = r
-                    .opt_u32()
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
-                    .map(|idx| syms[idx as usize]);
-                let fll = read_ll(&mut r)
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-                let params = decode_lambda_list(vm, &syms, &fll)
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-                let body_n = r
-                    .u32()
-                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?
-                    as usize;
-                let mut body = Vec::with_capacity(body_n);
-                for _ in 0..body_n {
-                    let fv = read_val(&mut r)
-                        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
-                    body.push(
-                        decode_val(vm, &syms, &fv)
-                            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?,
-                    );
-                }
-                vm.alloc_closure_from_parts(name, params, body)
-            }
-            other => {
-                return Err(vm.make_error(
-                    "FILE-ERROR",
-                    &format!("Unknown core function tag {other}"),
-                    Value::NIL,
-                ));
-            }
-        };
+        let fn_val = read_decode_fn_body(vm, &mut r, &syms)?;
         let target_sym = syms[sym_idx as usize];
         if is_setf {
             vm.setf_functions.insert(target_sym, fn_val);
@@ -3369,6 +4043,17 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
             entry.function = fn_val;
             entry.is_macro = is_macro;
         }
+    }
+
+    let dt_n = r
+        .u32()
+        .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))? as usize;
+    for _ in 0..dt_n {
+        let sym_idx = r
+            .u32()
+            .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+        let expander = read_decode_fn_body(vm, &mut r, &syms)?;
+        vm.deftypes.insert(syms[sym_idx as usize], expander);
     }
 
     let asdf_n = r
