@@ -4625,3 +4625,62 @@ deftest_ansi!(
        (handler-case (progn (method-combination-error \"bad ~S\" 2) :no) (error () :signaled)))",
     "(NIL NIL NIL NIL NIL NIL NIL NIL T T T :SIGNALED :SIGNALED)"
 );
+
+deftest_ansi!(
+    ansi_tier2_quasiquote_dotted_tail_and_vector,
+    "(let ((x '(10 20))
+           (y 99))
+       (list
+         `(437 . ,x)
+         `(a b . ,y)
+         `#(1 ,y ,@x 4)))",
+    "((437 10 20) (A B . 99) #(1 99 10 20 4))"
+);
+
+deftest_ansi!(
+    ansi_tier2_clos_defmethod_initialize_instance_keywords,
+    "(progn
+       (defclass tier2-enc ()
+         ((name :initarg :name :reader tier2-enc-name)
+          (limit :initarg :limit :initform 0 :reader tier2-enc-limit)))
+       (defmethod initialize-instance :after ((obj tier2-enc) &key double-limit)
+         (when double-limit
+           (setf (slot-value obj 'limit) double-limit)))
+       (let ((e (make-instance 'tier2-enc :name :ascii :double-limit 128)))
+         (list (tier2-enc-name e) (tier2-enc-limit e))))",
+    "(:ASCII 128)"
+);
+
+deftest_ansi!(
+    ansi_tier2_sb_pcl_classp_and_sb_mop_exports,
+    "(progn
+       (defclass tier2-mop-c () ((s :initarg :s :reader tier2-mop-s)))
+       (list
+         (sb-pcl:classp (find-class 'tier2-mop-c))
+         (sb-pcl:classp (make-instance 'tier2-mop-c :s 1))
+         (sb-pcl:classp 42)
+         (sb-mop:validate-superclass (find-class 'tier2-mop-c) (find-class 'standard-object))
+         (not (eq (find-package \"SB-MOP\") (find-package \"CLOSER-MOP\")))))",
+    "(T NIL NIL T T)"
+);
+
+deftest_ansi!(
+    ansi_tier2_babel_map_deftype_unicode_string,
+    "(progn
+       (deftype t2-uchar () 'character)
+       (deftype t2-ustr () '(vector t2-uchar *))
+       (map 't2-ustr #'code-char '(65 66 67)))",
+    "\"ABC\""
+);
+
+deftest_ansi!(
+    ansi_tier2_loop_it_anaphoric_conditional,
+    "(list
+       (loop for x in '(1 nil 2 nil 3)
+             when (and x (* x 10)) collect it)
+       (loop for sym in '(car zzz-missing cdr)
+             if (find-symbol (symbol-name sym) :cl)
+             collect it
+             else collect :miss))",
+    "((10 20 30) (CAR :MISS CDR))"
+);

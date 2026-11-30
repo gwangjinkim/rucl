@@ -8607,6 +8607,9 @@ impl Vm {
         let mut eql_specializers: Vec<Option<Value>> = Vec::new();
         let mut clean_params = Vec::new();
         let mut seen_ll_kw = false;
+        let mut has_key_kw = false;
+        let mut has_aok_kw = false;
+        let mut aux_pos: Option<usize> = None;
         for p in raw_params {
             if let Some(s) = p.as_symbol_raw()
                 && matches!(
@@ -8614,6 +8617,14 @@ impl Vm {
                     "&OPTIONAL" | "&REST" | "&BODY" | "&KEY" | "&ALLOW-OTHER-KEYS" | "&AUX"
                 )
             {
+                let kw_name = self.heap.symbols.name(SymbolId(s));
+                if kw_name == "&KEY" {
+                    has_key_kw = true;
+                } else if kw_name == "&ALLOW-OTHER-KEYS" {
+                    has_aok_kw = true;
+                } else if kw_name == "&AUX" && aux_pos.is_none() {
+                    aux_pos = Some(clean_params.len());
+                }
                 seen_ll_kw = true;
                 clean_params.push(p);
                 continue;
@@ -8658,6 +8669,21 @@ impl Vm {
             } else {
                 clean_params.push(p);
             }
+        }
+        if has_key_kw
+            && !has_aok_kw
+            && matches!(
+                self.heap.symbols.name(gf_sym),
+                "INITIALIZE-INSTANCE"
+                    | "REINITIALIZE-INSTANCE"
+                    | "SHARED-INITIALIZE"
+                    | "UPDATE-INSTANCE-FOR-REDEFINED-CLASS"
+                    | "UPDATE-INSTANCE-FOR-DIFFERENT-CLASS"
+            )
+        {
+            let aok_sym = self.heap.symbols.intern_cl("&ALLOW-OTHER-KEYS");
+            let insert_at = aux_pos.unwrap_or(clean_params.len());
+            clean_params.insert(insert_at, aok_sym);
         }
         let clean_param_list = self.heap.list(&clean_params);
         let mut lambda_parts = vec![clean_param_list];
@@ -17727,20 +17753,22 @@ impl Vm {
     }
 
     /// Parse `(LIST | STRING | VECTOR | (VECTOR elem) ...)` into `(base_type, optional_elem_type)`.
-    fn parse_seq_type_spec(&self, result_type: Value) -> (String, Option<String>) {
-        if let Some(s_raw) = result_type.as_symbol_raw() {
+    fn parse_seq_type_spec(&mut self, result_type: Value) -> (String, Option<String>) {
+        let expanded = self.expand_type_spec(result_type).unwrap_or(result_type);
+        if let Some(s_raw) = expanded.as_symbol_raw() {
             (self.heap.symbols.name(SymbolId(s_raw)).to_string(), None)
-        } else if let Ok(parts) = self.heap.list_to_vec(result_type)
+        } else if let Ok(parts) = self.heap.list_to_vec(expanded)
             && !parts.is_empty()
         {
             let head = parts[0]
                 .as_symbol_raw()
                 .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
                 .unwrap_or_default();
-            let elem = parts
-                .get(1)
-                .and_then(|v| v.as_symbol_raw())
-                .map(|s| self.heap.symbols.name(SymbolId(s)).to_string());
+            let elem = parts.get(1).and_then(|&v| {
+                let ev = self.expand_type_spec(v).unwrap_or(v);
+                ev.as_symbol_raw()
+                    .map(|s| self.heap.symbols.name(SymbolId(s)).to_string())
+            });
             (head, elem)
         } else {
             (String::new(), None)
