@@ -1076,6 +1076,33 @@ impl<'a> LoopExpander<'a> {
         self.vm.heap.list(&[db_sym, pat, init, inner])
     }
 
+    fn form_needs_loop_finish_macrolet(&self, root: Value, lf_sym: Value) -> bool {
+        let mut stack = vec![root];
+        let mut budget = 4096usize;
+        while let Some(v) = stack.pop() {
+            if v == lf_sym {
+                return true;
+            }
+            if let Some(cid) = v.as_cons() {
+                if budget == 0 {
+                    return true;
+                }
+                budget -= 1;
+                let head = self.vm.heap.conses.car(cid);
+                let tail = self.vm.heap.conses.cdr(cid);
+                if let Some(s_raw) = head.as_symbol_raw() {
+                    let entry = self.vm.heap.symbols.get(SymbolId(s_raw));
+                    if entry.is_macro && entry.package != self.vm.heap.symbols.cl_pkg {
+                        return true;
+                    }
+                }
+                stack.push(tail);
+                stack.push(head);
+            }
+        }
+        false
+    }
+
     fn build_expanded(&mut self) -> Result<Value, ControlSignal> {
         let block_sym = self.cl_sym("BLOCK");
         let tagbody_sym = self.cl_sym("TAGBODY");
@@ -1098,7 +1125,19 @@ impl<'a> LoopExpander<'a> {
         let ret_val = self.default_ret.unwrap_or(Value::NIL);
         tb_items.push(self.vm.heap.list(&[ret_from, self.block_name, ret_val]));
 
-        let mut inner = self.vm.heap.list(&tb_items);
+        let tb_form = self.vm.heap.list(&tb_items);
+        let lf_sym = self.cl_sym("LOOP-FINISH");
+        let mut inner = if self.form_needs_loop_finish_macrolet(tb_form, lf_sym) {
+            let macrolet_sym = self.cl_sym("MACROLET");
+            let quote_sym = self.cl_sym("QUOTE");
+            let go_end_form = self.vm.heap.list(&[go_sym, self.end_tag]);
+            let quoted_go = self.vm.heap.list(&[quote_sym, go_end_form]);
+            let lf_clause = self.vm.heap.list(&[lf_sym, Value::NIL, quoted_go]);
+            let lf_bindings = self.vm.heap.list(&[lf_clause]);
+            self.vm.heap.list(&[macrolet_sym, lf_bindings, tb_form])
+        } else {
+            tb_form
+        };
         let wrappers = std::mem::take(&mut self.wrappers);
         for wrap in wrappers.into_iter().rev() {
             match wrap {

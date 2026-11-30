@@ -515,6 +515,7 @@ impl Vm {
         self.active_go_tags.clear();
         self.next_method_stack.clear();
         self.active_handler_case_types.clear();
+        self.pending_restart_assoc = None;
         self.debug_unwinding = false;
         self.shared_lexical_cells.clear();
         self.shared_env_cells.clear();
