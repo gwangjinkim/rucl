@@ -2,10 +2,12 @@
 //! SBCL-Style Interval & Union Type-Lattice Inference, Unboxed Specialized Executor,
 //! AOT Standalone Binary / C-ABI Code Emitter, and Zero-Copy C/C++/Fortran (`BLAS`/`LAPACK`) FFI Bridge.
 
-use rucl_core::{Heap, SymbolId, Tag, Value};
+pub use rucl_core::{Heap, SymbolId, Tag, Value};
 use rucl_reader::Reader;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+
+pub mod ffi;
 
 /// SBCL-inspired Type Lattice for `rucl-ir`!
 #[derive(Clone, Debug, PartialEq, Eq)]

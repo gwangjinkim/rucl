@@ -99,8 +99,6 @@ pub struct VmSnapshot {
     pub dispatch_reader_macros: HashMap<(char, char), Value>,
     pub native_closures: Vec<NativeClosure>,
     pub jit_native_closures: Vec<rucl_jit::JitNativeClosure>,
-    pub foreign_buffers: Vec<(u64, Vec<u8>)>,
-    pub next_foreign_addr: u64,
     pub lexical_cells: Vec<Value>,
     pub env_cell_bridges: HashMap<u32, Rc<RefCell<Value>>>,
     pub struct_accessors: HashMap<SymbolId, (ClassId, u16, bool)>,
@@ -417,8 +415,6 @@ impl Vm {
             dispatch_reader_macros: self.dispatch_reader_macros.clone(),
             native_closures: self.native_closures.clone(),
             jit_native_closures: self.jit_native_closures.clone(),
-            foreign_buffers: self.foreign_buffers.clone(),
-            next_foreign_addr: self.next_foreign_addr,
             lexical_cells: cloned.lexical_cells,
             env_cell_bridges: cloned.bridges,
             struct_accessors: self.struct_accessors.clone(),
@@ -479,8 +475,6 @@ impl Vm {
         self.native_closures.clone_from(&snap.native_closures);
         self.jit_native_closures
             .clone_from(&snap.jit_native_closures);
-        self.foreign_buffers.clone_from(&snap.foreign_buffers);
-        self.next_foreign_addr = snap.next_foreign_addr;
         self.struct_accessors.clone_from(&snap.struct_accessors);
         self.struct_predicates.clone_from(&snap.struct_predicates);
         self.string_stream_modes

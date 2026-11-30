@@ -21,6 +21,8 @@ pub struct FfiRegistry {
     pub(crate) cffi_structs: HashMap<String, CffiStructLayout>,
     pub(crate) cffi_enums: HashMap<String, Vec<(String, i64)>>,
     pub(crate) alien_types: HashMap<String, AlienTypeSpec>,
+    pub(crate) cffi_typedefs: HashMap<String, String>,
+    pub(crate) cffi_libraries: HashMap<String, Vec<String>>,
 }
 
 impl Vm {
@@ -1631,77 +1633,88 @@ impl Vm {
             Ok(args.get(1).copied().unwrap_or(Value::from_fixnum(addr as i64)))
         });
         self.def_builtin_in_pkg("CFFI", "FOREIGN-STRING-TO-LISP", |vm, args| {
-            let addr = args.first().and_then(|v| v.as_fixnum()).unwrap_or(0) as u64;
-            let mut bytes = Vec::new();
-            for (base, buf) in &vm.foreign_buffers {
-                let end = base.saturating_add(buf.len() as u64);
-                if addr >= *base && addr < end {
-                    let off = (addr - *base) as usize;
-                    for &b in &buf[off..] {
-                        if b == 0 {
-                            break;
-                        }
-                        bytes.push(b);
-                    }
-                    let s = String::from_utf8_lossy(&bytes).into_owned();
-                    return Ok(vm.heap.alloc_str(&s));
+            let addr = vm.cffi_ptr_to_u64(args.first().copied().unwrap_or(Value::NIL));
+            let s = vm
+                .native_ffi
+                .borrow()
+                .read_c_string(addr)
+                .map_err(|msg| vm.make_error("ERROR", &msg, Value::from_fixnum(addr as i64)))?;
+            Ok(vm.heap.alloc_str(&s))
+        });
+        self.def_builtin_in_pkg("CFFI", "%REGISTER-TYPEDEF", |vm, args| {
+            let name = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let base = vm.designator_str(args.get(1).copied().unwrap_or(Value::NIL));
+            vm.ffi_meta.cffi_typedefs.insert(name, base);
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("CFFI", "%DEFINE-FOREIGN-LIBRARY", |vm, args| {
+            let lib_name = vm.designator_str(args.first().copied().unwrap_or(Value::NIL));
+            let clauses = vm
+                .heap
+                .list_to_vec(args.get(1).copied().unwrap_or(Value::NIL))
+                .unwrap_or_default();
+            let mut candidates = Vec::new();
+            for clause in clauses {
+                vm.collect_cffi_lib_candidates(clause, &mut candidates);
+            }
+            vm.ffi_meta.cffi_libraries.insert(lib_name, candidates);
+            Ok(args.first().copied().unwrap_or(Value::NIL))
+        });
+        self.def_builtin_in_pkg("CFFI", "LOAD-FOREIGN-LIBRARY", |vm, args| {
+            let spec = args.first().copied().unwrap_or(Value::NIL);
+            let mut candidates = Vec::new();
+            if let Some(s) = vm.heap.get_str(spec) {
+                candidates.push(s);
+            } else {
+                let key = vm.designator_str(spec);
+                if let Some(registered) = vm.ffi_meta.cffi_libraries.get(&key) {
+                    candidates.extend(registered.iter().cloned());
+                } else {
+                    vm.collect_cffi_lib_candidates(spec, &mut candidates);
+                }
+                if candidates.is_empty() {
+                    candidates.push(key.to_ascii_lowercase());
                 }
             }
-            Err(vm.make_error("ERROR", "Invalid foreign string pointer", Value::from_fixnum(addr as i64)))
+            let mut last_err = String::from("No library candidates matched");
+            for cand in &candidates {
+                let open_res = vm.native_ffi.borrow_mut().open_library(cand);
+                match open_res {
+                    Ok(h) => {
+                        return Ok(vm.u64_to_lisp_int(h));
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(vm.make_error("ERROR", &last_err, spec))
+        });
+        self.def_builtin_in_pkg("CFFI", "FOREIGN-SYMBOL-POINTER", |vm, args| {
+            let sym_name = args
+                .first()
+                .map(|&v| vm.heap.princ(v))
+                .unwrap_or_default();
+            let mut lib_opt: Option<String> = None;
+            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+                if pair.len() == 2 && vm.designator_str(pair[0]) == "LIBRARY" && !pair[1].is_nil() {
+                    lib_opt = Some(vm.heap.princ(pair[1]));
+                }
+            }
+            let found = vm.native_ffi.borrow().find_symbol(&sym_name, lib_opt.as_deref());
+            match found {
+                Ok(addr) if addr != 0 => Ok(vm.u64_to_lisp_int(addr)),
+                _ => Ok(Value::NIL),
+            }
+        });
+        self.def_builtin_in_pkg("CFFI", "%FOREIGN-FUNCALL-TYPED", |vm, args| {
+            let name = args.first().map(|&v| vm.heap.princ(v)).unwrap_or_default();
+            let ret_ty_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let pairs = args.get(2..).unwrap_or(&[]);
+            vm.invoke_cffi_typed(&name, ret_ty_val, pairs)
         });
         self.def_builtin_in_pkg("CFFI", "%FOREIGN-FUNCALL-CALL", |vm, args| {
             let name = args.first().map(|&v| vm.heap.princ(v)).unwrap_or_default();
             let call_args = &args[1..];
-            match name.as_str() {
-                "strlen" => {
-                    let arg = call_args.first().copied().unwrap_or(Value::NIL);
-                    let len = if let Some(s) = vm.heap.get_str(arg) {
-                        s.len()
-                    } else if let Some(addr) = arg.as_fixnum() {
-                        let a = addr as u64;
-                        vm.foreign_buffers
-                            .iter()
-                            .find_map(|(base, buf)| {
-                                if a >= *base && a < base + buf.len() as u64 {
-                                    let off = (a - *base) as usize;
-                                    Some(buf[off..].iter().position(|&b| b == 0).unwrap_or(buf.len() - off))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    Ok(Value::from_fixnum(len as i64))
-                }
-                "abs" | "labs" => Ok(Value::from_fixnum(
-                    call_args.first().copied().and_then(Value::as_fixnum).unwrap_or(0).abs(),
-                )),
-                "sqrt" => {
-                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
-                    Ok(vm.heap.alloc_f64(x.sqrt()))
-                }
-                "sin" => {
-                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
-                    Ok(vm.heap.alloc_f64(x.sin()))
-                }
-                "cos" => {
-                    let x = vm.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
-                    Ok(vm.heap.alloc_f64(x.cos()))
-                }
-                _ => {
-                    let upper = name.to_ascii_uppercase();
-                    if let Some(sym_id) = vm.heap.symbols.find_in(vm.heap.symbols.cl_pkg, &upper) {
-                        let fn_v = vm.heap.symbols.get(sym_id).function;
-                        if fn_v != Value::UNBOUND {
-                            let mut env = LexicalEnv::new();
-                            return vm.apply_function(fn_v, call_args, &mut env);
-                        }
-                    }
-                    Ok(Value::from_fixnum(0))
-                }
-            }
+            vm.invoke_cffi_untyped_fallback(&name, call_args)
         });
         self.eval_str(
             "(cl:progn
@@ -1737,22 +1750,65 @@ impl Vm {
                    `(cl:symbol-macrolet ,cffi::%sm
                       ,@cffi::%body)))
                (cl:defmacro cffi:foreign-funcall (cffi::%name cl:&rest cffi::%args)
-                 (cl:let ((cffi::%vals cl:nil)
-                          (cffi::%cur cffi::%args))
+                 (cl:let* ((cffi::%cname (cl:if (cl:consp cffi::%name) (cl:car cffi::%name) cffi::%name))
+                           (cffi::%pairs cl:nil)
+                           (cffi::%cur cffi::%args)
+                           (cffi::%ret ':void))
                    (cl:loop while (cl:cdr cffi::%cur) do
-                     (cl:push (cl:cadr cffi::%cur) cffi::%vals)
+                     (cl:push `',(cl:car cffi::%cur) cffi::%pairs)
+                     (cl:push (cl:cadr cffi::%cur) cffi::%pairs)
                      (cl:setf cffi::%cur (cl:cddr cffi::%cur)))
-                   `(cffi::%foreign-funcall-call ,cffi::%name ,@(cl:nreverse cffi::%vals))))
+                   (cl:when cffi::%cur
+                     (cl:setf cffi::%ret (cl:car cffi::%cur)))
+                   `(cffi::%foreign-funcall-typed ,cffi::%cname ',cffi::%ret ,@(cl:nreverse cffi::%pairs))))
+               (cl:defmacro cffi:defcfun (cffi::%name-opt cffi::%ret-type cl:&body cffi::%params)
+                 (cl:let* ((cffi::%cname
+                             (cl:cond
+                               ((cl:consp cffi::%name-opt)
+                                (cl:let ((cffi::%f (cl:car cffi::%name-opt)))
+                                  (cl:if (cl:stringp cffi::%f) cffi::%f
+                                    (cl:substitute #\\_ #\\- (cl:string-downcase (cl:symbol-name cffi::%f))))))
+                               ((cl:stringp cffi::%name-opt) cffi::%name-opt)
+                               (cl:t (cl:substitute #\\_ #\\- (cl:string-downcase (cl:symbol-name cffi::%name-opt))))))
+                           (cffi::%lname
+                             (cl:cond
+                               ((cl:consp cffi::%name-opt) (cl:cadr cffi::%name-opt))
+                               ((cl:stringp cffi::%name-opt)
+                                (cl:intern (cl:substitute #\\- #\\_ (cl:string-upcase cffi::%name-opt))))
+                               (cl:t cffi::%name-opt)))
+                           (cffi::%arg-names (cl:mapcar #'cl:car cffi::%params))
+                           (cffi::%typed-args
+                             (cl:loop for cffi::%p in cffi::%params
+                                      collect `',(cl:cadr cffi::%p)
+                                      collect (cl:car cffi::%p))))
+                   `(cl:defun ,cffi::%lname ,cffi::%arg-names
+                      (cffi::%foreign-funcall-typed ,cffi::%cname ',cffi::%ret-type ,@cffi::%typed-args))))
                (cl:defmacro cffi:defctype (cffi::%name cffi::%base-type cl:&optional cffi::%doc)
-                 (cl:declare (cl:ignore cffi::%name cffi::%base-type cffi::%doc))
-                 cl:nil)
-               (cl:defmacro cffi:define-foreign-library (cffi::%name cl:&rest cffi::%clauses)
-                 (cl:declare (cl:ignore cffi::%clauses))
-                 `',cffi::%name)
+                 (cl:declare (cl:ignore cffi::%doc))
+                 `(cffi::%register-typedef ',cffi::%name ',cffi::%base-type))
+               (cl:defmacro cffi:define-foreign-library (cffi::%name cl:&body cffi::%clauses)
+                 `(cffi::%define-foreign-library ',cffi::%name ',cffi::%clauses))
                (cl:defmacro cffi:use-foreign-library (cffi::%name)
-                 `',cffi::%name))",
+                 `(cffi:load-foreign-library ',cffi::%name)))",
         )
         .expect("CFFI macros must compile cleanly");
+        if let Some(cffi_pkg) = self.heap.symbols.find_package("CFFI") {
+            for sym_name in [
+                "DEFCFUN",
+                "DEFCTYPE",
+                "DEFINE-FOREIGN-LIBRARY",
+                "USE-FOREIGN-LIBRARY",
+                "FOREIGN-FUNCALL",
+                "WITH-FOREIGN-OBJECT",
+                "WITH-FOREIGN-STRING",
+                "DEFCSTRUCT",
+                "DEFCENUM",
+                "WITH-FOREIGN-SLOTS",
+            ] {
+                let sym = self.heap.symbols.intern_in(cffi_pkg, sym_name);
+                self.heap.symbols.export(cffi_pkg, sym);
+            }
+        }
     }
 
     fn make_alien_wrapper(&mut self, addr: u64, ty: Value) -> Value {
@@ -1874,7 +1930,8 @@ impl Vm {
         if let Some(st) = self.ffi_meta.cffi_structs.get(&sname) {
             return st.size;
         }
-        Self::cffi_type_size(&sname)
+        let resolved = self.resolve_cffi_type_str(ty_v);
+        Self::cffi_type_size(&resolved)
     }
 
     fn cffi_struct_field(&self, ty_v: Value, slot: &str) -> Result<(usize, String), ControlSignal> {
@@ -1888,47 +1945,233 @@ impl Vm {
     }
 
     fn foreign_alloc_bytes(&mut self, bytes: usize) -> u64 {
-        let len = bytes.max(1);
-        let addr = self.next_foreign_addr;
-        let stride = (len as u64).next_multiple_of(4096).max(4096);
-        self.next_foreign_addr = self.next_foreign_addr.saturating_add(stride);
-        self.foreign_buffers.push((addr, vec![0_u8; len]));
-        addr
+        self.native_ffi.borrow_mut().alloc_raw(bytes)
     }
 
     fn foreign_free_addr(&mut self, addr: u64) {
-        self.foreign_buffers.retain(|(base, _)| *base != addr);
+        let _ = self.native_ffi.borrow_mut().free_raw(addr);
     }
 
     fn foreign_read_bytes(&self, addr: u64, len: usize) -> Result<Vec<u8>, ControlSignal> {
-        for (base, buf) in &self.foreign_buffers {
-            let end = base.saturating_add(buf.len() as u64);
-            if addr >= *base && addr.saturating_add(len as u64) <= end {
-                let off = (addr - *base) as usize;
-                return Ok(buf[off..off + len].to_vec());
-            }
-        }
-        Err(self.make_error(
-            "ERROR",
-            "Invalid or out-of-bounds foreign memory read",
-            Value::from_fixnum(addr as i64),
-        ))
+        self.native_ffi
+            .borrow()
+            .read_bytes(addr, len)
+            .map_err(|msg| self.make_error("ERROR", &msg, Value::from_fixnum(addr as i64)))
     }
 
     fn foreign_write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), ControlSignal> {
-        for (base, buf) in &mut self.foreign_buffers {
-            let end = base.saturating_add(buf.len() as u64);
-            if addr >= *base && addr.saturating_add(data.len() as u64) <= end {
-                let off = (addr - *base) as usize;
-                buf[off..off + data.len()].copy_from_slice(data);
-                return Ok(());
+        self.native_ffi
+            .borrow_mut()
+            .write_bytes(addr, data)
+            .map_err(|msg| self.make_error("ERROR", &msg, Value::from_fixnum(addr as i64)))
+    }
+
+    fn cffi_ptr_to_u64(&self, v: Value) -> u64 {
+        if v.is_nil() {
+            return 0;
+        }
+        if let Some(n) = v.as_fixnum() {
+            return n as u64;
+        }
+        if let Some(bi) = self.heap.get_bigint(v) {
+            return bi.to_string().parse::<u64>().unwrap_or(0);
+        }
+        self.alien_addr(v)
+    }
+
+    fn u64_to_lisp_int(&mut self, v: u64) -> Value {
+        if v <= Value::MOST_POSITIVE_FIXNUM as u64 {
+            Value::from_fixnum(v as i64)
+        } else {
+            self.heap.alloc_bigint(rucl_core::BigInt::from_u64(v))
+        }
+    }
+
+    fn resolve_cffi_type_str(&self, ty_v: Value) -> String {
+        let mut cur = self.designator_str(ty_v);
+        for _ in 0..8 {
+            if let Some(next) = self.ffi_meta.cffi_typedefs.get(&cur) {
+                if next == &cur {
+                    break;
+                }
+                cur = next.clone();
+            } else {
+                break;
             }
         }
-        Err(self.make_error(
-            "ERROR",
-            "Invalid or out-of-bounds foreign memory write",
-            Value::from_fixnum(addr as i64),
-        ))
+        cur
+    }
+
+    fn collect_cffi_lib_candidates(&self, form: Value, out: &mut Vec<String>) {
+        if let Some(s) = self.heap.get_str(form) {
+            out.push(s);
+            return;
+        }
+        let Ok(items) = self.heap.list_to_vec(form) else {
+            return;
+        };
+        let Some(&head) = items.first() else {
+            return;
+        };
+        let tag = self.designator_str(head);
+        let os_match = match tag.as_str() {
+            "DARWIN" | "MACOSX" => cfg!(target_os = "macos"),
+            "LINUX" => cfg!(target_os = "linux"),
+            "UNIX" => cfg!(unix),
+            "WINDOWS" | "WIN32" => cfg!(windows),
+            "T" | "OR" | "DEFAULT" => true,
+            _ => false,
+        };
+        if os_match {
+            for &sub in &items[1..] {
+                self.collect_cffi_lib_candidates(sub, out);
+            }
+        }
+    }
+
+    fn lisp_to_ffi_val(
+        &self,
+        ty: rucl_jit::ffi::FfiType,
+        val: Value,
+    ) -> Result<rucl_jit::ffi::FfiVal, ControlSignal> {
+        use rucl_jit::ffi::{FfiType, FfiVal};
+        Ok(match ty {
+            FfiType::Void => FfiVal::Void,
+            FfiType::CString | FfiType::Pointer => {
+                if let Some(s) = self.heap.get_str(val) {
+                    FfiVal::CStr(s)
+                } else {
+                    FfiVal::Ptr(self.cffi_ptr_to_u64(val))
+                }
+            }
+            FfiType::Boolean => FfiVal::Bool(!val.is_nil()),
+            FfiType::Float => FfiVal::Float(self.num_to_f64(val)? as f32),
+            FfiType::Double => FfiVal::Double(self.num_to_f64(val)?),
+            FfiType::Uint8 | FfiType::Uint16 | FfiType::Uint32 | FfiType::Uint64 => {
+                if let Some(n) = val.as_fixnum() {
+                    FfiVal::UInt(n as u64)
+                } else if let Some(bi) = self.heap.get_bigint(val) {
+                    FfiVal::UInt(bi.to_string().parse::<u64>().unwrap_or(0))
+                } else {
+                    FfiVal::UInt(self.cffi_ptr_to_u64(val))
+                }
+            }
+            FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => {
+                if let Some(n) = val.as_fixnum() {
+                    FfiVal::Int(n)
+                } else if let Some(bi) = self.heap.get_bigint(val) {
+                    FfiVal::Int(bi.to_string().parse::<i64>().unwrap_or(0))
+                } else {
+                    FfiVal::Int(self.cffi_ptr_to_u64(val) as i64)
+                }
+            }
+        })
+    }
+
+    fn ffi_val_to_lisp(&mut self, val: rucl_jit::ffi::FfiVal) -> Value {
+        use rucl_jit::ffi::FfiVal;
+        match val {
+            FfiVal::Void => Value::NIL,
+            FfiVal::Bool(b) => if b { Value::T } else { Value::NIL },
+            FfiVal::CStr(s) => self.heap.alloc_str(&s),
+            FfiVal::Ptr(p) | FfiVal::UInt(p) => self.u64_to_lisp_int(p),
+            FfiVal::Int(n) => {
+                if (Value::MOST_NEGATIVE_FIXNUM..=Value::MOST_POSITIVE_FIXNUM).contains(&n) {
+                    Value::from_fixnum(n)
+                } else {
+                    self.heap.alloc_bigint(rucl_core::BigInt::from_i128(i128::from(n)))
+                }
+            }
+            FfiVal::Float(f) => Value::from_f32(f),
+            FfiVal::Double(d) => self.heap.alloc_f64(d),
+        }
+    }
+
+    fn invoke_cffi_typed(
+        &mut self,
+        name: &str,
+        ret_ty_val: Value,
+        pairs: &[Value],
+    ) -> Result<Value, ControlSignal> {
+        use rucl_jit::ffi::FfiType;
+        let ret_ty_str = self.resolve_cffi_type_str(ret_ty_val);
+        let ret_ty = FfiType::from_cffi_name(&ret_ty_str);
+        let mut ffi_args = Vec::with_capacity(pairs.len() / 2);
+        let mut raw_vals = Vec::with_capacity(pairs.len() / 2);
+        for chunk in pairs.as_chunks::<2>().0 {
+            let ty_str = self.resolve_cffi_type_str(chunk[0]);
+            let fty = FfiType::from_cffi_name(&ty_str);
+            raw_vals.push(chunk[1]);
+            ffi_args.push((fty, self.lisp_to_ffi_val(fty, chunk[1])?));
+        }
+        let call_res = self
+            .native_ffi
+            .borrow()
+            .call_by_name(name, None, &ffi_args, ret_ty);
+        match call_res {
+            Ok(res) => Ok(self.ffi_val_to_lisp(res)),
+            Err(err) if err.starts_with("Foreign symbol not found") => {
+                if self.native_ffi.borrow().find_symbol(name, None).is_err() {
+                    return self.invoke_cffi_untyped_fallback(name, &raw_vals);
+                }
+                Err(self.make_error("ERROR", &err, Value::NIL))
+            }
+            Err(err) => Err(self.make_error("ERROR", &err, Value::NIL)),
+        }
+    }
+
+    fn invoke_cffi_untyped_fallback(
+        &mut self,
+        name: &str,
+        call_args: &[Value],
+    ) -> Result<Value, ControlSignal> {
+        match name {
+            "strlen" => {
+                let arg = call_args.first().copied().unwrap_or(Value::NIL);
+                let len = if let Some(s) = self.heap.get_str(arg) {
+                    s.len()
+                } else {
+                    let a = self.cffi_ptr_to_u64(arg);
+                    self.native_ffi.borrow().tracked_c_strlen(a).unwrap_or(0)
+                };
+                Ok(Value::from_fixnum(len as i64))
+            }
+            "abs" | "labs" => Ok(Value::from_fixnum(
+                call_args
+                    .first()
+                    .copied()
+                    .and_then(Value::as_fixnum)
+                    .unwrap_or(0)
+                    .abs(),
+            )),
+            "sqrt" => {
+                let x = self.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                Ok(self.heap.alloc_f64(x.sqrt()))
+            }
+            "sin" => {
+                let x = self.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                Ok(self.heap.alloc_f64(x.sin()))
+            }
+            "cos" => {
+                let x = self.num_to_f64(call_args.first().copied().unwrap_or(Value::from_fixnum(0)))?;
+                Ok(self.heap.alloc_f64(x.cos()))
+            }
+            _ => {
+                let upper = name.to_ascii_uppercase();
+                if let Some(sym_id) = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, &upper) {
+                    let fn_v = self.heap.symbols.get(sym_id).function;
+                    if fn_v != Value::UNBOUND {
+                        let mut env = LexicalEnv::new();
+                        return self.apply_function(fn_v, call_args, &mut env);
+                    }
+                }
+                Err(self.make_error(
+                    "ERROR",
+                    &format!("Foreign function not found: {name}"),
+                    Value::NIL,
+                ))
+            }
+        }
     }
 
     fn cffi_type_size(ty: &str) -> usize {

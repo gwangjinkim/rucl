@@ -854,9 +854,8 @@ pub struct Vm {
     pub(crate) base_generic_count: usize,
     pub(crate) base_generic_method_counts: Vec<usize>,
     pub(crate) base_deftype_syms: std::collections::HashSet<SymbolId>,
-    /// Safe-Rust foreign-memory arena for `CFFI` / `SB-SYS` / `SB-ALIEN` buffers `(base_addr, bytes)`.
-    pub(crate) foreign_buffers: Vec<(u64, Vec<u8>)>,
-    pub(crate) next_foreign_addr: u64,
+    /// Native C shared-library FFI handles and tracked 8-byte-aligned foreign heap.
+    pub(crate) native_ffi: Rc<RefCell<rucl_jit::ffi::NativeFfiState>>,
     /// Deterministic instruction fuel limit (`None` = unlimited, `Some(n)` = agent sandbox!).
     pub fuel_remaining: Option<u64>,
     /// Standard output capture buffer (useful for `(format nil ...)` and agent eval).
@@ -1094,8 +1093,7 @@ impl Vm {
             base_generic_count: 0,
             base_generic_method_counts: Vec::new(),
             base_deftype_syms: std::collections::HashSet::new(),
-            foreign_buffers: Vec::new(),
-            next_foreign_addr: 0x1000_0000,
+            native_ffi: Rc::new(RefCell::new(rucl_jit::ffi::NativeFfiState::new())),
             fuel_remaining: None,
             stdout_capture: String::new(),
             snapshots: HashMap::new(),
