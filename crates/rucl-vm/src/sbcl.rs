@@ -34,11 +34,17 @@ impl Vm {
             ("SB-THREAD", &[][..]),
             ("SB-SYS", &[][..]),
             ("SB-INTROSPECT", &[][..]),
-            ("SB-MOP", &["CLOSER-MOP"][..]),
+            ("SB-MOP", &[][..]),
+            ("SB-PCL", &[][..]),
             ("SB-BSD-SOCKETS", &[][..]),
             ("UIOP", &["ASDF/INTERFACE"][..]),
         ] {
             self.heap.symbols.make_package(pkg, nicks, &[cl_pkg]);
+        }
+        if let Some(sb_mop_pkg) = self.heap.symbols.find_package("SB-MOP") {
+            self.heap
+                .symbols
+                .make_package("CLOSER-MOP", &[], &[cl_pkg, sb_mop_pkg]);
         }
         // `SB-SEQUENCE` uses no packages so `sb-sequence:length` / `sb-sequence:elt`
         // stay isolated from `CL:LENGTH` and `CL:ELT`.
@@ -1013,9 +1019,136 @@ impl Vm {
             }
             Ok(Value::NIL)
         });
+        self.def_builtin_in_pkg("SB-PCL", "CLASSP", |vm, args| {
+            let is_cls = args.first().copied().is_some_and(|v| {
+                v.as_instance()
+                    .is_some_and(|(_, inst_idx)| vm.class_id_by_object.contains_key(&inst_idx))
+            });
+            Ok(if is_cls { Value::T } else { Value::NIL })
+        });
+        self.def_builtin_in_pkg("SB-MOP", "VALIDATE-SUPERCLASS", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-MOP", "CLASS-PROTOTYPE", |vm, args| {
+            let Some(cid) = args.first().copied().and_then(|v| vm.resolve_class_id(v)) else {
+                return Ok(Value::NIL);
+            };
+            let n = vm.classes.get(cid.0 as usize).map_or(0, |c| c.slots.len());
+            Ok(vm.heap.alloc_instance(cid, vec![Value::UNBOUND; n]))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-ALLOCATION", |vm, _| {
+            Ok(vm.heap.symbols.intern(":INSTANCE"))
+        });
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-TYPE", |_, _| Ok(Value::T));
+        self.def_builtin_in_pkg("SB-MOP", "SLOT-DEFINITION-INITFUNCTION", |vm, args| {
+            let slot_def = args.first().copied().unwrap_or(Value::NIL);
+            let form = vm
+                .heap
+                .list_to_vec(slot_def)
+                .ok()
+                .and_then(|v| v.get(2).copied())
+                .unwrap_or(Value::NIL);
+            let sym = vm.gensym_val("INITFN");
+            let lam = vm.heap.symbols.intern_cl("LAMBDA");
+            let lexpr = vm.heap.list(&[lam, Value::NIL, form]);
+            let _ = sym;
+            let mut env = LexicalEnv::new();
+            vm.eval(lexpr, &mut env)
+        });
         if let Some(pkg_id) = self.heap.symbols.find_package("SB-MOP") {
-            let sym = self.heap.symbols.intern_in(pkg_id, "METHOD-QUALIFIERS");
-            self.heap.symbols.export(pkg_id, sym);
+            let closer_pkg = self.heap.symbols.find_package("CLOSER-MOP");
+            for name in [
+                "DIRECT-SLOT-DEFINITION",
+                "EFFECTIVE-SLOT-DEFINITION",
+                "EQL-SPECIALIZER",
+                "FORWARD-REFERENCED-CLASS",
+                "FUNCALLABLE-STANDARD-CLASS",
+                "FUNCALLABLE-STANDARD-OBJECT",
+                "METAOBJECT",
+                "SLOT-DEFINITION",
+                "SPECIALIZER",
+                "STANDARD-ACCESSOR-METHOD",
+                "STANDARD-DIRECT-SLOT-DEFINITION",
+                "STANDARD-EFFECTIVE-SLOT-DEFINITION",
+                "STANDARD-READER-METHOD",
+                "STANDARD-SLOT-DEFINITION",
+                "STANDARD-WRITER-METHOD",
+                "ACCESSOR-METHOD-SLOT-DEFINITION",
+                "ADD-DEPENDENT",
+                "ADD-DIRECT-METHOD",
+                "ADD-DIRECT-SUBCLASS",
+                "CLASS-DEFAULT-INITARGS",
+                "CLASS-DIRECT-DEFAULT-INITARGS",
+                "CLASS-DIRECT-SLOTS",
+                "CLASS-DIRECT-SUBCLASSES",
+                "CLASS-DIRECT-SUPERCLASSES",
+                "CLASS-FINALIZED-P",
+                "CLASS-PRECEDENCE-LIST",
+                "CLASS-PROTOTYPE",
+                "CLASS-SLOTS",
+                "COMPUTE-APPLICABLE-METHODS-USING-CLASSES",
+                "COMPUTE-CLASS-PRECEDENCE-LIST",
+                "COMPUTE-DEFAULT-INITARGS",
+                "COMPUTE-DISCRIMINATING-FUNCTION",
+                "COMPUTE-EFFECTIVE-METHOD",
+                "COMPUTE-EFFECTIVE-SLOT-DEFINITION",
+                "COMPUTE-SLOTS",
+                "DIRECT-SLOT-DEFINITION-CLASS",
+                "EFFECTIVE-SLOT-DEFINITION-CLASS",
+                "ENSURE-CLASS",
+                "ENSURE-CLASS-USING-CLASS",
+                "ENSURE-FINALIZED",
+                "ENSURE-GENERIC-FUNCTION-USING-CLASS",
+                "EQL-SPECIALIZER-OBJECT",
+                "EXTRACT-LAMBDA-LIST",
+                "EXTRACT-SPECIALIZER-NAMES",
+                "FINALIZE-INHERITANCE",
+                "FIND-METHOD-COMBINATION",
+                "FUNCALLABLE-STANDARD-INSTANCE-ACCESS",
+                "GENERIC-FUNCTION-ARGUMENT-PRECEDENCE-ORDER",
+                "GENERIC-FUNCTION-DECLARATIONS",
+                "GENERIC-FUNCTION-LAMBDA-LIST",
+                "GENERIC-FUNCTION-METHOD-CLASS",
+                "GENERIC-FUNCTION-METHOD-COMBINATION",
+                "GENERIC-FUNCTION-METHODS",
+                "GENERIC-FUNCTION-NAME",
+                "INTERN-EQL-SPECIALIZER",
+                "MAKE-METHOD-LAMBDA",
+                "MAP-DEPENDENTS",
+                "METHOD-FUNCTION",
+                "METHOD-GENERIC-FUNCTION",
+                "METHOD-LAMBDA-LIST",
+                "METHOD-QUALIFIERS",
+                "METHOD-SPECIALIZERS",
+                "READER-METHOD-CLASS",
+                "REMOVE-DEPENDENT",
+                "REMOVE-DIRECT-METHOD",
+                "REMOVE-DIRECT-SUBCLASS",
+                "SET-FUNCALLABLE-INSTANCE-FUNCTION",
+                "SLOT-BOUNDP-USING-CLASS",
+                "SLOT-DEFINITION-ALLOCATION",
+                "SLOT-DEFINITION-INITARGS",
+                "SLOT-DEFINITION-INITFORM",
+                "SLOT-DEFINITION-INITFUNCTION",
+                "SLOT-DEFINITION-LOCATION",
+                "SLOT-DEFINITION-NAME",
+                "SLOT-DEFINITION-READERS",
+                "SLOT-DEFINITION-TYPE",
+                "SLOT-DEFINITION-WRITERS",
+                "SLOT-MAKUNBOUND-USING-CLASS",
+                "SLOT-VALUE-USING-CLASS",
+                "SPECIALIZER-DIRECT-GENERIC-FUNCTIONS",
+                "SPECIALIZER-DIRECT-METHODS",
+                "STANDARD-INSTANCE-ACCESS",
+                "UPDATE-DEPENDENT",
+                "VALIDATE-SUPERCLASS",
+                "WRITER-METHOD-CLASS",
+            ] {
+                let sym = self.heap.symbols.intern_in(pkg_id, name);
+                self.heap.symbols.export(pkg_id, sym);
+                if let Some(cpkg) = closer_pkg {
+                    self.heap.symbols.import_in(cpkg, sym);
+                    self.heap.symbols.export(cpkg, sym);
+                }
+            }
         }
 
         // Additional `SB-EXT`, `SB-SYS`, `SB-ALIEN`, and `CFFI` compatibility!

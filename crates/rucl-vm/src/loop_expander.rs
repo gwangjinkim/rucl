@@ -819,6 +819,15 @@ impl<'a> LoopExpander<'a> {
                 if self.is_kw_at(self.pos, "END") {
                     self.pos += 1;
                 }
+                let it_sym_opt = Self::find_symbol_named(
+                    self.vm,
+                    if kw == "UNLESS" {
+                        &else_forms
+                    } else {
+                        &then_forms
+                    },
+                    "IT",
+                );
                 let progn_sym = self.cl_sym("PROGN");
                 let mut then_list = vec![progn_sym];
                 then_list.extend(then_forms);
@@ -830,17 +839,43 @@ impl<'a> LoopExpander<'a> {
                 } else {
                     Value::NIL
                 };
-                let cond_form = if kw == "UNLESS" {
-                    let not_sym = self.cl_sym("NOT");
-                    self.vm.heap.list(&[not_sym, cond])
-                } else {
-                    cond
-                };
                 let if_sym = self.cl_sym("IF");
-                Ok(self
-                    .vm
-                    .heap
-                    .list(&[if_sym, cond_form, then_progn, else_progn]))
+                if let Some(it_sym) = it_sym_opt {
+                    let tmp_sym = self.vm.gensym_val("LOOP-IT");
+                    let let_sym = self.cl_sym("LET");
+                    let sm_sym = self.cl_sym("SYMBOL-MACROLET");
+                    let not_sym = self.cl_sym("NOT");
+                    let sm_pair = self.vm.heap.list(&[it_sym, tmp_sym]);
+                    let sm_binds = self.vm.heap.list(&[sm_pair]);
+                    let bind_pair = self.vm.heap.list(&[tmp_sym, cond]);
+                    let let_binds = self.vm.heap.list(&[bind_pair]);
+                    let (test_expr, t_branch, e_branch) = if kw == "UNLESS" {
+                        (
+                            self.vm.heap.list(&[not_sym, tmp_sym]),
+                            then_progn,
+                            self.vm.heap.list(&[sm_sym, sm_binds, else_progn]),
+                        )
+                    } else {
+                        (
+                            tmp_sym,
+                            self.vm.heap.list(&[sm_sym, sm_binds, then_progn]),
+                            else_progn,
+                        )
+                    };
+                    let if_form = self.vm.heap.list(&[if_sym, test_expr, t_branch, e_branch]);
+                    Ok(self.vm.heap.list(&[let_sym, let_binds, if_form]))
+                } else {
+                    let cond_form = if kw == "UNLESS" {
+                        let not_sym = self.cl_sym("NOT");
+                        self.vm.heap.list(&[not_sym, cond])
+                    } else {
+                        cond
+                    };
+                    Ok(self
+                        .vm
+                        .heap
+                        .list(&[if_sym, cond_form, then_progn, else_progn]))
+                }
             }
             "COLLECT" | "COLLECTING" => self.parse_list_acc(ListAccKind::Collect),
             "APPEND" | "APPENDING" => self.parse_list_acc(ListAccKind::Append),
@@ -1074,6 +1109,27 @@ impl<'a> LoopExpander<'a> {
         }
         let db_sym = self.cl_sym("DESTRUCTURING-BIND");
         self.vm.heap.list(&[db_sym, pat, init, inner])
+    }
+
+    fn find_symbol_named(vm: &Vm, roots: &[Value], target: &str) -> Option<Value> {
+        let mut stack: Vec<Value> = roots.to_vec();
+        let mut budget = 4096usize;
+        while let Some(v) = stack.pop() {
+            if let Some(s_raw) = v.as_symbol_raw()
+                && vm.heap.symbols.name(SymbolId(s_raw)) == target
+            {
+                return Some(v);
+            }
+            if let Some(cid) = v.as_cons() {
+                if budget == 0 {
+                    return None;
+                }
+                budget -= 1;
+                stack.push(vm.heap.conses.cdr(cid));
+                stack.push(vm.heap.conses.car(cid));
+            }
+        }
+        None
     }
 
     fn form_needs_loop_finish_macrolet(&self, root: Value, lf_sym: Value) -> bool {

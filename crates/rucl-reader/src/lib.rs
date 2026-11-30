@@ -359,7 +359,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Expand Common Lisp backquote `` `(...) `` into standard `CONS`, `LIST`, and `APPEND` forms.
+    /// Expand Common Lisp backquote `` `(...) `` into standard `CONS`, `LIST`, `VECTOR`, and `APPEND` forms.
     fn expand_quasiquote(&self, form: Value, heap: &mut Heap) -> Result<Value, ReadError> {
         let uq = heap.symbols.intern("RUCL::UNQUOTE");
         let uqs = heap.symbols.intern("RUCL::UNQUOTE-SPLICING");
@@ -367,6 +367,38 @@ impl<'a> Reader<'a> {
         let append_sym = heap.symbols.intern_cl("APPEND");
         let list_sym = heap.symbols.intern_cl("LIST");
         let cons_sym = heap.symbols.intern_cl("CONS");
+
+        if let Some((0, v_idx)) = form.as_vector()
+            && let Some(rucl_core::SpecializedVector::General(elems)) =
+                heap.vectors.get(v_idx as usize).cloned()
+        {
+            let vector_sym = heap.symbols.intern_cl("VECTOR");
+            let apply_sym = heap.symbols.intern_cl("APPLY");
+            let fn_sym = heap.symbols.intern_cl("FUNCTION");
+            let mut has_splice = false;
+            let mut plain_elems = Vec::with_capacity(elems.len() + 1);
+            plain_elems.push(vector_sym);
+            let mut splice_parts = Vec::with_capacity(elems.len() + 1);
+            splice_parts.push(append_sym);
+            for item in elems {
+                if item.is_cons() && heap.car(item).unwrap_or(Value::NIL) == uqs {
+                    has_splice = true;
+                    let cdr = heap.cdr(item).unwrap_or(Value::NIL);
+                    let spliced = heap.car(cdr).unwrap_or(Value::NIL);
+                    splice_parts.push(spliced);
+                } else {
+                    let expanded_item = self.expand_quasiquote(item, heap)?;
+                    plain_elems.push(expanded_item);
+                    splice_parts.push(heap.list(&[list_sym, expanded_item]));
+                }
+            }
+            if !has_splice {
+                return Ok(heap.list(&plain_elems));
+            }
+            let fn_vector = heap.list(&[fn_sym, vector_sym]);
+            let appended = heap.list(&splice_parts);
+            return Ok(heap.list(&[apply_sym, fn_vector, appended]));
+        }
 
         if !form.is_cons() {
             return Ok(heap.list(&[quote_sym, form]));
@@ -378,11 +410,14 @@ impl<'a> Reader<'a> {
             return Ok(heap.car(cdr).unwrap_or(Value::NIL));
         }
 
-        // Walk proper or dotted list elements
+        // Walk proper or dotted list elements (stopping before a dotted `,tail` = `(UNQUOTE ...)`)
         let mut parts = Vec::new();
         let mut cur = form;
         while let Some(cid) = cur.as_cons() {
             let item = heap.conses.car(cid);
+            if item == uq {
+                break;
+            }
             if item.is_cons() && heap.car(item).unwrap_or(Value::NIL) == uqs {
                 let cdr = heap.cdr(item).unwrap_or(Value::NIL);
                 let spliced = heap.car(cdr).unwrap_or(Value::NIL);
@@ -396,7 +431,7 @@ impl<'a> Reader<'a> {
 
         if !cur.is_nil() {
             let expanded_tail = self.expand_quasiquote(cur, heap)?;
-            if parts.len() == 1 {
+            if parts.len() == 1 && heap.car(parts[0]).unwrap_or(Value::NIL) == list_sym {
                 // Simple `(a . b)`
                 let first_list = parts[0];
                 let first_arg = heap
