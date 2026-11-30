@@ -339,9 +339,12 @@ pub enum JitOp {
         pad_to: u8,
     },
     CallIndirect(u8),
-    CallGeneric1 {
-        expected_cid: u32,
-        callee_bc: u16,
+    CallGeneric {
+        argc: u8,
+        expected_cid0: u32,
+        callee_bc0: u16,
+        expected_cid1: u32,
+        callee_bc1: u16,
         sym_raw: u32,
     },
     Cons,
@@ -558,8 +561,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::BindMV1
         | JitOp::SetCellLocal(_)
         | JitOp::SetUpval(_)
-        | JitOp::SetGlobal(_)
-        | JitOp::CallGeneric1 { .. } => d.saturating_sub(1),
+        | JitOp::SetGlobal(_) => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
         | JitOp::Mul2
@@ -598,7 +600,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::TailCallSelf(argc)
         | JitOp::CallExtern { argc, .. }
         | JitOp::CallExternPadded { argc, .. }
-        | JitOp::HostCall { argc, .. } => d.saturating_sub(argc as u16),
+        | JitOp::HostCall { argc, .. }
+        | JitOp::CallGeneric { argc, .. } => d.saturating_sub(argc as u16),
         JitOp::TrimLocals(keep) | JitOp::Truncate(keep) => keep,
     };
     if slot >= unaffected_limit {
@@ -834,9 +837,12 @@ fn run_forward_masks(
             | JitOp::Atom
             | JitOp::Symbolp
             | JitOp::Integerp
-            | JitOp::Last1
-            | JitOp::CallGeneric1 { .. } => {
+            | JitOp::Last1 => {
                 st.clear_slot(d - 1);
+                push_edge(pc + 1, st);
+            }
+            JitOp::CallGeneric { argc, .. } => {
+                st.clear_slot(d - u16::from(argc));
                 push_edge(pc + 1, st);
             }
             JitOp::CharCode => {
@@ -1061,7 +1067,7 @@ fn compute_preheader_guards(
             JitOp::Div2
                 | JitOp::HostCall { .. }
                 | JitOp::CallIndirect(_)
-                | JitOp::CallGeneric1 { .. }
+                | JitOp::CallGeneric { .. }
         )
     }) {
         return vec![0_u64; len];
@@ -1360,12 +1366,17 @@ pub fn verify_layout_with_declared(
             | JitOp::Integerp
             | JitOp::BindMV1
             | JitOp::SetUpval(_)
-            | JitOp::SetGlobal(_)
-            | JitOp::CallGeneric1 { .. } => {
+            | JitOp::SetGlobal(_) => {
                 if d == 0 {
                     return None;
                 }
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
+            }
+            JitOp::CallGeneric { argc, .. } => {
+                if argc == 0 || argc > 8 || d < u16::from(argc) {
+                    return None;
+                }
+                visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
             }
             JitOp::ClearMV => {
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;

@@ -3509,8 +3509,13 @@ fn compute_slot_allocation(
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
-            | JitOp::BindMV1
-            | JitOp::CallGeneric1 { .. } => add_w(d - 1, w),
+            | JitOp::BindMV1 => add_w(d - 1, w),
+            JitOp::CallGeneric { argc, .. } => {
+                let base = d - u16::from(argc);
+                for i in 0..u16::from(argc) {
+                    add_w(base + i, w);
+                }
+            }
             JitOp::Cons
             | JitOp::Add2
             | JitOp::Sub2
@@ -3697,10 +3702,16 @@ fn compute_slot_allocation(
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::InstanceOfP(_)
-            | JitOp::BindMV1
-            | JitOp::CallGeneric1 { .. } => {
+            | JitOp::BindMV1 => {
                 set_bit(&mut uses, pc, d - 1);
                 set_bit(&mut defs, pc, d - 1);
+            }
+            JitOp::CallGeneric { argc, .. } => {
+                let base = d - u16::from(argc);
+                for i in 0..u16::from(argc) {
+                    set_bit(&mut uses, pc, base + i);
+                }
+                set_bit(&mut defs, pc, base);
             }
             JitOp::Cons
             | JitOp::Add2
@@ -4398,12 +4409,11 @@ pub(crate) fn compile_arm64(
         .ops
         .iter()
         .filter_map(|op| match op {
-            JitOp::HostCall { argc, .. } => Some(u16::from(*argc)),
-            JitOp::CallExtern { argc, .. } | JitOp::CallExternPadded { argc, .. } => {
-                Some(u16::from(*argc))
-            }
+            JitOp::HostCall { argc, .. }
+            | JitOp::CallExtern { argc, .. }
+            | JitOp::CallExternPadded { argc, .. }
+            | JitOp::CallGeneric { argc, .. } => Some(u16::from(*argc)),
             JitOp::CallIndirect(argc) => Some(u16::from(*argc) + 1),
-            JitOp::CallGeneric1 { .. } => Some(1),
             JitOp::SetElem(_) => Some(3),
             JitOp::Subseq { has_end } => Some(if *has_end { 3 } else { 2 }),
             _ => None,
@@ -4430,7 +4440,7 @@ pub(crate) fn compile_arm64(
             JitOp::CallExtern { .. }
                 | JitOp::CallExternPadded { .. }
                 | JitOp::CallIndirect(_)
-                | JitOp::CallGeneric1 { .. }
+                | JitOp::CallGeneric { .. }
                 | JitOp::Truncate2
                 | JitOp::Floor2
         ) || matches!(op, JitOp::HostCall { kind, .. } if host_op::may_produce_mv(u32::from(*kind)))
@@ -5967,29 +5977,54 @@ pub(crate) fn compile_arm64(
                     }
                 }
             }
-            JitOp::CallGeneric1 {
-                expected_cid,
-                callee_bc,
+            JitOp::CallGeneric {
+                argc,
+                expected_cid0,
+                callee_bc0,
+                expected_cid1,
+                callee_bc1,
                 sym_raw,
             } => {
-                let arg_base = d - 1;
+                let arg_base = d - u16::from(argc);
                 let miss_cold = asm.push_cold(ColdStub::HostFallback {
                     kind: host_op::CALL_GLOBAL,
                     op_arg: u64::from(sym_raw),
                     arg0: None,
                     arg1: None,
-                    arg_base_range: Some((arg_base, 1)),
+                    arg_base_range: Some((arg_base, argc)),
                     dst_slot: Some(arg_base),
                     branch_after: None,
                     return_pc: next_pc,
                 });
                 let arg_reg = asm.load_slot(arg_base, 9);
                 asm.emit(enc::mov_w_reg(9, arg_reg));
-                asm.emit_mov_imm64(10, (u64::from(expected_cid) << 8) | 0x06);
+                asm.emit_mov_imm64(10, (u64::from(expected_cid0) << 8) | 0x06);
                 asm.emit(enc::cmp_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                if expected_cid1 == u32::MAX {
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    asm.emit(enc::movz(9, callee_bc0, 0));
+                } else {
+                    let br_hit0 = asm.here();
+                    asm.emit(0); // b.eq hit0
+                    asm.emit_mov_imm64(10, (u64::from(expected_cid1) << 8) | 0x06);
+                    asm.emit(enc::cmp_reg(9, 10));
+                    let br_hit1 = asm.here();
+                    asm.emit(0); // b.eq hit1
+                    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
 
-                asm.emit(enc::movz(9, callee_bc, 0));
+                    let hit1_lbl = asm.here();
+                    asm.code[br_hit1] = enc::b_cond_off(Cond::Eq, (hit1_lbl - br_hit1) as i32);
+                    asm.emit(enc::movz(9, callee_bc1, 0));
+                    let br_call1 = asm.here();
+                    asm.emit(0); // b dispatch_ok
+
+                    let hit0_lbl = asm.here();
+                    asm.code[br_hit0] = enc::b_cond_off(Cond::Eq, (hit0_lbl - br_hit0) as i32);
+                    asm.emit(enc::movz(9, callee_bc0, 0));
+                    let dispatch_ok = asm.here();
+                    asm.code[br_call1] = enc::b_off((dispatch_ok - br_call1) as i32);
+                }
+
                 asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
                 asm.emit(enc::cmp_w_reg(9, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
@@ -5999,7 +6034,7 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
 
-                asm.emit_setup_args(arg_base, 1);
+                asm.emit_setup_args(arg_base, argc);
                 asm.clear_mv_if_needed();
                 asm.emit(enc::blr_reg(15));
                 asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));

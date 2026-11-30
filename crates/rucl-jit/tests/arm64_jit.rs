@@ -1822,14 +1822,38 @@ fn jit_call_indirect_and_generic1_fast_and_miss_paths() {
     })
     .expect("compile caller_ind2");
 
-    // Caller for CallGeneric1 { expected_cid: 42, callee_bc: 1, sym_raw: 777 }
+    let gf_method2_a = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(1),
+            JitOp::Const(Value::from_fixnum(500)),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile gf_method2_a");
+    let gf_method2_b = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(1),
+            JitOp::Const(Value::from_fixnum(700)),
+            JitOp::Add2,
+            JitOp::Return,
+        ],
+    })
+    .expect("compile gf_method2_b");
+
+    // Caller for CallGeneric { argc: 1, expected_cid0: 42, callee_bc0: 1, ... }
     let caller_gf1 = compile_jit(&JitProgram {
         arity: 1,
         ops: vec![
             JitOp::GetLocal(0),
-            JitOp::CallGeneric1 {
-                expected_cid: 42,
-                callee_bc: 1,
+            JitOp::CallGeneric {
+                argc: 1,
+                expected_cid0: 42,
+                callee_bc0: 1,
+                expected_cid1: u32::MAX,
+                callee_bc1: 0,
                 sym_raw: 777,
             },
             JitOp::Return,
@@ -1837,13 +1861,36 @@ fn jit_call_indirect_and_generic1_fast_and_miss_paths() {
     })
     .expect("compile caller_gf1");
 
+    // 2-arg bimorphic generic caller (cid 42 -> bc 2 (500+y), cid 43 -> bc 3 (700+y))
+    let caller_gf2 = compile_jit(&JitProgram {
+        arity: 2,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(1),
+            JitOp::CallGeneric {
+                argc: 2,
+                expected_cid0: 42,
+                callee_bc0: 2,
+                expected_cid1: 43,
+                callee_bc1: 3,
+                sym_raw: 778,
+            },
+            JitOp::Return,
+        ],
+    })
+    .expect("compile caller_gf2");
+
     let entries = vec![
         opt_callee.internal_entry_addr(),
         gf_method.internal_entry_addr(),
+        gf_method2_a.internal_entry_addr(),
+        gf_method2_b.internal_entry_addr(),
     ];
     let arities = vec![
         1_u32 | (2_u32 << 16), // bc 0: min=1, max=2
         1_u32 | (1_u32 << 16), // bc 1: min=1, max=1
+        2_u32 | (2_u32 << 16), // bc 2: min=2, max=2
+        2_u32 | (2_u32 << 16), // bc 3: min=2, max=2
     ];
     let mut nursery = Vec::new();
     let mut floats = Vec::new();
@@ -1904,6 +1951,28 @@ fn jit_call_indirect_and_generic1_fast_and_miss_paths() {
     assert_eq!(
         host.calls,
         vec![(host_op::CALL_GLOBAL, 777, vec![other_inst])]
+    );
+    host.calls.clear();
+
+    // Bimorphic 2-arg CallGeneric: cid 42 -> 500+y, cid 43 -> 700+y, cid 99 -> fallback
+    let match_inst2 = Value::from_instance(ClassId(43), 0);
+    assert_eq!(
+        caller_gf2.call_with_ctx(&[match_inst, Value::from_fixnum(19)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(519))
+    );
+    assert_eq!(
+        caller_gf2.call_with_ctx(&[match_inst2, Value::from_fixnum(23)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(723))
+    );
+    assert_eq!(host.calls, Vec::new());
+
+    assert_eq!(
+        caller_gf2.call_with_ctx(&[other_inst, Value::from_fixnum(5)], &mut ctx, &mut host),
+        JitHostCallResult::Value(Value::from_fixnum(-77))
+    );
+    assert_eq!(
+        host.calls,
+        vec![(host_op::CALL_GLOBAL, 778, vec![other_inst, Value::from_fixnum(5)])]
     );
 }
 

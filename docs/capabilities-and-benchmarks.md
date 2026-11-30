@@ -41,25 +41,42 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 
 ---
 
-## 4. Benchmarks & Verification (Apple Silicon ARM64, `2026-11-29`)
+## 4. Benchmarks & Verification (Apple Silicon ARM64, `2026-11-30`)
 
-### Head-to-Head vs SBCL 2.6.9 (`./scripts/bench_vs_sbcl.sh`, median of 3 runs)
+### Whole-Process CLI Scripts vs SBCL 2.6.9 (`./scripts/bench_vs_sbcl.sh`, median of 3 runs)
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Gabriel + Fib + Rationals (`benches/gabriel_bench.lisp`) | 8.41 ms | 17.23 ms | 2.05x |
-| Wouldwork AI Planner (`benches/wouldwork_bench.lisp`) | 37.42 ms | 71.61 ms | 1.91x |
-| Ecosystem Suite (`benches/ecosystem_packages_bench.lisp`) | 34.74 ms | 69.64 ms | 2.00x |
-| Real-World App Suite (`benches/realworld_app_bench.lisp`) | 26.56 ms | 81.01 ms | 3.05x |
-| Cold Start (`(+ 1 2)`) | 5.92 ms | 12.11 ms | 2.04x |
+| Gabriel + Fib + Rationals (`benches/gabriel_bench.lisp`) | 8.58 ms | 16.94 ms | 1.97x |
+| Wouldwork AI Planner (`benches/wouldwork_bench.lisp`) | 37.83 ms | 71.65 ms | 1.89x |
+| Ecosystem Suite (`benches/ecosystem_packages_bench.lisp`) | 35.71 ms | 66.34 ms | 1.86x |
+| Real-World App Suite (`benches/realworld_app_bench.lisp`) | 25.85 ms | 78.97 ms | 3.05x |
+| Cold Start (`(+ 1 2)`) | 6.14 ms | 13.11 ms | 2.14x |
 
-### Test & Lint Gates
+### Pure Steady-State Compute vs SBCL 2.6.9 (`./scripts/bench_steady_state_vs_sbcl.sh`, excl. startup & compile)
+
+| Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
+| :--- | ---: | ---: | ---: |
+| `FIB-35` | 39.33 ms | 59.24 ms | **1.51x** |
+| `TAK-200` | 15.84 ms | 16.66 ms | **1.05x** |
+| `FIXNUM-LOOP-50M` | 40.45 ms | 40.12 ms | **0.99x** |
+| `DFLOAT-LOOP-20M` (boxed scalar `f64`) | 151.89 ms | 13.17 ms | 0.09x (11.5x slower) |
+| `CONS-TRAV-5M` | 6.24 ms | 5.32 ms | 0.85x |
+| `VECTOR-SIEVE-100K` | 5.37 ms | 3.22 ms | 0.60x |
+| `HASH-TABLE-100K` | 5.09 ms | 3.12 ms | 0.61x |
+| `CLOS-DISPATCH-500K` | 8.31 ms | 4.34 ms | 0.52x |
+
+Geometric mean steady-state speed across all 8 kernels vs SBCL: **`0.62x`**.
+
+### Test & Real-World Corpus Gates
 
 | Suite | Scope | Status |
 | :--- | :--- | :--- |
 | `make check` | `cargo clippy --workspace --all-targets -- -D warnings` | 0 warnings |
-| `make test-ansi` | ANSI X3.226-1994 compliance suite (`ansi_compliance.rs`) | 136 / 136 passing |
-| `quicklisp_top20_gate.rs` | Top-20 Quicklisp / SBCL idioms (Alexandria, Gray, Babel, MOP, CFFI, BT, Sockets, Sprof) | 4 / 4 passing |
+| `make test-ansi` | Internal ANSI X3.226-1994 suite (`ansi_compliance.rs`) | 147 / 147 passing |
+| `scripts/run_upstream_ansi_test.py --all` | Upstream Paul Dietz `ansi-test` (24 chapters) | `711/712` files OK, `18,332 / 21,907` (`83.7%`, `0` crashes) |
+| `scripts/run_real_quicklisp_matrix.py` | 10 unmodified upstream Quicklisp repos via ASDF | `9/10` loaded, `8/10` smoke PASS, `3` upstream test suites PASS |
+| `quicklisp_top20_gate.rs` | Top-20 Quicklisp / SBCL idioms | 4 / 4 passing |
 | `sbcl_differential.rs` | Live differential oracle vs SBCL 2.6.9 across tiers, CLOS, compiler, restarts & threads | 6 / 6 passing |
-| `launch_agent_debugger_gate.rs` | Full autonomous MCP JSON-RPC 2.0 time-travel debug/patch/replay/commit workflow | 1 / 1 passing (`< 50ms`) |
+| `launch_agent_debugger_gate.rs` | Full autonomous MCP JSON-RPC 2.0 time-travel debug/patch/replay/commit workflow | 1 / 1 passing |
 | `make test` | Full 9-crate workspace unit & integration suite | 100% passing |

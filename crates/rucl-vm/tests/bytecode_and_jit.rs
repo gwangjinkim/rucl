@@ -1044,3 +1044,33 @@ fn jit_truncate_ratio_preserves_multiple_values() {
         .unwrap();
     assert_eq!(res.as_fixnum(), Some(314_159));
 }
+
+#[test]
+fn clos_bimorphic_two_arg_dispatch_jit_and_subclass_fallback() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defclass t3-box () ((v :initarg :v :accessor t3-box-v)))
+                 (defclass t3-box2 (t3-box) ())
+                 (defclass t3-box3 (t3-box) ())
+                 (defgeneric t3-step (obj d))
+                 (defmethod t3-step ((obj t3-box) d) (+ (t3-box-v obj) d))
+                 (defmethod t3-step ((obj t3-box2) d) (+ (* 2 (t3-box-v obj)) d))
+                 (defun t3-run (n)
+                   (let ((a (make-instance 't3-box :v 3))
+                         (b (make-instance 't3-box2 :v 5))
+                         (c (make-instance 't3-box3 :v 7))
+                         (acc 0))
+                     (dotimes (i n acc)
+                       (incf acc (t3-step (cond ((= (mod i 3) 0) a)
+                                                ((= (mod i 3) 1) b)
+                                                (t c))
+                                          1)))))
+                 (compile 't3-run)
+                 (t3-run 300))"#,
+        )
+        .unwrap();
+    // 100 * (3+1 + 10+1 + 7+1) = 100 * 23 = 2300
+    assert_eq!(res.as_fixnum(), Some(2300));
+}
