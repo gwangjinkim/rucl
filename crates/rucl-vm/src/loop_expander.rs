@@ -997,9 +997,34 @@ impl<'a> LoopExpander<'a> {
         }
     }
 
+    fn parse_optional_num_type_spec(&mut self) -> Option<Value> {
+        if self.pos >= self.tokens.len() {
+            return None;
+        }
+        if self.is_kw_at(self.pos, "OF-TYPE") {
+            if self.pos + 1 < self.tokens.len() {
+                let ts = self.tokens[self.pos + 1];
+                self.pos += 2;
+                return Some(ts);
+            }
+            self.pos += 1;
+            return None;
+        }
+        if matches!(
+            self.kw_at(self.pos),
+            Some("FIXNUM" | "FLOAT" | "T" | "NIL")
+        ) {
+            let ts = self.tokens[self.pos];
+            self.pos += 1;
+            return Some(ts);
+        }
+        None
+    }
+
     fn parse_num_acc(&mut self, kind: NumAccKind) -> Result<Value, ControlSignal> {
         let expr = self.next_token("numeric accumulator expression")?;
         let into = self.parse_into_var()?;
+        let type_spec = self.parse_optional_num_type_spec();
         let (key, acc_var, explicit_into) = match into {
             Some((name, val)) => (format!("USER:{name}"), val, true),
             None => ("DEFAULT".to_string(), self.vm.gensym_val("NACC"), false),
@@ -1008,7 +1033,26 @@ impl<'a> LoopExpander<'a> {
             existing
         } else {
             let init_val = match kind {
-                NumAccKind::Sum | NumAccKind::Count => Value::from_fixnum(0),
+                NumAccKind::Sum | NumAccKind::Count => {
+                    if let Some(ts) = type_spec {
+                        let z_int = Value::from_fixnum(0);
+                        let z_f32 = Value::from_f32(0.0);
+                        if self.vm.check_typep(z_int, ts).unwrap_or(false) {
+                            z_int
+                        } else if self.vm.check_typep(z_f32, ts).unwrap_or(false) {
+                            z_f32
+                        } else {
+                            let z_f64 = self.vm.heap.alloc_f64(0.0);
+                            if self.vm.check_typep(z_f64, ts).unwrap_or(false) {
+                                z_f64
+                            } else {
+                                z_int
+                            }
+                        }
+                    } else {
+                        Value::from_fixnum(0)
+                    }
+                }
                 NumAccKind::Maximize | NumAccKind::Minimize => Value::NIL,
             };
             self.wrappers.push(Wrap::SeqBind(acc_var, init_val));
