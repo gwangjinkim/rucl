@@ -417,6 +417,10 @@ pub enum ControlSignal {
 pub struct ActiveHandler {
     pub type_spec: Value,
     pub func: Value,
+    /// True for `HANDLER-CASE` / `IGNORE-ERRORS` sentinels so `invoke_dynamic_handlers`
+    /// stops searching outer `HANDLER-BIND` frames and unwinds directly to the matching
+    /// `HANDLER-CASE` / `IGNORE-ERRORS` form (ANSI CL §9.1.4).
+    pub is_handler_case: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -4440,16 +4444,27 @@ impl Vm {
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
                 let err_sym = self.heap.symbols.intern_cl("ERROR");
                 let saved_hc = self.active_handler_case_types.len();
+                let saved_hs = self.handler_stack.len();
                 self.active_handler_case_types.push(err_sym);
+                self.handler_stack.push(ActiveHandler {
+                    type_spec: err_sym,
+                    func: Value::NIL,
+                    is_handler_case: true,
+                });
                 let body_res = self.eval_body(&args, env);
                 self.active_handler_case_types.truncate(saved_hc);
+                self.handler_stack.truncate(saved_hs);
                 match body_res {
                     Ok(v) => Ok(v),
                     Err(ControlSignal::Condition(rep)) => {
-                        self.debug_unwinding = false;
-                        let cond_val = self.condition_value_for_report(&rep);
-                        self.multiple_values = vec![Value::NIL, cond_val];
-                        Ok(Value::NIL)
+                        if self.condition_matches_type(&rep, err_sym)? {
+                            self.debug_unwinding = false;
+                            let cond_val = self.condition_value_for_report(&rep);
+                            self.multiple_values = vec![Value::NIL, cond_val];
+                            Ok(Value::NIL)
+                        } else {
+                            Err(ControlSignal::Condition(rep))
+                        }
                     }
                     Err(other) => Err(other),
                 }
@@ -6717,6 +6732,11 @@ impl Vm {
             idx -= 1;
             let handler = self.handler_stack[idx].clone();
             if self.condition_matches_type(rep, handler.type_spec)? {
+                if handler.is_handler_case {
+                    // Inner HANDLER-CASE / IGNORE-ERRORS handles this condition directly;
+                    // stop before searching any outer HANDLER-BIND handlers.
+                    return Err(ControlSignal::Condition(rep.clone()));
+                }
                 // Temporarily hide this handler and any deeper frames while executing it so
                 // re-signaling a condition from inside the handler propagates outward instead
                 // of re-entering the same handler indefinitely.
@@ -6895,18 +6915,56 @@ impl Vm {
         if args.is_empty() {
             return Ok(Value::NIL);
         }
+        let no_error_kw = Value::from_symbol_raw(
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.keyword_pkg, "NO-ERROR")
+                .0,
+        );
         let saved_hc = self.active_handler_case_types.len();
+        let saved_hs = self.handler_stack.len();
+        let mut no_error_clause: Option<Vec<Value>> = None;
         for &clause in &args[1..] {
             if let Ok(parts) = self.heap.list_to_vec(clause)
                 && !parts.is_empty()
             {
-                self.active_handler_case_types.push(parts[0]);
+                if parts[0] == no_error_kw {
+                    no_error_clause = Some(parts);
+                } else {
+                    self.active_handler_case_types.push(parts[0]);
+                    self.handler_stack.push(ActiveHandler {
+                        type_spec: parts[0],
+                        func: Value::NIL,
+                        is_handler_case: true,
+                    });
+                }
             }
         }
         let try_res = self.eval(args[0], env);
         self.active_handler_case_types.truncate(saved_hc);
+        self.handler_stack.truncate(saved_hs);
         match try_res {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                if let Some(ne_parts) = no_error_clause {
+                    if ne_parts.len() < 2 {
+                        return Ok(Value::NIL);
+                    }
+                    let vals = if self.multiple_values.is_empty() {
+                        vec![v]
+                    } else {
+                        std::mem::take(&mut self.multiple_values)
+                    };
+                    let lambda_sym = self.heap.symbols.intern_cl("LAMBDA");
+                    let mut lambda_items = Vec::with_capacity(ne_parts.len());
+                    lambda_items.push(lambda_sym);
+                    lambda_items.extend_from_slice(&ne_parts[1..]);
+                    let lambda_form = self.heap.list(&lambda_items);
+                    let closure = self.eval(lambda_form, env)?;
+                    self.apply_function(closure, &vals, env)
+                } else {
+                    Ok(v)
+                }
+            }
             Err(ControlSignal::Condition(rep)) => {
                 self.debug_unwinding = false;
                 for &clause in &args[1..] {
@@ -6914,7 +6972,7 @@ impl Vm {
                         .heap
                         .list_to_vec(clause)
                         .map_err(|m| self.make_error("PROGRAM-ERROR", &m, clause))?;
-                    if parts.len() < 2 {
+                    if parts.len() < 2 || parts[0] == no_error_kw {
                         continue;
                     }
                     if self.condition_matches_type(&rep, parts[0])? {
@@ -6974,6 +7032,7 @@ impl Vm {
             evaluated_clauses.push(ActiveHandler {
                 type_spec: parts[0],
                 func: fn_val,
+                is_handler_case: false,
             });
         }
         // Push in reverse order so `.rev()` searches clauses left-to-right within one `handler-bind`.
@@ -12270,6 +12329,186 @@ impl Vm {
         Ok(false)
     }
 
+    fn parse_cons_type(&self, t: Value) -> Option<(Value, Value)> {
+        let is_star = |v: Value| {
+            v.as_symbol_raw()
+                .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "*")
+        };
+        if let Some(sr) = t.as_symbol_raw() {
+            if self.heap.symbols.name(SymbolId(sr)) == "CONS" {
+                return Some((Value::T, Value::T));
+            }
+            return None;
+        }
+        if let Ok(parts) = self.heap.list_to_vec(t)
+            && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+            && self.heap.symbols.name(SymbolId(h)) == "CONS"
+        {
+            let car_t = parts
+                .get(1)
+                .copied()
+                .map_or(Value::T, |v| if is_star(v) { Value::T } else { v });
+            let cdr_t = parts
+                .get(2)
+                .copied()
+                .map_or(Value::T, |v| if is_star(v) { Value::T } else { v });
+            return Some((car_t, cdr_t));
+        }
+        None
+    }
+
+    /// Parses a numeric real interval type specifier:
+    /// `(REAL|RATIONAL|INTEGER|FIXNUM|BIGNUM|RATIO|FLOAT|SINGLE-FLOAT|DOUBLE-FLOAT|SHORT-FLOAT|LONG-FLOAT [lo [hi]])`
+    /// Returns `(kind_tag, lo, hi)` where `lo`/`hi` are `Option<(Value, bool_exclusive)>`.
+    /// `kind_tag`: 0=REAL, 1=RATIONAL, 2=INTEGER, 3=RATIO, 4=FLOAT, 5=SINGLE-FLOAT, 6=DOUBLE-FLOAT.
+    #[allow(clippy::type_complexity)]
+    fn parse_real_interval(
+        &self,
+        t: Value,
+    ) -> Option<(u8, Option<(Value, bool)>, Option<(Value, bool)>)> {
+        let is_star = |v: Value| {
+            v.as_symbol_raw()
+                .is_some_and(|s| self.heap.symbols.name(SymbolId(s)) == "*")
+        };
+        let parse_bound = |v: Value| -> Option<Option<(Value, bool)>> {
+            if is_star(v) {
+                return Some(None);
+            }
+            if v.is_cons() {
+                if let Ok(inner) = self.heap.list_to_vec(v)
+                    && inner.len() == 1
+                {
+                    return Some(Some((inner[0], true)));
+                }
+                return None;
+            }
+            Some(Some((v, false)))
+        };
+        let kind_of = |name: &str| -> Option<u8> {
+            match name {
+                "REAL" => Some(0),
+                "RATIONAL" => Some(1),
+                "INTEGER" | "SIGNED-BYTE" => Some(2),
+                "RATIO" => Some(3),
+                "FLOAT" => Some(4),
+                "SINGLE-FLOAT" | "SHORT-FLOAT" => Some(5),
+                "DOUBLE-FLOAT" | "LONG-FLOAT" => Some(6),
+                _ => None,
+            }
+        };
+        if let Some(sr) = t.as_symbol_raw() {
+            let name = self.heap.symbols.name(SymbolId(sr));
+            if name == "FIXNUM" {
+                return Some((
+                    2,
+                    Some((Value::from_fixnum(Value::MOST_NEGATIVE_FIXNUM), false)),
+                    Some((Value::from_fixnum(Value::MOST_POSITIVE_FIXNUM), false)),
+                ));
+            }
+            if name == "BIT" {
+                return Some((
+                    2,
+                    Some((Value::from_fixnum(0), false)),
+                    Some((Value::from_fixnum(1), false)),
+                ));
+            }
+            if name == "UNSIGNED-BYTE" {
+                return Some((2, Some((Value::from_fixnum(0), false)), None));
+            }
+            return kind_of(name).map(|k| (k, None, None));
+        }
+        if let Ok(parts) = self.heap.list_to_vec(t)
+            && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+        {
+            let name = self.heap.symbols.name(SymbolId(h));
+            if name == "MOD" && parts.len() == 2 {
+                if let Some(n) = parts[1].as_fixnum()
+                    && n > 0
+                {
+                    return Some((
+                        2,
+                        Some((Value::from_fixnum(0), false)),
+                        Some((Value::from_fixnum(n - 1), false)),
+                    ));
+                }
+                return None;
+            }
+            if name == "UNSIGNED-BYTE" || name == "SIGNED-BYTE" {
+                return None;
+            }
+            let kind = kind_of(name)?;
+            if parts.len() > 3 {
+                return None;
+            }
+            let lo = if parts.len() >= 2 {
+                parse_bound(parts[1])?
+            } else {
+                None
+            };
+            let hi = if parts.len() >= 3 {
+                parse_bound(parts[2])?
+            } else {
+                None
+            };
+            return Some((kind, lo, hi));
+        }
+        None
+    }
+
+    fn real_kind_subkind(k1: u8, k2: u8) -> bool {
+        if k1 == k2 || k2 == 0 {
+            return true;
+        }
+        match k2 {
+            1 => matches!(k1, 2 | 3),
+            4 => matches!(k1, 5 | 6),
+            _ => false,
+        }
+    }
+
+    fn real_interval_is_empty(
+        &self,
+        kind: u8,
+        lo: Option<(Value, bool)>,
+        hi: Option<(Value, bool)>,
+    ) -> bool {
+        if let (Some((l, lex)), Some((h, hex))) = (lo, hi)
+            && let Ok(ord) = self.num_cmp(l, h)
+        {
+            match ord {
+                std::cmp::Ordering::Greater => return true,
+                std::cmp::Ordering::Equal => {
+                    if lex || hex {
+                        return true;
+                    }
+                    // A RATIO cannot equal an integer.
+                    if kind == 3 && (l.as_fixnum().is_some() || l.as_heap_number().is_some_and(|(k, _)| k == 1)) {
+                        return true;
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    // For SINGLE-FLOAT / DOUBLE-FLOAT, check if two adjacent floats have exclusive bounds.
+                    if lex && hex {
+                        if kind == 5
+                            && let (Some(lf), Some(hf)) = (l.as_f32(), h.as_f32())
+                            && lf.next_up() >= hf
+                        {
+                            return true;
+                        }
+                        if kind == 6
+                            && let (Some(lf), Some(hf)) =
+                                (self.heap.get_double_f64(l), self.heap.get_double_f64(h))
+                            && lf.next_up() >= hf
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn check_subtypep(
         &mut self,
         raw_t1: Value,
@@ -12564,22 +12803,93 @@ impl Vm {
             return Ok((lo_ok && hi_ok, true));
         }
 
+        // Empty (CONS a b) or pairwise (CONS a1 b1) vs (CONS a2 b2)
+        if let Some((a1, b1)) = self.parse_cons_type(t1) {
+            if self.check_subtypep_depth(a1, Value::NIL, depth + 1)?.0
+                || self.check_subtypep_depth(b1, Value::NIL, depth + 1)?.0
+            {
+                return Ok((true, true));
+            }
+            if let Some((a2, b2)) = self.parse_cons_type(t2) {
+                let (sa, va) = self.check_subtypep_depth(a1, a2, depth + 1)?;
+                let (sb, vb) = self.check_subtypep_depth(b1, b2, depth + 1)?;
+                if sa && sb {
+                    return Ok((true, true));
+                }
+                if (!sa && va) || (!sb && vb) {
+                    return Ok((false, true));
+                }
+                return Ok((false, false));
+            }
+        }
+
+        // Real / Rational / Float / Integer interval subtypep
+        if let Some((k1, lo1, hi1)) = self.parse_real_interval(t1) {
+            if self.real_interval_is_empty(k1, lo1, hi1) {
+                return Ok((true, true));
+            }
+            if let Some((k2, lo2, hi2)) = self.parse_real_interval(t2) {
+                if self.real_interval_is_empty(k2, lo2, hi2) {
+                    return Ok((false, true));
+                }
+                let mut kind_ok = Self::real_kind_subkind(k1, k2);
+                // Special case: (RATIONAL n n) where n is an integer is a subtype of INTEGER.
+                if !kind_ok
+                    && k1 == 1
+                    && k2 == 2
+                    && let (Some((l1, false)), Some((h1, false))) = (lo1, hi1)
+                    && self.num_cmp(l1, h1).ok() == Some(std::cmp::Ordering::Equal)
+                    && (l1.as_fixnum().is_some()
+                        || l1.as_heap_number().is_some_and(|(k, _)| k == 1))
+                {
+                    kind_ok = true;
+                }
+                if !kind_ok {
+                    return Ok((false, true));
+                }
+                let lo_ok = match (lo2, lo1) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some((l2, ex2)), Some((l1, ex1))) => match self.num_cmp(l1, l2) {
+                        Ok(std::cmp::Ordering::Greater) => true,
+                        Ok(std::cmp::Ordering::Equal) => !ex2 || ex1,
+                        _ => false,
+                    },
+                };
+                let hi_ok = match (hi2, hi1) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some((h2, ex2)), Some((h1, ex1))) => match self.num_cmp(h1, h2) {
+                        Ok(std::cmp::Ordering::Less) => true,
+                        Ok(std::cmp::Ordering::Equal) => !ex2 || ex1,
+                        _ => false,
+                    },
+                };
+                return Ok((lo_ok && hi_ok, true));
+            }
+        }
+
         let n1 = self.type_spec_head_name(t1);
         let n2 = self.type_spec_head_name(t2);
         if let (Some(k1), Some(k2)) = (n1, n2) {
+            let t2_is_unbounded = t2.as_symbol_raw().is_some();
             if self.type_spec_int_interval(t1).is_some()
+                && t2_is_unbounded
                 && matches!(k2, "INTEGER" | "SIGNED-BYTE" | "RATIONAL" | "REAL" | "NUMBER" | "ATOM")
             {
                 return Ok((true, true));
             }
             let is_known_sub = match k1 {
-                "BIGNUM" => matches!(k2, "INTEGER" | "SIGNED-BYTE" | "RATIONAL" | "REAL" | "NUMBER"),
-                "RATIO" => matches!(k2, "RATIONAL" | "REAL" | "NUMBER"),
-                "RATIONAL" | "FLOAT" => matches!(k2, "REAL" | "NUMBER"),
-                "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT" => {
-                    matches!(k2, "FLOAT" | "REAL" | "NUMBER")
+                "BIGNUM" => {
+                    t2_is_unbounded
+                        && matches!(k2, "INTEGER" | "SIGNED-BYTE" | "RATIONAL" | "REAL" | "NUMBER")
                 }
-                "REAL" | "COMPLEX" => k2 == "NUMBER",
+                "RATIO" => t2_is_unbounded && matches!(k2, "RATIONAL" | "REAL" | "NUMBER"),
+                "RATIONAL" | "FLOAT" => t2_is_unbounded && matches!(k2, "REAL" | "NUMBER"),
+                "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT" => {
+                    t2_is_unbounded && matches!(k2, "FLOAT" | "REAL" | "NUMBER")
+                }
+                "REAL" | "COMPLEX" => t2_is_unbounded && k2 == "NUMBER",
                 "BOOLEAN" | "KEYWORD" => matches!(k2, "SYMBOL" | "ATOM"),
                 "NULL" => matches!(k2, "LIST" | "SEQUENCE" | "SYMBOL" | "BOOLEAN" | "ATOM"),
                 "CONS" => matches!(k2, "LIST" | "SEQUENCE"),
@@ -20147,7 +20457,11 @@ impl Vm {
             let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
-            vm.reader_macros.insert(ch, args[1]);
+            if args[1].is_nil() {
+                vm.reader_macros.remove(&ch);
+            } else {
+                vm.reader_macros.insert(ch, args[1]);
+            }
             Ok(Value::T)
         });
         self.def_builtin("GET-MACRO-CHARACTER", |vm, args| {

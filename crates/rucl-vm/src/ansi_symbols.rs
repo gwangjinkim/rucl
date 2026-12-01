@@ -6464,6 +6464,82 @@ impl Vm {
                                   (values t (car ,pair) (cdr ,pair))))))
                      ,@body))))
 
+            (defmacro with-package-iterator ((name package-list &rest symbol-types) &body body)
+              (when (null symbol-types)
+                (error 'program-error))
+              (dolist (st symbol-types)
+                (unless (member st '(:internal :external :inherited))
+                  (error 'program-error)))
+              (let ((pkgs-var (gensym "PKGS"))
+                    (entries (gensym "PKG-ENTRIES"))
+                    (p (gensym "P"))
+                    (pkg (gensym "PKG"))
+                    (s (gensym "S"))
+                    (seen (gensym "SEEN"))
+                    (found (gensym "FOUND"))
+                    (status (gensym "STATUS"))
+                    (entry (gensym "ENTRY"))
+                    (iter-fn (gensym "PKG-ITER")))
+                `(let ((,pkgs-var ,package-list)
+                       (,entries nil))
+                   (dolist (,p (if (listp ,pkgs-var) ,pkgs-var (list ,pkgs-var)))
+                     (let ((,pkg (find-package ,p))
+                           (,seen (make-hash-table :test 'eq)))
+                       (unless ,pkg
+                         (error 'package-error :package ,p))
+                       (do-symbols (,s ,pkg)
+                         (unless (gethash ,s ,seen)
+                           (setf (gethash ,s ,seen) t)
+                           (multiple-value-bind (,found ,status)
+                               (find-symbol (symbol-name ,s) ,pkg)
+                             (when (and (eq ,found ,s) (member ,status ',symbol-types))
+                               (push (list ,s ,status ,pkg) ,entries)))))))
+                   (setq ,entries (nreverse ,entries))
+                   (let ((,iter-fn
+                          (lambda ()
+                            (if (null ,entries)
+                                nil
+                                (let ((,entry (pop ,entries)))
+                                  (values t (car ,entry) (cadr ,entry) (caddr ,entry)))))))
+                     (macrolet ((,name () `(funcall ,',iter-fn)))
+                       ,@body)))))
+
+            (defmacro ccase (keyplace &rest clauses)
+              (let ((blk (gensym "CCASE-BLK"))
+                    (retry (gensym "CCASE-RETRY"))
+                    (val (gensym "CCASE-VAL"))
+                    (new-val (gensym "CCASE-NEW"))
+                    (all-keys nil)
+                    (cond-clauses nil))
+                (dolist (clause clauses)
+                  (let* ((keys (car clause))
+                         (body (cdr clause))
+                         (test (if (listp keys)
+                                   (progn
+                                     (dolist (k keys) (push k all-keys))
+                                     `(member ,val ',keys :test #'eql))
+                                   (progn
+                                     (push keys all-keys)
+                                     `(eql ,val ',keys)))))
+                    (push `(,test (return-from ,blk (progn ,@body))) cond-clauses)))
+                (setq all-keys (nreverse all-keys))
+                (setq cond-clauses (nreverse cond-clauses))
+                `(block ,blk
+                   (let ((,val ,keyplace))
+                     (tagbody
+                       ,retry
+                       (cond ,@cond-clauses)
+                       (restart-case
+                           (error 'type-error
+                                  :datum ,val
+                                  :expected-type '(member ,@all-keys))
+                         (store-value (,new-val)
+                           :report (lambda (s)
+                                     (format s "Supply a new value for ~S" ',keyplace))
+                           (setf ,keyplace ,new-val)
+                           (setq ,val ,new-val)
+                           (go ,retry))))))))
+
             (defun rationalize (x) (rational x))
 
             (defmacro return (&optional val)
