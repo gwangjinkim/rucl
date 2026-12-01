@@ -1706,16 +1706,19 @@ impl Vm {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to MAKE-STRING", Value::NIL));
             }
+            vm.validate_keyword_args(&args[1..], &["INITIAL-ELEMENT", "ELEMENT-TYPE"])?;
             let len = args[0].as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "MAKE-STRING size must be a non-negative integer", args[0])
             })? as usize;
-            let mut ch = ' ';
+            let mut ch_opt: Option<char> = None;
             for pair in args[1..].as_chunks::<2>().0 {
-                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
-                    ch = pair[1].as_char().unwrap_or(' ');
+                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" && ch_opt.is_none() {
+                    ch_opt = Some(pair[1].as_char().ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", ":INITIAL-ELEMENT must be a CHARACTER", pair[1])
+                    })?);
                 }
             }
-            let s: String = std::iter::repeat_n(ch, len).collect();
+            let s: String = std::iter::repeat_n(ch_opt.unwrap_or(' '), len).collect();
             Ok(vm.heap.alloc_mutable_string(s))
         });
 
@@ -1753,6 +1756,19 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(
+                &args[2..],
+                &[
+                    "FROM-END",
+                    "TEST",
+                    "TEST-NOT",
+                    "KEY",
+                    "START1",
+                    "END1",
+                    "START2",
+                    "END2",
+                ],
+            )?;
             let mut from_end = false;
             let mut start1: Option<usize> = None;
             let mut end1: Option<usize> = None;
@@ -5600,8 +5616,60 @@ impl Vm {
             let denom = cr * cr + ci * ci;
             Ok(vm.alloc_complex_prec((sr * cr + si * ci) / denom, (si * cr - sr * ci) / denom, is_double))
         });
-        self.def_builtin("ASIN", |vm, args| vm.eval_unary_float_math(args, "ASIN", f64::asin));
-        self.def_builtin("ACOS", |vm, args| vm.eval_unary_float_math(args, "ACOS", f64::acos));
+        self.def_builtin("ASIN", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ASIN requires 1 argument", Value::NIL));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx && (-1.0..=1.0).contains(&re) {
+                return Ok(vm.alloc_float_prec(re.asin(), is_double));
+            }
+            // asin(z) = -i * log(i*z + sqrt(1 - z^2))
+            let sq_re = 1.0 - (re * re - im * im);
+            let sq_im = -2.0 * re * im;
+            let rad = sq_re.hypot(sq_im);
+            let (sr, si) = if sq_re >= 0.0 {
+                let ur = f64::midpoint(rad, sq_re).sqrt();
+                let ui = if ur == 0.0 { 0.0 } else { sq_im / (2.0 * ur) };
+                (ur, ui)
+            } else {
+                let ui = f64::midpoint(rad, -sq_re).sqrt().copysign(sq_im);
+                let ur = if ui == 0.0 { 0.0 } else { sq_im / (2.0 * ui) };
+                (ur, ui)
+            };
+            let wr = sr - im;
+            let wi = si + re;
+            let lr = wr.hypot(wi).ln();
+            let li = wi.atan2(wr);
+            Ok(vm.alloc_complex_prec(li, -lr, is_double))
+        });
+        self.def_builtin("ACOS", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ACOS requires 1 argument", Value::NIL));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx && (-1.0..=1.0).contains(&re) {
+                return Ok(vm.alloc_float_prec(re.acos(), is_double));
+            }
+            // acos(z) = pi/2 - asin(z)
+            let sq_re = 1.0 - (re * re - im * im);
+            let sq_im = -2.0 * re * im;
+            let rad = sq_re.hypot(sq_im);
+            let (sr, si) = if sq_re >= 0.0 {
+                let ur = f64::midpoint(rad, sq_re).sqrt();
+                let ui = if ur == 0.0 { 0.0 } else { sq_im / (2.0 * ur) };
+                (ur, ui)
+            } else {
+                let ui = f64::midpoint(rad, -sq_re).sqrt().copysign(sq_im);
+                let ur = if ui == 0.0 { 0.0 } else { sq_im / (2.0 * ui) };
+                (ur, ui)
+            };
+            let wr = sr - im;
+            let wi = si + re;
+            let lr = wr.hypot(wi).ln();
+            let li = wi.atan2(wr);
+            Ok(vm.alloc_complex_prec(std::f64::consts::FRAC_PI_2 - li, lr, is_double))
+        });
         self.def_builtin("SINH", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "SINH requires 1 argument", Value::NIL));
@@ -6282,18 +6350,28 @@ impl Vm {
                     (unless (apply #'member probe list2 keys)
                       (push x acc))))))
 
-            (defun set-exclusive-or (list1 list2 &rest keys)
-              (let ((acc nil)
-                    (kf (%extract-key keys)))
+            (defun set-exclusive-or (list1 list2 &key key (test #'eql test-p) (test-not nil test-not-p))
+              (declare (ignore test-p))
+              (let ((acc nil))
                 (dolist (x list1)
-                  (let ((probe (if kf (funcall kf x) x)))
-                    (unless (apply #'member probe list2 keys)
+                  (let ((kx (if key (funcall key x) x)))
+                    (unless (some (lambda (y)
+                                    (let ((ky (if key (funcall key y) y)))
+                                      (if test-not-p
+                                          (not (funcall test-not kx ky))
+                                          (funcall test kx ky))))
+                                  list2)
                       (push x acc))))
                 (dolist (y list2)
-                  (let ((probe (if kf (funcall kf y) y)))
-                    (unless (apply #'member probe list1 keys)
+                  (let ((ky (if key (funcall key y) y)))
+                    (unless (some (lambda (x)
+                                    (let ((kx (if key (funcall key x) x)))
+                                      (if test-not-p
+                                          (not (funcall test-not kx ky))
+                                          (funcall test kx ky))))
+                                  list1)
                       (push y acc))))
-                (reverse acc)))
+                (nreverse acc)))
 
             (defun nset-exclusive-or (list1 list2 &rest keys)
               (apply #'set-exclusive-or list1 list2 keys))
@@ -6464,8 +6542,6 @@ impl Vm {
             (defun nintersection (l1 l2 &rest keys) (apply #'intersection l1 l2 keys))
             (defun nset-difference (l1 l2 &rest keys) (apply #'set-difference l1 l2 keys))
             (defun nbutlast (list &optional (n 1)) (butlast list n))
-            (defun nstring-upcase (s) (string-upcase s))
-            (defun nstring-downcase (s) (string-downcase s))
 
             (defun replace (seq1 seq2 &key (start1 0) end1 (start2 0) end2)
               (let* ((e1 (or end1 (length seq1)))
@@ -6476,7 +6552,6 @@ impl Vm {
                   (setf (aref buf i) (elt seq2 (+ start2 i))))
                 (dotimes (i n seq1)
                   (setf (elt seq1 (+ start1 i)) (aref buf i)))))
-            (defun nstring-capitalize (s) (string-capitalize s))
 
             (defun complement (fn)
               (lambda (&rest args)
@@ -8033,14 +8108,19 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        self.validate_keyword_args(&args[2..], &["START", "END"])?;
         let seq = args[0];
         let item = args[1];
         let mut start_val: Option<Value> = None;
+        let mut end_seen = false;
         let mut end_val: Option<Value> = None;
         for pair in args[2..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "START" => start_val = Some(pair[1]),
-                "END" => end_val = Some(pair[1]),
+                "START" if start_val.is_none() => start_val = Some(pair[1]),
+                "END" if !end_seen => {
+                    end_seen = true;
+                    end_val = Some(pair[1]);
+                }
                 _ => {}
             }
         }
@@ -8090,33 +8170,56 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        self.validate_keyword_args(
+            &args[2..],
+            &[
+                "FROM-END",
+                "TEST",
+                "TEST-NOT",
+                "KEY",
+                "START1",
+                "END1",
+                "START2",
+                "END2",
+            ],
+        )?;
         let seq1 = args[0];
         let seq2 = args[1];
-        let mut from_end = false;
+        let mut from_end_opt: Option<bool> = None;
         let mut start1_val: Option<Value> = None;
+        let mut end1_seen = false;
         let mut end1_val: Option<Value> = None;
         let mut start2_val: Option<Value> = None;
+        let mut end2_seen = false;
         let mut end2_val: Option<Value> = None;
+        let mut key_seen = false;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
         for pair in args[2..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "FROM-END" => from_end = pair[1].is_truthy(),
-                "START1" => start1_val = Some(pair[1]),
-                "END1" => end1_val = Some(pair[1]),
-                "START2" => start2_val = Some(pair[1]),
-                "END2" => end2_val = Some(pair[1]),
-                "KEY" => {
+                "FROM-END" if from_end_opt.is_none() => from_end_opt = Some(pair[1].is_truthy()),
+                "START1" if start1_val.is_none() => start1_val = Some(pair[1]),
+                "END1" if !end1_seen => {
+                    end1_seen = true;
+                    end1_val = Some(pair[1]);
+                }
+                "START2" if start2_val.is_none() => start2_val = Some(pair[1]),
+                "END2" if !end2_seen => {
+                    end2_seen = true;
+                    end2_val = Some(pair[1]);
+                }
+                "KEY" if !key_seen => {
+                    key_seen = true;
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                "TEST" => {
+                "TEST" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                "TEST-NOT" => {
+                "TEST-NOT" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -8124,6 +8227,7 @@ impl Vm {
                 _ => {}
             }
         }
+        let from_end = from_end_opt.unwrap_or(false);
         let elems1 = self.sequence_elements(seq1)?;
         let elems2 = self.sequence_elements(seq2)?;
         let (s1, e1) = self.parse_seq_bounds(elems1.len(), start1_val, end1_val, seq1)?;
