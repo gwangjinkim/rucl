@@ -1742,26 +1742,7 @@ impl Vm {
         self.def_builtin("MISMATCH", Vm::eval_seq_mismatch);
         self.def_builtin("MERGE", Vm::eval_seq_merge);
         self.def_builtin("MAP-INTO", Vm::eval_seq_map_into);
-        let dedup_fn: crate::BuiltinFn = |vm, args| {
-            if args.is_empty() {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "REMOVE-DUPLICATES/DELETE-DUPLICATES requires a sequence",
-                    Value::NIL,
-                ));
-            }
-            let items = vm
-                .heap
-                .list_to_vec(args[0])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
-            let mut kept = Vec::new();
-            for (i, &x) in items.iter().enumerate() {
-                if !items[i + 1..].contains(&x) {
-                    kept.push(x);
-                }
-            }
-            Ok(vm.heap.list(&kept))
-        };
+        let dedup_fn: crate::BuiltinFn = |vm, args| vm.eval_seq_remove_duplicates(args);
         self.def_builtin("REMOVE-DUPLICATES", dedup_fn);
         self.def_builtin("DELETE-DUPLICATES", dedup_fn);
         self.def_builtin("SEARCH", |vm, args| {
@@ -7032,38 +7013,56 @@ impl Vm {
             rest: &[Value],
             len1: usize,
             len2: usize,
-        ) -> (usize, usize, usize, usize) {
-            let (mut st1, mut en1, mut st2, mut en2) = (0usize, len1, 0usize, len2);
+        ) -> Result<(usize, usize, usize, usize), crate::ControlSignal> {
+            vm.validate_keyword_args(rest, &["START1", "END1", "START2", "END2"])?;
+            let (mut st1, mut en1, mut st2, mut en2): (
+                Option<usize>,
+                Option<usize>,
+                Option<usize>,
+                Option<usize>,
+            ) = (None, None, None, None);
             for pair in rest.chunks(2) {
                 if pair.len() != 2 {
                     break;
                 }
-                let val_u = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize);
+                let val_u = if pair[1].is_nil() {
+                    None
+                } else {
+                    Some(
+                        pair[1]
+                            .as_fixnum()
+                            .filter(|&n| n >= 0)
+                            .map(|n| n as usize)
+                            .ok_or_else(|| {
+                                vm.make_error(
+                                    "TYPE-ERROR",
+                                    "String index must be a non-negative integer or NIL",
+                                    pair[1],
+                                )
+                            })?,
+                    )
+                };
                 match vm.designator_str(pair[0]).as_str() {
-                    "START1" => {
-                        if let Some(n) = val_u {
-                            st1 = n.min(len1);
-                        }
+                    "START1" if st1.is_none() => {
+                        st1 = Some(val_u.unwrap_or(0).min(len1));
                     }
-                    "END1" => {
-                        if let Some(n) = val_u {
-                            en1 = n.min(len1);
-                        }
+                    "END1" if en1.is_none() => {
+                        en1 = Some(val_u.unwrap_or(len1).min(len1));
                     }
-                    "START2" => {
-                        if let Some(n) = val_u {
-                            st2 = n.min(len2);
-                        }
+                    "START2" if st2.is_none() => {
+                        st2 = Some(val_u.unwrap_or(0).min(len2));
                     }
-                    "END2" => {
-                        if let Some(n) = val_u {
-                            en2 = n.min(len2);
-                        }
+                    "END2" if en2.is_none() => {
+                        en2 = Some(val_u.unwrap_or(len2).min(len2));
                     }
                     _ => {}
                 }
             }
-            (st1, en1.max(st1), st2, en2.max(st2))
+            let s1 = st1.unwrap_or(0);
+            let e1 = en1.unwrap_or(len1);
+            let s2 = st2.unwrap_or(0);
+            let e2 = en2.unwrap_or(len2);
+            Ok((s1, e1.max(s1), s2, e2.max(s2)))
         }
 
         fn cmp_strs<const OP: u8, const CI: bool>(
@@ -7095,7 +7094,7 @@ impl Vm {
                     args.get(2..).unwrap_or(&[]),
                     ascii_lens.0,
                     ascii_lens.1,
-                );
+                )?;
                 let norm: fn(u8) -> u8 = if CI {
                     |b: u8| b.to_ascii_uppercase()
                 } else {
@@ -7121,7 +7120,7 @@ impl Vm {
             let s1: Vec<char> = vm.string_designator_exact(args[0])?.chars().collect();
             let s2: Vec<char> = vm.string_designator_exact(args[1])?.chars().collect();
             let (st1, en1, st2, en2) =
-                parse_str_cmp_bounds(vm, args.get(2..).unwrap_or(&[]), s1.len(), s2.len());
+                parse_str_cmp_bounds(vm, args.get(2..).unwrap_or(&[]), s1.len(), s2.len())?;
             let norm: fn(char) -> char = if CI {
                 |c: char| c.to_ascii_uppercase()
             } else {
@@ -7636,6 +7635,167 @@ impl Vm {
         }
     }
 
+    pub(crate) fn validate_keyword_args(
+        &self,
+        rest: &[Value],
+        allowed: &[&str],
+    ) -> Result<(), crate::ControlSignal> {
+        if !rest.len().is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Odd number of keyword arguments",
+                Value::NIL,
+            ));
+        }
+        let mut allow_other_keys: Option<bool> = None;
+        for pair in rest.as_chunks::<2>().0 {
+            if let Some(sr) = pair[0].as_symbol_raw()
+                && self.heap.symbols.is_keyword(SymbolId(sr))
+                && self.heap.symbols.name(SymbolId(sr)) == "ALLOW-OTHER-KEYS"
+                && allow_other_keys.is_none()
+            {
+                allow_other_keys = Some(pair[1].is_truthy());
+            }
+        }
+        if allow_other_keys == Some(true) {
+            return Ok(());
+        }
+        for pair in rest.as_chunks::<2>().0 {
+            let Some(sr) = pair[0].as_symbol_raw() else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Keyword argument indicator must be a keyword symbol",
+                    pair[0],
+                ));
+            };
+            if !self.heap.symbols.is_keyword(SymbolId(sr)) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Keyword argument indicator must be in KEYWORD package",
+                    pair[0],
+                ));
+            }
+            let name = self.heap.symbols.name(SymbolId(sr));
+            if name != "ALLOW-OTHER-KEYS" && !allowed.contains(&name) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Unknown keyword argument :{name}"),
+                    pair[0],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_seq_remove_duplicates(
+        &mut self,
+        args: &[Value],
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "REMOVE-DUPLICATES/DELETE-DUPLICATES requires a sequence and keyword pairs",
+                Value::NIL,
+            ));
+        }
+        self.validate_keyword_args(
+            &args[1..],
+            &["FROM-END", "TEST", "TEST-NOT", "START", "END", "KEY"],
+        )?;
+        let seq = args[0];
+        let mut from_end: Option<bool> = None;
+        let mut start_val: Option<Value> = None;
+        let mut end_val: Option<Value> = None;
+        let mut key_fn: Option<Option<Value>> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[1..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "FROM-END" if from_end.is_none() => from_end = Some(pair[1].is_truthy()),
+                "START" if start_val.is_none() => start_val = Some(pair[1]),
+                "END" if end_val.is_none() => end_val = Some(pair[1]),
+                "KEY" if key_fn.is_none() => {
+                    key_fn = Some(if pair[1].is_nil() {
+                        None
+                    } else {
+                        Some(self.resolve_callable(pair[1])?)
+                    });
+                }
+                "TEST" if test_fn.is_none() => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" if test_fn.is_none() => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let from_end = from_end.unwrap_or(false);
+        let key_fn = key_fn.flatten();
+        let elems = self.sequence_elements(seq)?;
+        let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let mut keys = Vec::with_capacity(end.saturating_sub(start));
+        for &item in &elems[start..end] {
+            let k = if let Some(kf) = key_fn {
+                let mut tmp_env = crate::LexicalEnv::new();
+                self.apply_function(kf, &[item], &mut tmp_env)?
+            } else {
+                item
+            };
+            keys.push(k);
+        }
+        let mut out = Vec::with_capacity(elems.len());
+        out.extend_from_slice(&elems[..start]);
+        let seg_len = keys.len();
+        for i in 0..seg_len {
+            let mut is_dup = false;
+            if from_end {
+                // Keep first (leftmost) occurrence: duplicate if any earlier j < i matches.
+                for j in 0..i {
+                    let matched = if let Some((tf, neg)) = test_fn {
+                        let mut tmp_env = crate::LexicalEnv::new();
+                        let r = self
+                            .apply_function(tf, &[keys[j], keys[i]], &mut tmp_env)?
+                            .is_truthy();
+                        if neg { !r } else { r }
+                    } else {
+                        self.values_eql(keys[j], keys[i])
+                    };
+                    if matched {
+                        is_dup = true;
+                        break;
+                    }
+                }
+            } else {
+                // Default (from_end == false): keep last (rightmost) occurrence;
+                // duplicate if any later j > i matches.
+                for j in (i + 1)..seg_len {
+                    let matched = if let Some((tf, neg)) = test_fn {
+                        let mut tmp_env = crate::LexicalEnv::new();
+                        let r = self
+                            .apply_function(tf, &[keys[i], keys[j]], &mut tmp_env)?
+                            .is_truthy();
+                        if neg { !r } else { r }
+                    } else {
+                        self.values_eql(keys[i], keys[j])
+                    };
+                    if matched {
+                        is_dup = true;
+                        break;
+                    }
+                }
+            }
+            if !is_dup {
+                out.push(elems[start + i]);
+            }
+        }
+        out.extend_from_slice(&elems[end..]);
+        self.build_seq_like(seq, out)
+    }
+
     fn eval_seq_substitute_common(
         &mut self,
         args: &[Value],
@@ -7650,6 +7810,12 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        let allowed_kws: &[&str] = if by_predicate {
+            &["FROM-END", "START", "END", "COUNT", "KEY"]
+        } else {
+            &["FROM-END", "TEST", "TEST-NOT", "START", "END", "COUNT", "KEY"]
+        };
+        self.validate_keyword_args(&args[3..], allowed_kws)?;
         let new_item = args[0];
         let old_or_pred = args[1];
         let seq = args[2];
@@ -8448,39 +8614,87 @@ impl Vm {
                 orig_pn,
             ));
         }
+        self.validate_keyword_args(
+            &args[1..],
+            &[
+                "DIRECTION",
+                "ELEMENT-TYPE",
+                "IF-EXISTS",
+                "IF-DOES-NOT-EXIST",
+                "EXTERNAL-FORMAT",
+            ],
+        )?;
         let resolved = self.resolve_default_pathname(std::path::Path::new(&path_str));
-        let mut direction = "INPUT".to_string();
+        let mut direction_opt: Option<String> = None;
         let mut if_exists: Option<String> = None;
         let mut if_dne: Option<String> = None;
-        let mut is_binary = false;
+        let mut is_binary: Option<bool> = None;
+        let mut ext_fmt: Option<Value> = None;
         for pair in args[1..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "DIRECTION" => direction = self.designator_str(pair[1]),
-                "IF-EXISTS" => {
+                "DIRECTION" if direction_opt.is_none() => {
+                    direction_opt = Some(self.designator_str(pair[1]));
+                }
+                "IF-EXISTS" if if_exists.is_none() => {
                     if pair[1].is_nil() {
                         if_exists = Some("NIL".to_string());
                     } else {
                         if_exists = Some(self.designator_str(pair[1]));
                     }
                 }
-                "IF-DOES-NOT-EXIST" => {
+                "IF-DOES-NOT-EXIST" if if_dne.is_none() => {
                     if pair[1].is_nil() {
                         if_dne = Some("NIL".to_string());
                     } else {
                         if_dne = Some(self.designator_str(pair[1]));
                     }
                 }
-                "ELEMENT-TYPE" => {
+                "ELEMENT-TYPE" if is_binary.is_none() => {
                     let s = self.heap.prin1(pair[1]);
-                    if s.contains("UNSIGNED-BYTE") || s.contains("SIGNED-BYTE") || s.contains("BIT") {
-                        is_binary = true;
-                    }
+                    is_binary = Some(
+                        s.contains("UNSIGNED-BYTE")
+                            || s.contains("SIGNED-BYTE")
+                            || s.contains("BIT"),
+                    );
+                }
+                "EXTERNAL-FORMAT" if ext_fmt.is_none() => {
+                    ext_fmt = Some(pair[1]);
                 }
                 _ => {}
             }
         }
+        if let Some(ef) = ext_fmt {
+            let ef_name = ef
+                .as_symbol_raw()
+                .map(|s| self.heap.symbols.name(SymbolId(s)));
+            if !matches!(
+                ef_name,
+                Some("DEFAULT" | "UTF-8" | "UTF8" | "LATIN-1" | "LATIN1" | "ISO-8859-1" | "ASCII")
+            ) {
+                return Err(self.make_error(
+                    "ERROR",
+                    "Unsupported :EXTERNAL-FORMAT in OPEN",
+                    ef,
+                ));
+            }
+        }
+        let direction = direction_opt.unwrap_or_else(|| "INPUT".to_string());
+        let is_binary = is_binary.unwrap_or(false);
         if !matches!(direction.as_str(), "INPUT" | "OUTPUT" | "IO" | "PROBE") {
             return Err(self.make_error("TYPE-ERROR", "Invalid :DIRECTION in OPEN", args[0]));
+        }
+        if let Some(ref ie) = if_exists
+            && !matches!(
+                ie.as_str(),
+                "NIL" | "ERROR" | "NEW-VERSION" | "RENAME" | "RENAME-AND-DELETE" | "OVERWRITE" | "APPEND" | "SUPERSEDE"
+            )
+        {
+            return Err(self.make_error("TYPE-ERROR", "Invalid :IF-EXISTS in OPEN", args[0]));
+        }
+        if let Some(ref id) = if_dne
+            && !matches!(id.as_str(), "NIL" | "ERROR" | "CREATE")
+        {
+            return Err(self.make_error("TYPE-ERROR", "Invalid :IF-DOES-NOT-EXIST in OPEN", args[0]));
         }
         let eff_dne = if_dne.unwrap_or_else(|| match direction.as_str() {
             "PROBE" => "NIL".to_string(),
