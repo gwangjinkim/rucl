@@ -18763,31 +18763,43 @@ impl Vm {
                 Value::NIL,
             ));
         }
-        let mut from_end = false;
+        let allowed_kws: &[&str] = if by_predicate {
+            &["FROM-END", "START", "END", "KEY"]
+        } else {
+            &["FROM-END", "TEST", "TEST-NOT", "START", "END", "KEY"]
+        };
+        self.validate_keyword_args(&args[2..], allowed_kws)?;
+        let mut from_end_opt: Option<bool> = None;
         let mut start_opt: Option<usize> = None;
+        let mut end_seen = false;
         let mut end_opt: Option<usize> = None;
+        let mut key_seen = false;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
         for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
             match self.seq_kw_kind(pair[0]) {
-                Some(0) => from_end = pair[1].is_truthy(),
-                Some(1) => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
-                Some(2) => {
+                Some(0) if from_end_opt.is_none() => from_end_opt = Some(pair[1].is_truthy()),
+                Some(1) if start_opt.is_none() => {
+                    start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
+                }
+                Some(2) if !end_seen => {
+                    end_seen = true;
                     if !pair[1].is_nil() {
                         end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
                     }
                 }
-                Some(3) => {
+                Some(3) if !key_seen => {
+                    key_seen = true;
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                Some(4) => {
+                Some(4) if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                Some(5) => {
+                Some(5) if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -18795,6 +18807,7 @@ impl Vm {
                 _ => {}
             }
         }
+        let from_end = from_end_opt.unwrap_or(false);
         let pred = if by_predicate {
             Some(self.resolve_callable(args[0])?)
         } else {
@@ -18889,49 +18902,60 @@ impl Vm {
         by_predicate: bool,
         invert_pred: bool,
     ) -> Result<Value, ControlSignal> {
-        if args.len() < 2 {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
             return Err(self.make_error(
                 "PROGRAM-ERROR",
-                "REMOVE/DELETE expects item/predicate and sequence",
+                "REMOVE/DELETE expects item/predicate, sequence, and keyword pairs",
                 Value::NIL,
             ));
         }
+        let allowed_kws: &[&str] = if by_predicate {
+            &["FROM-END", "START", "END", "COUNT", "KEY"]
+        } else {
+            &["FROM-END", "TEST", "TEST-NOT", "START", "END", "COUNT", "KEY"]
+        };
+        self.validate_keyword_args(&args[2..], allowed_kws)?;
         let seq = args[1];
         let items = self.sequence_elements(seq)?;
-        let mut from_end = false;
+        let mut from_end_opt: Option<bool> = None;
         let mut start_opt: Option<usize> = None;
+        let mut end_seen = false;
         let mut end_opt: Option<usize> = None;
+        let mut count_seen = false;
         let mut count_opt: Option<usize> = None;
+        let mut key_seen = false;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
-        for pair in args.get(2..).unwrap_or(&[]).chunks(2) {
-            if pair.len() < 2 {
-                break;
-            }
+        for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "FROM-END" => from_end = pair[1].is_truthy(),
-                "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
-                "END" => {
+                "FROM-END" if from_end_opt.is_none() => from_end_opt = Some(pair[1].is_truthy()),
+                "START" if start_opt.is_none() => {
+                    start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
+                }
+                "END" if !end_seen => {
+                    end_seen = true;
                     if !pair[1].is_nil() {
                         end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
                     }
                 }
-                "COUNT" => {
+                "COUNT" if !count_seen => {
+                    count_seen = true;
                     if !pair[1].is_nil() {
                         count_opt = Some(pair[1].as_fixnum().unwrap_or(0).max(0) as usize);
                     }
                 }
-                "KEY" => {
+                "KEY" if !key_seen => {
+                    key_seen = true;
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                "TEST" => {
+                "TEST" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                "TEST-NOT" => {
+                "TEST-NOT" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -18939,6 +18963,7 @@ impl Vm {
                 _ => {}
             }
         }
+        let from_end = from_end_opt.unwrap_or(false);
         let pred = if by_predicate {
             Some(self.resolve_callable(args[0])?)
         } else {
@@ -21623,29 +21648,91 @@ impl Vm {
             Ok(vm.heap.alloc_instance(cid, slot_vals))
         });
         self.def_builtin("MAKE-SEQUENCE", |vm, args| {
-            let result_type = args.first().copied().unwrap_or(Value::NIL);
-            let size = args
-                .get(1)
-                .and_then(|v| v.as_fixnum())
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-SEQUENCE requires result-type, size, and optional :INITIAL-ELEMENT",
+                    Value::NIL,
+                ));
+            }
+            vm.validate_keyword_args(&args[2..], &["INITIAL-ELEMENT"])?;
+            let result_type = args[0];
+            let size = args[1]
+                .as_fixnum()
+                .filter(|&n| n >= 0)
                 .ok_or_else(|| {
                     vm.make_error(
                         "TYPE-ERROR",
                         "MAKE-SEQUENCE expects a non-negative integer size",
-                        args.get(1).copied().unwrap_or(Value::NIL),
+                        args[1],
                     )
-                })?
-                .max(0) as usize;
+                })? as usize;
             let mut init_elem: Option<Value> = None;
-            if args.len() > 2 {
-                for pair in args[2..].as_chunks::<2>().0 {
-                    if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
-                        init_elem = Some(pair[1]);
+            for pair in args[2..].as_chunks::<2>().0 {
+                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" && init_elem.is_none() {
+                    init_elem = Some(pair[1]);
+                }
+            }
+            // Validate explicit length in compound sequence type specifiers like (STRING 5), (VECTOR T 3)
+            if let Ok(parts) = vm.heap.list_to_vec(result_type)
+                && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+            {
+                let hname = vm.heap.symbols.name(SymbolId(h));
+                let expected_len: Option<usize> = match hname {
+                    "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING"
+                    | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" | "SIMPLE-VECTOR" => {
+                        parts.get(1).and_then(|v| v.as_fixnum()).map(|n| n as usize)
                     }
+                    "VECTOR" => parts.get(2).and_then(|v| v.as_fixnum()).map(|n| n as usize),
+                    "ARRAY" | "SIMPLE-ARRAY" => parts.get(2).and_then(|v| {
+                        if let Some(n) = v.as_fixnum() {
+                            if n == 1 { None } else { Some(usize::MAX) }
+                        } else if let Ok(dims) = vm.heap.list_to_vec(*v) {
+                            if dims.len() != 1 {
+                                Some(usize::MAX)
+                            } else {
+                                dims[0].as_fixnum().map(|n| n as usize)
+                            }
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                if let Some(elen) = expected_len
+                    && elen != size
+                {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "MAKE-SEQUENCE size does not match result-type length",
+                        result_type,
+                    ));
                 }
             }
             let (base_ty, elem_ty) = vm.parse_seq_type_spec(result_type);
             match base_ty.as_str() {
-                "LIST" | "CONS" | "NULL" => {
+                "NULL" => {
+                    if size != 0 {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Cannot make non-empty sequence of type NULL",
+                            result_type,
+                        ));
+                    }
+                    Ok(Value::NIL)
+                }
+                "CONS" => {
+                    if size == 0 {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Cannot make empty sequence of type CONS",
+                            result_type,
+                        ));
+                    }
+                    let elems = vec![init_elem.unwrap_or(Value::NIL); size];
+                    Ok(vm.heap.list(&elems))
+                }
+                "LIST" => {
                     let elems = vec![init_elem.unwrap_or(Value::NIL); size];
                     Ok(vm.heap.list(&elems))
                 }
@@ -21657,7 +21744,7 @@ impl Vm {
                         None => '\0',
                     };
                     let s: String = std::iter::repeat_n(ch, size).collect();
-                    Ok(vm.heap.alloc_str(&s))
+                    Ok(vm.heap.alloc_mutable_string(s))
                 }
                 "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
                     let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
@@ -23015,20 +23102,34 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("MEMBER", |vm, args| {
-            if args.len() < 2 {
-                return Err(vm.make_error("PROGRAM-ERROR", "MEMBER requires at least 2 arguments", Value::NIL));
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "MEMBER requires item, list, and keyword pairs", Value::NIL));
             }
+            vm.validate_keyword_args(&args[2..], &["KEY", "TEST", "TEST-NOT"])?;
             let item = args[0];
+            if !args[1].is_list() {
+                return Err(vm.make_error("TYPE-ERROR", "MEMBER expects a LIST", args[1]));
+            }
+            let mut key_seen = false;
             let mut key_fn: Option<Value> = None;
             let mut test_fn: Option<(Value, bool)> = None;
             for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
-                    "KEY" if !pair[1].is_nil() => key_fn = Some(vm.resolve_callable(pair[1])?),
-                    "TEST" if !pair[1].is_nil() => {
-                        test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                    "KEY" if !key_seen => {
+                        key_seen = true;
+                        if !pair[1].is_nil() {
+                            key_fn = Some(vm.resolve_callable(pair[1])?);
+                        }
                     }
-                    "TEST-NOT" if !pair[1].is_nil() => {
-                        test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                    "TEST" if test_fn.is_none() => {
+                        if !pair[1].is_nil() {
+                            test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                        }
+                    }
+                    "TEST-NOT" if test_fn.is_none() => {
+                        if !pair[1].is_nil() {
+                            test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                        }
                     }
                     _ => {}
                 }
@@ -23480,32 +23581,39 @@ impl Vm {
         });
 
         self.def_builtin("REDUCE", |vm, args| {
-            if args.len() < 2 {
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "REDUCE requires (function sequence)",
+                    "REDUCE requires (function sequence &key ...)",
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(&args[2..], &["INITIAL-VALUE", "FROM-END", "START", "END", "KEY"])?;
             let fn_val = vm.resolve_callable(args[0])?;
             let seq = args[1];
             let mut initial_value: Option<Value> = None;
-            let mut from_end = false;
+            let mut from_end_opt: Option<bool> = None;
             let mut start_opt: Option<usize> = None;
+            let mut end_seen = false;
             let mut end_opt: Option<usize> = None;
+            let mut key_seen = false;
             let mut key_fn: Option<Value> = None;
             for pair in args[2..].as_chunks::<2>().0 {
                 if let Some(sr) = pair[0].as_symbol_raw() {
                     match vm.heap.symbols.name(SymbolId(sr)) {
-                        "INITIAL-VALUE" => initial_value = Some(pair[1]),
-                        "FROM-END" => from_end = pair[1].is_truthy(),
-                        "START" => start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize),
-                        "END" => {
+                        "INITIAL-VALUE" if initial_value.is_none() => initial_value = Some(pair[1]),
+                        "FROM-END" if from_end_opt.is_none() => from_end_opt = Some(pair[1].is_truthy()),
+                        "START" if start_opt.is_none() => {
+                            start_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
+                        }
+                        "END" if !end_seen => {
+                            end_seen = true;
                             if !pair[1].is_nil() {
                                 end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
                             }
                         }
-                        "KEY" => {
+                        "KEY" if !key_seen => {
+                            key_seen = true;
                             if !pair[1].is_nil() {
                                 key_fn = Some(vm.resolve_callable(pair[1])?);
                             }
@@ -23514,6 +23622,7 @@ impl Vm {
                     }
                 }
             }
+            let from_end = from_end_opt.unwrap_or(false);
 
             if !from_end
                 && start_opt.is_none()

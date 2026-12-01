@@ -6096,11 +6096,34 @@ impl Vm {
             Ok(vm.heap.list(&out))
         });
         self.def_builtin("LAST", |vm, args| {
-            let list = args.first().copied().unwrap_or(Value::NIL);
-            if args.len() <= 1 {
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "LAST requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let list = args[0];
+            if !list.is_list() {
+                return Err(vm.make_error("TYPE-ERROR", "LAST expects a LIST", list));
+            }
+            if args.len() == 1 {
                 return Ok(vm.list_last1(list));
             }
-            let n = args[1].as_fixnum().unwrap_or(1).max(0) as usize;
+            let n = if let Some(k) = args[1].as_fixnum() {
+                if k < 0 {
+                    return Err(vm.make_error("TYPE-ERROR", "LAST count must be non-negative", args[1]));
+                }
+                k as usize
+            } else if let Some(bi) = vm.heap.get_bigint(args[1]) {
+                if bi.is_negative() {
+                    return Err(vm.make_error("TYPE-ERROR", "LAST count must be non-negative", args[1]));
+                }
+                // Any positive bignum exceeds any finite list length.
+                return Ok(list);
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "LAST count must be a non-negative integer", args[1]));
+            };
             if !list.is_cons() {
                 return Ok(list);
             }
@@ -7886,18 +7909,25 @@ impl Vm {
         let new_item = args[0];
         let old_or_pred = args[1];
         let seq = args[2];
-        let mut from_end = false;
+        let mut from_end_opt: Option<bool> = None;
         let mut start_val: Option<Value> = None;
+        let mut end_seen = false;
         let mut end_val: Option<Value> = None;
+        let mut count_seen = false;
         let mut count_limit: usize = usize::MAX;
+        let mut key_seen = false;
         let mut key_fn: Option<Value> = None;
         let mut test_fn: Option<(Value, bool)> = None;
         for pair in args[3..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "FROM-END" => from_end = pair[1].is_truthy(),
-                "START" => start_val = Some(pair[1]),
-                "END" => end_val = Some(pair[1]),
-                "COUNT" => {
+                "FROM-END" if from_end_opt.is_none() => from_end_opt = Some(pair[1].is_truthy()),
+                "START" if start_val.is_none() => start_val = Some(pair[1]),
+                "END" if !end_seen => {
+                    end_seen = true;
+                    end_val = Some(pair[1]);
+                }
+                "COUNT" if !count_seen => {
+                    count_seen = true;
                     if pair[1].is_nil() {
                         count_limit = usize::MAX;
                     } else if let Some(n) = pair[1].as_fixnum() {
@@ -7912,17 +7942,18 @@ impl Vm {
                         ));
                     }
                 }
-                "KEY" => {
+                "KEY" if !key_seen => {
+                    key_seen = true;
                     if !pair[1].is_nil() {
                         key_fn = Some(self.resolve_callable(pair[1])?);
                     }
                 }
-                "TEST" => {
+                "TEST" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, false));
                     }
                 }
-                "TEST-NOT" => {
+                "TEST-NOT" if test_fn.is_none() => {
                     if !pair[1].is_nil() {
                         test_fn = Some((self.resolve_callable(pair[1])?, true));
                     }
@@ -7930,6 +7961,7 @@ impl Vm {
                 _ => {}
             }
         }
+        let from_end = from_end_opt.unwrap_or(false);
         let pred = if by_predicate {
             Some(self.resolve_callable(old_or_pred)?)
         } else {
