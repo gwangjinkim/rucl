@@ -16483,6 +16483,37 @@ impl Vm {
         }
     }
 
+    /// Convert any finite IEEE-754 `f64` to its exact rational `(num, den)` (`den` a power of 2).
+    fn f64_to_exact_rational(f: f64) -> Option<(BigInt, BigInt)> {
+        if !f.is_finite() {
+            return None;
+        }
+        if f == 0.0 {
+            return Some((BigInt::from_i64(0), BigInt::from_i64(1)));
+        }
+        let bits = f.to_bits();
+        let neg = (bits >> 63) != 0;
+        let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mant, exp) = if raw_exp == 0 {
+            (frac, -1074)
+        } else {
+            (frac | (1u64 << 52), raw_exp - 1075)
+        };
+        let tz = mant.trailing_zeros();
+        let m = mant >> tz;
+        let e = exp + tz as i32;
+        let mut num = BigInt::from_u64(m);
+        if neg {
+            num = num.neg();
+        }
+        if e >= 0 {
+            Some((num.shl_bits(e as u32), BigInt::from_i64(1)))
+        } else {
+            Some((num, BigInt::from_i64(1).shl_bits((-e) as u32)))
+        }
+    }
+
     pub fn num_partial_cmp(
         &self,
         a: Value,
@@ -16491,14 +16522,69 @@ impl Vm {
         if let (Some(x), Some(y)) = (a.as_fixnum(), b.as_fixnum()) {
             return Ok(Some(x.cmp(&y)));
         }
-        if let (Some((n1, d1)), Some((n2, d2))) =
-            (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
-        {
-            return Ok(Some(n1.mul(&d2).cmp(&n2.mul(&d1))));
+        let ra = self.heap.get_rational_big(a);
+        let rb = self.heap.get_rational_big(b);
+        if let (Some((n1, d1)), Some((n2, d2))) = (ra.as_ref(), rb.as_ref()) {
+            return Ok(Some(n1.mul(d2).cmp(&n2.mul(d1))));
+        }
+        if let Some((n1, d1)) = ra {
+            let fb = self.num_to_f64(b)?;
+            if let Some((n2, d2)) = Self::f64_to_exact_rational(fb) {
+                return Ok(Some(n1.mul(&d2).cmp(&n2.mul(&d1))));
+            }
+            if fb.is_nan() {
+                return Ok(None);
+            }
+            return Ok(Some(if fb.is_sign_positive() {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }));
+        }
+        if let Some((n2, d2)) = rb {
+            let fa = self.num_to_f64(a)?;
+            if let Some((n1, d1)) = Self::f64_to_exact_rational(fa) {
+                return Ok(Some(n1.mul(&d2).cmp(&n2.mul(&d1))));
+            }
+            if fa.is_nan() {
+                return Ok(None);
+            }
+            return Ok(Some(if fa.is_sign_positive() {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }));
         }
         let fa = self.num_to_f64(a)?;
         let fb = self.num_to_f64(b)?;
         Ok(fa.partial_cmp(&fb))
+    }
+
+    pub(crate) fn complex_parts_f64(
+        &self,
+        val: Value,
+    ) -> Result<(f64, f64, bool, bool), ControlSignal> {
+        if let Some((re, im)) = self.heap.get_complex(val) {
+            let is_double =
+                self.heap.get_double_f64(re).is_some() || self.heap.get_double_f64(im).is_some();
+            return Ok((self.num_to_f64(re)?, self.num_to_f64(im)?, true, is_double));
+        }
+        let is_double = self.heap.get_double_f64(val).is_some();
+        Ok((self.num_to_f64(val)?, 0.0, false, is_double))
+    }
+
+    pub(crate) fn alloc_float_prec(&mut self, f: f64, is_double: bool) -> Value {
+        if is_double {
+            self.heap.alloc_f64(f)
+        } else {
+            Value::from_f32(f as f32)
+        }
+    }
+
+    pub(crate) fn alloc_complex_prec(&mut self, re: f64, im: f64, is_double: bool) -> Value {
+        let rv = self.alloc_float_prec(re, is_double);
+        let iv = self.alloc_float_prec(im, is_double);
+        self.heap.alloc_complex(rv, iv)
     }
 
     pub fn num_cmp(&self, a: Value, b: Value) -> Result<std::cmp::Ordering, ControlSignal> {
@@ -19623,14 +19709,38 @@ impl Vm {
                         .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
                 }
             }
-            let bf = vm.num_to_f64(base)?;
-            let pf = vm.num_to_f64(power)?;
-            if vm.use_single_float(base, power)
-                || (vm.heap.is_rational(base) && power.as_f32().is_some())
-            {
-                Ok(Value::from_f32((bf as f32).powf(pf as f32)))
+            let (br, bi, b_cx, b_dbl) = vm.complex_parts_f64(base)?;
+            let (pr, pi, p_cx, p_dbl) = vm.complex_parts_f64(power)?;
+            let is_double = b_dbl || p_dbl;
+            if b_cx || p_cx || (br < 0.0 && pi == 0.0 && pr.fract() != 0.0) {
+                if br == 0.0 && bi == 0.0 {
+                    if pr > 0.0 {
+                        return Ok(if b_cx || p_cx {
+                            vm.alloc_complex_prec(0.0, 0.0, is_double)
+                        } else {
+                            vm.alloc_float_prec(0.0, is_double)
+                        });
+                    }
+                    if pr == 0.0 && pi == 0.0 {
+                        return Ok(if b_cx || p_cx {
+                            vm.alloc_complex_prec(1.0, 0.0, is_double)
+                        } else {
+                            vm.alloc_float_prec(1.0, is_double)
+                        });
+                    }
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "EXPT 0 to non-positive power", base));
+                }
+                let lr = br.hypot(bi).ln();
+                let li = bi.atan2(br);
+                let prod_r = pr * lr - pi * li;
+                let prod_i = pr * li + pi * lr;
+                let mag = prod_r.exp();
+                return Ok(vm.alloc_complex_prec(mag * prod_i.cos(), mag * prod_i.sin(), is_double));
+            }
+            if is_double {
+                Ok(vm.heap.alloc_f64(br.powf(pr)))
             } else {
-                Ok(vm.heap.alloc_f64(bf.powf(pf)))
+                Ok(Value::from_f32((br as f32).powf(pr as f32)))
             }
         });
 
@@ -19638,46 +19748,108 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "SQRT requires 1 argument", Value::NIL));
             }
-            let f = vm.num_to_f64(args[0])?;
-            Ok(vm.heap.alloc_f64(f.sqrt()))
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                if re >= 0.0 {
+                    return Ok(vm.alloc_float_prec(re.sqrt(), is_double));
+                }
+                return Ok(vm.alloc_complex_prec(0.0, (-re).sqrt(), is_double));
+            }
+            let rad = re.hypot(im);
+            let (out_re, out_im) = if re >= 0.0 {
+                let ur = f64::midpoint(rad, re).sqrt();
+                let ui = if ur == 0.0 { 0.0 } else { im / (2.0 * ur) };
+                (ur, ui)
+            } else {
+                let ui = f64::midpoint(rad, -re).sqrt().copysign(im);
+                let ur = if ui == 0.0 { 0.0 } else { im / (2.0 * ui) };
+                (ur, ui)
+            };
+            Ok(vm.alloc_complex_prec(out_re, out_im, is_double))
         });
         self.def_builtin("SIN", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "SIN requires 1 argument", Value::NIL));
             }
-            let f = vm.num_to_f64(args[0])?;
-            Ok(vm.heap.alloc_f64(f.sin()))
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.sin(), is_double));
+            }
+            Ok(vm.alloc_complex_prec(a.sin() * b.cosh(), a.cos() * b.sinh(), is_double))
         });
         self.def_builtin("COS", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "COS requires 1 argument", Value::NIL));
             }
-            let f = vm.num_to_f64(args[0])?;
-            Ok(vm.heap.alloc_f64(f.cos()))
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.cos(), is_double));
+            }
+            Ok(vm.alloc_complex_prec(a.cos() * b.cosh(), -a.sin() * b.sinh(), is_double))
         });
         self.def_builtin("EXP", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "EXP requires 1 argument", Value::NIL));
             }
-            let f = vm.num_to_f64(args[0])?;
-            Ok(vm.heap.alloc_f64(f.exp()))
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.exp(), is_double));
+            }
+            let ea = a.exp();
+            Ok(vm.alloc_complex_prec(ea * b.cos(), ea * b.sin(), is_double))
         });
         self.def_builtin("LOG", |vm, args| {
             if args.is_empty() || args.len() > 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "LOG requires 1 or 2 arguments", Value::NIL));
             }
-            let f = vm.num_to_f64(args[0])?;
-            let res = if let Some(&base) = args.get(1) {
-                f.log(vm.num_to_f64(base)?)
+            let (a, b, is_cx, is_double_a) = vm.complex_parts_f64(args[0])?;
+            if a == 0.0 && b == 0.0 && vm.heap.is_rational(args[0]) {
+                return Err(vm.make_error("DIVISION-BY-ZERO", "LOG of 0", args[0]));
+            }
+            let (lr, li, res_cx) = if !is_cx && a > 0.0 {
+                (a.ln(), 0.0, false)
+            } else if !is_cx && a < 0.0 {
+                ((-a).ln(), std::f64::consts::PI, true)
             } else {
-                f.ln()
+                (a.hypot(b).ln(), b.atan2(a), true)
             };
-            Ok(vm.heap.alloc_f64(res))
+            if let Some(&base) = args.get(1) {
+                let (ba, bb, b_cx, is_double_b) = vm.complex_parts_f64(base)?;
+                let is_double = is_double_a || is_double_b;
+                let (br, bi) = if !b_cx && ba > 0.0 {
+                    (ba.ln(), 0.0)
+                } else if !b_cx && ba < 0.0 {
+                    ((-ba).ln(), std::f64::consts::PI)
+                } else {
+                    (ba.hypot(bb).ln(), bb.atan2(ba))
+                };
+                let denom = br * br + bi * bi;
+                if denom == 0.0 {
+                    return Err(vm.make_error("DIVISION-BY-ZERO", "LOG base 1", base));
+                }
+                let qr = (lr * br + li * bi) / denom;
+                let qi = (li * br - lr * bi) / denom;
+                if !res_cx && !b_cx && qi == 0.0 {
+                    return Ok(vm.alloc_float_prec(qr, is_double));
+                }
+                return Ok(vm.alloc_complex_prec(qr, qi, is_double));
+            }
+            if !res_cx {
+                Ok(vm.alloc_float_prec(lr, is_double_a))
+            } else {
+                Ok(vm.alloc_complex_prec(lr, li, is_double_a))
+            }
         });
 
         self.def_builtin("ABS", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ABS requires 1 argument", Value::NIL));
+            }
+            if let Some((re, im)) = vm.heap.get_complex(args[0]) {
+                let is_double =
+                    vm.heap.get_double_f64(re).is_some() || vm.heap.get_double_f64(im).is_some();
+                let r = vm.num_to_f64(re)?.hypot(vm.num_to_f64(im)?);
+                return Ok(vm.alloc_float_prec(r, is_double));
             }
             if let Some(n) = vm.heap.get_bigint(args[0]) {
                 return Ok(vm.heap.alloc_bigint(n.abs()));
