@@ -2387,18 +2387,48 @@ pub fn compile_jit_with_declared(
     builtins: &FastBuiltinIds,
     declared_fixnum_params: u64,
 ) -> Option<Arc<JitCode>> {
+    compile_jit_with_declared_and_floats(
+        program,
+        min_arity,
+        safety_zero,
+        builtins,
+        declared_fixnum_params,
+        &[],
+    )
+}
+
+/// Compile a `JitProgram` with declared `FIXNUM` parameters and read-only `f64` constant pool
+/// so ARM64 codegen can emit 1-instruction `FMOV #imm8` / `FMOV Dd, XZR` / PC-relative `LDR`
+/// literals instead of indirect `ctx.floats_ptr` loads.
+#[must_use]
+pub fn compile_jit_with_declared_and_floats(
+    program: &JitProgram,
+    min_arity: u16,
+    safety_zero: bool,
+    builtins: &FastBuiltinIds,
+    declared_fixnum_params: u64,
+    float_pool: &[f64],
+) -> Option<Arc<JitCode>> {
     let layout = verify_layout_with_declared(program, min_arity, declared_fixnum_params)?;
     #[cfg(target_arch = "aarch64")]
     {
-        crate::arm64::compile_arm64(program, &layout, min_arity, safety_zero, builtins)
+        crate::arm64::compile_arm64(
+            program,
+            &layout,
+            min_arity,
+            safety_zero,
+            builtins,
+            float_pool,
+        )
     }
     #[cfg(target_arch = "x86_64")]
     {
+        let _ = float_pool;
         crate::x86_64::compile_x86_64(program, &layout, min_arity, safety_zero, builtins)
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _ = (layout, safety_zero, builtins);
+        let _ = (layout, safety_zero, builtins, float_pool);
         None
     }
 }

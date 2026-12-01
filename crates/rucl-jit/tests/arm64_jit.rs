@@ -3053,3 +3053,159 @@ fn jit_unboxed_scalar_f64_loop_zero_heap_allocations() {
         floats.len()
     );
 }
+
+#[test]
+fn jit_sbcl_arm64_fcsel_fneg_fmov_imm_literal_pool_and_tbnz() {
+    use rucl_jit::{FastBuiltinIds, compile_jit_with_declared_and_floats};
+
+    // 1. Branchless TST + FNEG + FCSEL + FMOV Dd, XZR (+0.0) + FMOV Dd, #1.0 + PC-relative literal pool (0.000125)
+    let c_zero = Value::from_heap_number(0, 0);
+    let c_step = Value::from_heap_number(0, 1);
+    let c_one = Value::from_heap_number(0, 2);
+    let prog = JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Const(c_zero),               // 0: acc = 0.0d0 -> FMOV Dd, XZR
+            JitOp::Const(c_step),               // 1: step = 0.000125d0 -> LDR Dd, [PC, #off]
+            JitOp::GetLocal(0),                 // 2: n
+            JitOp::Const(Value::from_fixnum(0)), // 3: i = 0
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs: 4,
+                rhs: 3,
+                target: 6,
+            },                                  // 4
+            JitOp::Jump(23),                    // 5
+            JitOp::GetLocal(1),                 // 6: acc
+            JitOp::Const(c_one),                // 7: 1.0d0 -> FMOV Dd, #1.0
+            JitOp::GetLocal(4),                 // 8: i
+            JitOp::Const(Value::from_fixnum(1)), // 9: 1
+            JitOp::Logand2,                     // 10
+            JitOp::Zerop,                       // 11
+            JitOp::JumpIfNil(15),               // 12 -> fused into TST + FNEG + FCSEL!
+            JitOp::GetLocal(2),                 // 13: step
+            JitOp::Jump(18),                    // 14
+            JitOp::Const(Value::from_fixnum(0)), // 15: 0
+            JitOp::GetLocal(2),                 // 16: step
+            JitOp::Sub2,                        // 17: (- 0 step)
+            JitOp::Add2,                        // 18: (+ 1.0d0 (+/- step))
+            JitOp::Add2,                        // 19: (+ acc ...)
+            JitOp::PopSetLocal(1),              // 20
+            JitOp::AddConstAssignLocal {
+                dst: 4,
+                imm: Value::from_fixnum(1),
+            },                                  // 21
+            JitOp::Jump(4),                     // 22
+            JitOp::GetLocal(1),                 // 23
+            JitOp::TrimLocals(1),               // 24
+            JitOp::Return,                      // 25
+        ],
+    };
+
+    let init_floats = vec![0.0_f64, 0.000_125_f64, 1.0_f64];
+    let code = compile_jit_with_declared_and_floats(
+        &prog,
+        1,
+        false,
+        &FastBuiltinIds::default(),
+        0,
+        &init_floats,
+    )
+    .expect("compile branchless FCSEL + literal pool loop");
+
+    let mut nursery = Vec::new();
+    let old = Vec::new();
+    let mut total_cons = 0_u64;
+    let mut floats = Vec::with_capacity(8);
+    floats.extend_from_slice(&init_floats);
+
+    // Even iteration count (10_000): +step and -step cancel -> 10000.0
+    let res_even = code
+        .call_with_heaps(
+            &[Value::from_fixnum(10_000)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        )
+        .expect("even count");
+    let (_, idx_even) = res_even.as_heap_number().unwrap();
+    assert!((floats[idx_even as usize] - 10_000.0).abs() < 1e-6);
+
+    // Odd iteration count (10_001): one extra +step -> 10001.000125
+    let res_odd = code
+        .call_with_heaps(
+            &[Value::from_fixnum(10_001)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        )
+        .expect("odd count");
+    let (_, idx_odd) = res_odd.as_heap_number().unwrap();
+    assert!(
+        (floats[idx_odd as usize] - 10_001.000_125).abs() < 1e-6,
+        "got {}",
+        floats[idx_odd as usize]
+    );
+
+    // 2. General TBNZ bit-test branch: (if (zerop (logand x 4)) 11 22)
+    let tbnz_prog = JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::GetLocal(0),
+            JitOp::Const(Value::from_fixnum(4)),
+            JitOp::Logand2,
+            JitOp::Zerop,
+            JitOp::JumpIfNil(7),
+            JitOp::Const(Value::from_fixnum(11)),
+            JitOp::Return,
+            JitOp::Const(Value::from_fixnum(22)),
+            JitOp::Return,
+        ],
+    };
+    let tbnz_code = compile_jit_with_declared_and_floats(
+        &tbnz_prog,
+        1,
+        false,
+        &FastBuiltinIds::default(),
+        1, // param 0 declared fixnum
+        &[],
+    )
+    .expect("compile TBNZ bit test");
+    assert_eq!(
+        tbnz_code.call_with_heaps(
+            &[Value::from_fixnum(3)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        ),
+        Some(Value::from_fixnum(11))
+    );
+    assert_eq!(
+        tbnz_code.call_with_heaps(
+            &[Value::from_fixnum(4)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        ),
+        Some(Value::from_fixnum(22))
+    );
+    assert_eq!(
+        tbnz_code.call_with_heaps(
+            &[Value::from_fixnum(12)],
+            &mut nursery,
+            &old,
+            &mut total_cons,
+            &mut floats,
+            &[],
+        ),
+        Some(Value::from_fixnum(22))
+    );
+}
