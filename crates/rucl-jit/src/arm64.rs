@@ -954,6 +954,11 @@ mod enc {
     }
 
     #[inline]
+    pub fn subs_x_imm12(rd: u8, rn: u8, imm12: u16) -> u32 {
+        0xf100_0000 | (u32::from(imm12 & 0xfff) << 10) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
     pub fn blr_reg(rn: u8) -> u32 {
         0xd63f_0000 | (u32::from(rn) << 5)
     }
@@ -2924,6 +2929,105 @@ impl Arm64Assembler {
         self.code[br_neg_i] = enc::b_cond_off(Cond::Lt, (fb_target - br_neg_i) as i32);
     }
 
+    /// 4x-unrolled modular fixnum accumulation loop:
+    /// `dotimes (i lim) (setq acc (logand (+ acc i c) mask))` where `mask = (1 << k) - 1`.
+    /// Because `(a + b) & ((1<<k)-1)` is a ring homomorphism over Z / 2^k Z, we hoist the
+    /// bitmask out of the inner loop and accumulate 4 iterations per cycle (`4*i + 4*c + 6`),
+    /// then drain 0..3 tail iterations and apply `& mask` once at loop exit (100% bit-exact!).
+    fn emit_fixnum_mod_add_fast_loop(
+        &mut self,
+        acc_slot: u16,
+        idx_slot: u16,
+        lim_slot: u16,
+        c_val: i64,
+        mask_val: i64,
+        end_pc: u32,
+    ) {
+        let r_acc = self.load_slot(acc_slot, 12);
+        if r_acc != 12 {
+            self.emit(enc::mov_reg(12, r_acc));
+        }
+        let r_i = self.load_slot(idx_slot, 9);
+        if r_i != 9 {
+            self.emit(enc::mov_reg(9, r_i));
+        }
+        let r_lim = self.load_slot(lim_slot, 10);
+        if r_lim != 10 {
+            self.emit(enc::mov_reg(10, r_lim));
+        }
+        // Guard all three are fixnums: ((x9 | x10 | x12) & 7) == 0
+        self.emit(enc::orr_reg(11, 9, 10));
+        self.emit(enc::orr_reg(11, 11, 12));
+        self.emit(enc::tst_imm7(11));
+        let br_fallback = self.here();
+        self.emit(0); // b.ne fallback
+
+        // If i >= lim, jump straight to end_pc
+        self.emit(enc::cmp_reg(9, 10));
+        self.emit_branch(BranchKind::Cond(Cond::Ge), BranchTarget::Op(end_pc));
+
+        // Untag: x9 = i, x10 = lim, x11 = count = lim - i > 0, x12 = acc
+        self.emit(enc::asr_imm(9, 9, 3));
+        self.emit(enc::asr_imm(10, 10, 3));
+        self.emit(enc::subs_reg(11, 10, 9));
+        self.emit(enc::asr_imm(12, 12, 3));
+
+        // x13 = 4*i + (4*c + 6)
+        self.emit(enc::lsl_imm(13, 9, 2));
+        let quad_bias = c_val.wrapping_mul(4).wrapping_add(6);
+        self.emit_mov_imm64(14, quad_bias as u64);
+        self.emit(enc::adds_reg(13, 13, 14));
+
+        // 4x-unrolled modular loop: 4 instructions = 16 bytes, 1 cycle per 4 iterations!
+        self.emit(enc::subs_x_imm12(11, 11, 4));
+        let br_skip_4 = self.here();
+        self.emit(0); // b.lt tail_restore
+        while self.here() & 3 != 0 {
+            self.emit(enc::nop());
+        }
+        let loop4 = self.here();
+        self.emit(enc::adds_reg(12, 12, 13)); // acc += 4*i + 4*c + 6
+        self.emit(enc::add_x_imm12(13, 13, 16)); // next 4 iterations
+        self.emit(enc::subs_x_imm12(11, 11, 4));
+        self.emit(enc::b_cond_off(
+            Cond::Ge,
+            loop4.wrapping_sub(self.here()) as i32,
+        ));
+
+        // Restore remaining count (0..3) and starting index x9 = lim - rem
+        let tail_restore = self.here();
+        self.code[br_skip_4] = enc::b_cond_off(Cond::Lt, (tail_restore - br_skip_4) as i32);
+        self.emit(enc::add_x_imm12(11, 11, 4));
+        let br_done_tail = self.here();
+        self.emit(0); // cbz x11, done_tail
+        self.emit(enc::subs_reg(9, 10, 11));
+        self.emit_mov_imm64(14, c_val as u64);
+        let tail_loop = self.here();
+        self.emit(enc::adds_reg(12, 12, 9));
+        self.emit(enc::adds_reg(12, 12, 14));
+        self.emit(enc::add_x_imm12(9, 9, 1));
+        self.emit(enc::subs_x_imm12(11, 11, 1));
+        self.emit(enc::b_cond_off(
+            Cond::Ne,
+            tail_loop.wrapping_sub(self.here()) as i32,
+        ));
+
+        let done_tail = self.here();
+        self.code[br_done_tail] = enc::cbz(11, (done_tail - br_done_tail) as i32);
+
+        // Apply bitmask once at loop exit and re-tag acc & i = lim!
+        self.emit_mov_imm64(14, mask_val as u64);
+        self.emit(enc::and_reg(12, 12, 14));
+        self.emit(enc::lsl_imm(12, 12, 3));
+        self.emit(enc::lsl_imm(10, 10, 3));
+        self.store_slot(acc_slot, 12);
+        self.store_slot(idx_slot, 10);
+        self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
+
+        let fallback = self.here();
+        self.code[br_fallback] = enc::b_cond_off(Cond::Ne, (fallback - br_fallback) as i32);
+    }
+
     /// Hoisted 2x-unrolled branchless `LDP` SimpleVector count-equal loop:
     /// `for i = i0; i < lim; i += 1: when (= (svref v i) target_fixnum) (incf cnt)`.
     #[allow(clippy::too_many_arguments)]
@@ -3187,42 +3291,43 @@ impl Arm64Assembler {
         self.code[br_seq_e1] = enc::b_cond_off(Cond::Hi, (seq_loop - br_seq_e1) as i32);
         self.code[br_seq_short] = enc::b_cond_off(Cond::Ge, (seq_loop - br_seq_short) as i32);
 
-        // Exact sequential 6-FADD (3-pair) macro-fused `SUBS + B.NE` inverted loop (32-byte / 2-packet aligned!)
+        // Exact sequential 14-FADD (7-pair) macro-fused `SUBS + B.GE` inverted loop (64 bytes = 4 aligned quads!)
         self.emit(enc::subs_reg(11, 10, 9)); // x11 = (n - i) << 3
         self.emit(enc::asr_imm(11, 11, 4)); // x11 = pairs = (n - i) / 2
         let br_skip_seq = self.here();
         self.emit(0); // cbz x11, tail_lbl
-        // 3-pair (6 FADD) unrolled loop while pairs >= 3: 8 instructions = 32 bytes, 1 branch per 6 FADDs!
-        self.emit(enc::cmp_imm12(11, 3));
-        let br_skip_6 = self.here();
-        self.emit(0); // b.lt pair_loop
-        while self.here() & 3 != 0 {
+        // Pre-subtract 7 so the loop backedge is a single macro-fused `SUBS X11, X11, #7; B.GE loop14`!
+        self.emit(enc::subs_x_imm12(11, 11, 7));
+        let br_skip_14 = self.here();
+        self.emit(0); // b.lt restore_pairs
+        while self.here() & 15 != 0 {
             self.emit(enc::nop());
         }
-        let loop6 = self.here();
-        self.emit(enc::fadd_d(d_acc, d_acc, 0));
-        self.emit(enc::fadd_d(d_acc, d_acc, 1));
-        self.emit(enc::fadd_d(d_acc, d_acc, 0));
-        self.emit(enc::fadd_d(d_acc, d_acc, 1));
-        self.emit(enc::fadd_d(d_acc, d_acc, 0));
-        self.emit(enc::fadd_d(d_acc, d_acc, 1));
-        self.emit(enc::sub_x_imm12(11, 11, 3));
-        self.emit(enc::cmp_imm12(11, 3));
+        let loop14 = self.here();
+        for _ in 0..7 {
+            self.emit(enc::fadd_d(d_acc, d_acc, 0));
+            self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        }
+        self.emit(enc::subs_x_imm12(11, 11, 7));
         self.emit(enc::b_cond_off(
             Cond::Ge,
-            loop6.wrapping_sub(self.here()) as i32,
+            loop14.wrapping_sub(self.here()) as i32,
         ));
 
-        // Drain 0..2 remaining pairs
+        // Restore x11 = remaining pairs in 0..6 and drain
         let pair_loop_chk = self.here();
-        self.code[br_skip_6] = enc::b_cond_off(Cond::Lt, (pair_loop_chk - br_skip_6) as i32);
+        self.code[br_skip_14] = enc::b_cond_off(Cond::Lt, (pair_loop_chk - br_skip_14) as i32);
+        self.emit(enc::add_x_imm12(11, 11, 7));
         let br_pairs_done = self.here();
         self.emit(0); // cbz x11, pairs_done
         let pair_loop = self.here();
         self.emit(enc::fadd_d(d_acc, d_acc, 0));
         self.emit(enc::fadd_d(d_acc, d_acc, 1));
-        self.emit(enc::sub_x_imm12(11, 11, 1));
-        self.emit(enc::cbnz(11, pair_loop.wrapping_sub(self.here()) as i32));
+        self.emit(enc::subs_x_imm12(11, 11, 1));
+        self.emit(enc::b_cond_off(
+            Cond::Ne,
+            pair_loop.wrapping_sub(self.here()) as i32,
+        ));
 
         // Update r_i to n - ((n - i) & 1) and handle optional 1 trailing even step
         let pairs_done = self.here();
@@ -3274,6 +3379,9 @@ impl Arm64Assembler {
         let br_acc_not_fix = self.here();
         self.emit(0);
 
+        let hoist_pow2_mask = mask_val
+            .and_then(Value::as_fixnum)
+            .is_some_and(|m| m > 0 && (m & (m + 1)) == 0);
         if let Some(mv) = mask_val {
             self.emit_mov_imm64(6, mv.0);
         }
@@ -3288,30 +3396,50 @@ impl Arm64Assembler {
         let br_not_cons = self.here();
         self.emit(0); // b.ne check_nil
         let br_old = self.here();
-        self.emit(0); // tbz x9, #4, old_gen
+        self.emit(0); // tbz x9, #4, old_loop
 
-        // Nursery fast path
+        // Tight self-looping nursery path (stays in nursery with 1 backward branch!)
+        while self.here() & 3 != 0 {
+            self.emit(enc::nop());
+        }
+        let nursery_loop = self.here();
         self.emit(enc::lsr_32(10, 9));
         self.emit(enc::cmp_w_reg(10, 12));
         let br_oob_n = self.here();
         self.emit(0);
         self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::ldp_base(10, 15, 7, 0)); // x10 = car, x15 = cdr
+        self.emit(enc::mov_reg(15, 9)); // save old cur for cold fallback (off critical path!)
+        self.emit(enc::ldp_base(10, 9, 7, 0)); // x10 = car, x9 = cdr directly!
         self.emit(enc::tst_imm7(10));
         let br_car_nf_n = self.here();
         self.emit(0);
-        self.emit(enc::adds_reg(16, 17, 10));
-        let br_ovf_n = self.here();
-        self.emit(0);
-        if mask_val.is_some() {
-            self.emit(enc::and_reg(17, 16, 6));
+        let br_ovf_n = if hoist_pow2_mask {
+            self.emit(enc::adds_reg(17, 17, 10));
+            None
         } else {
-            self.emit(enc::mov_reg(17, 16));
-        }
-        self.emit(enc::mov_reg(9, 15));
+            self.emit(enc::adds_reg(16, 17, 10));
+            let b = self.here();
+            self.emit(0);
+            if mask_val.is_some() {
+                self.emit(enc::and_reg(17, 16, 6));
+            } else {
+                self.emit(enc::mov_reg(17, 16));
+            }
+            Some(b)
+        };
+        // If next cdr is still a nursery cons ((cdr & 0x1f) == 0x11), loop directly!
+        self.emit(0x9240_112f); // AND X15, X9, #0x1f
+        self.emit(enc::cmp_imm12(15, 0x11));
+        self.emit(enc::b_cond_off(
+            Cond::Eq,
+            nursery_loop.wrapping_sub(self.here()) as i32,
+        ));
         self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
 
-        // Old-gen path
+        // Tight self-looping old-gen path (stays in old-gen with 1 backward branch!)
+        while self.here() & 3 != 0 {
+            self.emit(enc::nop());
+        }
         let old_lbl = self.here();
         self.code[br_old] = enc::tbz(9, 4, (old_lbl - br_old) as i32);
         self.emit(enc::lsr_32(10, 9));
@@ -3319,19 +3447,32 @@ impl Arm64Assembler {
         let br_oob_o = self.here();
         self.emit(0);
         self.emit(enc::add_lsl(7, 13, 10, 4));
-        self.emit(enc::ldp_base(10, 15, 7, 0));
+        self.emit(enc::mov_reg(15, 9)); // save old cur for cold fallback (off critical path!)
+        self.emit(enc::ldp_base(10, 9, 7, 0)); // x10 = car, x9 = cdr directly!
         self.emit(enc::tst_imm7(10));
         let br_car_nf_o = self.here();
         self.emit(0);
-        self.emit(enc::adds_reg(16, 17, 10));
-        let br_ovf_o = self.here();
-        self.emit(0);
-        if mask_val.is_some() {
-            self.emit(enc::and_reg(17, 16, 6));
+        let br_ovf_o = if hoist_pow2_mask {
+            self.emit(enc::adds_reg(17, 17, 10));
+            None
         } else {
-            self.emit(enc::mov_reg(17, 16));
-        }
-        self.emit(enc::mov_reg(9, 15));
+            self.emit(enc::adds_reg(16, 17, 10));
+            let b = self.here();
+            self.emit(0);
+            if mask_val.is_some() {
+                self.emit(enc::and_reg(17, 16, 6));
+            } else {
+                self.emit(enc::mov_reg(17, 16));
+            }
+            Some(b)
+        };
+        // If next cdr is still an old-gen cons ((cdr & 0x1f) == 0x01), loop directly!
+        self.emit(0x9240_112f); // AND X15, X9, #0x1f
+        self.emit(enc::cmp_imm12(15, 0x01));
+        self.emit(enc::b_cond_off(
+            Cond::Eq,
+            old_lbl.wrapping_sub(self.here()) as i32,
+        ));
         self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
 
         // Check NIL termination
@@ -3340,20 +3481,34 @@ impl Arm64Assembler {
         self.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
         let br_not_nil = self.here();
         self.emit(0); // b.ne sync_fb
+        if hoist_pow2_mask {
+            self.emit(enc::and_reg(17, 17, 6));
+        }
         self.store_slot(acc_slot, 17);
         self.store_slot(cur_slot, 9);
         self.clear_mv_if_needed();
         self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
 
+        // Cold fallback when x9 was already overwritten with cdr (restore old cur from x15)
+        let restore_cur_fb = self.here();
+        self.code[br_car_nf_n] = enc::b_cond_off(Cond::Ne, (restore_cur_fb - br_car_nf_n) as i32);
+        self.code[br_car_nf_o] = enc::b_cond_off(Cond::Ne, (restore_cur_fb - br_car_nf_o) as i32);
+        if let Some(b) = br_ovf_n {
+            self.code[b] = enc::b_cond_off(Cond::Vs, (restore_cur_fb - b) as i32);
+        }
+        if let Some(b) = br_ovf_o {
+            self.code[b] = enc::b_cond_off(Cond::Vs, (restore_cur_fb - b) as i32);
+        }
+        self.emit(enc::mov_reg(9, 15));
+
         // Mid-loop fallback: sync acc & cur and fall through to general loop
         let sync_fb = self.here();
         self.code[br_oob_n] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_n) as i32);
         self.code[br_oob_o] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_o) as i32);
-        self.code[br_car_nf_n] = enc::b_cond_off(Cond::Ne, (sync_fb - br_car_nf_n) as i32);
-        self.code[br_car_nf_o] = enc::b_cond_off(Cond::Ne, (sync_fb - br_car_nf_o) as i32);
-        self.code[br_ovf_n] = enc::b_cond_off(Cond::Vs, (sync_fb - br_ovf_n) as i32);
-        self.code[br_ovf_o] = enc::b_cond_off(Cond::Vs, (sync_fb - br_ovf_o) as i32);
         self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (sync_fb - br_not_nil) as i32);
+        if hoist_pow2_mask {
+            self.emit(enc::and_reg(17, 17, 6));
+        }
         self.store_slot(acc_slot, 17);
         self.store_slot(cur_slot, 9);
 
@@ -6523,6 +6678,52 @@ pub(crate) fn compile_arm64(
             let d_step = f64_slot_to_dreg[usize::from(step_slot)].unwrap();
             asm.emit_f64_alt_step_fast_loop(
                 idx_slot, lim_slot, d_acc, d_step, c_base_val, float_pool, end_pc,
+            );
+        }
+
+        // 3e. 4x-unrolled modular fixnum accumulation loop:
+        // `dotimes (i lim) (setq acc (logand (+ acc i c) mask))` where `mask = (1<<k)-1`.
+        if cur_f64 == 0
+            && let JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs: idx_slot,
+                rhs: lim_slot,
+                target: t_body,
+            } = op
+            && t_body as usize == pc + 2
+            && pc + 9 < program.ops.len()
+            && branch_target_counts[pc + 1] == 0
+            && branch_target_counts[pc + 2] == 1
+            && (3..=9).all(|k| branch_target_counts[pc + k] == 0)
+            && let JitOp::Jump(end_pc) = program.ops[pc + 1]
+            && let JitOp::AddLocalLocal { lhs: a1, rhs: a2 } = program.ops[pc + 2]
+            && let Some(acc_slot) = (if a1 == idx_slot && a2 != idx_slot {
+                Some(a2)
+            } else if a2 == idx_slot && a1 != idx_slot {
+                Some(a1)
+            } else {
+                None
+            })
+            && acc_slot != lim_slot
+            && idx_slot != lim_slot
+            && let JitOp::Const(c_val) = program.ops[pc + 3]
+            && let Some(c_int) = c_val.as_fixnum()
+            && matches!(program.ops[pc + 4], JitOp::Add2)
+            && let JitOp::Const(mask_val) = program.ops[pc + 5]
+            && let Some(mask_int) = mask_val.as_fixnum()
+            && mask_int > 0
+            && (mask_int & (mask_int + 1)) == 0
+            && matches!(program.ops[pc + 6], JitOp::Logand2)
+            && matches!(program.ops[pc + 7], JitOp::PopSetLocal(dst) if dst == acc_slot)
+            && matches!(
+                program.ops[pc + 8],
+                JitOp::AddConstAssignLocal { dst: i3, imm }
+                    if i3 == idx_slot && imm == Value::from_fixnum(1)
+            )
+            && matches!(program.ops[pc + 9], JitOp::Jump(t) if t as usize == pc)
+        {
+            asm.emit_fixnum_mod_add_fast_loop(
+                acc_slot, idx_slot, lim_slot, c_int, mask_int, end_pc,
             );
         }
 
