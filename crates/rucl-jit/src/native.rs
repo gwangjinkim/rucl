@@ -164,6 +164,7 @@ pub mod host_op {
                 | PUSH_MV
                 | APPLY_COLLECTED_MV
                 | SET_ELEM
+                | SET_GETHASH
                 | SET_FILL_POINTER
                 | TYPEP_CONST
                 | ASSERT_FAIL
@@ -1793,6 +1794,89 @@ pub struct JitRuntimeCtx {
     pub native_closures_len: u32,
     pub native_closures_pad: u32,
     pub mv_val1: u64,
+    pub ht_descs_ptr: *mut JitHtDesc,
+    pub ht_descs_len: u32,
+    pub ht_descs_pad: u32,
+}
+
+/// Flat 32-byte open-addressed hash table descriptor for zero-FFI inline ARM64 `GETHASH` / `SET_GETHASH`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JitHtDesc {
+    pub buckets_ptr: *mut u32,
+    pub entries_ptr: *mut u64,
+    pub buckets_mask: u32,
+    pub entries_len: u32,
+    pub entries_cap: u32,
+    pub test_kind: u32,
+}
+
+impl Default for JitHtDesc {
+    fn default() -> Self {
+        Self {
+            buckets_ptr: std::ptr::null_mut(),
+            entries_ptr: std::ptr::null_mut(),
+            buckets_mask: 0,
+            entries_len: 0,
+            entries_cap: 0,
+            test_kind: 0,
+        }
+    }
+}
+
+/// Populate `descs` from `hash_tables`, pre-reserving `entries` up to the 0.7 load limit so
+/// inline ARM64 `SET_GETHASH` only falls back to Rust on actual bucket-array rehashes.
+pub fn fill_ht_descs(descs: &mut Vec<JitHtDesc>, hash_tables: &mut [rucl_core::LispHashTable]) {
+    descs.clear();
+    descs.reserve(hash_tables.len());
+    for ht in hash_tables.iter_mut() {
+        let test_kind = match ht.test {
+            rucl_core::HashTest::Eq => 0,
+            rucl_core::HashTest::Eql => 1,
+            rucl_core::HashTest::Equal => 2,
+            rucl_core::HashTest::Equalp => 3,
+        };
+        let tombstones = ht.tombstones();
+        let b_len = ht.buckets_slice_mut().len();
+        let b_ptr = ht.buckets_slice_mut().as_mut_ptr();
+        let entries = ht.entries_vec_mut();
+        let e_len = entries.len();
+        let load_limit = if b_len == 0 {
+            0
+        } else {
+            ((b_len * 7) / 10).saturating_sub(tombstones + 1)
+        };
+        if load_limit > entries.capacity() {
+            entries.reserve(load_limit - entries.len());
+        }
+        let e_cap = load_limit.min(entries.capacity());
+        descs.push(JitHtDesc {
+            buckets_ptr: b_ptr,
+            entries_ptr: entries.as_mut_ptr().cast::<u64>(),
+            buckets_mask: b_len.saturating_sub(1) as u32,
+            entries_len: e_len as u32,
+            entries_cap: e_cap as u32,
+            test_kind,
+        });
+    }
+}
+
+/// Sync any inline ARM64 `SET_GETHASH` insertions back to `LispHashTable::entries` lengths.
+pub fn sync_ht_descs_from_slice(
+    descs: &[JitHtDesc],
+    hash_tables: &mut [rucl_core::LispHashTable],
+) {
+    for (desc, ht) in descs.iter().zip(hash_tables.iter_mut()) {
+        let new_len = desc.entries_len as usize;
+        let entries = ht.entries_vec_mut();
+        if new_len > entries.len() && new_len <= entries.capacity() {
+            // SAFETY: Inline ARM64 `SET_GETHASH` initialized `entries[old_len..new_len]`
+            // with valid `(hash, key, val)` `HtEntry` structs before incrementing `desc.entries_len`.
+            unsafe {
+                entries.set_len(new_len);
+            }
+        }
+    }
 }
 
 /// Flat 32-byte mirror of simple `NativeClosure` variants for inline ARM64 JIT dispatch.
@@ -1861,6 +1945,9 @@ impl JitRuntimeCtx {
             native_closures_len: 0,
             native_closures_pad: 0,
             mv_val1: 0,
+            ht_descs_ptr: std::ptr::null_mut(),
+            ht_descs_len: 0,
+            ht_descs_pad: 0,
         }
     }
 
@@ -1942,6 +2029,13 @@ impl JitRuntimeCtx {
     pub fn set_inst_descs(&mut self, descs: &[JitInstDesc]) {
         self.inst_descs_len = descs.len().min(u32::MAX as usize) as u32;
         self.inst_descs_ptr = descs.as_ptr();
+    }
+
+    /// Expose flat `JitHtDesc` slice to Tier-2 ARM64 JIT (`GETHASH`, `SET_GETHASH`).
+    #[inline]
+    pub fn set_ht_descs(&mut self, descs: &mut [JitHtDesc]) {
+        self.ht_descs_len = descs.len().min(u32::MAX as usize) as u32;
+        self.ht_descs_ptr = descs.as_mut_ptr();
     }
 
     /// Flush any native JIT bump-allocated conses and floats back into VM heap vectors.
@@ -2475,7 +2569,7 @@ mod tests {
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_GLOBAL));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_GLOBAL_FN));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GETHASH));
-        assert!(!host_op::may_reallocate_jit_ctx(host_op::SET_GETHASH));
+        assert!(host_op::may_reallocate_jit_ctx(host_op::SET_GETHASH));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::GET_CELL));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::AREF));
         assert!(!host_op::may_reallocate_jit_ctx(host_op::CONCAT_STR));
