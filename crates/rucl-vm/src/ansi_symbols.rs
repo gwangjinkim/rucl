@@ -5585,12 +5585,58 @@ impl Vm {
             }
         });
         // Trigonometric, Hyperbolic, Bitwise, Complex, and Float-Rounding Math Builtins
-        self.def_builtin("TAN", |vm, args| vm.eval_unary_float_math(args, "TAN", f64::tan));
+        self.def_builtin("TAN", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TAN requires 1 argument", Value::NIL));
+            }
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.tan(), is_double));
+            }
+            let sr = a.sin() * b.cosh();
+            let si = a.cos() * b.sinh();
+            let cr = a.cos() * b.cosh();
+            let ci = -a.sin() * b.sinh();
+            let denom = cr * cr + ci * ci;
+            Ok(vm.alloc_complex_prec((sr * cr + si * ci) / denom, (si * cr - sr * ci) / denom, is_double))
+        });
         self.def_builtin("ASIN", |vm, args| vm.eval_unary_float_math(args, "ASIN", f64::asin));
         self.def_builtin("ACOS", |vm, args| vm.eval_unary_float_math(args, "ACOS", f64::acos));
-        self.def_builtin("SINH", |vm, args| vm.eval_unary_float_math(args, "SINH", f64::sinh));
-        self.def_builtin("COSH", |vm, args| vm.eval_unary_float_math(args, "COSH", f64::cosh));
-        self.def_builtin("TANH", |vm, args| vm.eval_unary_float_math(args, "TANH", f64::tanh));
+        self.def_builtin("SINH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "SINH requires 1 argument", Value::NIL));
+            }
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.sinh(), is_double));
+            }
+            Ok(vm.alloc_complex_prec(a.sinh() * b.cos(), a.cosh() * b.sin(), is_double))
+        });
+        self.def_builtin("COSH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "COSH requires 1 argument", Value::NIL));
+            }
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.cosh(), is_double));
+            }
+            Ok(vm.alloc_complex_prec(a.cosh() * b.cos(), a.sinh() * b.sin(), is_double))
+        });
+        self.def_builtin("TANH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "TANH requires 1 argument", Value::NIL));
+            }
+            let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(a.tanh(), is_double));
+            }
+            let sr = a.sinh() * b.cos();
+            let si = a.cosh() * b.sin();
+            let cr = a.cosh() * b.cos();
+            let ci = a.sinh() * b.sin();
+            let denom = cr * cr + ci * ci;
+            Ok(vm.alloc_complex_prec((sr * cr + si * ci) / denom, (si * cr - sr * ci) / denom, is_double))
+        });
         self.def_builtin("ASINH", |vm, args| vm.eval_unary_float_math(args, "ASINH", f64::asinh));
         self.def_builtin("ACOSH", |vm, args| vm.eval_unary_float_math(args, "ACOSH", f64::acosh));
         self.def_builtin("ATANH", |vm, args| vm.eval_unary_float_math(args, "ATANH", f64::atanh));
@@ -5823,6 +5869,18 @@ impl Vm {
                             .iter()
                             .zip(sb.iter())
                             .all(|(&va, &vb)| equalp_vals(vm, va, vb));
+                }
+                if let (Some((9, ht_a)), Some((9, ht_b))) = (a.as_vector(), b.as_vector()) {
+                    let ta = &vm.heap.hash_tables[ht_a as usize];
+                    let tb = &vm.heap.hash_tables[ht_b as usize];
+                    if ta.test != tb.test || ta.len() != tb.len() {
+                        return false;
+                    }
+                    return ta.iter().all(|(k, va)| {
+                        vm.heap
+                            .hash_table_get(ht_b as usize, k)
+                            .is_some_and(|vb| equalp_vals(vm, va, vb))
+                    });
                 }
                 if let (Some((5, idx_a)), Some((5, idx_b))) = (a.as_vector(), b.as_vector()) {
                     let len_a = vm.heap.vector_active_len(a).unwrap_or(0);
