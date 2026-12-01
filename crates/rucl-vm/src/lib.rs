@@ -933,6 +933,10 @@ pub struct Vm {
     pub(crate) string_stream_modes: HashMap<u32, u8>,
     /// File-backed stream metadata (`stream_idx -> (resolved_path, write_on_close)`).
     pub(crate) file_streams: HashMap<u32, (std::path::PathBuf, bool)>,
+    /// Binary file stream element type `(signed, width_bits)` keyed by stream vector index.
+    pub(crate) file_stream_elem_types: HashMap<u32, (bool, u32)>,
+    /// File streams with unflushed in-memory writes (needed for `:DIRECTION :IO` `FILE-POSITION`).
+    pub(crate) file_stream_dirty: std::collections::HashSet<u32>,
     /// Original pathname designator passed to `OPEN` / `WITH-OPEN-FILE` (`stream_idx -> Pathname Value`).
     pub(crate) file_stream_pathnames: HashMap<u32, Value>,
     /// Explicitly closed compound/other stream values (`Value.0`).
@@ -1141,6 +1145,8 @@ impl Vm {
             active_go_tags: Vec::new(),
             string_stream_modes: HashMap::new(),
             file_streams: HashMap::new(),
+            file_stream_elem_types: HashMap::new(),
+            file_stream_dirty: std::collections::HashSet::new(),
             file_stream_pathnames: HashMap::new(),
             closed_streams: std::collections::HashSet::new(),
             changed_instance_classes: HashMap::new(),
@@ -2158,6 +2164,9 @@ impl Vm {
             && let Some(SpecializedVector::String(buf)) = self.heap.vectors.get_mut(s_idx as usize)
         {
             buf.push_str(s);
+            if self.file_streams.contains_key(&s_idx) {
+                self.file_stream_dirty.insert(s_idx);
+            }
             return;
         }
         self.stdout_capture.push_str(s);
@@ -7803,7 +7812,7 @@ impl Vm {
         let default_pred_sym = intern_sym_id(self, &format!("{struct_name}-P"));
         let default_copier_sym = intern_sym_id(self, &format!("COPY-{struct_name}"));
 
-        let mut conc_name = format!("{struct_name}-");
+        let mut conc_name: Option<String> = Some(format!("{struct_name}-"));
         let mut constructors: Vec<(SymbolId, Option<Value>)> = Vec::new();
         let mut saw_constructor_opt = false;
         let mut predicate: Option<SymbolId> = Some(default_pred_sym);
@@ -7813,7 +7822,7 @@ impl Vm {
         for opt in option_vals {
             if let Some(s) = opt.as_symbol_raw() {
                 match self.heap.symbols.name(SymbolId(s)) {
-                    "CONC-NAME" => conc_name.clear(),
+                    "CONC-NAME" => conc_name = None,
                     "CONSTRUCTOR" => {
                         saw_constructor_opt = true;
                         constructors.push((default_ctor_sym, None));
@@ -7833,9 +7842,9 @@ impl Vm {
                 match self.heap.symbols.name(SymbolId(kw_raw)) {
                     "CONC-NAME" => {
                         conc_name = match opt_parts.get(1).copied() {
-                            None => String::new(),
-                            Some(v) if v.is_nil() => String::new(),
-                            Some(v) => self.designator_str(v),
+                            None => None,
+                            Some(v) if v.is_nil() => None,
+                            Some(v) => Some(self.designator_str(v)),
                         };
                     }
                     "CONSTRUCTOR" => {
@@ -8045,9 +8054,14 @@ impl Vm {
         // 4. Accessors `<CONC-NAME><SLOT>` (and SETF registration for mutable slots)
         let slot_ref_sym = self.heap.symbols.intern_cl("RUCL-SLOT-REF");
         for (slot_idx, &(slot_sym, _, read_only)) in parsed_slots.iter().enumerate() {
-            let slot_name = self.heap.symbols.name(slot_sym).to_string();
-            let acc_name = format!("{conc_name}{slot_name}");
-            let acc_sym = intern_sym_id(self, &acc_name);
+            let acc_sym = match &conc_name {
+                None => slot_sym,
+                Some(prefix) => {
+                    let slot_name = self.heap.symbols.name(slot_sym).to_string();
+                    let acc_name = format!("{prefix}{slot_name}");
+                    intern_sym_id(self, &acc_name)
+                }
+            };
             self.accessor_slots.insert(acc_sym, slot_sym);
             self.struct_predicates.remove(&acc_sym);
             self.struct_accessors
@@ -20875,6 +20889,17 @@ impl Vm {
             if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
                 return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to ADJUST-ARRAY", Value::NIL));
             }
+            vm.validate_keyword_args(
+                &args[2..],
+                &[
+                    "ELEMENT-TYPE",
+                    "INITIAL-ELEMENT",
+                    "INITIAL-CONTENTS",
+                    "FILL-POINTER",
+                    "DISPLACED-TO",
+                    "DISPLACED-INDEX-OFFSET",
+                ],
+            )?;
             let arr = args[0];
             let dim_arg = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
             let new_len = if let Some(n) = dim_arg.as_fixnum() {

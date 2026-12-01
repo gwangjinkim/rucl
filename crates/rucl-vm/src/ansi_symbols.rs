@@ -3491,13 +3491,8 @@ impl Vm {
             }
             if let Some((1, idx)) = s.as_vector() {
                 let prev = vm.string_stream_modes.insert(idx, 3);
-                if prev != Some(3)
-                    && let Some((path, write_on_close)) = vm.file_streams.get(&idx).cloned()
-                    && write_on_close
-                    && let Some(rucl_core::SpecializedVector::String(content)) =
-                        vm.heap.vectors.get(idx as usize)
-                {
-                    let _ = std::fs::write(&path, content);
+                if prev != Some(3) {
+                    vm.flush_file_stream(idx);
                 }
                 return Ok(if prev == Some(3) { Value::NIL } else { Value::T });
             }
@@ -3575,6 +3570,15 @@ impl Vm {
             {
                 let ubyte = vm.heap.symbols.intern_cl("UNSIGNED-BYTE");
                 return Ok(vm.heap.list(&[ubyte, Value::from_fixnum(8)]));
+            }
+            if let Some((1, idx)) = args[0].as_vector()
+                && let Some(&(signed, bits)) = vm.file_stream_elem_types.get(&idx)
+            {
+                let sym = vm
+                    .heap
+                    .symbols
+                    .intern_cl(if signed { "SIGNED-BYTE" } else { "UNSIGNED-BYTE" });
+                return Ok(vm.heap.list(&[sym, Value::from_fixnum(i64::from(bits))]));
             }
             Ok(vm.heap.symbols.intern_cl("CHARACTER"))
         });
@@ -3771,11 +3775,9 @@ impl Vm {
                 }
             }
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
-                && let rucl_core::SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
-                && let Some(ch) = buf.chars().next()
+                && let Some(val) = vm.read_binary_int_from_stream(s_idx)
             {
-                buf.drain(..ch.len_utf8());
-                return Ok(Value::from_fixnum(i64::from(ch as u32 & 0xFF)));
+                return Ok(val);
             }
             if eof_error_p {
                 Err(vm.make_error("END-OF-FILE", "End of file in READ-BYTE", stream_val))
@@ -3787,7 +3789,11 @@ impl Vm {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "WRITE-BYTE requires 2 arguments", Value::NIL));
             }
-            let Some(byte) = args[0].as_fixnum() else {
+            let int_val = if let Some(n) = args[0].as_fixnum() {
+                rucl_core::BigInt::from_i64(n)
+            } else if let Some(bi) = vm.heap.get_bigint(args[0]) {
+                bi.clone()
+            } else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected INTEGER in WRITE-BYTE", args[0]));
             };
             if !vm.is_stream_value(args[1]) || !vm.is_output_stream(args[1]) {
@@ -3795,11 +3801,14 @@ impl Vm {
             }
             let target = vm.resolve_stream_target(args[1], true);
             if target.as_instance().is_some() {
+                let low_byte = (int_val.to_i64().unwrap_or(0) & 0xFF) as u8;
                 if vm.is_fd_stream(target) {
-                    let _ = vm.fd_stream_write_byte(target, (byte & 0xFF) as u8)?;
+                    let _ = vm.fd_stream_write_byte(target, low_byte)?;
                 } else if vm.is_gray_stream(target) {
-                    vm.gray_write_byte(target, byte)?;
+                    vm.gray_write_byte(target, int_val.to_i64().unwrap_or(0))?;
                 }
+            } else if let Some((1, idx)) = target.as_vector() {
+                vm.write_binary_int_to_stream(idx, args[0])?;
             }
             Ok(args[0])
         });
@@ -8266,6 +8275,115 @@ impl Vm {
         Ok(qv)
     }
 
+    fn read_binary_int_from_stream(&mut self, s_idx: usize) -> Option<Value> {
+        let (signed, bits) = self
+            .file_stream_elem_types
+            .get(&(s_idx as u32))
+            .copied()
+            .unwrap_or((false, 8));
+        let nbytes = (bits.div_ceil(8).max(1)) as usize;
+        let mut raw = Vec::with_capacity(nbytes);
+        if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+            let mut drain_len = 0usize;
+            for ch in buf.chars().take(nbytes) {
+                raw.push((ch as u32 & 0xFF) as u8);
+                drain_len += ch.len_utf8();
+            }
+            if raw.len() == nbytes {
+                buf.drain(..drain_len);
+            } else {
+                raw.clear();
+            }
+        }
+        if raw.len() != nbytes {
+            return None;
+        }
+        if nbytes <= 8 {
+            let mut acc: u64 = 0;
+            for &b in &raw {
+                acc = (acc << 8) | u64::from(b);
+            }
+            if signed {
+                let shift = 64 - (nbytes * 8);
+                let sval = ((acc << shift) as i64) >> shift;
+                if (Value::MOST_NEGATIVE_FIXNUM..=Value::MOST_POSITIVE_FIXNUM).contains(&sval) {
+                    return Some(Value::from_fixnum(sval));
+                }
+                return Some(self.heap.alloc_bigint(rucl_core::BigInt::from_i64(sval)));
+            }
+            if acc <= Value::MOST_POSITIVE_FIXNUM as u64 {
+                return Some(Value::from_fixnum(acc as i64));
+            }
+            return Some(self.heap.alloc_bigint(rucl_core::BigInt::from_u64(acc)));
+        }
+        let mut bi = rucl_core::BigInt::from_i64(0);
+        for &b in &raw {
+            bi = bi
+                .shl_bits(8)
+                .add(&rucl_core::BigInt::from_i64(i64::from(b)));
+        }
+        if signed && (raw[0] & 0x80) != 0 {
+            let modulus = rucl_core::BigInt::from_i64(1).shl_bits((nbytes * 8) as u32);
+            bi = bi.sub(&modulus);
+        }
+        Some(self.heap.alloc_bigint(bi))
+    }
+
+    fn write_binary_int_to_stream(
+        &mut self,
+        idx: u32,
+        val: Value,
+    ) -> Result<(), crate::ControlSignal> {
+        let int_val = if let Some(n) = val.as_fixnum() {
+            rucl_core::BigInt::from_i64(n)
+        } else if let Some(bi) = self.heap.get_bigint(val) {
+            bi.clone()
+        } else {
+            return Err(self.make_error("TYPE-ERROR", "Expected INTEGER for binary stream", val));
+        };
+        let (_signed, bits) = self
+            .file_stream_elem_types
+            .get(&idx)
+            .copied()
+            .unwrap_or((false, 8));
+        let nbytes = (bits.div_ceil(8).max(1)) as usize;
+        let mut bytes = vec![0u8; nbytes];
+        if nbytes <= 8
+            && let Some(v) = int_val.to_i64()
+        {
+            let u = v as u64;
+            for (i, slot) in bytes.iter_mut().enumerate() {
+                let shift = (nbytes - 1 - i) * 8;
+                *slot = ((u >> shift) & 0xFF) as u8;
+            }
+        } else {
+            let mut v = if int_val.is_negative() {
+                rucl_core::BigInt::from_i64(1)
+                    .shl_bits((nbytes * 8) as u32)
+                    .add(&int_val)
+            } else {
+                int_val
+            };
+            let mask255 = rucl_core::BigInt::from_i64(0xFF);
+            for i in (0..nbytes).rev() {
+                let lo = v.bitand(&mask255).to_i64().unwrap_or(0) as u8;
+                bytes[i] = lo;
+                v = v.shr_bits(8);
+            }
+        }
+        if let Some(rucl_core::SpecializedVector::String(buf)) =
+            self.heap.vectors.get_mut(idx as usize)
+        {
+            for b in bytes {
+                buf.push(char::from(b));
+            }
+            if self.file_streams.contains_key(&idx) {
+                self.file_stream_dirty.insert(idx);
+            }
+        }
+        Ok(())
+    }
+
     fn eval_write_sequence(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
         if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
             return Err(self.make_error(
@@ -8274,6 +8392,7 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        self.validate_keyword_args(&args[2..], &["START", "END"])?;
         let seq = args[0];
         let stream = args[1];
         if !self.is_stream_value(stream) || !self.is_output_stream(stream) {
@@ -8283,13 +8402,22 @@ impl Vm {
         let mut end_val: Option<Value> = None;
         for pair in args[2..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "START" => start_val = Some(pair[1]),
-                "END" => end_val = Some(pair[1]),
+                "START" if start_val.is_none() => start_val = Some(pair[1]),
+                "END" if end_val.is_none() => end_val = Some(pair[1]),
                 _ => {}
             }
         }
         let elems = self.sequence_elements(seq)?;
         let (start, end) = self.parse_seq_bounds(elems.len(), start_val, end_val, seq)?;
+        let target = self.resolve_stream_target(stream, true);
+        if let Some((1, idx)) = target.as_vector()
+            && self.file_stream_elem_types.contains_key(&idx)
+        {
+            for &v in &elems[start..end] {
+                self.write_binary_int_to_stream(idx, v)?;
+            }
+            return Ok(seq);
+        }
         let mut out = String::new();
         for &v in &elems[start..end] {
             if let Some(ch) = v.as_char() {
@@ -8310,14 +8438,15 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        self.validate_keyword_args(&args[2..], &["START", "END"])?;
         let seq = args[0];
         let stream = args[1];
         let mut start_val: Option<Value> = None;
         let mut end_val: Option<Value> = None;
         for pair in args[2..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "START" => start_val = Some(pair[1]),
-                "END" => end_val = Some(pair[1]),
+                "START" if start_val.is_none() => start_val = Some(pair[1]),
+                "END" if end_val.is_none() => end_val = Some(pair[1]),
                 _ => {}
             }
         }
@@ -8327,17 +8456,29 @@ impl Vm {
         let Some(s_idx) = s_idx else {
             return Ok(Value::from_fixnum(start as i64));
         };
-        let mut read_chars = Vec::new();
-        if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
-            let need = end - start;
-            let mut drain_bytes = 0usize;
-            for ch in buf.chars().take(need) {
-                read_chars.push(ch);
-                drain_bytes += ch.len_utf8();
+        let need = end - start;
+        let read_vals: Vec<Value> = if self.file_stream_elem_types.contains_key(&(s_idx as u32)) {
+            let mut vals = Vec::with_capacity(need);
+            for _ in 0..need {
+                match self.read_binary_int_from_stream(s_idx) {
+                    Some(v) => vals.push(v),
+                    None => break,
+                }
             }
-            buf.drain(..drain_bytes);
-        }
-        let count = read_chars.len();
+            vals
+        } else {
+            let mut vals = Vec::with_capacity(need);
+            if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+                let mut drain_bytes = 0usize;
+                for ch in buf.chars().take(need) {
+                    vals.push(Value::from_char(ch));
+                    drain_bytes += ch.len_utf8();
+                }
+                buf.drain(..drain_bytes);
+            }
+            vals
+        };
+        let count = read_vals.len();
         if seq.is_list() {
             let mut cur = seq;
             let mut idx = 0usize;
@@ -8345,16 +8486,14 @@ impl Vm {
                 && let Some(cid) = cur.as_cons()
             {
                 if idx >= start {
-                    self.heap
-                        .conses
-                        .set_car(cid, Value::from_char(read_chars[idx - start]));
+                    self.heap.conses.set_car(cid, read_vals[idx - start]);
                 }
                 cur = self.heap.conses.cdr(cid);
                 idx += 1;
             }
         } else {
-            for (offset, ch) in read_chars.into_iter().enumerate() {
-                let _ = self.write_array_elem(seq, start + offset, Value::from_char(ch), seq);
+            for (offset, val) in read_vals.into_iter().enumerate() {
+                let _ = self.write_array_elem(seq, start + offset, val, seq);
             }
         }
         Ok(Value::from_fixnum((start + count) as i64))
@@ -8597,6 +8736,83 @@ impl Vm {
         Ok(self.pathname_to_namestring(phys).unwrap_or_default())
     }
 
+    pub(crate) fn flush_file_stream(&mut self, idx: u32) {
+        self.file_stream_dirty.remove(&idx);
+        if let Some((path, write_on_close)) = self.file_streams.get(&idx).cloned()
+            && write_on_close
+            && let Some(rucl_core::SpecializedVector::String(content)) =
+                self.heap.vectors.get(idx as usize)
+        {
+            if self.file_stream_elem_types.contains_key(&idx) {
+                let raw: Vec<u8> = content.chars().map(|c| (c as u32 & 0xFF) as u8).collect();
+                let _ = std::fs::write(&path, raw);
+            } else {
+                let _ = std::fs::write(&path, content);
+            }
+        }
+    }
+
+    fn parse_binary_stream_element_type(&self, spec: Value) -> Option<(bool, u32)> {
+        if let Some(sr) = spec.as_symbol_raw() {
+            return match self.heap.symbols.name(SymbolId(sr)) {
+                "BIT" | "UNSIGNED-BYTE" => Some((false, 8)),
+                "SIGNED-BYTE" => Some((true, 8)),
+                _ => None,
+            };
+        }
+        if let Ok(parts) = self.heap.list_to_vec(spec)
+            && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+        {
+            let name = self.heap.symbols.name(SymbolId(h));
+            match name {
+                "UNSIGNED-BYTE" => {
+                    let bits = parts
+                        .get(1)
+                        .and_then(|v| v.as_fixnum())
+                        .filter(|&n| n > 0)
+                        .map_or(8u32, |n| (n as u32).div_ceil(8) * 8);
+                    return Some((false, bits));
+                }
+                "SIGNED-BYTE" => {
+                    let bits = parts
+                        .get(1)
+                        .and_then(|v| v.as_fixnum())
+                        .filter(|&n| n > 0)
+                        .map_or(8u32, |n| (n as u32).div_ceil(8) * 8);
+                    return Some((true, bits));
+                }
+                "MOD" => {
+                    if let Some(n) = parts.get(1).and_then(|v| v.as_fixnum())
+                        && n > 0
+                    {
+                        let bits = (64 - (n as u64 - 1).leading_zeros()).max(1).div_ceil(8) * 8;
+                        return Some((false, bits));
+                    }
+                    return Some((false, 8));
+                }
+                "INTEGER" => {
+                    if let Some((Some(lo), Some(hi))) = self.type_spec_int_interval(spec) {
+                        let signed = lo.is_negative();
+                        let max_mag = if signed {
+                            let lo_abs = lo.abs().sub(&rucl_core::BigInt::from_i64(1));
+                            if lo_abs > hi { lo_abs } else { hi }
+                        } else {
+                            hi
+                        };
+                        let mut bits = max_mag.bit_length().max(1);
+                        if signed {
+                            bits += 1;
+                        }
+                        return Some((signed, bits.div_ceil(8) * 8));
+                    }
+                    return Some((true, 64));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
         if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
             return Err(self.make_error(
@@ -8628,7 +8844,7 @@ impl Vm {
         let mut direction_opt: Option<String> = None;
         let mut if_exists: Option<String> = None;
         let mut if_dne: Option<String> = None;
-        let mut is_binary: Option<bool> = None;
+        let mut elem_type_opt: Option<Value> = None;
         let mut ext_fmt: Option<Value> = None;
         for pair in args[1..].as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
@@ -8649,13 +8865,8 @@ impl Vm {
                         if_dne = Some(self.designator_str(pair[1]));
                     }
                 }
-                "ELEMENT-TYPE" if is_binary.is_none() => {
-                    let s = self.heap.prin1(pair[1]);
-                    is_binary = Some(
-                        s.contains("UNSIGNED-BYTE")
-                            || s.contains("SIGNED-BYTE")
-                            || s.contains("BIT"),
-                    );
+                "ELEMENT-TYPE" if elem_type_opt.is_none() => {
+                    elem_type_opt = Some(pair[1]);
                 }
                 "EXTERNAL-FORMAT" if ext_fmt.is_none() => {
                     ext_fmt = Some(pair[1]);
@@ -8663,6 +8874,8 @@ impl Vm {
                 _ => {}
             }
         }
+        let bin_elem_type = elem_type_opt.and_then(|et| self.parse_binary_stream_element_type(et));
+        let is_binary = bin_elem_type.is_some();
         if let Some(ef) = ext_fmt {
             let ef_name = ef
                 .as_symbol_raw()
@@ -8679,7 +8892,6 @@ impl Vm {
             }
         }
         let direction = direction_opt.unwrap_or_else(|| "INPUT".to_string());
-        let is_binary = is_binary.unwrap_or(false);
         if !matches!(direction.as_str(), "INPUT" | "OUTPUT" | "IO" | "PROBE") {
             return Err(self.make_error("TYPE-ERROR", "Invalid :DIRECTION in OPEN", args[0]));
         }
@@ -8721,6 +8933,9 @@ impl Vm {
                 self.string_stream_modes.insert(idx, 3);
                 self.file_streams.insert(idx, (resolved, false));
                 self.file_stream_pathnames.insert(idx, orig_pn);
+                if let Some(bt) = bin_elem_type {
+                    self.file_stream_elem_types.insert(idx, bt);
+                }
                 return Ok(Value::from_vector(1, idx));
             }
             if eff_dne == "CREATE" {
@@ -8734,6 +8949,9 @@ impl Vm {
                 self.string_stream_modes.insert(idx, 3);
                 self.file_streams.insert(idx, (resolved, false));
                 self.file_stream_pathnames.insert(idx, orig_pn);
+                if let Some(bt) = bin_elem_type {
+                    self.file_stream_elem_types.insert(idx, bt);
+                }
                 return Ok(Value::from_vector(1, idx));
             }
             if eff_dne == "ERROR" {
@@ -8766,6 +8984,9 @@ impl Vm {
             self.string_stream_modes.insert(idx, 1);
             self.file_streams.insert(idx, (resolved, false));
             self.file_stream_pathnames.insert(idx, orig_pn);
+            if let Some(bt) = bin_elem_type {
+                self.file_stream_elem_types.insert(idx, bt);
+            }
             return Ok(Value::from_vector(1, idx));
         }
 
@@ -8809,6 +9030,9 @@ impl Vm {
         self.string_stream_modes.insert(idx, mode);
         self.file_streams.insert(idx, (resolved, true));
         self.file_stream_pathnames.insert(idx, orig_pn);
+        if let Some(bt) = bin_elem_type {
+            self.file_stream_elem_types.insert(idx, bt);
+        }
         Ok(Value::from_vector(1, idx))
     }
 
@@ -8867,11 +9091,19 @@ impl Vm {
         if let Some((ref path, _)) = file_meta
             && (mode == 1 || mode == 4)
         {
+            if mode == 4 && self.file_stream_dirty.contains(&idx) {
+                self.flush_file_stream(idx);
+            }
+            let is_bin = self.file_stream_elem_types.contains_key(&idx);
             let bytes = std::fs::read(path)
                 .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), stream))?;
-            let full = match String::from_utf8(bytes.clone()) {
-                Ok(t) => t,
-                Err(_) => bytes.into_iter().map(char::from).collect(),
+            let full: String = if is_bin {
+                bytes.into_iter().map(char::from).collect()
+            } else {
+                match String::from_utf8(bytes.clone()) {
+                    Ok(t) => t,
+                    Err(_) => bytes.into_iter().map(char::from).collect(),
+                }
             };
             let rem = match target_opt {
                 None => String::new(),
