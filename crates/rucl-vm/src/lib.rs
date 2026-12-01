@@ -915,6 +915,7 @@ pub struct Vm {
     pub(crate) jit_vec_fps: Vec<i32>,
     /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
+    pub(crate) jit_ht_descs: Vec<rucl_jit::JitHtDesc>,
     /// Reusable entry buffer for `CL:MAPHASH` to avoid heap allocations per call.
     pub(crate) maphash_scratch: Vec<(Value, Value)>,
     /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
@@ -1124,6 +1125,7 @@ impl Vm {
             jit_vec_descs: Vec::new(),
             jit_vec_fps: Vec::new(),
             jit_inst_descs: Vec::new(),
+            jit_ht_descs: Vec::new(),
             maphash_scratch: Vec::new(),
             struct_accessors: HashMap::new(),
             struct_predicates: HashMap::new(),

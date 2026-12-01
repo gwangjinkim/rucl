@@ -8282,6 +8282,9 @@ impl Vm {
             let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
             ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
         }
+        if !self.jit_ht_descs.is_empty() {
+            rucl_jit::sync_ht_descs_from_slice(&self.jit_ht_descs, &mut self.heap.hash_tables);
+        }
         while self.jit_dyn_saves.len() > dyn_mark {
             let (sym, old_val) = self.jit_dyn_saves.pop().unwrap();
             self.heap.symbols.get_mut(sym).value = old_val;
@@ -9399,6 +9402,9 @@ impl JitHost for Vm {
             let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
             ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
         }
+        if !self.jit_ht_descs.is_empty() {
+            rucl_jit::sync_ht_descs_from_slice(&self.jit_ht_descs, &mut self.heap.hash_tables);
+        }
         if ctx.mv_active == 0 {
             self.clear_stale_mv();
         } else if ctx.mv_active == 2 && host_op::consumes_mv(op_kind) {
@@ -9456,6 +9462,13 @@ impl Vm {
             sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
         }
         ctx.set_inst_descs(&self.jit_inst_descs);
+        if !self.heap.hash_tables.is_empty() {
+            rucl_jit::fill_ht_descs(&mut self.jit_ht_descs, &mut self.heap.hash_tables);
+            ctx.set_ht_descs(&mut self.jit_ht_descs);
+        } else {
+            self.jit_ht_descs.clear();
+            ctx.set_ht_descs(&mut []);
+        }
         ctx.set_jit_arities(&self.jit_arities);
         if self.jit_closure_bcs.len() < self.closures.len() {
             let start = self.jit_closure_bcs.len();

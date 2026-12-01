@@ -609,6 +609,7 @@ pub enum HashTest {
     Equalp,
 }
 
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HtEntry {
     pub hash: u64,
@@ -677,6 +678,21 @@ impl LispHashTable {
     #[inline]
     pub fn entries_mut(&mut self) -> &mut [HtEntry] {
         &mut self.entries
+    }
+
+    #[inline]
+    pub fn entries_vec_mut(&mut self) -> &mut Vec<HtEntry> {
+        &mut self.entries
+    }
+
+    #[inline]
+    pub fn buckets_slice_mut(&mut self) -> &mut [u32] {
+        &mut self.buckets
+    }
+
+    #[inline]
+    pub const fn tombstones(&self) -> usize {
+        self.tombstones
     }
 
     pub fn rehash_existing(&mut self) {
