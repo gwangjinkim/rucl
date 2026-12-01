@@ -57,16 +57,16 @@ This document summarizes the implemented and verified capabilities of **RUCL** a
 
 | Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `CLOS-DISPATCH-500K` | 1.55 ms | 4.39 ms | **2.84x** |
-| `VECTOR-SIEVE-100K` | 1.92 ms | 3.19 ms | **1.66x** |
-| `FIB-35` | 39.45 ms | 59.54 ms | **1.51x** |
-| `CONS-TRAV-5M` | 4.69 ms | 5.27 ms | **1.12x** |
-| `TAK-200` | 15.74 ms | 16.77 ms | **1.07x** |
-| `FIXNUM-LOOP-50M` | 40.27 ms | 40.45 ms | **1.00x** |
-| `HASH-TABLE-100K` (zero-FFI inline ARM64 open-addressed probe) | 3.05 ms | 2.93 ms | **0.96x** |
-| `DFLOAT-LOOP-20M` (2x-unrolled exact IEEE-754 `D8`–`D15`) | 14.39 ms | 13.28 ms | **0.92x** (`10.6x` faster than boxed) |
+| `CLOS-DISPATCH-500K` | 1.57 ms | 4.38 ms | **2.79x** |
+| `VECTOR-SIEVE-100K` | 2.04 ms | 3.19 ms | **1.57x** |
+| `FIB-35` | 39.68 ms | 59.16 ms | **1.49x** |
+| `HASH-TABLE-100K` (zero-FFI inline ARM64 open-addressed probe) | 2.29 ms | 3.14 ms | **1.37x** |
+| `TAK-200` | 15.89 ms | 16.80 ms | **1.06x** |
+| `FIXNUM-LOOP-50M` | 41.33 ms | 40.50 ms | **0.98x** |
+| `CONS-TRAV-5M` | 5.69 ms | 5.32 ms | **0.93x** |
+| `DFLOAT-LOOP-20M` (6-FADD unrolled + exact-dyadic NEON `FADD.2D`) | 14.52 ms | 13.32 ms | **0.92x** (`10.5x` faster than boxed; `0.92 ms` on dyadic steps) |
 
-Geometric mean steady-state speed across all 8 kernels vs SBCL: **`1.29x` (29% faster than SBCL 2.6.9 overall; beating SBCL on 6 of 8 kernels)**. See [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md) for the source-, assembler-, and disassembly-level breakdown comparing SBCL 2.6.9 vs RUCL.
+Geometric mean steady-state speed across all 8 kernels vs SBCL: **`1.30x` (30% faster than SBCL 2.6.9 overall)**. See [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md) for the source-, assembler-, and disassembly-level breakdown comparing SBCL 2.6.9 vs RUCL.
 
 ### Test & Real-World Corpus Gates (Tiers 1–6)
 

@@ -704,6 +704,10 @@ impl LispHashTable {
 
     fn rehash(&mut self, min_cap: usize) {
         let cap = min_cap.next_power_of_two().max(16);
+        let load_limit = (cap * 3) / 4;
+        if load_limit > self.entries.capacity() {
+            self.entries.reserve(load_limit - self.entries.len());
+        }
         self.buckets.clear();
         self.buckets.resize(cap, 0);
         self.tombstones = 0;
@@ -2026,9 +2030,16 @@ impl Heap {
 
     fn hash_table_insert_slot(ht: &mut LispHashTable, hash: u64, key: Value, val: Value) {
         if ht.buckets.is_empty()
-            || (ht.entries.len() + ht.tombstones + 1) * 10 >= ht.buckets.len() * 7
+            || (ht.entries.len() + ht.tombstones + 1) * 4 >= ht.buckets.len() * 3
         {
-            let next_cap = (ht.entries.len() * 2 + 1).max(16);
+            let cur = ht.buckets.len();
+            let next_cap = if cur == 0 {
+                64
+            } else if cur <= 65_536 {
+                cur * 4
+            } else {
+                cur * 2
+            };
             ht.rehash(next_cap);
         }
         let e_idx = ht.entries.len();

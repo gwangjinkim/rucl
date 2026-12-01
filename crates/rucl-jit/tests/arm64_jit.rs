@@ -3208,4 +3208,87 @@ fn jit_sbcl_arm64_fcsel_fneg_fmov_imm_literal_pool_and_tbnz() {
         ),
         Some(Value::from_fixnum(22))
     );
+
+    // 3. Exact-dyadic NEON FADD.2D vs non-dyadic sequential fallback bit-exactness check
+    // Program matching SS-DOUBLE-FLOAT-LOOP (`SetLocal(1); TrimLocals(5); Pop`)
+    let alt_prog = JitProgram {
+        arity: 1,
+        ops: vec![
+            JitOp::Const(c_zero),               // 0: acc = 0.0
+            JitOp::Const(c_step),               // 1: step
+            JitOp::GetLocal(0),                 // 2: n
+            JitOp::Const(Value::from_fixnum(0)), // 3: i = 0
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs: 4,
+                rhs: 3,
+                target: 6,
+            },                                  // 4
+            JitOp::Jump(26),                    // 5
+            JitOp::GetLocal(4),                 // 6: i
+            JitOp::Const(Value::from_fixnum(1)), // 7: 1
+            JitOp::Logand2,                     // 8
+            JitOp::Zerop,                       // 9
+            JitOp::JumpIfNil(13),               // 10
+            JitOp::GetLocal(2),                 // 11: step
+            JitOp::Jump(16),                    // 12
+            JitOp::Const(Value::from_fixnum(0)), // 13: 0
+            JitOp::GetLocal(2),                 // 14: step
+            JitOp::Sub2,                        // 15: (- 0 step)
+            JitOp::GetLocal(1),                 // 16: acc
+            JitOp::Const(c_one),                // 17: 1.0
+            JitOp::GetLocal(5),                 // 18: d
+            JitOp::Add2,                        // 19
+            JitOp::Add2,                        // 20
+            JitOp::SetLocal(1),                 // 21
+            JitOp::TrimLocals(5),               // 22
+            JitOp::Pop,                         // 23
+            JitOp::AddConstAssignLocal {
+                dst: 4,
+                imm: Value::from_fixnum(1),
+            },                                  // 24
+            JitOp::Jump(4),                     // 25
+            JitOp::GetLocal(1),                 // 26
+            JitOp::TrimLocals(1),               // 27
+            JitOp::Return,                      // 28
+        ],
+    };
+
+    for (step_val, n) in [(0.125_f64, 1001_i64), (0.000_125_f64, 1001_i64), (0.1_f64, 1001_i64)] {
+        let mut f_pool = vec![0.0_f64, step_val, 1.0_f64];
+        let c = compile_jit_with_declared_and_floats(
+            &alt_prog,
+            1,
+            false,
+            &FastBuiltinIds::default(),
+            1,
+            &f_pool,
+        )
+        .expect("compile alt_prog");
+        f_pool.reserve(4);
+        let res = c
+            .call_with_heaps(
+                &[Value::from_fixnum(n)],
+                &mut nursery,
+                &old,
+                &mut total_cons,
+                &mut f_pool,
+                &[],
+            )
+            .expect("run alt_prog");
+        let (_, idx) = res.as_heap_number().unwrap();
+        let got = f_pool[idx as usize];
+        let mut expected = 0.0_f64;
+        for i in 0..n {
+            let d = if (i & 1) == 0 { step_val } else { -step_val };
+            expected += 1.0_f64 + d;
+        }
+        assert_eq!(
+            got.to_bits(),
+            expected.to_bits(),
+            "step={step_val}, n={n}: got={got} ({:#x}) != expected={expected} ({:#x})",
+            got.to_bits(),
+            expected.to_bits()
+        );
+    }
 }
