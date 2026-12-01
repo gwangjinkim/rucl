@@ -1145,6 +1145,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "DEFINE-SETF-EXPANDER"
         | "DEFSETF"
         | "DEFINE-MODIFY-MACRO"
+        | "DEFINE-SYMBOL-MACRO"
         | "DEFINE-CONSTANT"
         | "CATCH"
         | "THROW"

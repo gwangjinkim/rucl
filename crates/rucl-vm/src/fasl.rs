@@ -49,6 +49,8 @@ enum FaslVal {
     I32Vector(Vec<i32>),
     Pathname(bool, Box<[Self; 6]>),
     Package(String),
+    /// Iterative proper/improper list spine (avoids stack overflow on long quoted lists).
+    List(Vec<Self>, Box<Self>),
 }
 
 #[derive(Clone, Debug)]
@@ -357,10 +359,20 @@ fn encode_val_depth(
     if let Some(s) = vm.heap.get_str(val) {
         return Ok(FaslVal::Str(s));
     }
-    if let Some(cid) = val.as_cons() {
-        let car = encode_val_depth(vm, interner, vm.heap.conses.car(cid), depth + 1)?;
-        let cdr = encode_val_depth(vm, interner, vm.heap.conses.cdr(cid), depth + 1)?;
-        return Ok(FaslVal::Cons(Box::new(car), Box::new(cdr)));
+    if val.as_cons().is_some() {
+        let mut items = Vec::new();
+        let mut cur = val;
+        while let Some(cid) = cur.as_cons() {
+            items.push(encode_val_depth(
+                vm,
+                interner,
+                vm.heap.conses.car(cid),
+                depth + 1,
+            )?);
+            cur = vm.heap.conses.cdr(cid);
+        }
+        let tail = encode_val_depth(vm, interner, cur, depth + 1)?;
+        return Ok(FaslVal::List(items, Box::new(tail)));
     }
     if let Some((sub, v_idx)) = val.as_vector() {
         match &vm.heap.vectors[v_idx as usize] {
@@ -448,6 +460,14 @@ fn decode_val(vm: &mut Vm, syms: &[SymbolId], val: &FaslVal) -> Result<Value, St
             let a = decode_val(vm, syms, car)?;
             let b = decode_val(vm, syms, cdr)?;
             Ok(vm.heap.cons(a, b))
+        }
+        FaslVal::List(items, tail) => {
+            let mut acc = decode_val(vm, syms, tail)?;
+            for it in items.iter().rev() {
+                let a = decode_val(vm, syms, it)?;
+                acc = vm.heap.cons(a, acc);
+            }
+            Ok(acc)
         }
         FaslVal::Vector(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -1377,6 +1397,14 @@ fn write_val(w: &mut BinW, v: &FaslVal) {
             w.u8(18);
             w.str(name);
         }
+        FaslVal::List(items, tail) => {
+            w.u8(19);
+            w.u32(items.len() as u32);
+            for it in items {
+                write_val(w, it);
+            }
+            write_val(w, tail);
+        }
     }
 }
 
@@ -1450,6 +1478,15 @@ fn read_val(r: &mut BinR<'_>) -> Result<FaslVal, String> {
             FaslVal::Pathname(logical, Box::new([s0, s1, s2, s3, s4, s5]))
         }
         18 => FaslVal::Package(r.str()?),
+        19 => {
+            let n = r.u32()? as usize;
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(read_val(r)?);
+            }
+            let tail = read_val(r)?;
+            FaslVal::List(items, Box::new(tail))
+        }
         t => return Err(format!("Unknown FaslVal tag {t}")),
     })
 }

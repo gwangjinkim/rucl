@@ -534,6 +534,7 @@ pub(crate) enum SpecialOp {
     Labels,
     Macrolet,
     SymbolMacrolet,
+    DefineSymbolMacro,
     Block,
     ReturnFrom,
     Tagbody,
@@ -624,6 +625,7 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "LABELS" => SpecialOp::Labels,
         "MACROLET" => SpecialOp::Macrolet,
         "SYMBOL-MACROLET" => SpecialOp::SymbolMacrolet,
+        "DEFINE-SYMBOL-MACRO" => SpecialOp::DefineSymbolMacro,
         "BLOCK" => SpecialOp::Block,
         "RETURN-FROM" => SpecialOp::ReturnFrom,
         "TAGBODY" => SpecialOp::Tagbody,
@@ -916,6 +918,7 @@ pub struct Vm {
     /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
     pub(crate) jit_ht_descs: Vec<rucl_jit::JitHtDesc>,
+    pub(crate) global_symbol_macros: HashMap<SymbolId, Value>,
     /// Reusable entry buffer for `CL:MAPHASH` to avoid heap allocations per call.
     pub(crate) maphash_scratch: Vec<(Value, Value)>,
     /// Direct struct accessor metadata: `acc_sym -> (ClassId, slot_idx, read_only)`.
@@ -1126,6 +1129,7 @@ impl Vm {
             jit_vec_fps: Vec::new(),
             jit_inst_descs: Vec::new(),
             jit_ht_descs: Vec::new(),
+            global_symbol_macros: HashMap::new(),
             maphash_scratch: Vec::new(),
             struct_accessors: HashMap::new(),
             struct_predicates: HashMap::new(),
@@ -3833,10 +3837,14 @@ impl Vm {
         form: Value,
         env: &mut LexicalEnv,
     ) -> Result<(Value, bool), ControlSignal> {
-        if let Some(sym_raw) = form.as_symbol_raw()
-            && let Some(exp) = env.lookup_symbol_macro(SymbolId(sym_raw))
-        {
-            return Ok((exp, true));
+        if let Some(sym_raw) = form.as_symbol_raw() {
+            let sym = SymbolId(sym_raw);
+            if let Some(exp) = env
+                .lookup_symbol_macro(sym)
+                .or_else(|| self.global_symbol_macros.get(&sym).copied())
+            {
+                return Ok((exp, true));
+            }
         }
         if let Some(cid) = form.as_cons() {
             let head = self.heap.conses.car(cid);
@@ -4039,7 +4047,10 @@ impl Vm {
                     if let Some(val) = env.lookup_var(sym) {
                         return Ok(val);
                     }
-                    if let Some(exp) = env.lookup_symbol_macro(sym) {
+                    if let Some(exp) = env
+                        .lookup_symbol_macro(sym)
+                        .or_else(|| self.global_symbol_macros.get(&sym).copied())
+                    {
                         return self.eval(exp, env);
                     }
                 }
@@ -4359,6 +4370,36 @@ impl Vm {
             Some(SpecialOp::Labels) => self.eval_flet_or_labels(tail, env, true, form),
             Some(SpecialOp::Macrolet) => self.eval_macrolet(tail, env, form),
             Some(SpecialOp::SymbolMacrolet) => self.eval_symbol_macrolet(tail, env, form),
+            Some(SpecialOp::DefineSymbolMacro) => {
+                let args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|e| self.make_error("PROGRAM-ERROR", &e, form))?;
+                if args.len() != 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "DEFINE-SYMBOL-MACRO expects 2 arguments (name expansion)",
+                        form,
+                    ));
+                }
+                let Some(sym_raw) = args[0].as_symbol_raw() else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "DEFINE-SYMBOL-MACRO name must be a symbol",
+                        args[0],
+                    ));
+                };
+                let sym = SymbolId(sym_raw);
+                if self.heap.symbols.get(sym).is_special || self.heap.symbols.get(sym).is_constant {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Cannot define symbol macro for special or constant symbol",
+                        args[0],
+                    ));
+                }
+                self.global_symbol_macros.insert(sym, args[1]);
+                Ok(args[0])
+            }
             Some(SpecialOp::Block) => self.eval_block(tail, env, form),
             Some(SpecialOp::ReturnFrom) => self.eval_return_from(tail, env, form),
             Some(SpecialOp::Tagbody) => self.eval_tagbody(tail, env, form),
@@ -4913,7 +4954,13 @@ impl Vm {
                 return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
             } else {
                 let initial_buf = if exists && eff_exists == "APPEND" {
-                    std::fs::read_to_string(&resolved_path).unwrap_or_default()
+                    std::fs::read(&resolved_path)
+                        .map(|bytes| {
+                            String::from_utf8(bytes).unwrap_or_else(|e| {
+                                e.into_bytes().into_iter().map(char::from).collect()
+                            })
+                        })
+                        .unwrap_or_default()
                 } else {
                     if !exists {
                         std::fs::write(&resolved_path, b"")
@@ -4948,7 +4995,12 @@ impl Vm {
                 self.file_stream_pathnames.insert(stream_idx, orig_pn);
                 (Value::from_vector(1, stream_idx), Some(stream_idx))
             } else {
-                let initial_buf = std::fs::read_to_string(&resolved_path)
+                let initial_buf = std::fs::read(&resolved_path)
+                    .map(|bytes| {
+                        String::from_utf8(bytes).unwrap_or_else(|e| {
+                            e.into_bytes().into_iter().map(char::from).collect()
+                        })
+                    })
                     .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
                 let stream_idx = self.heap.vectors.len() as u32;
                 self.heap
@@ -7976,10 +8028,17 @@ impl Vm {
         let class_id = rucl_core::ClassId(self.classes.len() as u32);
 
         // Compute topological Class Precedence List (CPL) and inherit parent slots!
-        let super_syms = self
+        let mut super_syms = self
             .heap
             .list_to_vec(parts[1])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[1]))?;
+        let is_define_condition = form
+            .as_cons()
+            .and_then(|cid| self.heap.conses.car(cid).as_symbol_raw())
+            .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "DEFINE-CONDITION");
+        if is_define_condition && super_syms.is_empty() {
+            super_syms.push(self.heap.symbols.intern_cl("CONDITION"));
+        }
         let mut cpl = vec![class_id];
         let mut slots = Vec::new();
         let mut slot_initargs: Vec<Vec<SymbolId>> = Vec::new();
@@ -22666,17 +22725,7 @@ impl Vm {
                 return Ok(acc);
             }
 
-            let mut elems = if seq.is_cons() || seq.is_nil() {
-                vm.heap
-                    .list_to_vec(seq)
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?
-            } else if let Some((0, v_idx)) = seq.as_vector()
-                && let SpecializedVector::General(vec) = &vm.heap.vectors[v_idx as usize]
-            {
-                vec.clone()
-            } else {
-                return Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq));
-            };
+            let mut elems = vm.sequence_elements(seq)?;
 
             let start = start_opt.unwrap_or(0).min(elems.len());
             let end = end_opt.unwrap_or(elems.len()).min(elems.len());
@@ -23424,7 +23473,96 @@ impl Vm {
             vm.subseq_value(args[0], args[1], args.get(2).copied())
         });
         self.def_builtin("CONCATENATE", |vm, args| {
-            concat_str_values(vm, args.get(1..).unwrap_or(&[]))
+            if args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "CONCATENATE requires a result-type argument",
+                    Value::NIL,
+                ));
+            }
+            let rtype = args[0];
+            let seqs = &args[1..];
+            let head_name: Option<String> = if let Some(sr) = rtype.as_symbol_raw() {
+                Some(vm.heap.symbols.name(SymbolId(sr)).to_string())
+            } else if let Some(cid) = rtype.as_cons()
+                && let Some(sr) = vm.heap.conses.car(cid).as_symbol_raw()
+            {
+                Some(vm.heap.symbols.name(SymbolId(sr)).to_string())
+            } else {
+                None
+            };
+            match head_name.as_deref() {
+                Some("STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING") => {
+                    concat_str_values(vm, seqs)
+                }
+                Some("LIST" | "CONS" | "NULL") => {
+                    let mut out = Vec::new();
+                    for &s in seqs {
+                        out.extend(vm.sequence_elements(s)?);
+                    }
+                    if head_name.as_deref() == Some("NULL") && !out.is_empty() {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "CONCATENATE result-type NULL requires empty result",
+                            rtype,
+                        ));
+                    }
+                    if head_name.as_deref() == Some("CONS") && out.is_empty() {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "CONCATENATE result-type CONS requires non-empty result",
+                            rtype,
+                        ));
+                    }
+                    Ok(vm.heap.list(&out))
+                }
+                Some("BIT-VECTOR" | "SIMPLE-BIT-VECTOR") => {
+                    let mut bits = Vec::new();
+                    for &s in seqs {
+                        for el in vm.sequence_elements(s)? {
+                            match el.as_fixnum() {
+                                Some(0) => bits.push(0),
+                                Some(1) => bits.push(1),
+                                _ => {
+                                    return Err(vm.make_error(
+                                        "TYPE-ERROR",
+                                        "CONCATENATE BIT-VECTOR element must be 0 or 1",
+                                        el,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(vm.heap.alloc_bit_vector(bits, None, false))
+                }
+                Some("VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" | "SEQUENCE") => {
+                    // Check for `(vector character ...)` / `(simple-array character ...)`
+                    let elem_is_char = if let Some(cid) = rtype.as_cons()
+                        && let Some(cdr_cid) = vm.heap.conses.cdr(cid).as_cons()
+                        && let Some(esr) = vm.heap.conses.car(cdr_cid).as_symbol_raw()
+                    {
+                        matches!(
+                            vm.heap.symbols.name(SymbolId(esr)),
+                            "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR"
+                        )
+                    } else {
+                        false
+                    };
+                    if elem_is_char {
+                        return concat_str_values(vm, seqs);
+                    }
+                    let mut out = Vec::new();
+                    for &s in seqs {
+                        out.extend(vm.sequence_elements(s)?);
+                    }
+                    Ok(vm.heap.alloc_vector(out))
+                }
+                _ => Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "CONCATENATE result-type is not a valid sequence type",
+                    rtype,
+                )),
+            }
         });
 
         self.register_sbcl_compat_packages();
