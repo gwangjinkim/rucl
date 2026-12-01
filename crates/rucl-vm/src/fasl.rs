@@ -4015,6 +4015,7 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
             method_combination,
             dispatch_cache: Vec::new(),
             gf_epoch: 1,
+            lambda_list: None,
         };
         if gf_idx < vm.generics.len() {
             vm.generics[gf_idx] = gf;
@@ -4028,6 +4029,7 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
                     method_combination: None,
                     dispatch_cache: Vec::new(),
                     gf_epoch: 0,
+                    lambda_list: None,
                 });
             }
             vm.generics.push(gf);

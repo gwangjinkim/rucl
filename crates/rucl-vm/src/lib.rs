@@ -314,6 +314,7 @@ pub struct GenericFunction {
     pub method_combination: Option<(SymbolId, bool)>,
     pub dispatch_cache: Vec<EffectiveMethodCacheEntry>,
     pub gf_epoch: u64,
+    pub lambda_list: Option<LambdaList>,
 }
 
 pub type BuiltinFn = fn(&mut Vm, &[Value]) -> Result<Value, ControlSignal>;
@@ -8173,9 +8174,25 @@ impl Vm {
             .list_to_vec(parts[2])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, parts[2]))?;
 
+        let mut direct_slot_names: std::collections::HashSet<SymbolId> =
+            std::collections::HashSet::new();
         for spec in slot_specs {
             if let Some(s_raw) = spec.as_symbol_raw() {
                 let s_sym = SymbolId(s_raw);
+                if spec.is_nil() || spec == Value::T || self.heap.symbols.is_keyword(s_sym) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Invalid slot name in DEFCLASS",
+                        spec,
+                    ));
+                }
+                if !direct_slot_names.insert(s_sym) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Duplicate slot name in DEFCLASS",
+                        spec,
+                    ));
+                }
                 if !slots.iter().any(|(existing, _, _)| *existing == s_sym) {
                     slots.push((s_sym, None, Value::UNBOUND));
                     slot_initargs.push(Vec::new());
@@ -8183,65 +8200,187 @@ impl Vm {
                     slot_initfuncs.push(None);
                 }
             } else if let Ok(s_parts) = self.heap.list_to_vec(spec) {
-                let s_sym = SymbolId(s_parts[0].as_symbol_raw().unwrap_or(0));
+                if s_parts.is_empty() || !(s_parts.len() - 1).is_multiple_of(2) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Malformed slot specifier in DEFCLASS",
+                        spec,
+                    ));
+                }
+                let Some(s_raw) = s_parts[0].as_symbol_raw() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Slot name in DEFCLASS must be a symbol",
+                        s_parts[0],
+                    ));
+                };
+                let s_sym = SymbolId(s_raw);
+                if s_parts[0].is_nil()
+                    || s_parts[0] == Value::T
+                    || self.heap.symbols.is_keyword(s_sym)
+                {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Invalid slot name in DEFCLASS",
+                        s_parts[0],
+                    ));
+                }
+                if !direct_slot_names.insert(s_sym) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Duplicate slot name in DEFCLASS",
+                        s_parts[0],
+                    ));
+                }
                 let mut initargs = Vec::new();
                 let mut initfunc = None;
                 let mut allocation: Option<bool> = None; // Some(true)=:class, Some(false)=:instance
+                let mut seen_type = false;
+                let mut seen_doc = false;
                 let mut readers = Vec::new();
                 let mut writers = Vec::new();
                 let mut setf_writers = Vec::new();
-                for pair in s_parts[1..].chunks(2) {
-                    if pair.len() == 2
-                        && let Some(k_raw) = pair[0].as_symbol_raw()
-                    {
-                        match self.heap.symbols.name(SymbolId(k_raw)) {
-                            "INITARG" => {
-                                if let Some(ia_raw) = pair[1].as_symbol_raw() {
-                                    let ia = SymbolId(ia_raw);
-                                    if !initargs.contains(&ia) {
-                                        initargs.push(ia);
-                                    }
+                for pair in s_parts[1..].as_chunks::<2>().0 {
+                    let Some(k_raw) = pair[0].as_symbol_raw() else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Slot option name in DEFCLASS must be a keyword",
+                            pair[0],
+                        ));
+                    };
+                    if !self.heap.symbols.is_keyword(SymbolId(k_raw)) {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Unknown non-keyword slot option in DEFCLASS",
+                            pair[0],
+                        ));
+                    }
+                    match self.heap.symbols.name(SymbolId(k_raw)) {
+                        "INITARG" => {
+                            if let Some(ia_raw) = pair[1].as_symbol_raw() {
+                                let ia = SymbolId(ia_raw);
+                                if !initargs.contains(&ia) {
+                                    initargs.push(ia);
                                 }
+                            } else {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    ":INITARG value must be a symbol",
+                                    pair[1],
+                                ));
                             }
-                            "ALLOCATION" => match self.designator_str(pair[1]).as_str() {
+                        }
+                        "ALLOCATION" => {
+                            if allocation.is_some() {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Duplicate :ALLOCATION slot option in DEFCLASS",
+                                    pair[0],
+                                ));
+                            }
+                            match self.designator_str(pair[1]).as_str() {
                                 "CLASS" => allocation = Some(true),
                                 "INSTANCE" => allocation = Some(false),
-                                _ => {}
-                            },
-                            "INITFORM" => {
-                                let fn_idx = self.closures.len() as u32;
-                                self.closures.push(Closure {
-                                    name: None,
-                                    params: Rc::new(LambdaList::default()),
-                                    body: Rc::new(vec![pair[1]]),
-                                    env: env.clone(),
-                                    docstring: None,
-                                    call_count: 0,
-                                    compiled_bc: None,
-                                    upval_cells: Vec::new(),
-                                });
-                                initfunc = Some(Value::from_function(0, fn_idx));
-                            }
-                            "READER" => {
-                                if let Some(acc_raw) = pair[1].as_symbol_raw() {
-                                    readers.push(SymbolId(acc_raw));
+                                _ => {
+                                    return Err(self.make_error(
+                                        "PROGRAM-ERROR",
+                                        ":ALLOCATION must be :INSTANCE or :CLASS",
+                                        pair[1],
+                                    ));
                                 }
                             }
-                            "ACCESSOR" => {
-                                if let Some(acc_raw) = pair[1].as_symbol_raw() {
-                                    let sym = SymbolId(acc_raw);
-                                    readers.push(sym);
-                                    setf_writers.push(sym);
-                                }
+                        }
+                        "INITFORM" => {
+                            if initfunc.is_some() {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Duplicate :INITFORM slot option in DEFCLASS",
+                                    pair[0],
+                                ));
                             }
-                            "WRITER" => {
-                                if let Some(w_raw) = pair[1].as_symbol_raw() {
-                                    writers.push(SymbolId(w_raw));
-                                } else if let Some(base_sym) = self.parse_setf_fn_name(pair[1]) {
-                                    setf_writers.push(base_sym);
-                                }
+                            let fn_idx = self.closures.len() as u32;
+                            self.closures.push(Closure {
+                                name: None,
+                                params: Rc::new(LambdaList::default()),
+                                body: Rc::new(vec![pair[1]]),
+                                env: env.clone(),
+                                docstring: None,
+                                call_count: 0,
+                                compiled_bc: None,
+                                upval_cells: Vec::new(),
+                            });
+                            initfunc = Some(Value::from_function(0, fn_idx));
+                        }
+                        "TYPE" => {
+                            if seen_type {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Duplicate :TYPE slot option in DEFCLASS",
+                                    pair[0],
+                                ));
                             }
-                            _ => {}
+                            seen_type = true;
+                        }
+                        "DOCUMENTATION" => {
+                            if seen_doc {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Duplicate :DOCUMENTATION slot option in DEFCLASS",
+                                    pair[0],
+                                ));
+                            }
+                            if !self.heap.is_str(pair[1]) {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    ":DOCUMENTATION slot option must be a string",
+                                    pair[1],
+                                ));
+                            }
+                            seen_doc = true;
+                        }
+                        "READER" => {
+                            if let Some(acc_raw) = pair[1].as_symbol_raw() {
+                                readers.push(SymbolId(acc_raw));
+                            } else {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    ":READER must be a symbol",
+                                    pair[1],
+                                ));
+                            }
+                        }
+                        "ACCESSOR" => {
+                            if let Some(acc_raw) = pair[1].as_symbol_raw() {
+                                let sym = SymbolId(acc_raw);
+                                readers.push(sym);
+                                setf_writers.push(sym);
+                            } else {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    ":ACCESSOR must be a symbol",
+                                    pair[1],
+                                ));
+                            }
+                        }
+                        "WRITER" => {
+                            if let Some(w_raw) = pair[1].as_symbol_raw() {
+                                writers.push(SymbolId(w_raw));
+                            } else if let Some(base_sym) = self.parse_setf_fn_name(pair[1]) {
+                                setf_writers.push(base_sym);
+                            } else {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    ":WRITER must be a function name",
+                                    pair[1],
+                                ));
+                            }
+                        }
+                        other => {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                &format!("Unknown slot option :{other} in DEFCLASS"),
+                                pair[0],
+                            ));
                         }
                     }
                 }
@@ -8394,16 +8533,70 @@ impl Vm {
             }
         }
 
+        let mut seen_cls_opts: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for opt in &parts[3..] {
-            if let Ok(opt_items) = self.heap.list_to_vec(*opt)
-                && let Some(head_raw) = opt_items.first().and_then(|v| v.as_symbol_raw())
-                && self.heap.symbols.name(SymbolId(head_raw)) == "DEFAULT-INITARGS"
-            {
-                for pair in opt_items[1..].chunks(2) {
-                    if pair.len() == 2
-                        && let Some(kw_raw) = pair[0].as_symbol_raw()
-                    {
+            let Ok(opt_items) = self.heap.list_to_vec(*opt) else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Class option in DEFCLASS must be a list",
+                    *opt,
+                ));
+            };
+            let Some(head_raw) = opt_items.first().and_then(|v| v.as_symbol_raw()) else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Malformed class option in DEFCLASS",
+                    *opt,
+                ));
+            };
+            if !self.heap.symbols.is_keyword(SymbolId(head_raw)) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Class option name must be a keyword",
+                    opt_items[0],
+                ));
+            }
+            let opt_name = self.heap.symbols.name(SymbolId(head_raw));
+            let opt_key: &'static str = match opt_name {
+                "DEFAULT-INITARGS" => "DEFAULT-INITARGS",
+                "DOCUMENTATION" => "DOCUMENTATION",
+                "METACLASS" => "METACLASS",
+                "REPORT" if is_define_condition => "REPORT",
+                _ => {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unknown class option :{opt_name}"),
+                        opt_items[0],
+                    ));
+                }
+            };
+            if !seen_cls_opts.insert(opt_key) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Duplicate class option :{opt_key}"),
+                    opt_items[0],
+                ));
+            }
+            if opt_key == "DEFAULT-INITARGS" {
+                if !(opt_items.len() - 1).is_multiple_of(2) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        ":DEFAULT-INITARGS requires key-value pairs",
+                        *opt,
+                    ));
+                }
+                let mut seen_dia: std::collections::HashSet<SymbolId> =
+                    std::collections::HashSet::new();
+                for pair in opt_items[1..].as_chunks::<2>().0 {
+                    if let Some(kw_raw) = pair[0].as_symbol_raw() {
                         let kw_sym = SymbolId(kw_raw);
+                        if !seen_dia.insert(kw_sym) {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Duplicate initarg in :DEFAULT-INITARGS",
+                                pair[0],
+                            ));
+                        }
                         let fn_idx = self.closures.len() as u32;
                         self.closures.push(Closure {
                             name: None,
@@ -8584,6 +8777,7 @@ impl Vm {
             method_combination: None,
             dispatch_cache: Vec::new(),
             gf_epoch: 0,
+            lambda_list: None,
         });
         self.heap.symbols.get_mut(gf_sym).function = Value::from_function(3, gf_idx);
         gf_idx
@@ -8606,6 +8800,7 @@ impl Vm {
             method_combination: None,
             dispatch_cache: Vec::new(),
             gf_epoch: 0,
+            lambda_list: None,
         });
         self.setf_functions
             .insert(base_sym, Value::from_function(3, gf_idx));
@@ -8661,19 +8856,44 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        if parts.is_empty() {
-            return Err(self.make_error("PROGRAM-ERROR", "DEFGENERIC missing name", form));
+        if parts.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "DEFGENERIC requires name and lambda-list",
+                form,
+            ));
         }
-        let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
-        if parts[0]
-            .as_symbol_raw()
-            .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
+        let gf_idx = if let Some(base_sym) = self.parse_setf_fn_name(parts[0]) {
+            self.invalidate_struct_fn(base_sym);
+            self.ensure_setf_generic_function(base_sym)
+        } else {
+            let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+            if parts[0]
+                .as_symbol_raw()
+                .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
+            {
+                return Ok(parts[0]);
+            }
+            self.guard_generic_function_name(gf_sym, form)?;
+            self.invalidate_struct_fn(gf_sym);
+            self.ensure_generic_function(gf_sym)
+        };
+        let parsed_gf_ll = self.parse_lambda_list(parts[1], false)?;
         {
-            return Ok(parts[0]);
+            let gf = &mut self.generics[gf_idx as usize];
+            let arity_changed = gf.lambda_list.as_ref().is_some_and(|old| {
+                old.required.len() != parsed_gf_ll.required.len()
+                    || old.optional.len() != parsed_gf_ll.optional.len()
+            });
+            if arity_changed {
+                gf.methods.clear();
+                gf.max_spec_len = 0;
+                gf.has_eql_specializers = false;
+            }
+            gf.dispatch_cache.clear();
+            gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
+            gf.lambda_list = Some(parsed_gf_ll);
         }
-        self.guard_generic_function_name(gf_sym, form)?;
-        self.invalidate_struct_fn(gf_sym);
-        let gf_idx = self.ensure_generic_function(gf_sym);
         for &opt in parts.iter().skip(2) {
             if let Ok(clause) = self.heap.list_to_vec(opt)
                 && let Some(head_raw) = clause.first().and_then(|v| v.as_symbol_raw())
@@ -8718,15 +8938,20 @@ impl Vm {
         if parts.len() < 2 {
             return Err(self.make_error("PROGRAM-ERROR", "DEFMETHOD missing args", form));
         }
-        let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
-        if parts[0]
-            .as_symbol_raw()
-            .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
-        {
-            return Ok(parts[0]);
-        }
-        self.invalidate_struct_fn(gf_sym);
-        let gf_idx = self.ensure_generic_function(gf_sym);
+        let (gf_sym, gf_idx) = if let Some(base_sym) = self.parse_setf_fn_name(parts[0]) {
+            self.invalidate_struct_fn(base_sym);
+            (base_sym, self.ensure_setf_generic_function(base_sym))
+        } else {
+            let gf_sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+            if parts[0]
+                .as_symbol_raw()
+                .is_some_and(|raw| self.is_protected_intrinsic(SymbolId(raw)))
+            {
+                return Ok(parts[0]);
+            }
+            self.invalidate_struct_fn(gf_sym);
+            (gf_sym, self.ensure_generic_function(gf_sym))
+        };
 
         // Check for optional method qualifier (`:BEFORE`, `:AFTER`, `:AROUND`, or custom operator qualifier)
         let (qualifier, custom_qualifier, ll_idx) = if !parts[1].is_nil()
@@ -8830,6 +9055,33 @@ impl Vm {
             clean_params.insert(insert_at, aok_sym);
         }
         let clean_param_list = self.heap.list(&clean_params);
+        // ANSI CL §7.6.4: validate lambda-list congruence with existing DEFGENERIC lambda-list
+        if let Some(gf_ll) = self.generics[gf_idx as usize].lambda_list.clone() {
+            let m_ll = self.parse_lambda_list(clean_param_list, false)?;
+            let req_ok = m_ll.required.len() == gf_ll.required.len();
+            let opt_ok = m_ll.optional.len() == gf_ll.optional.len();
+            let gf_has_rk = gf_ll.rest.is_some() || gf_ll.has_keys;
+            let m_has_rk = m_ll.rest.is_some() || m_ll.has_keys;
+            let rk_ok = if gf_ll.has_keys {
+                m_ll.rest.is_some()
+                    || (m_ll.has_keys
+                        && (m_ll.allow_other_keys
+                            || gf_ll.keys.iter().all(|gk| {
+                                m_ll.keys.iter().any(|mk| mk.keyword == gk.keyword)
+                            })))
+            } else if gf_has_rk {
+                m_has_rk
+            } else {
+                !m_has_rk
+            };
+            if !req_ok || !opt_ok || !rk_ok {
+                return Err(self.make_error(
+                    "ERROR",
+                    "DEFMETHOD lambda-list is not congruent with generic function lambda-list",
+                    form,
+                ));
+            }
+        }
         let mut lambda_parts = vec![clean_param_list];
         lambda_parts.extend_from_slice(&parts[ll_idx + 1..]);
         let lambda_tail = self.heap.list(&lambda_parts);
@@ -21236,11 +21488,28 @@ impl Vm {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error("PROGRAM-ERROR", "Invalid arguments to MAKE-ARRAY", Value::NIL));
             }
+            vm.validate_keyword_args(
+                &args[1..],
+                &[
+                    "ELEMENT-TYPE",
+                    "INITIAL-ELEMENT",
+                    "INITIAL-CONTENTS",
+                    "ADJUSTABLE",
+                    "FILL-POINTER",
+                    "DISPLACED-TO",
+                    "DISPLACED-INDEX-OFFSET",
+                ],
+            )?;
+            let mut saw_elem_type = false;
+            let mut saw_fill_ptr = false;
+            let mut saw_adj = false;
+            let mut saw_disp_off = false;
             for pair in args[1..].as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
-                    "INITIAL-ELEMENT" => init_elem = Some(pair[1]),
-                    "INITIAL-CONTENTS" => init_contents = Some(pair[1]),
-                    "ELEMENT-TYPE" => {
+                    "INITIAL-ELEMENT" if init_elem.is_none() => init_elem = Some(pair[1]),
+                    "INITIAL-CONTENTS" if init_contents.is_none() => init_contents = Some(pair[1]),
+                    "ELEMENT-TYPE" if !saw_elem_type => {
+                        saw_elem_type = true;
                         if let Some(s) = pair[1].as_symbol_raw() {
                             let ty = vm.heap.symbols.name(SymbolId(s)).to_string();
                             is_bit_elem = ty == "BIT";
@@ -21255,7 +21524,8 @@ impl Vm {
                             is_bit_elem = true;
                         }
                     }
-                    "FILL-POINTER" => {
+                    "FILL-POINTER" if !saw_fill_ptr => {
+                        saw_fill_ptr = true;
                         if pair[1] == Value::T {
                             fill_pointer = Some(total_len);
                         } else if pair[1].is_nil() {
@@ -21264,17 +21534,49 @@ impl Vm {
                             fill_pointer = Some(fp.max(0) as usize);
                         }
                     }
-                    "ADJUSTABLE" => adjustable = !pair[1].is_nil(),
-                    "DISPLACED-TO" => {
+                    "ADJUSTABLE" if !saw_adj => {
+                        saw_adj = true;
+                        adjustable = !pair[1].is_nil();
+                    }
+                    "DISPLACED-TO" if displaced_to.is_none() => {
                         if !pair[1].is_nil() {
                             displaced_to = Some(pair[1]);
                         }
                     }
-                    "DISPLACED-INDEX-OFFSET" => {
+                    "DISPLACED-INDEX-OFFSET" if !saw_disp_off => {
+                        saw_disp_off = true;
                         displaced_offset = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
                     }
                     _ => {}
                 }
+            }
+            if init_elem.is_some() && init_contents.is_some() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot specify both :INITIAL-ELEMENT and :INITIAL-CONTENTS in MAKE-ARRAY",
+                    Value::NIL,
+                ));
+            }
+            if displaced_to.is_some() && (init_elem.is_some() || init_contents.is_some()) {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot specify :INITIAL-ELEMENT or :INITIAL-CONTENTS with :DISPLACED-TO",
+                    Value::NIL,
+                ));
+            }
+            if saw_disp_off && displaced_to.is_none() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    ":DISPLACED-INDEX-OFFSET requires :DISPLACED-TO",
+                    Value::NIL,
+                ));
+            }
+            if fill_pointer.is_some() && dims_vec.is_some() {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    ":FILL-POINTER is only valid for 1-dimensional vectors",
+                    args[0],
+                ));
             }
             let full_dims: Vec<usize> = dims_vec.clone().unwrap_or_else(|| vec![total_len]);
             if is_bit_elem {
@@ -23045,23 +23347,34 @@ impl Vm {
 
         // Sequence & Alist Primitives (`ASSOC`, `MEMBER`, `FIND`, `POSITION`, `COUNT`, `EVERY`, `SOME`, `SORT`)
         self.def_builtin("ASSOC", |vm, args| {
-            if args.len() < 2 {
-                return Err(vm.make_error("PROGRAM-ERROR", "ASSOC requires at least 2 arguments", Value::NIL));
+            if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+                return Err(vm.make_error("PROGRAM-ERROR", "ASSOC requires item, alist, and keyword pairs", Value::NIL));
             }
             let key = args[0];
             if args.len() == 2 {
                 return vm.assoc_fast(key, args[1]);
             }
+            vm.validate_keyword_args(&args[2..], &["KEY", "TEST", "TEST-NOT"])?;
+            let mut key_seen = false;
             let mut key_fn: Option<Value> = None;
             let mut test_fn: Option<(Value, bool)> = None;
             for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
-                    "KEY" if !pair[1].is_nil() => key_fn = Some(vm.resolve_callable(pair[1])?),
-                    "TEST" if !pair[1].is_nil() => {
-                        test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                    "KEY" if !key_seen => {
+                        key_seen = true;
+                        if !pair[1].is_nil() {
+                            key_fn = Some(vm.resolve_callable(pair[1])?);
+                        }
                     }
-                    "TEST-NOT" if !pair[1].is_nil() => {
-                        test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                    "TEST" if test_fn.is_none() => {
+                        if !pair[1].is_nil() {
+                            test_fn = Some((vm.resolve_callable(pair[1])?, false));
+                        }
+                    }
+                    "TEST-NOT" if test_fn.is_none() => {
+                        if !pair[1].is_nil() {
+                            test_fn = Some((vm.resolve_callable(pair[1])?, true));
+                        }
                     }
                     _ => {}
                 }
@@ -24344,7 +24657,7 @@ impl Vm {
         });
 
         // String & Character Primitives (`STRING-UPCASE`, `STRING-DOWNCASE`, `STRING-CAPITALIZE`, `CHAR`, `STRING=`, `SUBSEQ`, `CONCATENATE`)
-        fn string_case_fn<const MODE: u8>(
+        fn string_case_fn<const MODE: u8, const IN_PLACE: bool>(
             vm: &mut Vm,
             args: &[Value],
         ) -> Result<Value, ControlSignal> {
@@ -24354,16 +24667,24 @@ impl Vm {
             if !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error("PROGRAM-ERROR", "Odd number of keyword arguments", Value::NIL));
             }
+            vm.validate_keyword_args(&args[1..], &["START", "END"])?;
+            if IN_PLACE && !vm.is_real_str(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "NSTRING-* expects a STRING", args[0]));
+            }
             let raw = vm.string_designator_exact(args[0])?;
             let chars: Vec<char> = raw.chars().collect();
             let mut start = 0usize;
             let mut end = chars.len();
+            let mut start_seen = false;
+            let mut end_seen = false;
             for pair in args.get(1..).unwrap_or(&[]).as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
-                    "START" => {
+                    "START" if !start_seen => {
+                        start_seen = true;
                         start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
                     }
-                    "END" => {
+                    "END" if !end_seen => {
+                        end_seen = true;
                         if !pair[1].is_nil() {
                             end = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
                         }
@@ -24400,11 +24721,22 @@ impl Vm {
             for &c in &chars[e..] {
                 out.push(c);
             }
-            Ok(vm.heap.alloc_str(&out))
+            if IN_PLACE {
+                for (i, ch) in out.chars().enumerate() {
+                    if i >= s && i < e {
+                        let _ = vm.write_array_elem(args[0], i, Value::from_char(ch), args[0]);
+                    }
+                }
+                return Ok(args[0]);
+            }
+            Ok(vm.heap.alloc_mutable_string(out))
         }
-        self.def_builtin("STRING-UPCASE", string_case_fn::<0>);
-        self.def_builtin("STRING-DOWNCASE", string_case_fn::<1>);
-        self.def_builtin("STRING-CAPITALIZE", string_case_fn::<2>);
+        self.def_builtin("STRING-UPCASE", string_case_fn::<0, false>);
+        self.def_builtin("STRING-DOWNCASE", string_case_fn::<1, false>);
+        self.def_builtin("STRING-CAPITALIZE", string_case_fn::<2, false>);
+        self.def_builtin("NSTRING-UPCASE", string_case_fn::<0, true>);
+        self.def_builtin("NSTRING-DOWNCASE", string_case_fn::<1, true>);
+        self.def_builtin("NSTRING-CAPITALIZE", string_case_fn::<2, true>);
         let read_char_at = |vm: &mut Self, args: &[Value]| -> Result<Value, ControlSignal> {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "CHAR/SCHAR requires 2 arguments", Value::NIL));
