@@ -16649,6 +16649,86 @@ impl Vm {
         None
     }
 
+    /// Split the interior of `~<...~>` / `~<...~:>` at top-level `~;` directives.
+    /// Returns `(segments, separators)` where each separator is `(colon_mod, at_mod, raw_params)`.
+    fn split_format_angle_segments(s: &str) -> (Vec<&str>, Vec<(bool, bool, &str)>) {
+        let mut segs = Vec::new();
+        let mut seps = Vec::new();
+        let mut depth_bracket = 0usize;
+        let mut depth_brace = 0usize;
+        let mut depth_angle = 0usize;
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < s.len() {
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            let tilde_idx = i;
+            i += ch.len_utf8();
+            if ch != '~' {
+                continue;
+            }
+            let param_start = i;
+            loop {
+                let rem = &s[i..];
+                let Some(pc) = rem.chars().next() else {
+                    break;
+                };
+                if pc == '\'' {
+                    let mut it = rem.chars();
+                    it.next();
+                    if let Some(lit) = it.next() {
+                        i += 1 + lit.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else if pc == ','
+                    || pc == '#'
+                    || pc == 'v'
+                    || pc == 'V'
+                    || pc.is_ascii_digit()
+                    || ((pc == '-' || pc == '+')
+                        && rem.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let param_end = i;
+            let mut cmod = false;
+            let mut amod = false;
+            while i < s.len() && matches!(s.as_bytes()[i], b':' | b'@') {
+                if s.as_bytes()[i] == b':' {
+                    cmod = true;
+                } else {
+                    amod = true;
+                }
+                i += 1;
+            }
+            let Some(dir) = s[i..].chars().next() else {
+                break;
+            };
+            i += dir.len_utf8();
+            match dir {
+                '[' => depth_bracket += 1,
+                ']' => depth_bracket = depth_bracket.saturating_sub(1),
+                '{' => depth_brace += 1,
+                '}' => depth_brace = depth_brace.saturating_sub(1),
+                '<' => depth_angle += 1,
+                '>' => depth_angle = depth_angle.saturating_sub(1),
+                ';' if depth_bracket == 0 && depth_brace == 0 && depth_angle == 0 => {
+                    segs.push(&s[start..tilde_idx]);
+                    seps.push((cmod, amod, &s[param_start..param_end]));
+                    start = i;
+                }
+                _ => {}
+            }
+        }
+        segs.push(&s[start..]);
+        (segs, seps)
+    }
+
     fn split_format_clauses(s: &str) -> (Vec<&str>, Option<&str>) {
         let mut clauses = Vec::new();
         let mut default_clause: Option<&str> = None;
@@ -17194,6 +17274,8 @@ impl Vm {
         let bytes = fmt_str.as_bytes();
         let mut pos = 0;
         let mut arg_idx = 0;
+        let mut saw_justify = false;
+        let mut saw_pprint_dir = false;
 
         while pos < bytes.len() {
             if let Some(rel_tilde) = fmt_str[pos..].find('~') {
@@ -17733,6 +17815,16 @@ impl Vm {
                     }
                 }
                 't' | 'T' => {
+                    if colon_mod {
+                        saw_pprint_dir = true;
+                        if saw_justify {
+                            return Err(self.make_error(
+                                "ERROR",
+                                "Cannot mix ~:T with ~<...~> justification",
+                                Value::NIL,
+                            ));
+                        }
+                    }
                     let cur_col = out.rsplit('\n').next().map_or(0, |l| l.chars().count());
                     let colnum = param_int(0).unwrap_or(1).max(0) as usize;
                     let colinc = param_int(1).unwrap_or(1).max(0) as usize;
@@ -17769,11 +17861,6 @@ impl Vm {
                     let count = param_int(0).unwrap_or(1).max(0) as usize;
                     if count > 0 {
                         if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                            for _ in 1..count {
-                                out.push('\n');
-                            }
-                        } else if out.is_empty() {
                             for _ in 0..count {
                                 out.push('\n');
                             }
@@ -17781,6 +17868,215 @@ impl Vm {
                             for _ in 1..count {
                                 out.push('\n');
                             }
+                        }
+                    }
+                }
+                '|' => {
+                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    for _ in 0..count {
+                        out.push('\x0c');
+                    }
+                }
+                '_' => {
+                    saw_pprint_dir = true;
+                    if saw_justify {
+                        return Err(self.make_error(
+                            "ERROR",
+                            "Cannot mix ~_ with ~<...~> justification",
+                            Value::NIL,
+                        ));
+                    }
+                    // Conditional newline (~_, ~:_, ~@_, ~:@_):
+                    // Mandatory newline (~@_) always emits \n when *print-pretty* is true.
+                    let pp = self
+                        .heap
+                        .symbols
+                        .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
+                        .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                    if pp && at_mod && !colon_mod {
+                        out.push('\n');
+                    }
+                }
+                'i' | 'I' => {
+                    saw_pprint_dir = true;
+                    if saw_justify {
+                        return Err(self.make_error(
+                            "ERROR",
+                            "Cannot mix ~I with ~<...~> justification",
+                            Value::NIL,
+                        ));
+                    }
+                    // Pretty-printer indentation directive (~I, ~:I): no-op in flat output.
+                }
+                '<' => {
+                    if let Some((end_tilde, after_end, end_colon, _)) =
+                        Self::find_matching_format_close_mods(&fmt_str[pos..], '<', '>')
+                    {
+                        let body = &fmt_str[pos..pos + end_tilde];
+                        pos += after_end;
+                        let (segs, seps) = Self::split_format_angle_segments(body);
+                        if end_colon {
+                            saw_pprint_dir = true;
+                            if saw_justify {
+                                return Err(self.make_error(
+                                    "ERROR",
+                                    "Cannot mix ~<...~:> logical block with ~<...~> justification",
+                                    Value::NIL,
+                                ));
+                            }
+                            // Logical block (~<...~:>): 1..=3 segments (prefix, body, suffix)
+                            if segs.len() > 3 {
+                                return Err(self.make_error(
+                                    "ERROR",
+                                    "Too many clauses in ~<...~:>",
+                                    Value::NIL,
+                                ));
+                            }
+                            let (prefix, block_body, suffix) = match segs.len() {
+                                1 => (
+                                    if colon_mod { "(" } else { "" },
+                                    segs[0],
+                                    if colon_mod { ")" } else { "" },
+                                ),
+                                2 => (
+                                    segs[0],
+                                    segs[1],
+                                    if colon_mod { ")" } else { "" },
+                                ),
+                                _ => (segs[0], segs[1], segs[2]),
+                            };
+                            if prefix.contains('~') || suffix.contains('~') {
+                                return Err(self.make_error(
+                                    "ERROR",
+                                    "Prefix/suffix in ~<...~:> cannot contain format directives",
+                                    Value::NIL,
+                                ));
+                            }
+                            if at_mod {
+                                out.push_str(prefix);
+                                let (chunk, consumed, _) =
+                                    self.format_control_inner(block_body, &args[arg_idx..], None)?;
+                                arg_idx += consumed;
+                                out.push_str(&chunk);
+                                out.push_str(suffix);
+                            } else if let Some(&list_arg) = args.get(arg_idx) {
+                                arg_idx += 1;
+                                if !list_arg.is_list() {
+                                    out.push_str(&self.heap.prin1(list_arg));
+                                } else {
+                                    // Cycle-safe list extraction (avoids infinite loop on circular lists).
+                                    let mut items = Vec::new();
+                                    let mut cur = list_arg;
+                                    let mut seen = std::collections::HashSet::new();
+                                    while let Some(cid) = cur.as_cons() {
+                                        if !seen.insert(cid) || items.len() >= 10_000 {
+                                            break;
+                                        }
+                                        items.push(self.heap.conses.car(cid));
+                                        cur = self.heap.conses.cdr(cid);
+                                    }
+                                    out.push_str(prefix);
+                                    let (chunk, _, _) =
+                                        self.format_control_inner(block_body, &items, None)?;
+                                    out.push_str(&chunk);
+                                    out.push_str(suffix);
+                                }
+                            }
+                        } else {
+                            saw_justify = true;
+                            if saw_pprint_dir {
+                                return Err(self.make_error(
+                                    "ERROR",
+                                    "Cannot mix ~<...~> justification with pretty-printer directives",
+                                    Value::NIL,
+                                ));
+                            }
+                            // Justification (~mincol,colinc,minpad,padchar<...~>)
+                            let mincol = param_int(0).unwrap_or(0).max(0) as usize;
+                            let colinc = param_int(1).unwrap_or(1).max(1) as usize;
+                            let minpad = param_int(2).unwrap_or(0).max(0) as usize;
+                            let padchar = param_char(3).unwrap_or(' ');
+                            let has_overflow = seps.first().is_some_and(|s| s.0);
+                            let mut overflow_text: Option<String> = None;
+                            let mut spare_space: usize = 0;
+                            let mut line_len: usize = 72;
+                            if has_overflow {
+                                let raw_p = seps[0].2;
+                                let pparts: Vec<&str> = raw_p.split(',').collect();
+                                if let Some(p0) = pparts.first().and_then(|s| s.trim().parse::<i64>().ok()) {
+                                    spare_space = p0.max(0) as usize;
+                                }
+                                if let Some(p1) = pparts.get(1).and_then(|s| s.trim().parse::<i64>().ok()) {
+                                    line_len = p1.max(0) as usize;
+                                }
+                            }
+                            let mut rendered_segs: Vec<String> = Vec::new();
+                            for (si, &seg) in segs.iter().enumerate() {
+                                let (chunk, consumed, esc) =
+                                    self.format_control_inner(seg, &args[arg_idx..], None)?;
+                                arg_idx += consumed;
+                                if esc != crate::FormatEscape::None {
+                                    break;
+                                }
+                                if si == 0 && has_overflow {
+                                    overflow_text = Some(chunk);
+                                } else {
+                                    rendered_segs.push(chunk);
+                                }
+                            }
+                            let n = rendered_segs.len();
+                            let justified = if n == 0 {
+                                std::iter::repeat_n(padchar, mincol).collect::<String>()
+                            } else {
+                                let left_pad = colon_mod || (n == 1 && !at_mod);
+                                let right_pad = at_mod;
+                                let total_gaps = (n - 1)
+                                    + usize::from(left_pad)
+                                    + usize::from(right_pad);
+                                let text_len: usize =
+                                    rendered_segs.iter().map(|s| s.chars().count()).sum();
+                                let min_total_pad = total_gaps * minpad;
+                                let base_width = text_len + min_total_pad;
+                                let target_width = if base_width <= mincol {
+                                    mincol
+                                } else {
+                                    let extra = base_width - mincol;
+                                    mincol + extra.div_ceil(colinc) * colinc
+                                };
+                                let total_pad = target_width - text_len;
+                                let base_gap = total_pad.checked_div(total_gaps).unwrap_or(0);
+                                let rem_gap = total_pad.checked_rem(total_gaps).unwrap_or(0);
+                                let mut gap_idx = 0usize;
+                                let mut push_gap = |buf: &mut String| {
+                                    let w = base_gap + usize::from(gap_idx < rem_gap);
+                                    gap_idx += 1;
+                                    for _ in 0..w {
+                                        buf.push(padchar);
+                                    }
+                                };
+                                let mut jbuf = String::with_capacity(target_width);
+                                if left_pad {
+                                    push_gap(&mut jbuf);
+                                }
+                                for (si, seg) in rendered_segs.iter().enumerate() {
+                                    if si > 0 {
+                                        push_gap(&mut jbuf);
+                                    }
+                                    jbuf.push_str(seg);
+                                }
+                                if right_pad {
+                                    push_gap(&mut jbuf);
+                                }
+                                jbuf
+                            };
+                            if let Some(ov) = overflow_text {
+                                let cur_col =
+                                    out.rsplit('\n').next().map_or(0, |l| l.chars().count());
+                                if cur_col + justified.chars().count() + spare_space > line_len {
+                                    out.push_str(&ov);
+                                }
+                            }
+                            out.push_str(&justified);
                         }
                     }
                 }
@@ -17846,18 +18142,55 @@ impl Vm {
                 '?' => {
                     if let Some(&ctrl_val) = args.get(arg_idx) {
                         arg_idx += 1;
-                        let ctrl_str = self.heap.get_str(ctrl_val).unwrap_or_default();
-                        if at_mod {
-                            let (chunk, consumed, _) =
-                                self.format_control_inner(&ctrl_str, &args[arg_idx..], None)?;
-                            arg_idx += consumed;
-                            out.push_str(&chunk);
-                        } else if let Some(&arg_list_val) = args.get(arg_idx) {
-                            arg_idx += 1;
-                            let sub_args = self.heap.list_to_vec(arg_list_val).unwrap_or_default();
-                            let (chunk, _, _) =
-                                self.format_control_inner(&ctrl_str, &sub_args, None)?;
-                            out.push_str(&chunk);
+                        if let Some(ctrl_str) = self.heap.get_str(ctrl_val) {
+                            if at_mod {
+                                let (chunk, consumed, _) =
+                                    self.format_control_inner(&ctrl_str, &args[arg_idx..], None)?;
+                                arg_idx += consumed;
+                                out.push_str(&chunk);
+                            } else if let Some(&arg_list_val) = args.get(arg_idx) {
+                                arg_idx += 1;
+                                let sub_args =
+                                    self.heap.list_to_vec(arg_list_val).unwrap_or_default();
+                                let (chunk, _, _) =
+                                    self.format_control_inner(&ctrl_str, &sub_args, None)?;
+                                out.push_str(&chunk);
+                            }
+                        } else {
+                            // Callable format function (e.g. from FORMATTER)
+                            let s_idx = self.heap.vectors.len() as u32;
+                            self.heap
+                                .vectors
+                                .push(SpecializedVector::String(String::new()));
+                            self.string_stream_modes.insert(s_idx, 2);
+                            let stream_val = Value::from_vector(1, s_idx);
+                            let mut tmp_env = LexicalEnv::new();
+                            if at_mod {
+                                let mut call_args = Vec::with_capacity(1 + args.len() - arg_idx);
+                                call_args.push(stream_val);
+                                call_args.extend_from_slice(&args[arg_idx..]);
+                                let tail_val =
+                                    self.apply_function(ctrl_val, &call_args, &mut tmp_env)?;
+                                let rem_len = self
+                                    .heap
+                                    .list_to_vec(tail_val)
+                                    .map_or(0, |v| v.len());
+                                let avail = args.len() - arg_idx;
+                                arg_idx += avail.saturating_sub(rem_len);
+                            } else if let Some(&arg_list_val) = args.get(arg_idx) {
+                                arg_idx += 1;
+                                let sub_args =
+                                    self.heap.list_to_vec(arg_list_val).unwrap_or_default();
+                                let mut call_args = Vec::with_capacity(1 + sub_args.len());
+                                call_args.push(stream_val);
+                                call_args.extend_from_slice(&sub_args);
+                                let _ = self.apply_function(ctrl_val, &call_args, &mut tmp_env)?;
+                            }
+                            if let Some(SpecializedVector::String(chunk)) =
+                                self.heap.vectors.get(s_idx as usize)
+                            {
+                                out.push_str(chunk);
+                            }
                         }
                     }
                 }
@@ -18062,21 +18395,25 @@ impl Vm {
                     }
                 }
                 '\n' => {
-                    // ~Newline skips whitespace unless : or @
+                    // ANSI CL §22.3.9.3:
+                    // ~\n  : ignore newline and following horizontal whitespace
+                    // ~:\n : ignore newline, keep following whitespace
+                    // ~@\n : emit newline, ignore following horizontal whitespace
                     if colon_mod {
+                        // Keep all following whitespace untouched.
+                    } else if at_mod {
+                        out.push('\n');
                         while pos < bytes.len()
                             && bytes[pos].is_ascii_whitespace()
                             && bytes[pos] != b'\n'
                         {
                             pos += 1;
                         }
-                    } else if at_mod {
-                        out.push('\n');
-                        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                            pos += 1;
-                        }
                     } else {
-                        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        while pos < bytes.len()
+                            && bytes[pos].is_ascii_whitespace()
+                            && bytes[pos] != b'\n'
+                        {
                             pos += 1;
                         }
                     }
