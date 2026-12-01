@@ -964,6 +964,57 @@ impl Vm {
         self.def_builtin_in_pkg("SB-MOP", "FINALIZE-INHERITANCE", |_, args| {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
+        self.def_builtin_in_pkg(
+            "SB-MOP",
+            "COMPUTE-APPLICABLE-METHODS-USING-CLASSES",
+            |vm, args| {
+                let gf_val = args.first().copied().unwrap_or(Value::NIL);
+                let classes_val = args.get(1).copied().unwrap_or(Value::NIL);
+                let Some((3, gf_idx)) = gf_val.as_function() else {
+                    vm.multiple_values.clear();
+                    vm.multiple_values.push(Value::NIL);
+                    vm.multiple_values.push(Value::T);
+                    return Ok(Value::NIL);
+                };
+                let class_vals = vm.heap.list_to_vec(classes_val).unwrap_or_default();
+                let class_cpls: Vec<Vec<rucl_core::ClassId>> = class_vals
+                    .iter()
+                    .map(|&cv| {
+                        vm.resolve_class_meta(cv)
+                            .map(|m| m.cpl)
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let mut matched = Vec::new();
+                if let Some(gf) = vm.generics.get(gf_idx as usize).cloned() {
+                    for (m_idx, m) in gf.methods.iter().enumerate() {
+                        if m.eql_specializers.iter().any(Option::is_some) {
+                            vm.multiple_values.clear();
+                            vm.multiple_values.push(Value::NIL);
+                            vm.multiple_values.push(Value::NIL);
+                            return Ok(Value::NIL);
+                        }
+                        let mut ok = true;
+                        for (sp, cpl) in m.specializers.iter().zip(class_cpls.iter()) {
+                            if let Some(req_cid) = sp
+                                && !cpl.contains(req_cid)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            matched.push(Value::from_fixnum(m_idx as i64));
+                        }
+                    }
+                }
+                let res = vm.heap.list(&matched);
+                vm.multiple_values.clear();
+                vm.multiple_values.push(res);
+                vm.multiple_values.push(Value::T);
+                Ok(res)
+            },
+        );
         self.def_builtin_in_pkg("SB-MOP", "ENSURE-FINALIZED", |_, args| {
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
@@ -1151,7 +1202,84 @@ impl Vm {
                     self.heap.symbols.export(cpkg, sym);
                 }
             }
+            // Ensure every exported SB-MOP function symbol has an fdefinition so Closer-MOP
+            // can introspect `#'compute-effective-method`, `#'slot-value-using-class`, etc.
+            for name in [
+                "ACCESSOR-METHOD-SLOT-DEFINITION",
+                "ADD-DEPENDENT",
+                "ADD-DIRECT-METHOD",
+                "ADD-DIRECT-SUBCLASS",
+                "CLASS-DEFAULT-INITARGS",
+                "CLASS-DIRECT-DEFAULT-INITARGS",
+                "COMPUTE-DEFAULT-INITARGS",
+                "COMPUTE-DISCRIMINATING-FUNCTION",
+                "COMPUTE-EFFECTIVE-METHOD",
+                "COMPUTE-EFFECTIVE-SLOT-DEFINITION",
+                "DIRECT-SLOT-DEFINITION-CLASS",
+                "EFFECTIVE-SLOT-DEFINITION-CLASS",
+                "ENSURE-CLASS",
+                "ENSURE-CLASS-USING-CLASS",
+                "ENSURE-GENERIC-FUNCTION-USING-CLASS",
+                "EQL-SPECIALIZER-OBJECT",
+                "EXTRACT-LAMBDA-LIST",
+                "EXTRACT-SPECIALIZER-NAMES",
+                "FIND-METHOD-COMBINATION",
+                "FUNCALLABLE-STANDARD-INSTANCE-ACCESS",
+                "GENERIC-FUNCTION-ARGUMENT-PRECEDENCE-ORDER",
+                "GENERIC-FUNCTION-DECLARATIONS",
+                "GENERIC-FUNCTION-LAMBDA-LIST",
+                "GENERIC-FUNCTION-METHOD-CLASS",
+                "GENERIC-FUNCTION-METHOD-COMBINATION",
+                "GENERIC-FUNCTION-NAME",
+                "INTERN-EQL-SPECIALIZER",
+                "MAKE-METHOD-LAMBDA",
+                "MAP-DEPENDENTS",
+                "METHOD-FUNCTION",
+                "METHOD-GENERIC-FUNCTION",
+                "METHOD-LAMBDA-LIST",
+                "METHOD-QUALIFIERS",
+                "READER-METHOD-CLASS",
+                "REMOVE-DEPENDENT",
+                "REMOVE-DIRECT-METHOD",
+                "REMOVE-DIRECT-SUBCLASS",
+                "SET-FUNCALLABLE-INSTANCE-FUNCTION",
+                "SLOT-BOUNDP-USING-CLASS",
+                "SLOT-DEFINITION-LOCATION",
+                "SLOT-DEFINITION-READERS",
+                "SLOT-DEFINITION-WRITERS",
+                "SLOT-MAKUNBOUND-USING-CLASS",
+                "SLOT-VALUE-USING-CLASS",
+                "SPECIALIZER-DIRECT-GENERIC-FUNCTIONS",
+                "SPECIALIZER-DIRECT-METHODS",
+                "STANDARD-INSTANCE-ACCESS",
+                "UPDATE-DEPENDENT",
+                "WRITER-METHOD-CLASS",
+            ] {
+                let sym = self.heap.symbols.intern_in(pkg_id, name);
+                if self.heap.symbols.get(sym).function == Value::UNBOUND {
+                    self.def_builtin_in_pkg("SB-MOP", name, |_, args| {
+                        Ok(args.first().copied().unwrap_or(Value::NIL))
+                    });
+                }
+            }
         }
+
+        // `SB-KERNEL:WITH-ARRAY-DATA` macro used by Babel and other SBCL-optimized libraries.
+        let sb_kernel_pkg = self
+            .heap
+            .symbols
+            .find_package("SB-KERNEL")
+            .unwrap_or_else(|| self.heap.symbols.make_package("SB-KERNEL", &[], &[]));
+        let wad_sym = self.heap.symbols.intern_in(sb_kernel_pkg, "WITH-ARRAY-DATA");
+        self.heap.symbols.export(sb_kernel_pkg, wad_sym);
+        let _ = self.eval_str(
+            "(defmacro sb-kernel:with-array-data (((data-var array) (start-var start-expr) (end-var end-expr) &key check-fill-pointer) &body body)
+               (declare (ignore check-fill-pointer))
+               `(let* ((,data-var ,array)
+                       (,start-var (or ,start-expr 0))
+                       (,end-var (or ,end-expr (length ,data-var))))
+                  ,@body))",
+        );
 
         // Additional `SB-EXT`, `SB-SYS`, `SB-ALIEN`, and `CFFI` compatibility!
         self.def_builtin_in_pkg("SB-EXT", "RESTRICT-COMPILER-POLICY", |_, _| Ok(Value::NIL));

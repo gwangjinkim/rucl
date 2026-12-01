@@ -5,7 +5,7 @@
 //! executable slab mapping active on `target_arch = "x86_64"`.
 
 use crate::native::{
-    FastBuiltinIds, JitCmp, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout,
+    FastBuiltinIds, JitCmp, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout, host_op,
 };
 use rucl_core::Value;
 
@@ -25,6 +25,13 @@ pub const CTX_OFF_JIT_ENTRIES_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, jit
 pub const CTX_OFF_JIT_ENTRIES_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, jit_entries_ptr) as i32;
 pub const CTX_OFF_HOST_FN: i32 = std::mem::offset_of!(JitRuntimeCtx, host_fn) as i32;
 pub const CTX_OFF_HOST_STATUS: i32 = std::mem::offset_of!(JitRuntimeCtx, host_status) as i32;
+pub const CTX_OFF_MV_ACTIVE: i32 = std::mem::offset_of!(JitRuntimeCtx, mv_active) as i32;
+pub const CTX_OFF_VEC_DESCS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, vec_descs_len) as i32;
+pub const CTX_OFF_VEC_DESCS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, vec_descs_ptr) as i32;
+pub const CTX_OFF_INST_DESCS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, inst_descs_ptr) as i32;
+pub const CTX_OFF_INST_DESCS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, inst_descs_len) as i32;
+pub const CTX_OFF_SYMBOLS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_len) as i32;
+pub const CTX_OFF_SYMBOLS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_ptr) as i32;
 pub const CTX_OFF_JIT_ARITIES_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, jit_arities_ptr) as i32;
 pub const CTX_OFF_JIT_ARITIES_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, jit_arities_len) as i32;
 
@@ -993,6 +1000,285 @@ pub fn emit_x86_64_bytes(
                     asm.mov_rm(Reg::Rax, Reg::Rbx, out_slot_off);
                     asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
                 }
+            }
+            JitOp::ClearMV => {
+                asm.mov_ri64(Reg::Rax, 0);
+                asm.mov32_mr(Reg::R12, CTX_OFF_MV_ACTIVE, Reg::Rax);
+            }
+            JitOp::Aref => {
+                let base = d.checked_sub(2)?;
+                let out_slot_off = slot_off(layout.max_slots);
+                let fb = asm.label();
+                let done = asm.label();
+                // Fast path: SimpleVector (`(vec & 0xF) == 4`, `desc.kind == 1`, `idx` fixnum in bounds)
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(base));
+                asm.mov_rr(Reg::Rcx, Reg::Rax);
+                asm.and_ri(Reg::Rcx, 0xF);
+                asm.cmp_ri(Reg::Rcx, 4);
+                asm.jcc(Cc::Ne, fb);
+                asm.mov_rr(Reg::Rdx, Reg::Rax);
+                asm.shr_ri8(Reg::Rdx, 32); // v_idx
+                asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_VEC_DESCS_LEN);
+                asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+                asm.jcc(Cc::Ae, fb);
+                asm.shl_ri8(Reg::Rdx, 4); // v_idx * 16
+                asm.mov_rm(Reg::R8, Reg::R12, CTX_OFF_VEC_DESCS_PTR);
+                asm.add_rr(Reg::R8, Reg::Rdx); // &descs[v_idx]
+                asm.mov32_rm(Reg::Rcx, Reg::R8, 12); // kind
+                asm.cmp_ri(Reg::Rcx, 1); // KIND_GENERAL
+                asm.jcc(Cc::Ne, fb);
+                asm.mov_rm(Reg::R9, Reg::Rbx, slot_off(base + 1)); // idx (tagged fixnum)
+                asm.test_ri(Reg::R9, 7);
+                asm.jcc(Cc::Ne, fb);
+                asm.mov_rr(Reg::Rcx, Reg::R9);
+                asm.sar_ri8(Reg::Rcx, 3); // untagged idx
+                asm.mov32_rm(Reg::Rdx, Reg::R8, 8); // len
+                asm.cmp_rr(Reg::Rcx, Reg::Rdx);
+                asm.jcc(Cc::Ae, fb); // catches negative & >= len!
+                asm.mov_rm(Reg::R8, Reg::R8, 0); // data_ptr
+                asm.add_rr(Reg::R8, Reg::R9); // data_ptr + idx*8 (since r9 = idx<<3!)
+                asm.mov_rm(Reg::Rax, Reg::R8, 0);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.jmp(done);
+                asm.bind(fb);
+                asm.mov_rm(Reg::Rax, Reg::R12, CTX_OFF_HOST_FN);
+                asm.cmp_ri(Reg::Rax, 0);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_rr(Reg::Rdi, Reg::R12);
+                asm.mov_ri64(Reg::Rsi, u64::from(host_op::AREF));
+                asm.mov_ri64(Reg::Rdx, 0);
+                asm.lea_rm(Reg::Rcx, Reg::Rbx, slot_off(base));
+                asm.mov_ri64(Reg::R8, 2);
+                asm.lea_rm(Reg::R9, Reg::Rbx, out_slot_off);
+                asm.call_r(Reg::Rax);
+                asm.test32_self(Reg::Rax);
+                asm.jcc(Cc::Ne, deopt_lbl);
+                asm.mov_rm(Reg::Rax, Reg::Rbx, out_slot_off);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.bind(done);
+            }
+            JitOp::SetElem(elem_kind) => {
+                let base = d.checked_sub(3)?;
+                let out_slot_off = slot_off(layout.max_slots);
+                let fb = asm.label();
+                let done = asm.label();
+                if elem_kind == 0 {
+                    asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(base));
+                    asm.mov_rr(Reg::Rcx, Reg::Rax);
+                    asm.and_ri(Reg::Rcx, 0xF);
+                    asm.cmp_ri(Reg::Rcx, 4);
+                    asm.jcc(Cc::Ne, fb);
+                    asm.mov_rr(Reg::Rdx, Reg::Rax);
+                    asm.shr_ri8(Reg::Rdx, 32);
+                    asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_VEC_DESCS_LEN);
+                    asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+                    asm.jcc(Cc::Ae, fb);
+                    asm.shl_ri8(Reg::Rdx, 4);
+                    asm.mov_rm(Reg::R8, Reg::R12, CTX_OFF_VEC_DESCS_PTR);
+                    asm.add_rr(Reg::R8, Reg::Rdx);
+                    asm.mov32_rm(Reg::Rcx, Reg::R8, 12);
+                    asm.cmp_ri(Reg::Rcx, 1);
+                    asm.jcc(Cc::Ne, fb);
+                    asm.mov_rm(Reg::R9, Reg::Rbx, slot_off(base + 1));
+                    asm.test_ri(Reg::R9, 7);
+                    asm.jcc(Cc::Ne, fb);
+                    asm.mov_rr(Reg::Rcx, Reg::R9);
+                    asm.sar_ri8(Reg::Rcx, 3);
+                    asm.mov32_rm(Reg::Rdx, Reg::R8, 8);
+                    asm.cmp_rr(Reg::Rcx, Reg::Rdx);
+                    asm.jcc(Cc::Ae, fb);
+                    asm.mov_rm(Reg::R8, Reg::R8, 0);
+                    asm.add_rr(Reg::R8, Reg::R9);
+                    asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(base + 2));
+                    asm.mov_mr(Reg::R8, 0, Reg::Rax);
+                    asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                    asm.jmp(done);
+                }
+                asm.bind(fb);
+                asm.mov_rm(Reg::Rax, Reg::R12, CTX_OFF_HOST_FN);
+                asm.cmp_ri(Reg::Rax, 0);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_rr(Reg::Rdi, Reg::R12);
+                asm.mov_ri64(Reg::Rsi, u64::from(host_op::SET_ELEM));
+                asm.mov_ri64(Reg::Rdx, u64::from(elem_kind));
+                asm.lea_rm(Reg::Rcx, Reg::Rbx, slot_off(base));
+                asm.mov_ri64(Reg::R8, 3);
+                asm.lea_rm(Reg::R9, Reg::Rbx, out_slot_off);
+                asm.call_r(Reg::Rax);
+                asm.test32_self(Reg::Rax);
+                asm.jcc(Cc::Ne, deopt_lbl);
+                asm.mov_rm(Reg::Rax, Reg::Rbx, out_slot_off);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.bind(done);
+            }
+            JitOp::ConsStep {
+                cur_slot,
+                var_slot,
+                target,
+            } => {
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(cur_slot));
+                asm.mov_rr(Reg::Rcx, Reg::Rax);
+                asm.and_ri(Reg::Rcx, 0xF);
+                asm.cmp_ri(Reg::Rcx, i32::from(TAG_CONS));
+                asm.jcc(Cc::Ne, pc_labels[target as usize]);
+                asm.mov_rr(Reg::Rcx, Reg::Rax);
+                asm.shr_ri8(Reg::Rcx, 32);
+                asm.shl_ri8(Reg::Rcx, 4);
+                asm.test_ri(Reg::Rax, 0x10);
+                let is_old = asm.label();
+                let loaded = asm.label();
+                asm.jcc(Cc::E, is_old);
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_NURSERY_PTR);
+                asm.jmp(loaded);
+                asm.bind(is_old);
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_OLD_PTR);
+                asm.bind(loaded);
+                asm.add_rr(Reg::Rdx, Reg::Rcx);
+                asm.mov_rm(Reg::R8, Reg::Rdx, 0);
+                asm.mov_rm(Reg::R9, Reg::Rdx, 8);
+                asm.mov_mr(Reg::Rbx, slot_off(var_slot), Reg::R8);
+                asm.mov_mr(Reg::Rbx, slot_off(cur_slot), Reg::R9);
+            }
+            JitOp::CallGeneric {
+                argc,
+                expected_cid0,
+                callee_bc0,
+                expected_cid1,
+                callee_bc1,
+                sym_raw,
+            } => {
+                let a = u16::from(argc);
+                let base = d.checked_sub(a)?;
+                let out_slot_off = slot_off(layout.max_slots);
+                let miss = asm.label();
+                let done = asm.label();
+                let try_cid1 = asm.label();
+                // Extract 24-bit ClassId from arg0 (`(val & 0xF) == 6`)
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(base));
+                asm.mov_rr(Reg::Rcx, Reg::Rax);
+                asm.and_ri(Reg::Rcx, 0xF);
+                asm.cmp_ri(Reg::Rcx, 6);
+                asm.jcc(Cc::Ne, miss);
+                asm.shr_ri8(Reg::Rax, 8);
+                asm.and_ri(Reg::Rax, 0x00FF_FFFF);
+                asm.cmp_ri(Reg::Rax, expected_cid0 as i32);
+                asm.jcc(Cc::Ne, try_cid1);
+                asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_JIT_ENTRIES_LEN);
+                asm.cmp_ri(Reg::Rcx, i32::from(callee_bc0));
+                asm.jcc(Cc::B, miss);
+                asm.cmp_ri(Reg::Rcx, i32::from(callee_bc0));
+                asm.jcc(Cc::E, miss);
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_JIT_ENTRIES_PTR);
+                asm.mov_rm(Reg::Rax, Reg::Rdx, i32::from(callee_bc0) * 8);
+                asm.cmp_ri(Reg::Rax, 0);
+                asm.jcc(Cc::E, miss);
+                asm.lea_rm(Reg::Rdi, Reg::Rbx, slot_off(base));
+                asm.mov_rr(Reg::Rsi, Reg::R12);
+                asm.call_r(Reg::Rax);
+                load_imm(&mut asm, Reg::Rcx, Value::UNBOUND);
+                asm.cmp_rr(Reg::Rax, Reg::Rcx);
+                asm.jcc(Cc::E, miss);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.jmp(done);
+
+                asm.bind(try_cid1);
+                if expected_cid1 != u32::MAX {
+                    asm.cmp_ri(Reg::Rax, expected_cid1 as i32);
+                    asm.jcc(Cc::Ne, miss);
+                    asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_JIT_ENTRIES_LEN);
+                    asm.cmp_ri(Reg::Rcx, i32::from(callee_bc1));
+                    asm.jcc(Cc::B, miss);
+                    asm.cmp_ri(Reg::Rcx, i32::from(callee_bc1));
+                    asm.jcc(Cc::E, miss);
+                    asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_JIT_ENTRIES_PTR);
+                    asm.mov_rm(Reg::Rax, Reg::Rdx, i32::from(callee_bc1) * 8);
+                    asm.cmp_ri(Reg::Rax, 0);
+                    asm.jcc(Cc::E, miss);
+                    asm.lea_rm(Reg::Rdi, Reg::Rbx, slot_off(base));
+                    asm.mov_rr(Reg::Rsi, Reg::R12);
+                    asm.call_r(Reg::Rax);
+                    load_imm(&mut asm, Reg::Rcx, Value::UNBOUND);
+                    asm.cmp_rr(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cc::E, miss);
+                    asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                    asm.jmp(done);
+                }
+
+                asm.bind(miss);
+                asm.mov_rm(Reg::Rax, Reg::R12, CTX_OFF_HOST_FN);
+                asm.cmp_ri(Reg::Rax, 0);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_rr(Reg::Rdi, Reg::R12);
+                asm.mov_ri64(Reg::Rsi, u64::from(host_op::CALL_GLOBAL));
+                asm.mov_ri64(Reg::Rdx, u64::from(sym_raw));
+                asm.lea_rm(Reg::Rcx, Reg::Rbx, slot_off(base));
+                asm.mov_ri64(Reg::R8, u64::from(argc));
+                asm.lea_rm(Reg::R9, Reg::Rbx, out_slot_off);
+                asm.call_r(Reg::Rax);
+                asm.test32_self(Reg::Rax);
+                asm.jcc(Cc::Ne, deopt_lbl);
+                asm.mov_rm(Reg::Rax, Reg::Rbx, out_slot_off);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.bind(done);
+            }
+            JitOp::InstanceSlotGet(slot_idx) => {
+                let base = d.checked_sub(1)?;
+                let miss = asm.label();
+                let done = asm.label();
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(base));
+                asm.mov_rr(Reg::Rcx, Reg::Rax);
+                asm.and_ri(Reg::Rcx, 0xF);
+                asm.cmp_ri(Reg::Rcx, 6);
+                asm.jcc(Cc::Ne, miss);
+                asm.shr_ri8(Reg::Rax, 32); // inst_idx
+                asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_INST_DESCS_LEN);
+                asm.cmp_rr(Reg::Rax, Reg::Rcx);
+                asm.jcc(Cc::Ae, miss);
+                asm.shl_ri8(Reg::Rax, 4); // inst_idx * 16
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_INST_DESCS_PTR);
+                asm.add_rr(Reg::Rdx, Reg::Rax);
+                asm.mov32_rm(Reg::Rcx, Reg::Rdx, 8); // slots_len
+                asm.cmp_ri(Reg::Rcx, i32::from(slot_idx));
+                asm.jcc(Cc::B, miss);
+                asm.cmp_ri(Reg::Rcx, i32::from(slot_idx));
+                asm.jcc(Cc::E, miss);
+                asm.mov_rm(Reg::Rdx, Reg::Rdx, 0); // slots_ptr
+                asm.mov_rm(Reg::Rax, Reg::Rdx, i32::from(slot_idx) * 8);
+                load_imm(&mut asm, Reg::Rcx, Value::UNBOUND);
+                asm.cmp_rr(Reg::Rax, Reg::Rcx);
+                asm.jcc(Cc::E, miss);
+                asm.mov_mr(Reg::Rbx, slot_off(base), Reg::Rax);
+                asm.jmp(done);
+                asm.bind(miss);
+                asm.jmp(deopt_lbl);
+                asm.bind(done);
+            }
+            JitOp::GetGlobal(sym_raw) => {
+                asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_SYMBOLS_LEN);
+                asm.cmp_ri(Reg::Rcx, sym_raw as i32);
+                asm.jcc(Cc::B, deopt_lbl);
+                asm.cmp_ri(Reg::Rcx, sym_raw as i32);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_SYMBOLS_PTR);
+                asm.mov_ri64(Reg::Rax, u64::from(sym_raw) << 6);
+                asm.add_rr(Reg::Rdx, Reg::Rax);
+                asm.mov_rm(Reg::Rax, Reg::Rdx, 0);
+                load_imm(&mut asm, Reg::Rcx, Value::UNBOUND);
+                asm.cmp_rr(Reg::Rax, Reg::Rcx);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_mr(Reg::Rbx, slot_off(d), Reg::Rax);
+            }
+            JitOp::SetGlobal(sym_raw) => {
+                asm.mov32_rm(Reg::Rcx, Reg::R12, CTX_OFF_SYMBOLS_LEN);
+                asm.cmp_ri(Reg::Rcx, sym_raw as i32);
+                asm.jcc(Cc::B, deopt_lbl);
+                asm.cmp_ri(Reg::Rcx, sym_raw as i32);
+                asm.jcc(Cc::E, deopt_lbl);
+                asm.mov_rm(Reg::Rdx, Reg::R12, CTX_OFF_SYMBOLS_PTR);
+                asm.mov_ri64(Reg::Rax, u64::from(sym_raw) << 6);
+                asm.add_rr(Reg::Rdx, Reg::Rax);
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(d - 1));
+                asm.mov_mr(Reg::Rdx, 0, Reg::Rax);
             }
             _ => return None,
         }
