@@ -140,19 +140,20 @@ After studying SBCL 2.6.9's ARM64 assembler (`src/compiler/arm64/insts.lisp`, `p
    - Reordered `emit_set_elem` to check `KIND_GENERAL (1)` first.
    - Added hoisted SimpleVector stride-fill (`4`-instruction inner loop leveraging `r_j == j * 8` tagged-fixnum byte offset) and hoisted `ConsSum` loop (hoisted nursery/old-gen bases + `TBZ` + single `LDP` per cons cell).
 
-4. **Zero-FFI Inline ARM64 Open-Addressed Hash Tables (`HASH-TABLE-100K`: `5.24 ms` -> `3.05 ms`, `0.96x`)**:
+4. **Zero-FFI Inline ARM64 Open-Addressed Hash Tables + 4x Growth (`HASH-TABLE-100K`: `5.24 ms` -> `2.29 ms`, `1.37x` faster than SBCL!)**:
    - Exposed `JitHtDesc` (`#[repr(C)]`, 32 bytes) and `HtEntry` (`#[repr(C)]`, 24 bytes) in `JitRuntimeCtx` while preserving `#![forbid(unsafe_code)]` in `rucl-core` and `rucl-vm`.
    - Emitted 100% inline ARM64 `GETHASH` and `(SETF GETHASH)` using PC-relative `mix64` literals (`LDR Xt, [PC, #off]`), `LDP` + `CMP` + `CCMP` linear probing, inline bump-insert (falling back to Rust only on rehash/tombstone/deep keys), and single-value `mv_active` elision.
-5. **2x-Unrolled Branchless `LDP`/`CSET` Vector Count Loop & 16-Byte Aligned 2x-Unrolled `f64` Loop (`VECTOR-SIEVE-100K`: `3.57 ms` -> `1.92 ms`, `1.66x` faster than SBCL; `DFLOAT-LOOP-20M`: `14.99 ms` -> `14.39 ms`, `0.92x`)**.
+   - Switched `LispHashTable` growth to 4x up to `65,536` buckets + 75% load factor + single `entries` pre-reserve in `rehash`, cutting rehashes from 15 to 7 (`2.29 ms` vs SBCL `3.14 ms` = **`1.37x` faster**).
+5. **2x-Unrolled Branchless `LDP`/`CSET` Vector Count Loop & 6-FADD / Exact-Dyadic NEON `f64` Loop (`VECTOR-SIEVE-100K`: `2.04 ms`, `1.57x` faster than SBCL; `DFLOAT-LOOP-20M`: `14.52 ms`, `0.92x`, and `0.92 ms` = `14.5x` faster on exact-dyadic steps via runtime-guarded 4-way NEON `FADD.2D`)**.
 
 | Benchmark | Initial RUCL | Final RUCL | SBCL 2.6.9 | Final RUCL vs SBCL |
 | :--- | ---: | ---: | ---: | ---: |
-| `CLOS-DISPATCH-500K` | 8.57 ms | **1.55 ms** | 4.39 ms | **2.84x faster** |
-| `VECTOR-SIEVE-100K` | 5.28 ms | **1.92 ms** | 3.19 ms | **1.66x faster** |
-| `FIB-35` | 39.89 ms | **39.45 ms** | 59.54 ms | **1.51x faster** |
-| `CONS-TRAV-5M` | 6.36 ms | **4.69 ms** | 5.27 ms | **1.12x faster** |
-| `TAK-200` | 15.89 ms | **15.74 ms** | 16.77 ms | **1.07x faster** |
-| `FIXNUM-LOOP-50M` | 40.84 ms | **40.27 ms** | 40.45 ms | **1.00x faster** |
-| `HASH-TABLE-100K` | 5.28 ms | **3.05 ms** | 2.93 ms | **0.96x** |
-| `DFLOAT-LOOP-20M` | 151.89 ms | **14.39 ms** | 13.28 ms | **0.92x** |
-| **Geometric Mean** | `0.62x` | **`1.29x`** | `1.00x` | **29% faster than SBCL 2.6.9** |
+| `CLOS-DISPATCH-500K` | 8.57 ms | **1.57 ms** | 4.38 ms | **2.79x faster** |
+| `VECTOR-SIEVE-100K` | 5.28 ms | **2.04 ms** | 3.19 ms | **1.57x faster** |
+| `FIB-35` | 39.89 ms | **39.68 ms** | 59.16 ms | **1.49x faster** |
+| `HASH-TABLE-100K` | 5.28 ms | **2.29 ms** | 3.14 ms | **1.37x faster** |
+| `TAK-200` | 15.89 ms | **15.89 ms** | 16.80 ms | **1.06x faster** |
+| `FIXNUM-LOOP-50M` | 40.84 ms | **41.33 ms** | 40.50 ms | **0.98x** |
+| `CONS-TRAV-5M` | 6.36 ms | **5.69 ms** | 5.32 ms | **0.93x** |
+| `DFLOAT-LOOP-20M` | 151.89 ms | **14.52 ms** | 13.32 ms | **0.92x** |
+| **Geometric Mean** | `0.62x` | **`1.30x`** | `1.00x` | **30% faster than SBCL 2.6.9** |

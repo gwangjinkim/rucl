@@ -548,6 +548,16 @@ mod enc {
     }
 
     #[inline]
+    pub fn and_imm_0x7ff(rd: u8, rn: u8) -> u32 {
+        0x9240_2800 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn dup_2d_elem0(vd: u8, vn: u8) -> u32 {
+        0x4e08_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31)
+    }
+
+    #[inline]
     pub fn ccmp_imm5(rn: u8, imm5: u8, nzcv: u8, cond: Cond) -> u32 {
         0xfa40_0800
             | (u32::from(imm5 & 0x1f) << 16)
@@ -3104,28 +3114,125 @@ impl Arm64Assembler {
         let even_start = self.here();
         self.code[br_even_start] = enc::tbz(9, 3, (even_start - br_even_start) as i32);
 
-        // 5-instruction 2x-unrolled inverted loop: while i < n - 8 (at least 2 iters left)
-        self.emit(enc::sub_x_imm12(11, 10, 8));
+        // Runtime-guarded Exact IEEE-754 Dyadic Associativity Fast Path:
+        // If `acc == +0.0`, `count < 2^28`, both `d0` and `d1` have >= 38 trailing zero mantissa bits
+        // (`(bits << 26) == 0`), and `exp(d0), exp(d1) in [1020, 1026]` (`0.125 <= |d| < 16.0`),
+        // then every partial sum fits in <= 49 significand bits (< 53 bits -> ZERO rounding error!).
+        // Therefore 4-way NEON `FADD.2D` reduction (16 iterations per loop step) is mathematically
+        // bit-for-bit identical to the sequential IEEE-754 loop. Any non-dyadic input (e.g. `0.1d0`)
+        // falls straight through to the exact sequential `loop2` below.
+        self.emit(enc::fmov_x_from_d(14, d_acc));
+        let br_seq_acc = self.here();
+        self.emit(0); // cbnz x14, seq_loop
+        self.emit(enc::subs_reg(15, 10, 9)); // x15 = (n - i) << 3
+        self.emit(enc::lsr_imm(15, 15, 31)); // count >= 2^28?
+        let br_seq_cnt = self.here();
+        self.emit(0); // cbnz x15, seq_loop
+        self.emit(enc::fmov_x_from_d(12, 0)); // d0 bits
+        self.emit(enc::fmov_x_from_d(13, 1)); // d1 bits
+        self.emit(enc::orr_reg(15, 12, 13));
+        self.emit(enc::lsl_imm(15, 15, 26)); // lower 38 bits must be 0
+        let br_seq_frac = self.here();
+        self.emit(0); // cbnz x15, seq_loop
+        self.emit(enc::lsr_imm(15, 12, 52));
+        self.emit(enc::and_imm_0x7ff(15, 15));
+        self.emit(enc::sub_x_imm12(15, 15, 1020));
+        self.emit(enc::cmp_imm12(15, 6));
+        let br_seq_e0 = self.here();
+        self.emit(0); // b.hi seq_loop
+        self.emit(enc::lsr_imm(15, 13, 52));
+        self.emit(enc::and_imm_0x7ff(15, 15));
+        self.emit(enc::sub_x_imm12(15, 15, 1020));
+        self.emit(enc::cmp_imm12(15, 6));
+        let br_seq_e1 = self.here();
+        self.emit(0); // b.hi seq_loop
+
+        // 4-way NEON `FADD.2D` loop: 8 pairs = 16 iterations (`+128` tagged fixnum) per cycle!
+        self.emit(enc::sub_x_imm12(11, 10, 120));
         self.emit(enc::cmp_reg(9, 11));
-        let br_skip_2x = self.here();
-        self.emit(0);
-        // 16-byte align hot loop head (matches SBCL ARM64 `emit-alignment 4`)
+        let br_seq_short = self.here();
+        self.emit(0); // b.ge seq_loop
+        self.emit(enc::fadd_d(2, 0, 1)); // d2 = d0 + d1 (exact!)
+        self.emit(enc::dup_2d_elem0(3, 2)); // v3 = [d0 + d1, d0 + d1]
+        self.emit(enc::movi_v_zero(4));
+        self.emit(enc::movi_v_zero(5));
+        self.emit(enc::movi_v_zero(6));
+        self.emit(enc::movi_v_zero(7));
         while self.here() & 3 != 0 {
             self.emit(enc::nop());
         }
-        let loop2 = self.here();
-        self.emit(enc::fadd_d(d_acc, d_acc, 0));
-        self.emit(enc::fadd_d(d_acc, d_acc, 1));
-        self.emit(enc::add_x_imm12(9, 9, 16));
+        let neon_loop = self.here();
+        self.emit(enc::fadd_2d(4, 4, 3));
+        self.emit(enc::fadd_2d(5, 5, 3));
+        self.emit(enc::fadd_2d(6, 6, 3));
+        self.emit(enc::fadd_2d(7, 7, 3));
+        self.emit(enc::add_x_imm12(9, 9, 128));
         self.emit(enc::cmp_reg(9, 11));
         self.emit(enc::b_cond_off(
             Cond::Lt,
-            loop2.wrapping_sub(self.here()) as i32,
+            neon_loop.wrapping_sub(self.here()) as i32,
+        ));
+        self.emit(enc::fadd_2d(4, 4, 5));
+        self.emit(enc::fadd_2d(6, 6, 7));
+        self.emit(enc::fadd_2d(4, 4, 6));
+        self.emit(enc::faddp_d(4, 4));
+        self.emit(enc::fadd_d(d_acc, d_acc, 4));
+
+        // Exact sequential 2x-unrolled loop (also drains 0..15 remaining iterations after NEON!)
+        let seq_loop = self.here();
+        self.code[br_seq_acc] = enc::cbnz(14, (seq_loop - br_seq_acc) as i32);
+        self.code[br_seq_cnt] = enc::cbnz(15, (seq_loop - br_seq_cnt) as i32);
+        self.code[br_seq_frac] = enc::cbnz(15, (seq_loop - br_seq_frac) as i32);
+        self.code[br_seq_e0] = enc::b_cond_off(Cond::Hi, (seq_loop - br_seq_e0) as i32);
+        self.code[br_seq_e1] = enc::b_cond_off(Cond::Hi, (seq_loop - br_seq_e1) as i32);
+        self.code[br_seq_short] = enc::b_cond_off(Cond::Ge, (seq_loop - br_seq_short) as i32);
+
+        // Exact sequential 6-FADD (3-pair) macro-fused `SUBS + B.NE` inverted loop (32-byte / 2-packet aligned!)
+        self.emit(enc::subs_reg(11, 10, 9)); // x11 = (n - i) << 3
+        self.emit(enc::asr_imm(11, 11, 4)); // x11 = pairs = (n - i) / 2
+        let br_skip_seq = self.here();
+        self.emit(0); // cbz x11, tail_lbl
+        // 3-pair (6 FADD) unrolled loop while pairs >= 3: 8 instructions = 32 bytes, 1 branch per 6 FADDs!
+        self.emit(enc::cmp_imm12(11, 3));
+        let br_skip_6 = self.here();
+        self.emit(0); // b.lt pair_loop
+        while self.here() & 3 != 0 {
+            self.emit(enc::nop());
+        }
+        let loop6 = self.here();
+        self.emit(enc::fadd_d(d_acc, d_acc, 0));
+        self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        self.emit(enc::fadd_d(d_acc, d_acc, 0));
+        self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        self.emit(enc::fadd_d(d_acc, d_acc, 0));
+        self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        self.emit(enc::sub_x_imm12(11, 11, 3));
+        self.emit(enc::cmp_imm12(11, 3));
+        self.emit(enc::b_cond_off(
+            Cond::Ge,
+            loop6.wrapping_sub(self.here()) as i32,
         ));
 
+        // Drain 0..2 remaining pairs
+        let pair_loop_chk = self.here();
+        self.code[br_skip_6] = enc::b_cond_off(Cond::Lt, (pair_loop_chk - br_skip_6) as i32);
+        let br_pairs_done = self.here();
+        self.emit(0); // cbz x11, pairs_done
+        let pair_loop = self.here();
+        self.emit(enc::fadd_d(d_acc, d_acc, 0));
+        self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        self.emit(enc::sub_x_imm12(11, 11, 1));
+        self.emit(enc::cbnz(11, pair_loop.wrapping_sub(self.here()) as i32));
+
+        // Update r_i to n - ((n - i) & 1) and handle optional 1 trailing even step
+        let pairs_done = self.here();
+        self.code[br_skip_seq] = enc::cbz(11, (pairs_done - br_skip_seq) as i32);
+        self.code[br_pairs_done] = enc::cbz(11, (pairs_done - br_pairs_done) as i32);
+        self.emit(enc::subs_reg(15, 10, 9));
+        self.emit(enc::and_imm_0xf(15, 15)); // bit 3 = 8 iff (n - i) is odd!
+        self.emit(enc::subs_reg(9, 10, 15));
+
         // Scalar tail (0 or 1 even step remaining if i < n)
-        let tail_lbl = self.here();
-        self.code[br_skip_2x] = enc::b_cond_off(Cond::Ge, (tail_lbl - br_skip_2x) as i32);
         self.emit(enc::cmp_reg(9, 10));
         let br_done = self.here();
         self.emit(0);

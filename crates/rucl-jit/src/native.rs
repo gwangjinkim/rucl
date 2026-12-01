@@ -1844,7 +1844,7 @@ pub fn fill_ht_descs(descs: &mut Vec<JitHtDesc>, hash_tables: &mut [rucl_core::L
         let load_limit = if b_len == 0 {
             0
         } else {
-            ((b_len * 7) / 10).saturating_sub(tombstones + 1)
+            ((b_len * 3) / 4).saturating_sub(tombstones + 1)
         };
         if load_limit > entries.capacity() {
             entries.reserve(load_limit - entries.len());
