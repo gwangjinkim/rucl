@@ -370,6 +370,25 @@ impl Op {
         };
         *slot = map[*slot as usize];
     }
+
+    fn set_branch_target(&mut self, new_target: u32) {
+        let (Self::Jump(slot)
+        | Self::JumpIfNil(slot)
+        | Self::JumpIfTruthy(slot)
+        | Self::JumpIfBound { target: slot, .. }
+        | Self::JumpIfNotLeLocal { target: slot, .. }
+        | Self::JumpIfNotLtLocal { target: slot, .. }
+        | Self::JumpIfNotGeLocal { target: slot, .. }
+        | Self::JumpIfNotGtLocal { target: slot, .. }
+        | Self::JumpIfNotLeLocalConst { target: slot, .. }
+        | Self::JumpIfNotLtLocalConst { target: slot, .. }
+        | Self::JumpIfNotGeLocalConst { target: slot, .. }
+        | Self::JumpIfNotGtLocalConst { target: slot, .. }) = self
+        else {
+            return;
+        };
+        *slot = new_target;
+    }
 }
 
 /// Recipe for capturing an outer lexical cell into a closure's `upval_cells`.
@@ -13509,7 +13528,7 @@ impl crate::Vm {
             eq_id: cl_builtin_idx("EQ"),
             eql_id: cl_builtin_idx("EQL"),
         };
-        let Some(jit) = rucl_jit::compile_jit_with_declared(
+        let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
             &JitProgram {
                 arity: abi.frame_param_slots,
                 ops: lowered.ops,
@@ -13518,6 +13537,7 @@ impl crate::Vm {
             chunk.safety_zero,
             &fast_builtins,
             chunk.declared_fixnum_params,
+            &self.heap.floats,
         ) else {
             return false;
         };
@@ -14876,7 +14896,22 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    // Thread conditional jumps through unconditional `Jump(next)` trampolines.
+                    if let Some(mut t) = chunk.code[i].branch_target() {
+                        let orig = t;
+                        for _ in 0..8 {
+                            match chunk.code.get(t as usize) {
+                                Some(Op::Jump(next)) if *next != t => t = *next,
+                                _ => break,
+                            }
+                        }
+                        if t != orig {
+                            chunk.code[i].set_branch_target(t);
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -15149,6 +15184,10 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                matches!(code[i], Op::Jump(t) if t as usize == i + 1)
+                    .then_some(PeepholeAction::Delete(1))
             });
 
             match action {

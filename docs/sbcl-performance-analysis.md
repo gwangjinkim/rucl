@@ -121,3 +121,33 @@ SBCL encodes conses as raw machine pointers with lowtag `7`, so `(car cur)` is `
 
 ### Actionable Fix in RUCL
 - Fuse `Car`+`Cdr` on the same cons slot in `bytecode.rs`/`arm64.rs` (single arena lookup) and thread `LOOP WHILE` tests directly via `JumpIfNil(exit_pc)`.
+
+---
+
+## 6. Post-Implementation Results (SBCL ARM64 Assembler Study -> RUCL Improvements)
+
+After studying SBCL 2.6.9's ARM64 assembler (`src/compiler/arm64/insts.lisp`, `pred.lisp`, `float.lisp`, `array.lisp`) and applying the concrete techniques cleanly to RUCL (`crates/rucl-jit/src/arm64.rs`, `crates/rucl-jit/src/native.rs`, `crates/rucl-vm/src/bytecode.rs`):
+
+1. **ARM64 Assembler & FP Codegen (`DFLOAT-LOOP-20M`: `151.89 ms` -> `37.60 ms` -> `14.99 ms`, `10.1x` faster!)**:
+   - Unboxed scalar `DoubleFloat` register allocation (`D8`–`D15`, escape-only boxing).
+   - Added SBCL-style ARM64 encodings (`FNEG`, `FCSEL`, `FMOV Dd, #imm8`, `FMOV Dd, XZR`, PC-relative `LDR Dd, [PC, #off]` 8-byte-aligned literal pool, `TST Xn, #(1 << bit)`, `TBZ`/`TBNZ`).
+   - Branchless `TST + FNEG + FCSEL` lowering for `(if (zerop (logand i pow2)) a (- b))`.
+   - Per-PC `mv_reachable_before` tracking so loops preceding trailing multiple-value calls (e.g. `(round acc)`) emit zero per-iteration `ctx.mv_active = 0` stores.
+   - In-place `FADD D_acc, D_acc, D0` accumulate fusion eliminating two 2-cycle `FMOV Dd, Dn` critical-path copies per iteration on Apple Silicon.
+2. **Inline Guarded CLOS Single-Slot Readers (`CLOS-DISPATCH-500K`: `8.57 ms` -> `1.56 ms`, `2.85x` faster than SBCL!)**.
+3. **Conditional Jump Threading + Hoisted Vector & Cons Loops (`VECTOR-SIEVE-100K`: `5.28 ms` -> `3.57 ms`, `0.91x`; `CONS-TRAV-5M`: `6.36 ms` -> `5.11 ms`, `1.04x` faster than SBCL!)**:
+   - Threaded conditional jumps through `Jump` trampolines in `optimize_chunk_with` and deleted redundant `Jump(i+1)` + `Nil; Pop` chains from `LOOP WHILE`.
+   - Reordered `emit_set_elem` to check `KIND_GENERAL (1)` first.
+   - Added hoisted SimpleVector stride-fill (`4`-instruction inner loop leveraging `r_j == j * 8` tagged-fixnum byte offset) and hoisted `ConsSum` loop (hoisted nursery/old-gen bases + `TBZ` + single `LDP` per cons cell).
+
+| Benchmark | Initial RUCL | Final RUCL | SBCL 2.6.9 | Final RUCL vs SBCL |
+| :--- | ---: | ---: | ---: | ---: |
+| `CLOS-DISPATCH-500K` | 8.57 ms | **1.56 ms** | 4.47 ms | **2.85x faster** |
+| `FIB-35` | 39.89 ms | **39.68 ms** | 59.23 ms | **1.49x faster** |
+| `TAK-200` | 15.89 ms | **15.94 ms** | 16.75 ms | **1.05x faster** |
+| `CONS-TRAV-5M` | 6.36 ms | **5.11 ms** | 5.30 ms | **1.04x faster** |
+| `FIXNUM-LOOP-50M` | 40.84 ms | **40.62 ms** | 40.49 ms | **1.00x** |
+| `VECTOR-SIEVE-100K` | 5.28 ms | **3.57 ms** | 3.26 ms | **0.91x** |
+| `DFLOAT-LOOP-20M` | 151.89 ms | **14.99 ms** | 13.32 ms | **0.89x** |
+| `HASH-TABLE-100K` | 5.28 ms | **5.24 ms** | 3.01 ms | `0.57x` |
+| **Geometric Mean** | `0.62x` | **`1.10x`** | `1.00x` | **10% faster than SBCL 2.6.9** |

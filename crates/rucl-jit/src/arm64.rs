@@ -271,6 +271,8 @@ enum BranchKind {
     UncondB,
     CallBL,
     Cond(Cond),
+    Tbz { rt: u8, bit: u8 },
+    Tbnz { rt: u8, bit: u8 },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -646,6 +648,57 @@ mod enc {
     }
 
     #[inline]
+    pub fn fneg_d(dd: u8, dn: u8) -> u32 {
+        0x1e61_4000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31)
+    }
+
+    #[inline]
+    pub fn fcsel_d(dd: u8, dn: u8, dm: u8, cond: Cond) -> u32 {
+        0x1e60_0c00
+            | (u32::from(dm & 31) << 16)
+            | (u32::from(cond as u8) << 12)
+            | (u32::from(dn & 31) << 5)
+            | u32::from(dd & 31)
+    }
+
+    #[inline]
+    pub fn fmov_d_from_x(dd: u8, xn: u8) -> u32 {
+        0x9e67_0000 | (u32::from(xn & 31) << 5) | u32::from(dd & 31)
+    }
+
+    /// Encode an IEEE-754 `f64` into ARM64's 8-bit modified FP immediate (`FMOV Dd, #imm8`).
+    /// Represents `(-1)^a * (1 + efgh/16) * 2^(exp - 1023)` for `exp in 1020..=1027` (`-3..=4`).
+    #[inline]
+    pub fn encode_fp_imm8(v: f64) -> Option<u8> {
+        let bits = v.to_bits();
+        let sign = ((bits >> 63) & 1) as u8;
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1_u64 << 52) - 1);
+        if !(1020..=1027).contains(&exp) || (frac & ((1_u64 << 48) - 1)) != 0 {
+            return None;
+        }
+        let b = u8::from(exp < 1024);
+        let cd = (exp & 3) as u8;
+        let efgh = (frac >> 48) as u8;
+        Some((sign << 7) | (b << 6) | (cd << 4) | efgh)
+    }
+
+    #[inline]
+    pub fn fmov_d_imm8(dd: u8, imm8: u8) -> u32 {
+        0x1e60_1000 | (u32::from(imm8) << 13) | u32::from(dd & 31)
+    }
+
+    #[inline]
+    pub fn ldr_d_literal(dt: u8, word_diff: i32) -> u32 {
+        0x5c00_0000 | (((word_diff as u32) & 0x0007_ffff) << 5) | u32::from(dt & 31)
+    }
+
+    #[inline]
+    pub fn nop() -> u32 {
+        0xd503_201f
+    }
+
+    #[inline]
     pub fn fmov_x_from_d(xd: u8, dn: u8) -> u32 {
         0x9e66_0000 | (u32::from(dn & 31) << 5) | u32::from(xd & 31)
     }
@@ -716,6 +769,47 @@ mod enc {
     #[inline]
     pub fn tst_imm16(rn: u8) -> u32 {
         0xf27c_001f | (u32::from(rn) << 5)
+    }
+
+    /// 64-bit `TST Xn, #(1 << bit)` for any single bit `0..64`.
+    #[inline]
+    pub fn tst_imm_bit(rn: u8, bit: u8) -> u32 {
+        let immr = u32::from((64 - (bit & 63)) & 63);
+        0xf240_001f | (immr << 16) | (u32::from(rn & 31) << 5)
+    }
+
+    #[inline]
+    pub fn tbz(rt: u8, bit: u8, word_diff: i32) -> u32 {
+        let b5 = u32::from((bit >> 5) & 1);
+        let b40 = u32::from(bit & 31);
+        0x3600_0000
+            | (b5 << 31)
+            | (b40 << 19)
+            | (((word_diff as u32) & 0x3fff) << 5)
+            | u32::from(rt & 31)
+    }
+
+    #[inline]
+    pub fn tbnz(rt: u8, bit: u8, word_diff: i32) -> u32 {
+        let b5 = u32::from((bit >> 5) & 1);
+        let b40 = u32::from(bit & 31);
+        0x3700_0000
+            | (b5 << 31)
+            | (b40 << 19)
+            | (((word_diff as u32) & 0x3fff) << 5)
+            | u32::from(rt & 31)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn cbz(rt: u8, word_diff: i32) -> u32 {
+        0xb400_0000 | (((word_diff as u32) & 0x0007_ffff) << 5) | u32::from(rt & 31)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn cbnz(rt: u8, word_diff: i32) -> u32 {
+        0xb500_0000 | (((word_diff as u32) & 0x0007_ffff) << 5) | u32::from(rt & 31)
     }
 
     #[inline]
@@ -816,6 +910,16 @@ mod enc {
     }
 
     #[inline]
+    pub fn ldr_x_reg(xt: u8, xn: u8, xm: u8) -> u32 {
+        0xf860_6800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xt)
+    }
+
+    #[inline]
+    pub fn str_x_reg(xt: u8, xn: u8, xm: u8) -> u32 {
+        0xf820_6800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xt)
+    }
+
+    #[inline]
     pub fn ldr_x_reg_lsl3(xt: u8, xn: u8, xm: u8) -> u32 {
         0xf860_7800 | (u32::from(xm) << 16) | (u32::from(xn) << 5) | u32::from(xt)
     }
@@ -859,6 +963,8 @@ struct Arm64Assembler {
     code: Vec<u32>,
     patches: Vec<BranchPatch>,
     colds: Vec<ColdStub>,
+    f64_literals: Vec<u64>,
+    f64_lit_patches: Vec<(usize, u8, usize)>,
     host_args_base: u16,
     host_out_off: u16,
     spill_base: u16,
@@ -880,6 +986,8 @@ impl Arm64Assembler {
             code: Vec::with_capacity(128),
             patches: Vec::with_capacity(32),
             colds: Vec::with_capacity(16),
+            f64_literals: Vec::new(),
+            f64_lit_patches: Vec::new(),
             host_args_base,
             host_out_off,
             spill_base,
@@ -2493,6 +2601,344 @@ impl Arm64Assembler {
         }
     }
 
+    /// Hoisted SimpleVector stride-fill fast loop (`for j = j0; j <= n (or < n); j += step: v[j] = val`).
+    /// Hoists `vec_descs[v_idx]` `(data_ptr, len)` + bounds check once before the loop, reducing the
+    /// hot inner loop to 4 ARM64 instructions (`str`, `add`, `cmp`, `b.le/lt`). Falls through on guard miss.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vec_stride_fill_fast_loop(
+        &mut self,
+        vec_slot: u16,
+        idx_slot: u16,
+        lim_slot: u16,
+        step_slot: u16,
+        fill_val: Value,
+        cmp: JitCmp,
+        end_pc: u32,
+    ) {
+        let mut fb_ne = Vec::new();
+        let mut fb_hs = Vec::new();
+        let mut fb_hi = Vec::new();
+
+        // Copy idx -> x9, lim -> x10, step -> x16, vec -> x17
+        let r_j_src = self.load_slot(idx_slot, 9);
+        if r_j_src != 9 {
+            self.emit(enc::mov_reg(9, r_j_src));
+        }
+        let r_n_src = self.load_slot(lim_slot, 10);
+        if r_n_src != 10 {
+            self.emit(enc::mov_reg(10, r_n_src));
+        }
+        let r_s_src = self.load_slot(step_slot, 16);
+        if r_s_src != 16 {
+            self.emit(enc::mov_reg(16, r_s_src));
+        }
+        let r_v = self.load_slot(vec_slot, 17);
+
+        // Fixnum tag checks on j, n, step: ((j | n | step) & 7) == 0
+        self.emit(enc::orr_reg(15, 9, 10));
+        self.emit(enc::orr_reg(15, 15, 16));
+        self.emit(enc::tst_imm7(15));
+        fb_ne.push(self.here());
+        self.emit(0);
+
+        // Require j >= 0 and step > 0
+        self.emit(enc::cmp_imm12(9, 0));
+        let br_neg_j = self.here();
+        self.emit(0); // b.lt fallback
+        self.emit(enc::cmp_imm12(16, 0));
+        let br_nonpos_step = self.here();
+        self.emit(0); // b.le fallback
+
+        // Check vec is TAG_VECTOR & KIND_GENERAL (1); load x13 = data_ptr, x11 = len
+        self.emit(enc::and_imm_0xf(15, r_v));
+        self.emit(enc::cmp_imm12(15, 4));
+        fb_ne.push(self.here());
+        self.emit(0);
+        self.emit(enc::lsr_32(11, r_v));
+        self.emit(enc::ldr_w_uimm(12, 28, 84)); // vec_descs_len
+        self.emit(enc::cmp_reg(11, 12));
+        fb_hs.push(self.here());
+        self.emit(0);
+        self.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldr_uimm(13, 14, 0)); // data_ptr
+        self.emit(enc::ldp_w_base(11, 12, 14, 8)); // w11 = len, w12 = kind
+        self.emit(enc::cmp_w_imm12(12, 1)); // KIND_GENERAL
+        fb_ne.push(self.here());
+        self.emit(0);
+
+        // x12 = len << 3 (byte limit = tagged fixnum len)
+        self.emit(enc::lsl_imm(12, 11, 3));
+        // Require n within bounds (Le: 0 <= n < len; Lt: 0 <= n <= len) and step <= len (prevents fixnum overflow!)
+        self.emit(enc::cmp_reg(10, 12));
+        if matches!(cmp, JitCmp::Le) {
+            fb_hs.push(self.here());
+        } else {
+            fb_hi.push(self.here());
+        }
+        self.emit(0);
+        self.emit(enc::cmp_reg(16, 12));
+        fb_hi.push(self.here());
+        self.emit(0);
+
+        // Initial exit check: if !(j <= n) (or !(j < n)), jump straight to end_pc!
+        self.emit(enc::cmp_reg(9, 10));
+        self.emit_branch(
+            BranchKind::Cond(cmp.to_inverted_cond()),
+            BranchTarget::Op(end_pc),
+        );
+
+        // Load fill_val once into x14
+        self.emit_mov_imm64(14, fill_val.0);
+
+        // 4-instruction hot inner loop: v[j] = val; j += step; while j <=/< n
+        let loop_head = self.here();
+        self.emit(enc::str_x_reg(14, 13, 9));
+        self.emit(enc::add_lsl(9, 9, 16, 0));
+        self.emit(enc::cmp_reg(9, 10));
+        self.emit(enc::b_cond_off(
+            cmp.to_cond(),
+            loop_head.wrapping_sub(self.here()) as i32,
+        ));
+
+        // Sync j back to slot and jump to end_pc!
+        self.store_slot(idx_slot, 9);
+        self.clear_mv_if_needed();
+        self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
+
+        // Guard miss -> fall through to general loop
+        let fb_target = self.here();
+        for br in fb_ne {
+            self.code[br] = enc::b_cond_off(Cond::Ne, (fb_target - br) as i32);
+        }
+        for br in fb_hs {
+            self.code[br] = enc::b_cond_off(Cond::Hs, (fb_target - br) as i32);
+        }
+        for br in fb_hi {
+            self.code[br] = enc::b_cond_off(Cond::Hi, (fb_target - br) as i32);
+        }
+        self.code[br_neg_j] = enc::b_cond_off(Cond::Lt, (fb_target - br_neg_j) as i32);
+        self.code[br_nonpos_step] = enc::b_cond_off(Cond::Le, (fb_target - br_nonpos_step) as i32);
+    }
+
+    /// Hoisted SimpleVector fixnum sum loop (`for i = i0; i < lim; i += 1: cnt += v[i]`).
+    /// Hoists `vec_descs[v_idx]` `(data_ptr, len)` + bounds check once before the loop.
+    fn emit_vec_sum_fast_loop(
+        &mut self,
+        cnt_slot: u16,
+        vec_slot: u16,
+        idx_slot: u16,
+        lim_slot: u16,
+        end_pc: u32,
+    ) {
+        let mut fb_ne = Vec::new();
+        let mut fb_hs = Vec::new();
+        let mut fb_hi = Vec::new();
+
+        let r_cnt_src = self.load_slot(cnt_slot, 7);
+        if r_cnt_src != 7 {
+            self.emit(enc::mov_reg(7, r_cnt_src));
+        }
+        let r_i_src = self.load_slot(idx_slot, 9);
+        if r_i_src != 9 {
+            self.emit(enc::mov_reg(9, r_i_src));
+        }
+        let r_lim_src = self.load_slot(lim_slot, 17);
+        if r_lim_src != 17 {
+            self.emit(enc::mov_reg(17, r_lim_src));
+        }
+        let r_v = self.load_slot(vec_slot, 10);
+
+        // Fixnum tag checks on cnt, i, lim
+        self.emit(enc::orr_reg(15, 7, 9));
+        self.emit(enc::orr_reg(15, 15, 17));
+        self.emit(enc::tst_imm7(15));
+        fb_ne.push(self.here());
+        self.emit(0);
+
+        // Require i >= 0
+        self.emit(enc::cmp_imm12(9, 0));
+        let br_neg_i = self.here();
+        self.emit(0);
+
+        // Check vec is TAG_VECTOR & KIND_GENERAL (1); load x13 = data_ptr, x11 = len
+        self.emit(enc::and_imm_0xf(15, r_v));
+        self.emit(enc::cmp_imm12(15, 4));
+        fb_ne.push(self.here());
+        self.emit(0);
+        self.emit(enc::lsr_32(11, r_v));
+        self.emit(enc::ldr_w_uimm(12, 28, 84));
+        self.emit(enc::cmp_reg(11, 12));
+        fb_hs.push(self.here());
+        self.emit(0);
+        self.emit(enc::ldr_uimm(14, 28, 88));
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldr_uimm(13, 14, 0));
+        self.emit(enc::ldp_w_base(11, 12, 14, 8));
+        self.emit(enc::cmp_w_imm12(12, 1));
+        fb_ne.push(self.here());
+        self.emit(0);
+
+        // Require 0 <= lim <= len (x12 = len << 3)
+        self.emit(enc::lsl_imm(12, 11, 3));
+        self.emit(enc::cmp_reg(17, 12));
+        fb_hi.push(self.here());
+        self.emit(0);
+
+        // Hot sum loop
+        let loop_head = self.here();
+        self.emit(enc::cmp_reg(9, 17));
+        let br_done = self.here();
+        self.emit(0); // b.ge exit_done
+        self.emit(enc::ldr_x_reg(10, 13, 9));
+        self.emit(enc::tst_imm7(10));
+        let br_not_fix = self.here();
+        self.emit(0); // b.ne sync_fallback
+        self.emit(enc::adds_reg(16, 7, 10));
+        let br_ovf = self.here();
+        self.emit(0); // b.vs sync_fallback
+        self.emit(enc::mov_reg(7, 16));
+        self.emit(enc::add_x_imm12(9, 9, 8));
+        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+
+        let exit_done = self.here();
+        self.code[br_done] = enc::b_cond_off(Cond::Ge, (exit_done - br_done) as i32);
+        self.store_slot(cnt_slot, 7);
+        self.store_slot(idx_slot, 9);
+        self.clear_mv_if_needed();
+        self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
+
+        // Mid-loop fallback: sync cnt & i back to slots and fall through to general loop
+        let sync_fb = self.here();
+        self.code[br_not_fix] = enc::b_cond_off(Cond::Ne, (sync_fb - br_not_fix) as i32);
+        self.code[br_ovf] = enc::b_cond_off(Cond::Vs, (sync_fb - br_ovf) as i32);
+        self.store_slot(cnt_slot, 7);
+        self.store_slot(idx_slot, 9);
+
+        let fb_target = self.here();
+        for br in fb_ne {
+            self.code[br] = enc::b_cond_off(Cond::Ne, (fb_target - br) as i32);
+        }
+        for br in fb_hs {
+            self.code[br] = enc::b_cond_off(Cond::Hs, (fb_target - br) as i32);
+        }
+        for br in fb_hi {
+            self.code[br] = enc::b_cond_off(Cond::Hi, (fb_target - br) as i32);
+        }
+        self.code[br_neg_i] = enc::b_cond_off(Cond::Lt, (fb_target - br_neg_i) as i32);
+    }
+
+    /// Hoisted Cons-list fixnum sum loop (`while cur: acc = (acc + car(cur)) [& mask]; cur = cdr(cur)`).
+    /// Hoists nursery/old-gen base pointers & lengths once before the loop, uses single `TBZ` + `LDP`
+    /// per cons cell, and falls through to general loop on non-fixnum/overflow/improper list.
+    fn emit_cons_sum_fast_loop(
+        &mut self,
+        acc_slot: u16,
+        cur_slot: u16,
+        mask_val: Option<Value>,
+        end_pc: u32,
+    ) {
+        let r_acc_src = self.load_slot(acc_slot, 17);
+        if r_acc_src != 17 {
+            self.emit(enc::mov_reg(17, r_acc_src));
+        }
+        let r_cur_src = self.load_slot(cur_slot, 9);
+        if r_cur_src != 9 {
+            self.emit(enc::mov_reg(9, r_cur_src));
+        }
+
+        // Check acc is fixnum once before entering loop
+        self.emit(enc::tst_imm7(17));
+        let br_acc_not_fix = self.here();
+        self.emit(0);
+
+        if let Some(mv) = mask_val {
+            self.emit_mov_imm64(6, mv.0);
+        }
+
+        // Hoist nursery (x11=ptr, x12=len) and old-gen (x13=ptr, x14=len) once!
+        self.emit(enc::ldp_base(11, 12, 28, 0));
+        self.emit(enc::ldp_base(13, 14, 28, 16));
+
+        let loop_head = self.here();
+        self.emit(enc::and_imm_0xf(15, 9));
+        self.emit(enc::cmp_imm12(15, 1));
+        let br_not_cons = self.here();
+        self.emit(0); // b.ne check_nil
+        let br_old = self.here();
+        self.emit(0); // tbz x9, #4, old_gen
+
+        // Nursery fast path
+        self.emit(enc::lsr_32(10, 9));
+        self.emit(enc::cmp_w_reg(10, 12));
+        let br_oob_n = self.here();
+        self.emit(0);
+        self.emit(enc::add_lsl(7, 11, 10, 4));
+        self.emit(enc::ldp_base(10, 15, 7, 0)); // x10 = car, x15 = cdr
+        self.emit(enc::tst_imm7(10));
+        let br_car_nf_n = self.here();
+        self.emit(0);
+        self.emit(enc::adds_reg(16, 17, 10));
+        let br_ovf_n = self.here();
+        self.emit(0);
+        if mask_val.is_some() {
+            self.emit(enc::and_reg(17, 16, 6));
+        } else {
+            self.emit(enc::mov_reg(17, 16));
+        }
+        self.emit(enc::mov_reg(9, 15));
+        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+
+        // Old-gen path
+        let old_lbl = self.here();
+        self.code[br_old] = enc::tbz(9, 4, (old_lbl - br_old) as i32);
+        self.emit(enc::lsr_32(10, 9));
+        self.emit(enc::cmp_w_reg(10, 14));
+        let br_oob_o = self.here();
+        self.emit(0);
+        self.emit(enc::add_lsl(7, 13, 10, 4));
+        self.emit(enc::ldp_base(10, 15, 7, 0));
+        self.emit(enc::tst_imm7(10));
+        let br_car_nf_o = self.here();
+        self.emit(0);
+        self.emit(enc::adds_reg(16, 17, 10));
+        let br_ovf_o = self.here();
+        self.emit(0);
+        if mask_val.is_some() {
+            self.emit(enc::and_reg(17, 16, 6));
+        } else {
+            self.emit(enc::mov_reg(17, 16));
+        }
+        self.emit(enc::mov_reg(9, 15));
+        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+
+        // Check NIL termination
+        let chk_nil = self.here();
+        self.code[br_not_cons] = enc::b_cond_off(Cond::Ne, (chk_nil - br_not_cons) as i32);
+        self.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
+        let br_not_nil = self.here();
+        self.emit(0); // b.ne sync_fb
+        self.store_slot(acc_slot, 17);
+        self.store_slot(cur_slot, 9);
+        self.clear_mv_if_needed();
+        self.emit_branch(BranchKind::UncondB, BranchTarget::Op(end_pc));
+
+        // Mid-loop fallback: sync acc & cur and fall through to general loop
+        let sync_fb = self.here();
+        self.code[br_oob_n] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_n) as i32);
+        self.code[br_oob_o] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_o) as i32);
+        self.code[br_car_nf_n] = enc::b_cond_off(Cond::Ne, (sync_fb - br_car_nf_n) as i32);
+        self.code[br_car_nf_o] = enc::b_cond_off(Cond::Ne, (sync_fb - br_car_nf_o) as i32);
+        self.code[br_ovf_n] = enc::b_cond_off(Cond::Vs, (sync_fb - br_ovf_n) as i32);
+        self.code[br_ovf_o] = enc::b_cond_off(Cond::Vs, (sync_fb - br_ovf_o) as i32);
+        self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (sync_fb - br_not_nil) as i32);
+        self.store_slot(acc_slot, 17);
+        self.store_slot(cur_slot, 9);
+
+        let fb_target = self.here();
+        self.code[br_acc_not_fix] = enc::b_cond_off(Cond::Ne, (fb_target - br_acc_not_fix) as i32);
+    }
+
     fn emit_load_vec_desc(&mut self, ra: u8, fallback_target: BranchTarget) {
         self.emit(enc::and_imm_0xf(15, ra));
         self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
@@ -2692,32 +3138,20 @@ impl Arm64Assembler {
         let rc = self.load_slot(val_slot, 15);
         let mut success_branches = Vec::new();
 
-        // KIND_ASCII_STR (2): valid when `rc` is an ASCII Character (`(rc & 0xFF) == 0x03 && (rc >> 15) == 0`).
-        self.emit(enc::cmp_w_imm12(12, 2));
-        let br_not_str = if elem_kind == 1 {
+        if elem_kind == 1 {
+            // KIND_ASCII_STR (2): valid when `rc` is an ASCII Character (`(rc & 0xFF) == 0x03 && (rc >> 15) == 0`).
+            self.emit(enc::cmp_w_imm12(12, 2));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-            None
+            self.emit(enc::and_imm_0xff(14, rc));
+            self.emit(enc::cmp_imm12(14, 0x03));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::lsr_imm(14, rc, 15));
+            self.emit(enc::cmp_imm12(14, 0));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::lsr_imm(14, rc, 8));
+            self.emit(enc::strb_reg(14, 13, 10));
         } else {
-            let idx = self.here();
-            self.emit(0);
-            Some(idx)
-        };
-        self.emit(enc::and_imm_0xff(14, rc));
-        self.emit(enc::cmp_imm12(14, 0x03));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::lsr_imm(14, rc, 15));
-        self.emit(enc::cmp_imm12(14, 0));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::lsr_imm(14, rc, 8));
-        self.emit(enc::strb_reg(14, 13, 10));
-
-        if let Some(br_not_str) = br_not_str {
-            success_branches.push(self.here());
-            self.emit(0);
-
-            // KIND_GENERAL (1)
-            let chk_gen = self.here();
-            self.code[br_not_str] = enc::b_cond_off(Cond::Ne, (chk_gen - br_not_str) as i32);
+            // KIND_GENERAL (1) FIRST for `svref` / general `(setf aref)` zero-taken-branch fast path!
             self.emit(enc::cmp_w_imm12(12, 1));
             let br_not_gen = self.here();
             self.emit(0);
@@ -2725,9 +3159,26 @@ impl Arm64Assembler {
             success_branches.push(self.here());
             self.emit(0);
 
+            // KIND_ASCII_STR (2)
+            let chk_str = self.here();
+            self.code[br_not_gen] = enc::b_cond_off(Cond::Ne, (chk_str - br_not_gen) as i32);
+            self.emit(enc::cmp_w_imm12(12, 2));
+            let br_not_str = self.here();
+            self.emit(0);
+            self.emit(enc::and_imm_0xff(14, rc));
+            self.emit(enc::cmp_imm12(14, 0x03));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::lsr_imm(14, rc, 15));
+            self.emit(enc::cmp_imm12(14, 0));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::lsr_imm(14, rc, 8));
+            self.emit(enc::strb_reg(14, 13, 10));
+            success_branches.push(self.here());
+            self.emit(0);
+
             // KIND_U8 (3) — only for `(unsigned-byte 8)` arrays (`subtype == 4`), not bit-vectors.
             let chk_u8 = self.here();
-            self.code[br_not_gen] = enc::b_cond_off(Cond::Ne, (chk_u8 - br_not_gen) as i32);
+            self.code[br_not_str] = enc::b_cond_off(Cond::Ne, (chk_u8 - br_not_str) as i32);
             self.emit(enc::cmp_w_imm12(12, 3));
             let br_not_u8 = self.here();
             self.emit(0);
@@ -3470,9 +3921,34 @@ impl Arm64Assembler {
         }
     }
 
-    fn emit_load_f64_const_to_dreg(&mut self, val: Value, dd: u8) {
-        let idx = (val.0 >> 32) as u32;
-        self.emit_mov_imm64(14, u64::from(idx));
+    fn emit_load_f64_const_to_dreg(&mut self, val: Value, dd: u8, float_pool: &[f64]) {
+        let idx = (val.0 >> 32) as usize;
+        if let Some(&fval) = float_pool.get(idx) {
+            let bits = fval.to_bits();
+            if bits == 0 {
+                // +0.0d0 -> single-instruction FMOV Dd, XZR
+                self.emit(enc::fmov_d_from_x(dd, 31));
+                return;
+            }
+            if let Some(imm8) = enc::encode_fp_imm8(fval) {
+                // ARM64 8-bit FP immediate (e.g. ±1.0, ±2.0, ±0.5, ±0.125) -> 1 instruction!
+                self.emit(enc::fmov_d_imm8(dd, imm8));
+                return;
+            }
+            // Arbitrary f64 -> PC-relative LDR Dd, [PC, #off] from code-adjacent literal pool!
+            let lit_idx = if let Some(i) = self.f64_literals.iter().position(|&b| b == bits) {
+                i
+            } else {
+                let i = self.f64_literals.len();
+                self.f64_literals.push(bits);
+                i
+            };
+            let word_idx = self.here();
+            self.f64_lit_patches.push((word_idx, dd, lit_idx));
+            self.emit(0);
+            return;
+        }
+        self.emit_mov_imm64(14, idx as u64);
         self.emit(enc::ldr_uimm(15, 28, 40)); // floats_ptr
         self.emit(enc::add_lsl(15, 15, 14, 3));
         self.emit(enc::ldr_d_uimm(dd, 15, 0));
@@ -4790,6 +5266,7 @@ pub(crate) fn compile_arm64(
     min_arity: u16,
     safety_zero: bool,
     builtins: &FastBuiltinIds,
+    float_pool: &[f64],
 ) -> Option<Arc<JitCode>> {
     // Frame capacity bound keeps `sub sp, sp, #frame_bytes` within imm12 (`<= 4080` bytes).
     if layout.max_slots > 450
@@ -4832,16 +5309,21 @@ pub(crate) fn compile_arm64(
         return None;
     }
 
-    let may_produce_mv_locally = program.ops.iter().any(|op| {
+    let op_produces_mv = |op: JitOp| -> bool {
         matches!(
             op,
             JitOp::CallExtern { .. }
                 | JitOp::CallExternPadded { .. }
                 | JitOp::CallIndirect(_)
                 | JitOp::CallGeneric { .. }
+                | JitOp::CallSelf(_)
+                | JitOp::TailCallSelf(_)
                 | JitOp::Truncate2
                 | JitOp::Floor2
-        ) || matches!(op, JitOp::HostCall { kind, .. } if host_op::may_produce_mv(u32::from(*kind)))
+        ) || matches!(op, JitOp::HostCall { kind, .. } if host_op::may_produce_mv(u32::from(kind)))
+    };
+    let may_produce_mv_locally = program.ops.iter().any(|&op| {
+        !matches!(op, JitOp::CallSelf(_) | JitOp::TailCallSelf(_)) && op_produces_mv(op)
     });
     let has_self_call = program
         .ops
@@ -4861,8 +5343,43 @@ pub(crate) fn compile_arm64(
                 )
         )
     });
-    let clear_mv_on_entry = !may_produce_mv_locally && has_self_call && !has_mv_consumer;
     let clear_mv_on_value_ops = may_produce_mv_locally || (has_self_call && has_mv_consumer);
+    let clear_mv_on_entry = clear_mv_on_value_ops || (!may_produce_mv_locally && has_self_call && !has_mv_consumer);
+    // Forward reachability: `mv_reachable_before[pc]` is true iff an MV-producing op can execute
+    // before `pc`. Loops that execute before a trailing MV call (e.g. `(round acc)` after a loop)
+    // emit ZERO `ctx.mv_active = 0` stores per iteration!
+    let mut mv_reachable_before = vec![false; program.ops.len()];
+    if clear_mv_on_value_ops {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, &op) in program.ops.iter().enumerate() {
+                if layout.depths[i].is_none() {
+                    continue;
+                }
+                let out_dirty = mv_reachable_before[i] || op_produces_mv(op);
+                if !out_dirty {
+                    continue;
+                }
+                if let Some(t) = op.branch_target()
+                    && (t as usize) < program.ops.len()
+                    && !mv_reachable_before[t as usize]
+                {
+                    mv_reachable_before[t as usize] = true;
+                    changed = true;
+                }
+                if !matches!(
+                    op,
+                    JitOp::Jump(_) | JitOp::Return | JitOp::TailCallSelf(_)
+                ) && i + 1 < program.ops.len()
+                    && !mv_reachable_before[i + 1]
+                {
+                    mv_reachable_before[i + 1] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
 
     let (slot_to_reg, slot_to_spill) = compute_slot_allocation(program, layout);
     let mut asm = Arm64Assembler::new(
@@ -4918,8 +5435,9 @@ pub(crate) fn compile_arm64(
         }
     }
 
-    // Collect incoming branch targets so loop/branch inversion only fuses unreferenced Jumps.
+    // Collect incoming branch targets and reference counts so peepholes only fuse unreferenced blocks.
     let mut branch_targets = vec![false; program.ops.len()];
+    let mut branch_target_counts = vec![0_u32; program.ops.len()];
     for (src, &op) in program.ops.iter().enumerate() {
         if layout.depths[src].is_none() {
             continue;
@@ -4928,6 +5446,7 @@ pub(crate) fn compile_arm64(
             && (t as usize) < program.ops.len()
         {
             branch_targets[t as usize] = true;
+            branch_target_counts[t as usize] = branch_target_counts[t as usize].saturating_add(1);
         }
     }
 
@@ -4957,6 +5476,7 @@ pub(crate) fn compile_arm64(
         let Some(d) = layout.depths[pc] else {
             continue;
         };
+        asm.clear_mv_on_value_ops = clear_mv_on_value_ops && mv_reachable_before[pc];
         let fixnum_mask = if safety_zero {
             u64::MAX
         } else {
@@ -4969,6 +5489,321 @@ pub(crate) fn compile_arm64(
         let next_d_mask = depth_mask(layout.depths.get(pc + 1).copied().flatten());
         let next_pc = (pc + 1) as u32;
 
+        // SBCL-inspired ARM64 peepholes (pred.lisp / insts.lisp):
+        // 1. Branchless `TST + FNEG + FCSEL` for `(if (zerop (logand x pow2)) a (- 0 b))`
+        //    and `TST + FCSEL` for `(if (zerop (logand x pow2)) a b)` on unboxed f64 slots.
+        if let JitOp::GetLocal(idx_slot) = op
+            && idx_slot < 64
+            && pc + 4 < program.ops.len()
+            && (1..=4).all(|k| branch_target_counts[pc + k] == 0)
+            && let JitOp::Const(mask_val) = program.ops[pc + 1]
+            && let Some(mask_fix) = mask_val.as_fixnum()
+            && mask_fix > 0
+            && (mask_fix & (mask_fix - 1)) == 0
+            && (mask_fix.trailing_zeros() + 3) < 64
+            && matches!(program.ops[pc + 2], JitOp::Logand2)
+            && matches!(program.ops[pc + 3], JitOp::Zerop)
+        {
+            let bit = (mask_fix.trailing_zeros() as u8) + 3;
+            // 1a. 10-op negated f64 diamond -> TST + FNEG + FCSEL (3 insns, 0 branches!)
+            if pc + 9 < program.ops.len()
+                && d < 64
+                && branch_target_counts[pc + 5] == 0
+                && branch_target_counts[pc + 6] == 0
+                && branch_target_counts[pc + 7] == 1
+                && branch_target_counts[pc + 8] == 0
+                && branch_target_counts[pc + 9] == 0
+                && matches!(program.ops[pc + 4], JitOp::JumpIfNil(t) if t == (pc + 7) as u32)
+                && let JitOp::GetLocal(then_slot) = program.ops[pc + 5]
+                && then_slot < 64
+                && (cur_f64 & (1_u64 << then_slot)) != 0
+                && matches!(program.ops[pc + 6], JitOp::Jump(t) if t == (pc + 10) as u32)
+                && matches!(program.ops[pc + 7], JitOp::Const(z) if z == Value::from_fixnum(0))
+                && let JitOp::GetLocal(else_slot) = program.ops[pc + 8]
+                && else_slot < 64
+                && (cur_f64 & (1_u64 << else_slot)) != 0
+                && matches!(program.ops[pc + 9], JitOp::Sub2)
+                && let join_pc = pc + 10
+                && let join_f64 = active_f64.get(join_pc).copied().unwrap_or(0)
+                && (join_f64 & (1_u64 << d)) != 0
+            {
+                let r_idx = asm.load_slot(idx_slot, 9);
+                if !Arm64Assembler::is_known(fixnum_mask, idx_slot) {
+                    asm.guard_fixnum1(r_idx, BranchTarget::Deopt);
+                }
+                let d_then = f64_slot_to_dreg[usize::from(then_slot)].unwrap();
+                let d_else = f64_slot_to_dreg[usize::from(else_slot)].unwrap();
+                let d_dst = f64_slot_to_dreg[usize::from(d)].unwrap();
+                asm.emit(enc::tst_imm_bit(r_idx, bit));
+                asm.emit(enc::fneg_d(0, d_else));
+                asm.emit(enc::fcsel_d(d_dst, d_then, 0, Cond::Eq));
+                asm.clear_mv_if_needed();
+                let join_d_mask = depth_mask(layout.depths.get(join_pc).copied().flatten());
+                let drop_box = (cur_f64 & !join_f64 & join_d_mask) & !(1_u64 << d);
+                if drop_box != 0 {
+                    asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                }
+                skip_remaining = 9;
+                continue;
+            }
+            // 1b. 8-op direct f64 diamond -> TST + FCSEL (2 insns, 0 branches!)
+            if pc + 7 < program.ops.len()
+                && d < 64
+                && branch_target_counts[pc + 5] == 0
+                && branch_target_counts[pc + 6] == 0
+                && branch_target_counts[pc + 7] == 1
+                && matches!(program.ops[pc + 4], JitOp::JumpIfNil(t) if t == (pc + 7) as u32)
+                && let JitOp::GetLocal(then_slot) = program.ops[pc + 5]
+                && then_slot < 64
+                && (cur_f64 & (1_u64 << then_slot)) != 0
+                && matches!(program.ops[pc + 6], JitOp::Jump(t) if t == (pc + 8) as u32)
+                && let JitOp::GetLocal(else_slot) = program.ops[pc + 7]
+                && else_slot < 64
+                && (cur_f64 & (1_u64 << else_slot)) != 0
+                && let join_pc = pc + 8
+                && let join_f64 = active_f64.get(join_pc).copied().unwrap_or(0)
+                && (join_f64 & (1_u64 << d)) != 0
+            {
+                let r_idx = asm.load_slot(idx_slot, 9);
+                if !Arm64Assembler::is_known(fixnum_mask, idx_slot) {
+                    asm.guard_fixnum1(r_idx, BranchTarget::Deopt);
+                }
+                let d_then = f64_slot_to_dreg[usize::from(then_slot)].unwrap();
+                let d_else = f64_slot_to_dreg[usize::from(else_slot)].unwrap();
+                let d_dst = f64_slot_to_dreg[usize::from(d)].unwrap();
+                asm.emit(enc::tst_imm_bit(r_idx, bit));
+                asm.emit(enc::fcsel_d(d_dst, d_then, d_else, Cond::Eq));
+                asm.clear_mv_if_needed();
+                let join_d_mask = depth_mask(layout.depths.get(join_pc).copied().flatten());
+                let drop_box = (cur_f64 & !join_f64 & join_d_mask) & !(1_u64 << d);
+                if drop_box != 0 {
+                    asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                }
+                skip_remaining = 7;
+                continue;
+            }
+            // 1c. General 5-op bit-test branch -> single TBNZ / TBZ!
+            if Arm64Assembler::is_known(fixnum_mask, idx_slot)
+                && let JitOp::JumpIfNil(target) | JitOp::JumpIfTruthy(target) = program.ops[pc + 4]
+            {
+                let fall_pc = pc + 5;
+                let tgt_f64 = active_f64.get(target as usize).copied().unwrap_or(0);
+                let tgt_d = depth_mask(layout.depths.get(target as usize).copied().flatten());
+                let fall_f64 = active_f64.get(fall_pc).copied().unwrap_or(0);
+                let fall_d = depth_mask(layout.depths.get(fall_pc).copied().flatten());
+                if (cur_f64 & !tgt_f64 & tgt_d) == 0 && (cur_f64 & !fall_f64 & fall_d) == 0 {
+                    let r_idx = asm.load_slot(idx_slot, 9);
+                    let kind = match program.ops[pc + 4] {
+                        JitOp::JumpIfNil(_) => BranchKind::Tbnz { rt: r_idx, bit },
+                        JitOp::JumpIfTruthy(_) => BranchKind::Tbz { rt: r_idx, bit },
+                        _ => unreachable!(),
+                    };
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(kind, BranchTarget::Op(target));
+                    skip_remaining = 4;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Standalone `Const(0); GetLocal(src_f64); Sub2` -> single `FNEG Dd, Ds`!
+        if op == JitOp::Const(Value::from_fixnum(0))
+            && d < 64
+            && pc + 2 < program.ops.len()
+            && branch_target_counts[pc + 1] == 0
+            && branch_target_counts[pc + 2] == 0
+            && let JitOp::GetLocal(src_slot) = program.ops[pc + 1]
+            && src_slot < 64
+            && (cur_f64 & (1_u64 << src_slot)) != 0
+            && matches!(program.ops[pc + 2], JitOp::Sub2)
+            && let after_pc = pc + 3
+            && let after_f64 = active_f64.get(after_pc).copied().unwrap_or(0)
+            && (after_f64 & (1_u64 << d)) != 0
+        {
+            let d_src = f64_slot_to_dreg[usize::from(src_slot)].unwrap();
+            let d_dst = f64_slot_to_dreg[usize::from(d)].unwrap();
+            asm.emit(enc::fneg_d(d_dst, d_src));
+            asm.clear_mv_if_needed();
+            let after_d_mask = depth_mask(layout.depths.get(after_pc).copied().flatten());
+            let drop_box = (cur_f64 & !after_f64 & after_d_mask) & !(1_u64 << d);
+            if drop_box != 0 {
+                asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+            }
+            skip_remaining = 2;
+            continue;
+        }
+
+        // 2b. In-place f64 accumulate: `GetLocal(acc); Const(c_f64); GetLocal(x_f64); Add2|Sub2|Mul2; Add2|Sub2; (PopSetLocal(acc) | SetLocal(acc); [TrimLocals(_);] Pop)`
+        // Eliminates the `FMOV D_tmp, D_acc` -> `FADD` -> `FMOV D_acc, D_tmp` critical-path copies
+        // (on Apple Silicon, scalar `FMOV Dd, Dn` adds 2 cycles latency each -> +4 cycles per iter!).
+        if let JitOp::GetLocal(acc_slot) = op
+            && acc_slot < 64
+            && (cur_f64 & (1_u64 << acc_slot)) != 0
+            && pc + 5 < program.ops.len()
+            && (1..=5).all(|k| branch_target_counts[pc + k] == 0)
+            && let JitOp::Const(c_val) = program.ops[pc + 1]
+            && matches!(c_val.as_heap_number(), Some((0, _)))
+            && let JitOp::GetLocal(x_slot) = program.ops[pc + 2]
+            && x_slot < 64
+            && x_slot != acc_slot
+            && (cur_f64 & (1_u64 << x_slot)) != 0
+            && matches!(
+                program.ops[pc + 3],
+                JitOp::Add2 | JitOp::Sub2 | JitOp::Mul2
+            )
+            && matches!(program.ops[pc + 4], JitOp::Add2 | JitOp::Sub2)
+        {
+            let tail_skip = if matches!(program.ops[pc + 5], JitOp::PopSetLocal(a2) if a2 == acc_slot)
+            {
+                Some(5_usize)
+            } else if pc + 6 < program.ops.len()
+                && branch_target_counts[pc + 6] == 0
+                && matches!(program.ops[pc + 5], JitOp::SetLocal(a2) if a2 == acc_slot)
+                && matches!(program.ops[pc + 6], JitOp::Pop)
+            {
+                Some(6_usize)
+            } else if pc + 7 < program.ops.len()
+                && branch_target_counts[pc + 6] == 0
+                && branch_target_counts[pc + 7] == 0
+                && matches!(program.ops[pc + 5], JitOp::SetLocal(a2) if a2 == acc_slot)
+                && matches!(program.ops[pc + 6], JitOp::TrimLocals(_))
+                && matches!(program.ops[pc + 7], JitOp::Pop)
+            {
+                Some(7_usize)
+            } else {
+                None
+            };
+            if let Some(ts) = tail_skip {
+                let after_pc = pc + ts + 1;
+                let after_f64 = active_f64.get(after_pc).copied().unwrap_or(0);
+                if (after_f64 & (1_u64 << acc_slot)) != 0 {
+                    let d_acc = f64_slot_to_dreg[usize::from(acc_slot)].unwrap();
+                    let d_x = f64_slot_to_dreg[usize::from(x_slot)].unwrap();
+                    asm.emit_load_f64_const_to_dreg(c_val, 0, float_pool);
+                    asm.emit(match program.ops[pc + 3] {
+                        JitOp::Add2 => enc::fadd_d(0, 0, d_x),
+                        JitOp::Sub2 => enc::fsub_d(0, 0, d_x),
+                        JitOp::Mul2 => enc::fmul_d(0, 0, d_x),
+                        _ => unreachable!(),
+                    });
+                    asm.emit(match program.ops[pc + 4] {
+                        JitOp::Add2 => enc::fadd_d(d_acc, d_acc, 0),
+                        JitOp::Sub2 => enc::fsub_d(d_acc, d_acc, 0),
+                        _ => unreachable!(),
+                    });
+                    asm.clear_mv_if_needed();
+                    let after_d_mask = depth_mask(layout.depths.get(after_pc).copied().flatten());
+                    let drop_box = (cur_f64 & !after_f64 & after_d_mask) & !(1_u64 << acc_slot);
+                    if drop_box != 0 {
+                        asm.emit_box_f64_mask(drop_box, &f64_slot_to_dreg);
+                    }
+                    skip_remaining = ts;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Hoisted tight-loop specializations (with automatic fallthrough to general loop on guard miss):
+        // 3a. SimpleVector stride-fill loop (e.g. sieve marking loop: 4-instruction ARM64 inner loop!)
+        if cur_f64 == 0
+            && let JitOp::JumpIfNotCmpLocal {
+                cmp: cmp @ (JitCmp::Le | JitCmp::Lt),
+                lhs: idx_slot,
+                rhs: lim_slot,
+                target: end_pc,
+            } = op
+            && pc + 7 < program.ops.len()
+            && (1..=7).all(|k| branch_target_counts[pc + k] == 0)
+            && let JitOp::GetLocal(vec_slot) = program.ops[pc + 1]
+            && matches!(program.ops[pc + 2], JitOp::GetLocal(j2) if j2 == idx_slot)
+            && let JitOp::Const(fill_val) = program.ops[pc + 3]
+            && matches!(program.ops[pc + 4], JitOp::SetElem(0))
+            && matches!(program.ops[pc + 5], JitOp::Pop)
+            && let JitOp::AddAssignLocal {
+                dst: j3,
+                rhs: step_slot,
+            } = program.ops[pc + 6]
+            && j3 == idx_slot
+            && step_slot != idx_slot
+            && vec_slot != idx_slot
+            && lim_slot != idx_slot
+            && matches!(program.ops[pc + 7], JitOp::Jump(t) if t as usize == pc)
+        {
+            asm.emit_vec_stride_fill_fast_loop(
+                vec_slot, idx_slot, lim_slot, step_slot, fill_val, cmp, end_pc,
+            );
+        }
+
+        // 3b. SimpleVector fixnum sum loop (e.g. sieve prime counting loop)
+        if cur_f64 == 0
+            && let JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Ge,
+                lhs: idx_slot,
+                rhs: lim_slot,
+                target: t_body,
+            } = op
+            && t_body as usize == pc + 2
+            && pc + 9 < program.ops.len()
+            && branch_target_counts[pc + 1] == 0
+            && branch_target_counts[pc + 2] == 1
+            && (3..=9).all(|k| branch_target_counts[pc + k] == 0)
+            && let JitOp::Jump(end_pc) = program.ops[pc + 1]
+            && let JitOp::GetLocal(cnt_slot) = program.ops[pc + 2]
+            && let JitOp::GetLocal(vec_slot) = program.ops[pc + 3]
+            && matches!(program.ops[pc + 4], JitOp::GetLocal(i2) if i2 == idx_slot)
+            && matches!(program.ops[pc + 5], JitOp::Aref)
+            && matches!(program.ops[pc + 6], JitOp::Add2)
+            && matches!(program.ops[pc + 7], JitOp::PopSetLocal(c2) if c2 == cnt_slot)
+            && matches!(
+                program.ops[pc + 8],
+                JitOp::AddConstAssignLocal { dst: i3, imm }
+                    if i3 == idx_slot && imm == Value::from_fixnum(1)
+            )
+            && matches!(program.ops[pc + 9], JitOp::Jump(t) if t as usize == pc)
+            && cnt_slot != idx_slot
+            && cnt_slot != vec_slot
+            && cnt_slot != lim_slot
+            && vec_slot != idx_slot
+            && lim_slot != idx_slot
+        {
+            asm.emit_vec_sum_fast_loop(cnt_slot, vec_slot, idx_slot, lim_slot, end_pc);
+        }
+
+        // 3c. Cons-list fixnum sum loop (`loop while cur do (setq acc [(logand] (+ acc (car cur)) [mask)]) (setq cur (cdr cur))`)
+        if cur_f64 == 0
+            && let JitOp::GetLocal(cur_slot) = op
+            && pc + 10 < program.ops.len()
+            && let JitOp::JumpIfNil(end_pc) = program.ops[pc + 1]
+            && let JitOp::GetLocal(acc_slot) = program.ops[pc + 2]
+            && acc_slot != cur_slot
+            && matches!(program.ops[pc + 3], JitOp::GetLocal(c2) if c2 == cur_slot)
+            && matches!(program.ops[pc + 4], JitOp::Car)
+            && matches!(program.ops[pc + 5], JitOp::Add2)
+        {
+            // Unmasked 11-op form: PopSetLocal(acc); GetLocal(cur); Cdr; PopSetLocal(cur); Jump(pc)
+            if (1..=10).all(|k| branch_target_counts[pc + k] == 0)
+                && matches!(program.ops[pc + 6], JitOp::PopSetLocal(a2) if a2 == acc_slot)
+                && matches!(program.ops[pc + 7], JitOp::GetLocal(c3) if c3 == cur_slot)
+                && matches!(program.ops[pc + 8], JitOp::Cdr)
+                && matches!(program.ops[pc + 9], JitOp::PopSetLocal(c4) if c4 == cur_slot)
+                && matches!(program.ops[pc + 10], JitOp::Jump(t) if t as usize == pc)
+            {
+                asm.emit_cons_sum_fast_loop(acc_slot, cur_slot, None, end_pc);
+            } else if pc + 12 < program.ops.len()
+                && (1..=12).all(|k| branch_target_counts[pc + k] == 0)
+                && let JitOp::Const(mask_val) = program.ops[pc + 6]
+                && mask_val.as_fixnum().is_some()
+                && matches!(program.ops[pc + 7], JitOp::Logand2)
+                && matches!(program.ops[pc + 8], JitOp::PopSetLocal(a2) if a2 == acc_slot)
+                && matches!(program.ops[pc + 9], JitOp::GetLocal(c3) if c3 == cur_slot)
+                && matches!(program.ops[pc + 10], JitOp::Cdr)
+                && matches!(program.ops[pc + 11], JitOp::PopSetLocal(c4) if c4 == cur_slot)
+                && matches!(program.ops[pc + 12], JitOp::Jump(t) if t as usize == pc)
+            {
+                asm.emit_cons_sum_fast_loop(acc_slot, cur_slot, Some(mask_val), end_pc);
+            }
+        }
+
         if cur_f64 != 0 || next_f64 != 0 {
             let mut handled_f64 = false;
             match op {
@@ -4978,7 +5813,7 @@ pub(crate) fn compile_arm64(
                         && (next_f64 & (1_u64 << d)) != 0 =>
                 {
                     let dd = f64_slot_to_dreg[usize::from(d)].unwrap();
-                    asm.emit_load_f64_const_to_dreg(v, dd);
+                    asm.emit_load_f64_const_to_dreg(v, dd, float_pool);
                     asm.clear_mv_if_needed();
                     let drop_box = (cur_f64 & !next_f64 & next_d_mask) & !(1_u64 << d);
                     if drop_box != 0 {
@@ -5153,7 +5988,7 @@ pub(crate) fn compile_arm64(
                         0,
                     );
                     if matches!(imm.as_heap_number(), Some((0, _))) {
-                        asm.emit_load_f64_const_to_dreg(imm, 1);
+                        asm.emit_load_f64_const_to_dreg(imm, 1, float_pool);
                     } else {
                         asm.emit_mov_imm64(14, imm.as_fixnum().unwrap_or(0) as u64);
                         asm.emit(enc::scvtf_d_from_x(1, 14));
@@ -5181,7 +6016,7 @@ pub(crate) fn compile_arm64(
                         0,
                     );
                     if matches!(imm.as_heap_number(), Some((0, _))) {
-                        asm.emit_load_f64_const_to_dreg(imm, 1);
+                        asm.emit_load_f64_const_to_dreg(imm, 1, float_pool);
                     } else {
                         asm.emit_mov_imm64(14, imm.as_fixnum().unwrap_or(0) as u64);
                         asm.emit(enc::scvtf_d_from_x(1, 14));
@@ -6138,9 +6973,8 @@ pub(crate) fn compile_arm64(
                 asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Op(target));
                 let r_var_dst = asm.dst_reg(var_slot, 10);
                 let r_cur_dst = asm.dst_reg(cur_slot, 9);
-                asm.emit(enc::tst_imm16(r_cur));
                 let br_old = asm.here();
-                asm.emit(0);
+                asm.emit(0); // TBZ r_cur, #4, old_lbl (1 insn vs TST + B.EQ)
                 // Nursery fast path
                 asm.emit(enc::ldp_base(11, 12, 28, 0));
                 asm.emit(enc::lsr_32(10, r_cur));
@@ -6154,7 +6988,7 @@ pub(crate) fn compile_arm64(
                 asm.emit(0);
                 // Old-Gen path
                 let old_lbl = asm.here();
-                asm.code[br_old] = enc::b_cond_off(Cond::Eq, (old_lbl - br_old) as i32);
+                asm.code[br_old] = enc::tbz(r_cur, 4, (old_lbl - br_old) as i32);
                 asm.emit(enc::ldp_base(13, 14, 28, 16));
                 asm.emit(enc::lsr_32(10, r_cur));
                 asm.emit(enc::cmp_w_reg(10, 14));
@@ -7268,6 +8102,27 @@ pub(crate) fn compile_arm64(
     asm.emit(enc::add_x_imm12(31, 31, frame_bytes as u16));
     asm.emit(enc::ret());
 
+    // 4b. Emit 8-byte-aligned PC-relative f64 literal pool after epilogue (SBCL insts.lisp style).
+    if !asm.f64_literals.is_empty() {
+        if asm.code.len() & 1 == 1 {
+            asm.emit(enc::nop());
+        }
+        let lit_base = asm.here();
+        let lits = asm.f64_literals.clone();
+        for bits in lits {
+            asm.emit(bits as u32);
+            asm.emit((bits >> 32) as u32);
+        }
+        for &(word_idx, d_reg, lit_idx) in &asm.f64_lit_patches {
+            let target_word = lit_base + lit_idx * 2;
+            let diff = isize::try_from(target_word).ok()? - isize::try_from(word_idx).ok()?;
+            if !(-(1 << 18)..(1 << 18)).contains(&diff) {
+                return None;
+            }
+            asm.code[word_idx] = enc::ldr_d_literal(d_reg, diff as i32);
+        }
+    }
+
     // 5. Patch all branch offsets cleanly.
     for patch in &asm.patches {
         let target_word = match patch.target {
@@ -7298,6 +8153,18 @@ pub(crate) fn compile_arm64(
                     return None;
                 }
                 enc::b_cond_off(cond, diff as i32)
+            }
+            BranchKind::Tbz { rt, bit } => {
+                if !(-(1 << 13)..(1 << 13)).contains(&diff) {
+                    return None;
+                }
+                enc::tbz(rt, bit, diff as i32)
+            }
+            BranchKind::Tbnz { rt, bit } => {
+                if !(-(1 << 13)..(1 << 13)).contains(&diff) {
+                    return None;
+                }
+                enc::tbnz(rt, bit, diff as i32)
             }
         };
         asm.code[patch.word_idx] = word;
@@ -7464,5 +8331,44 @@ pub(crate) unsafe fn munmap_jit(ptr: *mut c_void, len: usize) {
     }
     unsafe {
         let _ = munmap(ptr, len);
+    }
+}
+
+#[cfg(test)]
+mod enc_tests {
+    use super::{Cond, enc};
+
+    #[test]
+    fn arm64_sbcl_inspired_encodings_match_isa() {
+        // FNEG D0, D10 -> 0x1E61_4140
+        assert_eq!(enc::fneg_d(0, 10), 0x1e61_4140);
+        // FCSEL D1, D1, D2, NE (cond=1) -> 0x1E62_1C21 (matches SBCL disassembly!)
+        assert_eq!(enc::fcsel_d(1, 1, 2, Cond::Ne), 0x1e62_1c21);
+        // FMOV D0, XZR -> 0x9E67_03E0
+        assert_eq!(enc::fmov_d_from_x(0, 31), 0x9e67_03e0);
+        // FMOV D0, #1.0 -> imm8 = 0x70, insn = 0x1E6E_1000
+        assert_eq!(enc::encode_fp_imm8(1.0), Some(0x70));
+        assert_eq!(enc::fmov_d_imm8(0, 0x70), 0x1e6e_1000);
+        assert_eq!(enc::encode_fp_imm8(-1.0), Some(0xf0));
+        assert_eq!(enc::encode_fp_imm8(2.0), Some(0x00));
+        assert_eq!(enc::encode_fp_imm8(0.5), Some(0x60));
+        assert_eq!(enc::encode_fp_imm8(0.125), Some(0x40));
+        assert_eq!(enc::encode_fp_imm8(0.0), None);
+        assert_eq!(enc::encode_fp_imm8(0.000_125), None);
+        // TST Xn, #(1 << 4) matches tst_imm16(Xn) bit-for-bit
+        for rn in 0..31 {
+            assert_eq!(enc::tst_imm_bit(rn, 4), enc::tst_imm16(rn));
+        }
+        // TST X19, #8 (fixnum 1 = 1 << 3)
+        assert_eq!(enc::tst_imm_bit(19, 3), 0xf27d_027f);
+        // TBZ X9, #4, +3 -> b5=0, op=0, b40=4, imm14=3, rt=9
+        assert_eq!(enc::tbz(9, 4, 3), 0x3620_0069);
+        // TBNZ X9, #35, -2 -> b5=1, op=1, b40=3, imm14=0x3ffe, rt=9
+        assert_eq!(enc::tbnz(9, 35, -2), 0xb71f_ffc9);
+        // CBZ / CBNZ
+        assert_eq!(enc::cbz(0, 4), 0xb400_0080);
+        assert_eq!(enc::cbnz(1, -1), 0xb5ff_ffe1);
+        // LDR D1, [PC, +8] (word_diff = +2)
+        assert_eq!(enc::ldr_d_literal(1, 2), 0x5c00_0041);
     }
 }
