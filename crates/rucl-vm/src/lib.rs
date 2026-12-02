@@ -834,6 +834,7 @@ pub struct Vm {
     pub dispatch_reader_macros: HashMap<(char, char), Value>,
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
+    pub multiple_values_zero: bool,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
     pub active_restarts: Vec<RestartOption>,
     /// Active dynamic restart stack with invocation targets (`restart-case`, `restart-bind`, `with-simple-restart`).
@@ -1074,6 +1075,7 @@ impl Vm {
             reader_macros: HashMap::new(),
             dispatch_reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
+            multiple_values_zero: false,
             active_restarts: vec![
                 RestartOption {
                     name: "ABORT".to_string(),
@@ -4152,6 +4154,7 @@ impl Vm {
         self.tick_fuel(form)?;
         // Default single-value return clears previous `multiple_values` unless a form sets them
         self.multiple_values.clear();
+        self.multiple_values_zero = false;
 
         match form.tag() {
             Tag::Fixnum
@@ -4442,9 +4445,51 @@ impl Vm {
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
                 if args.is_empty() {
-                    return Ok(Value::NIL);
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "EVAL-WHEN requires a situations list",
+                        form,
+                    ));
                 }
-                self.eval_body(&args[1..], env)
+                let sits = self
+                    .heap
+                    .list_to_vec(args[0])
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+                let mut execute = false;
+                for &s in &sits {
+                    let Some(sr) = s.as_symbol_raw() else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Invalid EVAL-WHEN situation",
+                            s,
+                        ));
+                    };
+                    let sym = SymbolId(sr);
+                    let name = self.heap.symbols.name(sym);
+                    let pkg = self
+                        .heap
+                        .symbols
+                        .package_name(self.heap.symbols.get(sym).package);
+                    let is_kw = pkg == "KEYWORD";
+                    let is_cl = pkg == "COMMON-LISP";
+                    match (is_kw, is_cl, name) {
+                        (true, _, "EXECUTE") | (_, true, "EVAL") => execute = true,
+                        (true, _, "COMPILE-TOPLEVEL" | "LOAD-TOPLEVEL")
+                        | (_, true, "COMPILE" | "LOAD") => {}
+                        _ => {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid EVAL-WHEN situation",
+                                s,
+                            ));
+                        }
+                    }
+                }
+                if execute {
+                    self.eval_body(&args[1..], env)
+                } else {
+                    Ok(Value::NIL)
+                }
             }
             Some(SpecialOp::The) => {
                 // `(the type-spec expr)`
@@ -4550,11 +4595,14 @@ impl Vm {
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
                 let primary = self.eval(args[0], env)?;
-                if self.multiple_values.is_empty() {
-                    Ok(self.heap.list(&[primary]))
-                } else {
+                if !self.multiple_values.is_empty() {
                     let vals = std::mem::take(&mut self.multiple_values);
                     Ok(self.heap.list(&vals))
+                } else if self.multiple_values_zero {
+                    self.multiple_values_zero = false;
+                    Ok(Value::NIL)
+                } else {
+                    Ok(self.heap.list(&[primary]))
                 }
             }
             Some(SpecialOp::WithSlots) => self.eval_with_slots(tail, env, form),
@@ -4860,10 +4908,13 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
         let primary = self.eval(args[1], env)?;
-        let vals = if self.multiple_values.is_empty() {
-            vec![primary]
-        } else {
+        let vals = if !self.multiple_values.is_empty() {
             std::mem::take(&mut self.multiple_values)
+        } else if self.multiple_values_zero {
+            self.multiple_values_zero = false;
+            Vec::new()
+        } else {
+            vec![primary]
         };
         let quote_sym = self.heap.symbols.intern_cl("QUOTE");
         for (i, &v_place) in vars.iter().enumerate() {
@@ -6546,10 +6597,12 @@ impl Vm {
         let mut all_args = Vec::new();
         for &arg_form in &args[1..] {
             let primary = self.eval(arg_form, env)?;
-            if self.multiple_values.is_empty() {
-                all_args.push(primary);
-            } else {
+            if !self.multiple_values.is_empty() {
                 all_args.append(&mut self.multiple_values);
+            } else if self.multiple_values_zero {
+                self.multiple_values_zero = false;
+            } else {
+                all_args.push(primary);
             }
         }
         self.apply_function(func, &all_args, env)
@@ -6597,10 +6650,13 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
         let primary = self.eval(args[1], env)?;
-        let vals = if self.multiple_values.is_empty() {
-            vec![primary]
-        } else {
+        let vals = if !self.multiple_values.is_empty() {
             std::mem::take(&mut self.multiple_values)
+        } else if self.multiple_values_zero {
+            self.multiple_values_zero = false;
+            Vec::new()
+        } else {
+            vec![primary]
         };
 
         let body_specials = self.collect_declared_specials(&args[2..]);
@@ -11114,6 +11170,8 @@ impl Vm {
                 });
             let matched = if is_otherwise {
                 true
+            } else if keys.is_nil() {
+                false
             } else if keys.is_cons() {
                 let klist = self.heap.list_to_vec(keys).unwrap_or_default();
                 klist.iter().any(|&k| self.values_eql(k, key_val))
@@ -11778,6 +11836,9 @@ impl Vm {
                             return Ok(false);
                         }
                         if ename == "BIT" && val.as_vector().is_none_or(|(sub, _)| sub != 5) {
+                            return Ok(false);
+                        }
+                        if ename == "T" && val.as_vector().is_none_or(|(sub, _)| sub != 0) {
                             return Ok(false);
                         }
                     }
@@ -12935,6 +12996,23 @@ impl Vm {
         }
         if let Some(s1) = self.type_spec_to_realset(t1, 0)?
             && s1.is_empty()
+        {
+            return Ok((true, true));
+        }
+        if let (Some(r1), Some(r2)) = (
+            self.type_spec_to_cons_rects(t1, 0)?,
+            self.type_spec_to_cons_rects(t2, 0)?,
+        ) {
+            for (a, b) in r1 {
+                let (s, v) = self.cons_rect_covered_by(a, b, &r2, depth + 1)?;
+                if !s {
+                    return Ok((false, v));
+                }
+            }
+            return Ok((true, true));
+        }
+        if let Some(r1) = self.type_spec_to_cons_rects(t1, 0)?
+            && r1.is_empty()
         {
             return Ok((true, true));
         }
@@ -15734,6 +15812,7 @@ impl Vm {
         caller_env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
         self.multiple_values.clear();
+        self.multiple_values_zero = false;
         let resolved_func = self.resolve_callable(func)?;
 
         let Some((kind, idx)) = resolved_func.as_function() else {
@@ -20700,16 +20779,91 @@ impl Vm {
             vm.eval_toplevel(form)
         });
         self.def_builtin("PROCLAIM", |vm, args| {
-            if let Some(&spec) = args.first()
-                && spec.is_cons()
-            {
-                vm.process_declaration_clause(spec);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "PROCLAIM requires 1 argument",
+                    Value::NIL,
+                ));
             }
+            let spec = args[0];
+            let items = vm
+                .heap
+                .list_to_vec(spec)
+                .map_err(|m| vm.make_error("ERROR", &m, spec))?;
+            if items.is_empty() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Empty declaration specifier in PROCLAIM",
+                    spec,
+                ));
+            }
+            let Some(head_sr) = items[0].as_symbol_raw() else {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Declaration identifier must be a symbol",
+                    items[0],
+                ));
+            };
+            match vm.heap.symbols.name(SymbolId(head_sr)) {
+                "OPTIMIZE" => {
+                    for &q in &items[1..] {
+                        if let Some(qsr) = q.as_symbol_raw() {
+                            if !matches!(
+                                vm.heap.symbols.name(SymbolId(qsr)),
+                                "SPEED" | "SPACE" | "SAFETY" | "DEBUG" | "COMPILATION-SPEED"
+                            ) {
+                                return Err(vm.make_error("ERROR", "Unknown OPTIMIZE quality", q));
+                            }
+                        } else if let Ok(pair) = vm.heap.list_to_vec(q)
+                            && pair.len() == 2
+                            && let Some(qsr) = pair[0].as_symbol_raw()
+                            && matches!(
+                                vm.heap.symbols.name(SymbolId(qsr)),
+                                "SPEED" | "SPACE" | "SAFETY" | "DEBUG" | "COMPILATION-SPEED"
+                            )
+                            && pair[1].as_fixnum().is_some_and(|n| (0..=3).contains(&n))
+                        {
+                        } else {
+                            return Err(vm.make_error("ERROR", "Invalid OPTIMIZE clause", q));
+                        }
+                    }
+                }
+                "SPECIAL" | "DECLARATION" => {
+                    for &s in &items[1..] {
+                        if s.as_symbol_raw().is_none() {
+                            return Err(vm.make_error("ERROR", "Expected symbol in PROCLAIM", s));
+                        }
+                    }
+                }
+                "INLINE" | "NOTINLINE" => {
+                    for &f in &items[1..] {
+                        let ok = f.as_symbol_raw().is_some()
+                            || (vm.heap.list_to_vec(f).is_ok_and(|p| {
+                                p.len() == 2
+                                    && p[0]
+                                        .as_symbol_raw()
+                                        .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "SETF")
+                                    && p[1].as_symbol_raw().is_some()
+                            }));
+                        if !ok {
+                            return Err(vm.make_error(
+                                "ERROR",
+                                "Expected function name in INLINE/NOTINLINE",
+                                f,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            vm.process_declaration_clause(spec);
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES", |vm, args| {
             vm.multiple_values.clear();
             vm.multiple_values.extend_from_slice(args);
+            vm.multiple_values_zero = args.is_empty();
             Ok(args.first().copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("ERROR", |vm, args| {
@@ -23985,12 +24139,17 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(&args[2..], &["KEY"])?;
             let seq = args[0];
             let pred = vm.resolve_callable(args[1])?;
+            let mut key_seen = false;
             let mut key_fn: Option<Value> = None;
             for pair in args.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
-                if vm.designator_str(pair[0]) == "KEY" && !pair[1].is_nil() {
-                    key_fn = Some(vm.resolve_callable(pair[1])?);
+                if !key_seen && vm.designator_str(pair[0]) == "KEY" {
+                    key_seen = true;
+                    if !pair[1].is_nil() {
+                        key_fn = Some(vm.resolve_callable(pair[1])?);
+                    }
                 }
             }
             let mut items = vm.sequence_elements(seq)?;
@@ -24017,20 +24176,19 @@ impl Vm {
                     }
                 }
             }
+            vm.clear_stale_mv();
             if seq.is_list() {
                 Ok(vm.heap.list(&items))
-            } else if vm.heap.get_str(seq).is_some() {
+            } else if seq.as_short_str_bytes().is_some() {
                 let s: String = items.into_iter().filter_map(Value::as_char).collect();
                 Ok(vm.heap.alloc_mutable_string(s))
-            } else {
-                if let Some((0, v_idx)) = seq.as_vector()
-                    && let SpecializedVector::General(vec) = &mut vm.heap.vectors[v_idx as usize]
-                {
-                    for (slot, val) in vec.iter_mut().zip(items.iter().copied()) {
-                        *slot = val;
-                    }
-                    return Ok(seq);
+            } else if seq.as_vector().is_some() {
+                for (i, &val) in items.iter().enumerate() {
+                    let iv = Value::from_fixnum(i as i64);
+                    vm.write_array_elem(seq, i, val, iv)?;
                 }
+                Ok(seq)
+            } else {
                 Ok(vm.heap.alloc_vector(items))
             }
         }
