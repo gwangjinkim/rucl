@@ -22,6 +22,7 @@ pub mod fasl;
 pub mod gc;
 pub mod loop_expander;
 pub mod os_compat;
+mod pprint;
 pub mod quicklisp;
 pub mod real_types;
 pub mod sbcl;
@@ -1033,6 +1034,12 @@ pub struct Vm {
     pub(crate) cached_core_image: Option<CachedCoreImage>,
     /// Statistical/call profiler state for `SB-SPROF` (`DEBUG_FLAG_PROFILE`).
     pub(crate) profiler: Rc<RefCell<ProfilerState>>,
+    /// Active object values currently inside a `PPRINT-DISPATCH` callback (prevents infinite recursion).
+    pub(crate) pprint_dispatch_active: Vec<u64>,
+    /// Active `PPRINT-LOGICAL-BLOCK` / `~<...~:>` layout stack.
+    pub(crate) pprint_stack: Vec<pprint::PprintBlockFrame>,
+    /// Active `FORMAT` `~<...~:>` / `PPRINT-LOGICAL-BLOCK` op buffer stack.
+    pub(crate) format_pprint_stack: Vec<Vec<pprint::PprintOp>>,
     /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
     pub(crate) ffi_meta: FfiRegistry,
 }
@@ -1208,6 +1215,9 @@ impl Vm {
             seen_cells_epoch: 0,
             cached_core_image: None,
             profiler: Rc::new(RefCell::new(ProfilerState::default())),
+            pprint_dispatch_active: Vec::new(),
+            pprint_stack: Vec::new(),
+            format_pprint_stack: Vec::new(),
             ffi_meta: FfiRegistry::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
@@ -2286,6 +2296,65 @@ impl Vm {
         self.is_stream_value(v)
     }
 
+    pub(crate) fn pprint_layout_params(&self) -> (usize, Option<usize>, Option<usize>) {
+        let right_margin = self
+            .cl_special_value("*PRINT-RIGHT-MARGIN*")
+            .and_then(Value::as_fixnum)
+            .filter(|&n| n >= 0)
+            .map_or(72, |n| n as usize);
+        let miser_width = self
+            .cl_special_value("*PRINT-MISER-WIDTH*")
+            .and_then(Value::as_fixnum)
+            .filter(|&n| n >= 0)
+            .map(|n| n as usize);
+        let print_lines = self
+            .cl_special_value("*PRINT-LINES*")
+            .and_then(Value::as_fixnum)
+            .filter(|&n| n >= 0)
+            .map(|n| n as usize);
+        (right_margin, miser_width, print_lines)
+    }
+
+    pub(crate) fn resolve_out_stream_target(&self, stream_opt: Option<Value>) -> Value {
+        let mut target = match stream_opt {
+            None | Some(Value::NIL) => self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+            Some(Value::T) => self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
+                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+            Some(v) => v,
+        };
+        for _ in 0..8 {
+            if let Some(kind) = self.stream_compound_kind(target)
+                && let Some((_, v_idx)) = target.as_vector()
+                && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
+            {
+                match kind {
+                    "SYNONYM" => {
+                        if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
+                            target = self.heap.symbols.get(SymbolId(sr)).value;
+                            continue;
+                        }
+                    }
+                    "TWO-WAY" | "ECHO" => {
+                        if let Some(&out_s) = items.get(3) {
+                            target = out_s;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+        target
+    }
+
     pub(crate) fn write_str_to_stream(&mut self, stream_opt: Option<Value>, s: &str) {
         let mut target = match stream_opt {
             None | Some(Value::NIL) => self
@@ -2336,6 +2405,12 @@ impl Vm {
                 }
             }
             break;
+        }
+        if let Some(frame) = self.pprint_stack.last_mut()
+            && frame.target_stream == target.0
+        {
+            frame.block.ops.push(pprint::PprintOp::Text(s.to_string()));
+            return;
         }
         if target.as_instance().is_some() {
             if self.is_fd_stream(target) {
@@ -2605,6 +2680,117 @@ impl Vm {
             array_override,
         );
         Ok(out)
+    }
+
+    pub(crate) fn resolve_pprint_dispatch(
+        &mut self,
+        obj: Value,
+        table_opt: Option<Value>,
+    ) -> Result<(Value, bool), ControlSignal> {
+        let table = match table_opt {
+            Some(v) if v.is_nil() => return Ok((Value::NIL, false)),
+            Some(v) => {
+                if !self.is_pprint_dispatch_val(v) {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Expected a PPRINT-DISPATCH-TABLE",
+                        v,
+                    ));
+                }
+                v
+            }
+            None => self
+                .cl_special_value("*PRINT-PPRINT-DISPATCH*")
+                .unwrap_or(Value::NIL),
+        };
+        let Some((0, idx)) = table.as_vector() else {
+            return Ok((Value::NIL, false));
+        };
+        let entries_list = match self.heap.vectors.get(idx as usize) {
+            Some(SpecializedVector::General(elems)) => {
+                elems.get(1).copied().unwrap_or(Value::NIL)
+            }
+            _ => Value::NIL,
+        };
+        if entries_list.is_nil() {
+            return Ok((Value::NIL, false));
+        }
+        let entries = self.heap.list_to_vec(entries_list).unwrap_or_default();
+        let mut best: Option<(f64, Value)> = None;
+        for entry in entries {
+            if let Some(c1) = entry.as_cons() {
+                let type_spec = self.heap.conses.car(c1);
+                let rest = self.heap.conses.cdr(c1);
+                if let Some(c2) = rest.as_cons() {
+                    let prio_val = self.heap.conses.car(c2);
+                    let fn_val = self.heap.conses.cdr(c2);
+                    let prio = self.num_to_f64(prio_val).unwrap_or(0.0);
+                    if self.check_typep(obj, type_spec)?
+                        && best.is_none_or(|(best_p, _)| prio > best_p)
+                    {
+                        best = Some((prio, fn_val));
+                    }
+                }
+            }
+        }
+        if let Some((_, fn_val)) = best {
+            Ok((fn_val, true))
+        } else {
+            Ok((Value::NIL, false))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn format_with_print_vars_checked_mut(
+        &mut self,
+        val: Value,
+        escape_override: Option<bool>,
+        readably_override: Option<bool>,
+        base_override: Option<u32>,
+        radix_override: Option<bool>,
+        case_override: Option<&str>,
+        gensym_override: Option<bool>,
+        level_override: PrintLimitOverride,
+        length_override: PrintLimitOverride,
+        circle_override: Option<bool>,
+        array_override: Option<bool>,
+    ) -> Result<String, ControlSignal> {
+        let pretty = self
+            .cl_special_value("*PRINT-PRETTY*")
+            .is_some_and(|v| !v.is_nil());
+        if pretty && !self.pprint_dispatch_active.contains(&val.0) {
+            let (fn_val, found) = self.resolve_pprint_dispatch(val, None)?;
+            if found && !fn_val.is_nil() {
+                let s_idx = self.heap.vectors.len() as u32;
+                self.heap
+                    .vectors
+                    .push(SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(s_idx, 2);
+                let s_val = Value::from_vector(1, s_idx);
+                self.pprint_dispatch_active.push(val.0);
+                let res = self.call_function_fast(fn_val, &[s_val, val]);
+                self.pprint_dispatch_active.pop();
+                res?;
+                let out = match self.heap.vectors.get_mut(s_idx as usize) {
+                    Some(SpecializedVector::String(s)) => std::mem::take(s),
+                    _ => String::new(),
+                };
+                return Ok(out);
+            }
+        }
+        self.format_with_print_vars_checked(
+            val,
+            escape_override,
+            readably_override,
+            base_override,
+            radix_override,
+            case_override,
+            gensym_override,
+            level_override,
+            length_override,
+            circle_override,
+            array_override,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11979,6 +12165,19 @@ impl Vm {
     }
 
     #[inline]
+    pub(crate) fn is_pprint_dispatch_val(&self, val: Value) -> bool {
+        if let Some((0, idx)) = val.as_vector()
+            && let Some(SpecializedVector::General(v)) = self.heap.vectors.get(idx as usize)
+            && let Some(first) = v.first()
+            && let Some(sr) = first.as_symbol_raw()
+        {
+            self.heap.symbols.name(SymbolId(sr)) == "RUCL-PPRINT-DISPATCH"
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     pub(crate) fn is_real_str(&self, val: Value) -> bool {
         if !self.heap.is_str(val) {
             return false;
@@ -12094,6 +12293,7 @@ impl Vm {
                 }
                 "HASH-TABLE" => self.heap.hash_table_id(val).is_some(),
                 "READTABLE" => self.is_readtable_val(val),
+                "PPRINT-DISPATCH-TABLE" => self.is_pprint_dispatch_val(val),
                 "STREAM" => self.is_stream_value(val),
                 "FILE-STREAM" => val
                     .as_vector()
@@ -12971,6 +13171,7 @@ impl Vm {
                 "FUNCTION" | "COMPILED-FUNCTION" | "GENERIC-FUNCTION"
                 | "STANDARD-GENERIC-FUNCTION" => Some("FUNCTION"),
                 "READTABLE" => Some("READTABLE"),
+                "PPRINT-DISPATCH-TABLE" => Some("PPRINT-DISPATCH-TABLE"),
                 "PACKAGE" => Some("PACKAGE"),
                 "PATHNAME" | "LOGICAL-PATHNAME" => Some("PATHNAME"),
                 "STREAM" | "FILE-STREAM" | "STRING-STREAM" | "TWO-WAY-STREAM"
@@ -14169,6 +14370,7 @@ impl Vm {
         self.logical_pathname_cid =
             self.register_builtin_class_hierarchy("LOGICAL-PATHNAME", &["PATHNAME", "T"]);
         self.register_builtin_class_hierarchy("READTABLE", &["T"]);
+        self.register_builtin_class_hierarchy("PPRINT-DISPATCH-TABLE", &["T"]);
         self.register_builtin_class_hierarchy("RANDOM-STATE", &["T"]);
         self.register_builtin_class_hierarchy("FUNCTION", &["T"]);
         self.register_builtin_class_hierarchy("COMPILED-FUNCTION", &["FUNCTION", "T"]);
@@ -18451,7 +18653,7 @@ impl Vm {
                         let rendered = if colon_mod && v.is_nil() {
                             "()".to_string()
                         } else if matches!(dir, 's' | 'S') {
-                            self.format_with_print_vars_checked(
+                            self.format_with_print_vars_checked_mut(
                                 v,
                                 Some(true),
                                 None,
@@ -18465,7 +18667,7 @@ impl Vm {
                                 None,
                             )?
                         } else if matches!(dir, 'w' | 'W') {
-                            self.format_with_print_vars_checked(
+                            self.format_with_print_vars_checked_mut(
                                 v,
                                 None,
                                 None,
@@ -18479,7 +18681,7 @@ impl Vm {
                                 None,
                             )?
                         } else {
-                            self.format_with_print_vars(
+                            self.format_with_print_vars_checked_mut(
                                 v,
                                 Some(false),
                                 Some(false),
@@ -18487,7 +18689,11 @@ impl Vm {
                                 None,
                                 None,
                                 None,
-                            )
+                                PrintLimitOverride::Inherit,
+                                PrintLimitOverride::Inherit,
+                                None,
+                                None,
+                            )?
                         };
                         let mincol = param_int(0).unwrap_or(0).max(0) as usize;
                         let colinc = param_int(1).unwrap_or(1).max(1) as usize;
@@ -18959,15 +19165,26 @@ impl Vm {
                             Value::NIL,
                         ));
                     }
-                    // Conditional newline (~_, ~:_, ~@_, ~:@_):
-                    // Mandatory newline (~@_) always emits \n when *print-pretty* is true.
                     let pp = self
                         .heap
                         .symbols
                         .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
                         .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
-                    if pp && at_mod && !colon_mod {
-                        out.push('\n');
+                    if pp {
+                        let kind = match (colon_mod, at_mod) {
+                            (false, false) => pprint::NewlineKind::Linear,
+                            (true, false) => pprint::NewlineKind::Fill,
+                            (false, true) => pprint::NewlineKind::Miser,
+                            (true, true) => pprint::NewlineKind::Mandatory,
+                        };
+                        if let Some(ops) = self.format_pprint_stack.last_mut() {
+                            if !out.is_empty() {
+                                ops.push(pprint::PprintOp::Text(std::mem::take(&mut out)));
+                            }
+                            ops.push(pprint::PprintOp::Newline(kind));
+                        } else if kind == pprint::NewlineKind::Mandatory {
+                            out.push('\n');
+                        }
                     }
                 }
                 'i' | 'I' => {
@@ -18979,7 +19196,23 @@ impl Vm {
                             Value::NIL,
                         ));
                     }
-                    // Pretty-printer indentation directive (~I, ~:I): no-op in flat output.
+                    let pp = self
+                        .heap
+                        .symbols
+                        .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
+                        .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                    if pp && let Some(ops) = self.format_pprint_stack.last_mut() {
+                        if !out.is_empty() {
+                            ops.push(pprint::PprintOp::Text(std::mem::take(&mut out)));
+                        }
+                        let n = param_int(0).unwrap_or(0) as isize;
+                        let rel = if colon_mod {
+                            pprint::IndentRel::Current
+                        } else {
+                            pprint::IndentRel::Block
+                        };
+                        ops.push(pprint::PprintOp::Indent(rel, n));
+                    }
                 }
                 '<' => {
                     if let Some((end_tilde, after_end, end_colon, _)) =
@@ -19025,13 +19258,72 @@ impl Vm {
                                     Value::NIL,
                                 ));
                             }
+                            let is_per_line = segs.len() >= 2 && seps.first().is_some_and(|s| s.1);
+                            let (pfx, ppfx) = if is_per_line {
+                                (String::new(), prefix.to_string())
+                            } else {
+                                (prefix.to_string(), String::new())
+                            };
+                            let pp = self
+                                .heap
+                                .symbols
+                                .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
+                                .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                            let run_logical_block = |vm: &mut Self,
+                                                     sub_body: &str,
+                                                     sub_args: &[Value],
+                                                     out_buf: &mut String|
+                             -> Result<usize, ControlSignal> {
+                                if !pp {
+                                    out_buf.push_str(prefix);
+                                    let (chunk, consumed, _) =
+                                        vm.format_control_inner(sub_body, sub_args, None)?;
+                                    out_buf.push_str(&chunk);
+                                    out_buf.push_str(suffix);
+                                    return Ok(consumed);
+                                }
+                                if let Some(parent_ops) = vm.format_pprint_stack.last_mut()
+                                    && !out_buf.is_empty()
+                                {
+                                    parent_ops.push(pprint::PprintOp::Text(std::mem::take(out_buf)));
+                                }
+                                vm.format_pprint_stack.push(Vec::new());
+                                let res = vm.format_control_inner(sub_body, sub_args, None);
+                                let mut ops = vm.format_pprint_stack.pop().unwrap_or_default();
+                                let (chunk, consumed, _) = res?;
+                                if !chunk.is_empty() {
+                                    ops.push(pprint::PprintOp::Text(chunk));
+                                }
+                                let block = pprint::PprintBlock {
+                                    prefix: pfx.clone(),
+                                    per_line_prefix: ppfx.clone(),
+                                    suffix: suffix.to_string(),
+                                    ops,
+                                };
+                                if let Some(parent_ops) = vm.format_pprint_stack.last_mut() {
+                                    parent_ops.push(pprint::PprintOp::Block(Box::new(block)));
+                                } else {
+                                    let cur_col = out_buf
+                                        .rsplit('\n')
+                                        .next()
+                                        .map_or(0, |s| s.chars().count());
+                                    let (right_margin, miser_width, print_lines) =
+                                        vm.pprint_layout_params();
+                                    let rendered = pprint::render_block(
+                                        &block,
+                                        cur_col,
+                                        right_margin,
+                                        miser_width,
+                                        print_lines,
+                                    );
+                                    out_buf.push_str(&rendered);
+                                }
+                                Ok(consumed)
+                            };
                             if at_mod {
-                                out.push_str(prefix);
-                                let (chunk, consumed, _) =
-                                    self.format_control_inner(block_body, &args[arg_idx..], None)?;
+                                let consumed =
+                                    run_logical_block(self, block_body, &args[arg_idx..], &mut out)?;
                                 arg_idx += consumed;
-                                out.push_str(&chunk);
-                                out.push_str(suffix);
                             } else if let Some(&list_arg) = args.get(arg_idx) {
                                 arg_idx += 1;
                                 if !list_arg.is_list() {
@@ -19048,11 +19340,7 @@ impl Vm {
                                         items.push(self.heap.conses.car(cid));
                                         cur = self.heap.conses.cdr(cid);
                                     }
-                                    out.push_str(prefix);
-                                    let (chunk, _, _) =
-                                        self.format_control_inner(block_body, &items, None)?;
-                                    out.push_str(&chunk);
-                                    out.push_str(suffix);
+                                    let _ = run_logical_block(self, block_body, &items, &mut out)?;
                                 }
                             }
                         } else {
@@ -19312,8 +19600,9 @@ impl Vm {
                             (false, false) => {
                                 if let Some(&list_arg) = args.get(arg_idx) {
                                     arg_idx += 1;
-                                    let items =
-                                        self.heap.list_to_vec(list_arg).unwrap_or_default();
+                                    let items = self.heap.list_to_vec(list_arg).map_err(|_| {
+                                        self.make_error("TYPE-ERROR", "Expected a LIST in ~{", list_arg)
+                                    })?;
                                     let mut sub_idx = 0usize;
                                     let mut iter = 0usize;
                                     let mut forced = end_colon && items.is_empty();
@@ -19336,8 +19625,9 @@ impl Vm {
                             (true, false) => {
                                 if let Some(&list_arg) = args.get(arg_idx) {
                                     arg_idx += 1;
-                                    let sublists =
-                                        self.heap.list_to_vec(list_arg).unwrap_or_default();
+                                    let sublists = self.heap.list_to_vec(list_arg).map_err(|_| {
+                                        self.make_error("TYPE-ERROR", "Expected a LIST in ~:{", list_arg)
+                                    })?;
                                     if sublists.is_empty() && end_colon && allow_run(0) {
                                         let (chunk, _, _) =
                                             self.format_control_inner(body, &[], Some(0))?;
@@ -19347,10 +19637,9 @@ impl Vm {
                                             if !allow_run(iter) {
                                                 break;
                                             }
-                                            let sub_items = self
-                                                .heap
-                                                .list_to_vec(sub_val)
-                                                .unwrap_or_default();
+                                            let sub_items = self.heap.list_to_vec(sub_val).map_err(|_| {
+                                                self.make_error("TYPE-ERROR", "Expected a LIST in ~:{", sub_val)
+                                            })?;
                                             let rem_outer = sublists.len().saturating_sub(iter + 1);
                                             let (chunk, _, esc) = self.format_control_inner(
                                                 body,
@@ -19375,8 +19664,9 @@ impl Vm {
                                     while allow_run(iter) && arg_idx < args.len() {
                                         let sub_val = args[arg_idx];
                                         arg_idx += 1;
-                                        let sub_items =
-                                            self.heap.list_to_vec(sub_val).unwrap_or_default();
+                                        let sub_items = self.heap.list_to_vec(sub_val).map_err(|_| {
+                                            self.make_error("TYPE-ERROR", "Expected a LIST in ~:@{", sub_val)
+                                        })?;
                                         let rem_outer = args.len().saturating_sub(arg_idx);
                                         let (chunk, _, esc) = self.format_control_inner(
                                             body,
@@ -21761,12 +22051,33 @@ impl Vm {
                     args[1],
                 ));
             };
-            let (out, _, _) = vm.format_control(&fmt_str, &args[2..])?;
             if dest.is_nil() {
+                let (out, _, _) = vm.format_control(&fmt_str, &args[2..])?;
                 Ok(vm.heap.alloc_owned_str(out))
             } else {
-                let target = if dest == Value::T { None } else { Some(dest) };
-                vm.write_str_to_stream(target, &out);
+                let target_opt = if dest == Value::T { None } else { Some(dest) };
+                let resolved_target = vm.resolve_out_stream_target(target_opt);
+                let in_active_block = vm
+                    .pprint_stack
+                    .last()
+                    .is_some_and(|f| f.target_stream == resolved_target.0);
+                if in_active_block {
+                    vm.format_pprint_stack.push(Vec::new());
+                    let res = vm.format_control(&fmt_str, &args[2..]);
+                    let mut ops = vm.format_pprint_stack.pop().unwrap_or_default();
+                    let (out, _, _) = res?;
+                    if !out.is_empty() {
+                        ops.push(pprint::PprintOp::Text(out));
+                    }
+                    if let Some(frame) = vm.pprint_stack.last_mut()
+                        && frame.target_stream == resolved_target.0
+                    {
+                        frame.block.ops.extend(ops);
+                    }
+                } else {
+                    let (out, _, _) = vm.format_control(&fmt_str, &args[2..])?;
+                    vm.write_str_to_stream(target_opt, &out);
+                }
                 Ok(Value::NIL)
             }
         });
@@ -21784,7 +22095,19 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let s = vm.format_with_print_vars(val, Some(false), Some(false), None, None, None, None);
+            let s = vm.format_with_print_vars_checked_mut(
+                val,
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                PrintLimitOverride::Inherit,
+                PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
             write_to_stream(vm, args.get(1).copied(), &s);
             Ok(val)
         });
@@ -21797,7 +22120,7 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let s = vm.format_with_print_vars_checked(
+            let s = vm.format_with_print_vars_checked_mut(
                 val,
                 Some(true),
                 None,
@@ -21822,7 +22145,7 @@ impl Vm {
                 ));
             }
             let val = args[0];
-            let formatted = vm.format_with_print_vars_checked(
+            let formatted = vm.format_with_print_vars_checked_mut(
                 val,
                 Some(true),
                 None,
@@ -21933,7 +22256,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars_checked(
+            let s = vm.format_with_print_vars_checked_mut(
                 args[0],
                 Some(true),
                 None,
@@ -21956,7 +22279,19 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars(args[0], Some(false), Some(false), None, None, None, None);
+            let s = vm.format_with_print_vars_checked_mut(
+                args[0],
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                PrintLimitOverride::Inherit,
+                PrintLimitOverride::Inherit,
+                None,
+                None,
+            )?;
             Ok(vm.heap.alloc_str(&s))
         });
         self.def_builtin("WRITE-TO-STRING", |vm, args| {
@@ -21968,7 +22303,7 @@ impl Vm {
                 ));
             }
             let kw = vm.parse_write_kwargs(&args[1..]);
-            let s = vm.format_with_print_vars_checked(
+            let s = vm.format_with_print_vars_checked_mut(
                 args[0],
                 kw.escape,
                 kw.readably,
