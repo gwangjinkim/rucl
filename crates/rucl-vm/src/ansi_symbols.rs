@@ -3315,7 +3315,7 @@ impl Vm {
             }
             let obj = args[0];
             let kw = vm.parse_write_kwargs(&args[1..]);
-            let s = vm.format_with_print_vars_checked(
+            let s = vm.format_with_print_vars_checked_mut(
                 obj,
                 kw.escape,
                 kw.readably,
@@ -3339,7 +3339,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars_checked(
+            let s = vm.format_with_print_vars_checked_mut(
                 args[0],
                 Some(true),
                 None,
@@ -3357,55 +3357,267 @@ impl Vm {
             vm.multiple_values.clear();
             Ok(Value::NIL)
         });
-        let pprint_seq_fn: crate::BuiltinFn = |vm, args| {
-            if args.len() < 2 || args.len() > 4 {
+        self.def_builtin("%PPRINT-BEGIN-BLOCK", |vm, args| {
+            let strm = args.first().copied().unwrap_or(Value::NIL);
+            let pfx_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let ppfx_val = args.get(2).copied().unwrap_or(Value::NIL);
+            let sfx_val = args.get(3).copied().unwrap_or(Value::NIL);
+            if !pfx_val.is_nil() && !ppfx_val.is_nil() {
                 return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "PPRINT-LINEAR/PPRINT-FILL requires 2 to 4 arguments",
+                    "ERROR",
+                    "Cannot specify both :PREFIX and :PER-LINE-PREFIX in PPRINT-LOGICAL-BLOCK",
                     Value::NIL,
                 ));
             }
-            let s = vm.format_with_print_vars_checked(
-                args[1],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                crate::PrintLimitOverride::Inherit,
-                crate::PrintLimitOverride::Inherit,
-                None,
-                None,
-            )?;
-            vm.write_str_to_stream(Some(args[0]), &s);
+            let check_str = |v: Value, label: &str| -> Result<String, crate::ControlSignal> {
+                if v.is_nil() {
+                    Ok(String::new())
+                } else {
+                    vm.heap.get_str(v).ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", &format!("{label} must be a STRING"), v)
+                    })
+                }
+            };
+            let prefix = check_str(pfx_val, ":PREFIX")?;
+            let per_line_prefix = check_str(ppfx_val, ":PER-LINE-PREFIX")?;
+            let suffix = check_str(sfx_val, ":SUFFIX")?;
+            let target = vm.resolve_out_stream_target(Some(strm));
+            let pp = vm
+                .cl_special_value("*PRINT-PRETTY*")
+                .is_some_and(|v| !v.is_nil());
+            if pp {
+                vm.pprint_stack.push(crate::pprint::PprintBlockFrame {
+                    target_stream: target.0,
+                    block: crate::pprint::PprintBlock {
+                        prefix,
+                        per_line_prefix,
+                        suffix,
+                        ops: Vec::new(),
+                    },
+                });
+                Ok(Value::T)
+            } else {
+                if !prefix.is_empty() {
+                    vm.write_str_to_stream(Some(target), &prefix);
+                } else if !per_line_prefix.is_empty() {
+                    vm.write_str_to_stream(Some(target), &per_line_prefix);
+                }
+                Ok(Value::NIL)
+            }
+        });
+        self.def_builtin("%PPRINT-END-BLOCK", |vm, args| {
+            let was_pretty = args.first().is_some_and(|v| !v.is_nil());
+            let strm = args.get(1).copied().unwrap_or(Value::NIL);
+            let sfx_val = args.get(2).copied().unwrap_or(Value::NIL);
+            if was_pretty {
+                if let Some(frame) = vm.pprint_stack.pop() {
+                    if let Some(parent) = vm.pprint_stack.last_mut()
+                        && parent.target_stream == frame.target_stream
+                    {
+                        parent
+                            .block
+                            .ops
+                            .push(crate::pprint::PprintOp::Block(Box::new(frame.block)));
+                    } else {
+                        let (right_margin, miser_width, print_lines) =
+                            vm.pprint_layout_params();
+                        let rendered = crate::pprint::render_block(
+                            &frame.block,
+                            0,
+                            right_margin,
+                            miser_width,
+                            print_lines,
+                        );
+                        vm.write_str_to_stream(Some(Value(frame.target_stream)), &rendered);
+                    }
+                }
+            } else if !sfx_val.is_nil()
+                && let Some(sfx) = vm.heap.get_str(sfx_val)
+            {
+                vm.write_str_to_stream(Some(strm), &sfx);
+            }
             Ok(Value::NIL)
-        };
-        self.def_builtin("PPRINT-LINEAR", pprint_seq_fn);
-        self.def_builtin("PPRINT-FILL", pprint_seq_fn);
+        });
+        fn pprint_seq_impl(
+            vm: &mut crate::Vm,
+            args: &[Value],
+            nl_kind: crate::pprint::NewlineKind,
+            tabsize: Option<usize>,
+            fn_name: &str,
+        ) -> Result<Value, crate::ControlSignal> {
+            let max_args = if tabsize.is_some() { 5 } else { 4 };
+            if args.len() < 2 || args.len() > max_args {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("{fn_name} requires 2 to {max_args} arguments"),
+                    Value::NIL,
+                ));
+            }
+            let strm = args[0];
+            let obj = args[1];
+            let colon_p = args.get(2).is_none_or(|v| !v.is_nil());
+            let tab_sz = if tabsize.is_some() {
+                let ts = args
+                    .get(4)
+                    .and_then(|v| v.as_fixnum())
+                    .unwrap_or(16)
+                    .max(1) as usize;
+                Some(ts)
+            } else {
+                None
+            };
+            if !obj.is_list() {
+                let s = vm.format_with_print_vars_checked_mut(
+                    obj,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crate::PrintLimitOverride::Inherit,
+                    crate::PrintLimitOverride::Inherit,
+                    None,
+                    None,
+                )?;
+                vm.write_str_to_stream(Some(strm), &s);
+                return Ok(Value::NIL);
+            }
+            let target = vm.resolve_out_stream_target(Some(strm));
+            let pp = vm
+                .cl_special_value("*PRINT-PRETTY*")
+                .is_some_and(|v| !v.is_nil());
+            let (prefix, suffix) = if colon_p { ("(", ")") } else { ("", "") };
+            if pp {
+                vm.pprint_stack.push(crate::pprint::PprintBlockFrame {
+                    target_stream: target.0,
+                    block: crate::pprint::PprintBlock {
+                        prefix: prefix.to_string(),
+                        per_line_prefix: String::new(),
+                        suffix: suffix.to_string(),
+                        ops: Vec::new(),
+                    },
+                });
+            } else if !prefix.is_empty() {
+                vm.write_str_to_stream(Some(target), prefix);
+            }
+            let print_len = vm
+                .cl_special_value("*PRINT-LENGTH*")
+                .and_then(Value::as_fixnum)
+                .filter(|&n| n >= 0)
+                .map(|n| n as usize);
+            let readably = vm
+                .cl_special_value("*PRINT-READABLY*")
+                .is_some_and(|v| !v.is_nil());
+            let mut cur = obj;
+            let mut idx = 0usize;
+            while let Some(cid) = cur.as_cons() {
+                if !readably && print_len.is_some_and(|lim| idx >= lim) {
+                    if idx > 0 {
+                        vm.write_str_to_stream(Some(target), " ");
+                        if pp
+                            && let Some(frame) = vm.pprint_stack.last_mut()
+                        {
+                            frame.block.ops.push(crate::pprint::PprintOp::Newline(nl_kind));
+                        }
+                    }
+                    vm.write_str_to_stream(Some(target), "...");
+                    cur = Value::NIL;
+                    break;
+                }
+                if idx > 0 {
+                    vm.write_str_to_stream(Some(target), " ");
+                    if pp
+                        && let Some(frame) = vm.pprint_stack.last_mut()
+                    {
+                        if let Some(ts) = tab_sz {
+                            frame.block.ops.push(crate::pprint::PprintOp::Tab(
+                                crate::pprint::TabKind::SectionRelative,
+                                0,
+                                ts,
+                            ));
+                        }
+                        frame.block.ops.push(crate::pprint::PprintOp::Newline(nl_kind));
+                    }
+                }
+                let item = vm.heap.conses.car(cid);
+                let s = vm.format_with_print_vars_checked_mut(
+                    item,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crate::PrintLimitOverride::Inherit,
+                    crate::PrintLimitOverride::Inherit,
+                    None,
+                    None,
+                )?;
+                vm.write_str_to_stream(Some(target), &s);
+                cur = vm.heap.conses.cdr(cid);
+                idx += 1;
+            }
+            if !cur.is_nil() {
+                if idx > 0 {
+                    vm.write_str_to_stream(Some(target), " . ");
+                }
+                let s = vm.format_with_print_vars_checked_mut(
+                    cur,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crate::PrintLimitOverride::Inherit,
+                    crate::PrintLimitOverride::Inherit,
+                    None,
+                    None,
+                )?;
+                vm.write_str_to_stream(Some(target), &s);
+            }
+            if pp {
+                if let Some(frame) = vm.pprint_stack.pop() {
+                    if let Some(parent) = vm.pprint_stack.last_mut()
+                        && parent.target_stream == frame.target_stream
+                    {
+                        parent
+                            .block
+                            .ops
+                            .push(crate::pprint::PprintOp::Block(Box::new(frame.block)));
+                    } else {
+                        let (right_margin, miser_width, print_lines) =
+                            vm.pprint_layout_params();
+                        let rendered = crate::pprint::render_block(
+                            &frame.block,
+                            0,
+                            right_margin,
+                            miser_width,
+                            print_lines,
+                        );
+                        vm.write_str_to_stream(Some(Value(frame.target_stream)), &rendered);
+                    }
+                }
+            } else if !suffix.is_empty() {
+                vm.write_str_to_stream(Some(target), suffix);
+            }
+            Ok(Value::NIL)
+        }
+        self.def_builtin("PPRINT-LINEAR", |vm, args| {
+            pprint_seq_impl(vm, args, crate::pprint::NewlineKind::Linear, None, "PPRINT-LINEAR")
+        });
+        self.def_builtin("PPRINT-FILL", |vm, args| {
+            pprint_seq_impl(vm, args, crate::pprint::NewlineKind::Fill, None, "PPRINT-FILL")
+        });
         self.def_builtin("PPRINT-TABULAR", |vm, args| {
-            if args.len() < 2 || args.len() > 5 {
-                return Err(vm.make_error(
-                    "PROGRAM-ERROR",
-                    "PPRINT-TABULAR requires 2 to 5 arguments",
-                    Value::NIL,
-                ));
-            }
-            let s = vm.format_with_print_vars_checked(
-                args[1],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                crate::PrintLimitOverride::Inherit,
-                crate::PrintLimitOverride::Inherit,
-                None,
-                None,
-            )?;
-            vm.write_str_to_stream(Some(args[0]), &s);
-            Ok(Value::NIL)
+            pprint_seq_impl(
+                vm,
+                args,
+                crate::pprint::NewlineKind::Fill,
+                Some(16),
+                "PPRINT-TABULAR",
+            )
         });
         self.def_builtin("PPRINT-NEWLINE", |vm, args| {
             if args.is_empty() || args.len() > 2 {
@@ -3415,19 +3627,35 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let kind = args[0]
+            let kind_str = args[0]
                 .as_symbol_raw()
                 .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
                 .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
-            if !matches!(
-                kind,
-                Some("LINEAR" | "FILL" | "MISER" | "MANDATORY")
-            ) {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "PPRINT-NEWLINE kind must be :LINEAR, :FILL, :MISER, or :MANDATORY",
-                    args[0],
-                ));
+            let kind = match kind_str {
+                Some("LINEAR") => crate::pprint::NewlineKind::Linear,
+                Some("FILL") => crate::pprint::NewlineKind::Fill,
+                Some("MISER") => crate::pprint::NewlineKind::Miser,
+                Some("MANDATORY") => crate::pprint::NewlineKind::Mandatory,
+                _ => {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "PPRINT-NEWLINE kind must be :LINEAR, :FILL, :MISER, or :MANDATORY",
+                        args[0],
+                    ));
+                }
+            };
+            let pp = vm
+                .cl_special_value("*PRINT-PRETTY*")
+                .is_some_and(|v| !v.is_nil());
+            if pp {
+                let target = vm.resolve_out_stream_target(args.get(1).copied());
+                if let Some(frame) = vm.pprint_stack.last_mut()
+                    && frame.target_stream == target.0
+                {
+                    frame.block.ops.push(crate::pprint::PprintOp::Newline(kind));
+                } else if kind == crate::pprint::NewlineKind::Mandatory {
+                    vm.write_str_to_stream(Some(target), "\n");
+                }
             }
             Ok(Value::NIL)
         });
@@ -3439,18 +3667,33 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let rel = args[0]
+            let rel_str = args[0]
                 .as_symbol_raw()
                 .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
                 .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
-            if !matches!(rel, Some("BLOCK" | "CURRENT")) {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "PPRINT-INDENT relative-to must be :BLOCK or :CURRENT",
-                    args[0],
-                ));
+            let rel = match rel_str {
+                Some("BLOCK") => crate::pprint::IndentRel::Block,
+                Some("CURRENT") => crate::pprint::IndentRel::Current,
+                _ => {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "PPRINT-INDENT relative-to must be :BLOCK or :CURRENT",
+                        args[0],
+                    ));
+                }
+            };
+            let n = vm.num_to_f64(args[1])?.trunc() as isize;
+            let pp = vm
+                .cl_special_value("*PRINT-PRETTY*")
+                .is_some_and(|v| !v.is_nil());
+            if pp {
+                let target = vm.resolve_out_stream_target(args.get(2).copied());
+                if let Some(frame) = vm.pprint_stack.last_mut()
+                    && frame.target_stream == target.0
+                {
+                    frame.block.ops.push(crate::pprint::PprintOp::Indent(rel, n));
+                }
             }
-            let _ = vm.num_to_f64(args[1])?;
             Ok(Value::NIL)
         });
         self.def_builtin("PPRINT-TAB", |vm, args| {
@@ -3461,31 +3704,60 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let kind = args[0]
+            let kind_str = args[0]
                 .as_symbol_raw()
                 .filter(|&sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
                 .map(|sr| vm.heap.symbols.name(SymbolId(sr)));
-            if !matches!(
-                kind,
-                Some("LINE" | "SECTION" | "LINE-RELATIVE" | "SECTION-RELATIVE")
-            ) {
+            let kind = match kind_str {
+                Some("LINE") => crate::pprint::TabKind::Line,
+                Some("SECTION") => crate::pprint::TabKind::Section,
+                Some("LINE-RELATIVE") => crate::pprint::TabKind::LineRelative,
+                Some("SECTION-RELATIVE") => crate::pprint::TabKind::SectionRelative,
+                _ => {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Invalid PPRINT-TAB kind",
+                        args[0],
+                    ));
+                }
+            };
+            let Some(colnum) = args[1].as_fixnum().filter(|&n| n >= 0) else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
-                    "Invalid PPRINT-TAB kind",
-                    args[0],
-                ));
-            }
-            if args[1].as_fixnum().is_none_or(|n| n < 0)
-                || args[2].as_fixnum().is_none_or(|n| n < 0)
-            {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "PPRINT-TAB colnum and colinc must be non-negative integers",
+                    "PPRINT-TAB colnum must be a non-negative integer",
                     args[1],
                 ));
+            };
+            let Some(colinc) = args[2].as_fixnum().filter(|&n| n >= 0) else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "PPRINT-TAB colinc must be a non-negative integer",
+                    args[2],
+                ));
+            };
+            let pp = vm
+                .cl_special_value("*PRINT-PRETTY*")
+                .is_some_and(|v| !v.is_nil());
+            if pp {
+                let target = vm.resolve_out_stream_target(args.get(3).copied());
+                if let Some(frame) = vm.pprint_stack.last_mut()
+                    && frame.target_stream == target.0
+                {
+                    frame.block.ops.push(crate::pprint::PprintOp::Tab(
+                        kind,
+                        colnum as usize,
+                        colinc as usize,
+                    ));
+                }
             }
             Ok(Value::NIL)
         });
+        let ppd_tag = self.heap.symbols.intern(":RUCL-PPRINT-DISPATCH");
+        let default_ppd = self.heap.alloc_vector(vec![ppd_tag, Value::NIL]);
+        let ppd_sym_val = self.heap.symbols.intern_cl("*PRINT-PPRINT-DISPATCH*");
+        let ppd_sym = SymbolId(ppd_sym_val.as_symbol_raw().unwrap());
+        self.heap.symbols.get_mut(ppd_sym).is_special = true;
+        self.heap.symbols.get_mut(ppd_sym).value = default_ppd;
         self.def_builtin("COPY-PPRINT-DISPATCH", |vm, args| {
             if args.len() > 1 {
                 return Err(vm.make_error(
@@ -3494,7 +3766,38 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            Ok(Value::T)
+            let ppd_tag = vm.heap.symbols.intern(":RUCL-PPRINT-DISPATCH");
+            let elems = match args.first().copied() {
+                Some(v) if v.is_nil() => vec![ppd_tag, Value::NIL],
+                Some(v) => {
+                    if !vm.is_pprint_dispatch_val(v) {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Expected a PPRINT-DISPATCH-TABLE",
+                            v,
+                        ));
+                    }
+                    let (_, idx) = v.as_vector().unwrap();
+                    if let SpecializedVector::General(items) = &vm.heap.vectors[idx as usize] {
+                        items.clone()
+                    } else {
+                        vec![ppd_tag, Value::NIL]
+                    }
+                }
+                None => {
+                    let cur = vm
+                        .cl_special_value("*PRINT-PPRINT-DISPATCH*")
+                        .unwrap_or(Value::NIL);
+                    if let Some((0, idx)) = cur.as_vector()
+                        && let SpecializedVector::General(items) = &vm.heap.vectors[idx as usize]
+                    {
+                        items.clone()
+                    } else {
+                        vec![ppd_tag, Value::NIL]
+                    }
+                }
+            };
+            Ok(vm.heap.alloc_vector(elems))
         });
         self.def_builtin("PPRINT-DISPATCH", |vm, args| {
             if args.is_empty() || args.len() > 2 {
@@ -3504,8 +3807,10 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            vm.multiple_values = vec![Value::NIL, Value::NIL];
-            Ok(Value::NIL)
+            let (fn_val, found) = vm.resolve_pprint_dispatch(args[0], args.get(1).copied())?;
+            let found_val = if found { Value::T } else { Value::NIL };
+            vm.multiple_values = vec![fn_val, found_val];
+            Ok(fn_val)
         });
         self.def_builtin("SET-PPRINT-DISPATCH", |vm, args| {
             if args.len() < 2 || args.len() > 4 {
@@ -3514,6 +3819,64 @@ impl Vm {
                     "SET-PPRINT-DISPATCH requires 2 to 4 arguments",
                     Value::NIL,
                 ));
+            }
+            let type_spec = args[0];
+            let fn_arg = args[1];
+            let prio_val = args.get(2).copied().unwrap_or_else(|| Value::from_fixnum(0));
+            let _ = vm.num_to_f64(prio_val)?;
+            let table = match args.get(3).copied() {
+                Some(v) => {
+                    if !vm.is_pprint_dispatch_val(v) {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Expected a PPRINT-DISPATCH-TABLE",
+                            v,
+                        ));
+                    }
+                    v
+                }
+                None => vm
+                    .cl_special_value("*PRINT-PPRINT-DISPATCH*")
+                    .unwrap_or(Value::NIL),
+            };
+            if !vm.is_pprint_dispatch_val(table) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "Expected a PPRINT-DISPATCH-TABLE",
+                    table,
+                ));
+            }
+            let fn_val = if fn_arg.is_nil() {
+                Value::NIL
+            } else {
+                vm.resolve_callable(fn_arg)?
+            };
+            let (_, idx) = table.as_vector().unwrap();
+            let old_list = match &vm.heap.vectors[idx as usize] {
+                SpecializedVector::General(items) => items.get(1).copied().unwrap_or(Value::NIL),
+                _ => Value::NIL,
+            };
+            let old_entries = vm.heap.list_to_vec(old_list).unwrap_or_default();
+            let mut filtered = Vec::with_capacity(old_entries.len() + 1);
+            if !fn_val.is_nil() {
+                let inner = vm.heap.cons(prio_val, fn_val);
+                let new_entry = vm.heap.cons(type_spec, inner);
+                filtered.push(new_entry);
+            }
+            for entry in old_entries {
+                if let Some(c1) = entry.as_cons() {
+                    let existing_ts = vm.heap.conses.car(c1);
+                    if !vm.values_equal(existing_ts, type_spec) {
+                        filtered.push(entry);
+                    }
+                }
+            }
+            let new_list = vm.heap.list(&filtered);
+            if let SpecializedVector::General(items) = &mut vm.heap.vectors[idx as usize] {
+                if items.len() < 2 {
+                    items.resize(2, Value::NIL);
+                }
+                items[1] = new_list;
             }
             Ok(Value::NIL)
         });
@@ -6622,6 +6985,7 @@ impl Vm {
                      (*print-level* nil)
                      (*print-lines* nil)
                      (*print-miser-width* nil)
+                     (*print-pprint-dispatch* (copy-pprint-dispatch nil))
                      (*print-pretty* nil)
                      (*print-radix* nil)
                      (*print-readably* t)
@@ -6825,27 +7189,27 @@ impl Vm {
                     (pfx-var (gensym "PPFX"))
                     (ppfx-var (gensym "PPPPFX"))
                     (sfx-var (gensym "PPSFX"))
+                    (pp-act-var (gensym "PPACT"))
                     (cnt-var (gensym "PPCNT"))
                     (seen-var (gensym "PPSEEN"))
                     (init-nil-var (gensym "PPNIL")))
-                (let ((prefix-form (getf kw-args :prefix))
-                      (per-line-form (getf kw-args :per-line-prefix))
-                      (suffix-form (getf kw-args :suffix))
+                (let ((prefix-form (getf kw-args :prefix :%omitted%))
+                      (per-line-form (getf kw-args :per-line-prefix :%omitted%))
+                      (suffix-form (getf kw-args :suffix :%omitted%))
                       (stream-expr (cond ((null stream-sym) '*standard-output*)
                                          ((eq stream-sym t) '*terminal-io*)
                                          (t stream-sym))))
                   `(let* ((,strm-var ,stream-expr)
                           (,list-var ,obj-form)
                           (,init-nil-var (null ,list-var))
-                          (,pfx-var ,prefix-form)
-                          (,ppfx-var ,per-line-form)
-                          (,sfx-var ,suffix-form)
+                          (,pfx-var ,(if (eq prefix-form :%omitted%) nil `(let ((v ,prefix-form)) (if (stringp v) v (error 'type-error :datum v :expected-type 'string)))))
+                          (,ppfx-var ,(if (eq per-line-form :%omitted%) nil `(let ((v ,per-line-form)) (if (stringp v) v (error 'type-error :datum v :expected-type 'string)))))
+                          (,sfx-var ,(if (eq suffix-form :%omitted%) nil `(let ((v ,suffix-form)) (if (stringp v) v (error 'type-error :datum v :expected-type 'string)))))
                           (,cnt-var 0)
                           (,seen-var nil))
                      (if (not (listp ,list-var))
                          (progn (write ,list-var :stream ,strm-var) nil)
-                         (let ((,pfx-var (or ,pfx-var ,ppfx-var)))
-                           (when ,pfx-var (write-string ,pfx-var ,strm-var))
+                         (let ((,pp-act-var (%pprint-begin-block ,strm-var ,pfx-var ,ppfx-var ,sfx-var)))
                            (unwind-protect
                                (block ,blk
                                  (macrolet
@@ -6873,7 +7237,7 @@ impl Vm {
                                                            (list 'prog1 (list 'car list-var)
                                                                  (list 'setq list-var (list 'cdr list-var))))))))
                                    ,@body))
-                             (when ,sfx-var (write-string ,sfx-var ,strm-var)))
+                             (%pprint-end-block ,pp-act-var ,strm-var ,sfx-var))
                            nil))))))
 
             (defmacro print-unreadable-object ((object stream &key type identity) &body body)
