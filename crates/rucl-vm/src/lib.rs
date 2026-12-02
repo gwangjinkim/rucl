@@ -1514,6 +1514,7 @@ impl Vm {
         let mut out = String::with_capacity(src.len());
         let mut i = 0;
         let mut in_string = false;
+        let mut in_bars = false;
         while i < chars.len() {
             let c = chars[i];
             if in_string {
@@ -1524,6 +1525,30 @@ impl Vm {
                 } else if c == '"' {
                     in_string = false;
                 }
+                i += 1;
+                continue;
+            }
+            if in_bars {
+                out.push(c);
+                if c == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                    out.push(chars[i]);
+                } else if c == '|' {
+                    in_bars = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(c);
+                i += 1;
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if c == '|' {
+                in_bars = true;
+                out.push(c);
                 i += 1;
                 continue;
             }
@@ -1739,9 +1764,15 @@ impl Vm {
         reader.read_suppress = self
             .cl_special_value("*READ-SUPPRESS*")
             .is_some_and(|v| !v.is_nil());
-        reader.readtable_case = self
-            .cl_special_value("*READTABLE*")
-            .and_then(Value::as_vector)
+        reader.default_float_double = self
+            .cl_special_value("*READ-DEFAULT-FLOAT-FORMAT*")
+            .is_some_and(|v| {
+                let s = self.designator_str(v);
+                s == "DOUBLE-FLOAT" || s == "LONG-FLOAT"
+            });
+        let rt_val = self.cl_special_value("*READTABLE*").unwrap_or(Value::NIL);
+        reader.readtable_case = rt_val
+            .as_vector()
             .and_then(|(k, idx)| {
                 if k == 0
                     && let Some(SpecializedVector::General(elems)) =
@@ -1759,6 +1790,43 @@ impl Vm {
                 "INVERT" => rucl_reader::ReadtableCase::Invert,
                 _ => rucl_reader::ReadtableCase::Upcase,
             });
+        reader.syntax = self.readtable_syntax_for(rt_val);
+    }
+
+    fn readtable_syntax_for(&self, rt_val: Value) -> rucl_reader::ReadtableSyntax {
+        let std_syn = rucl_reader::ReadtableSyntax::standard();
+        let mut syn = std_syn.clone();
+        let Some((0, idx)) = rt_val.as_vector() else {
+            return syn;
+        };
+        let Some(SpecializedVector::General(elems)) = self.heap.vectors.get(idx as usize) else {
+            return syn;
+        };
+        let Some(&overrides) = elems.get(2) else {
+            return syn;
+        };
+        if overrides.is_nil() {
+            return syn;
+        }
+        // Overrides are consed onto the front in chronological order; replay oldest -> newest.
+        let mut pairs = Vec::new();
+        let mut cur = overrides;
+        while let Some(cid) = cur.as_cons() {
+            let entry = self.heap.conses.car(cid);
+            if let Some(ecid) = entry.as_cons()
+                && let (Some(to_ch), Some(from_ch)) = (
+                    self.heap.conses.car(ecid).as_char(),
+                    self.heap.conses.cdr(ecid).as_char(),
+                )
+            {
+                pairs.push((to_ch, from_ch));
+            }
+            cur = self.heap.conses.cdr(cid);
+        }
+        for (to_ch, from_ch) in pairs.into_iter().rev() {
+            syn.set_syntax_from_char(to_ch, from_ch, &std_syn);
+        }
+        syn
     }
 
     fn eval_struct_literal(&mut self, form: Value) -> Result<Value, ControlSignal> {
@@ -1877,6 +1945,15 @@ impl Vm {
         &mut self,
         reader: &mut Reader<'_>,
     ) -> Result<Option<Value>, ControlSignal> {
+        self.read_next_with_vm_stream(reader, Value::NIL)
+    }
+
+    /// Read the next top-level form, attaching `stream` to any `READER-ERROR` / `END-OF-FILE`.
+    pub fn read_next_with_vm_stream(
+        &mut self,
+        reader: &mut Reader<'_>,
+        stream: Value,
+    ) -> Result<Option<Value>, ControlSignal> {
         let cur_pkg = self.current_package_id();
         self.heap.symbols.current_pkg = cur_pkg;
         self.sync_reader_state(reader);
@@ -1938,7 +2015,19 @@ impl Vm {
                 if let Some(sig) = ctx.signal {
                     Err(sig)
                 } else {
-                    Err(self.make_error("READER-ERROR", &e.to_string(), Value::NIL))
+                    let err_stream = if stream.is_nil() {
+                        let idx = self.heap.vectors.len() as u32;
+                        self.heap.vectors.push(SpecializedVector::String(String::new()));
+                        self.string_stream_modes.insert(idx, 1);
+                        Value::from_vector(1, idx)
+                    } else {
+                        stream
+                    };
+                    if e.is_eof() {
+                        Err(self.make_stream_error("END-OF-FILE", &e.message, err_stream))
+                    } else {
+                        Err(self.make_stream_error("READER-ERROR", &e.message, err_stream))
+                    }
                 }
             }
         }
@@ -3588,6 +3677,62 @@ impl Vm {
         Err(self.make_error("TYPE-ERROR", "Expected an input STREAM", stream_arg))
     }
 
+    pub(crate) fn sync_active_readtable_macros(&mut self) -> bool {
+        self.reader_macros.clear();
+        self.dispatch_reader_macros.clear();
+        let Some(rt_val) = self.cl_special_value("*READTABLE*") else {
+            return false;
+        };
+        let Some((0, idx)) = rt_val.as_vector() else {
+            return false;
+        };
+        let (macros_list, disp_list) = match self.heap.vectors.get(idx as usize) {
+            Some(SpecializedVector::General(elems)) => (
+                elems.get(3).copied().unwrap_or(Value::NIL),
+                elems.get(4).copied().unwrap_or(Value::NIL),
+            ),
+            _ => return false,
+        };
+        let mut seen_macros = std::collections::HashSet::new();
+        let mut cur = macros_list;
+        while let Some(cid) = cur.as_cons() {
+            let entry = self.heap.conses.car(cid);
+            if let Some(ecid) = entry.as_cons()
+                && let Some(ch) = self.heap.conses.car(ecid).as_char()
+                && seen_macros.insert(ch)
+            {
+                let val = self.heap.conses.cdr(ecid);
+                let fn_val = val.as_cons().map_or(val, |vcid| self.heap.conses.car(vcid));
+                if !fn_val.is_nil() {
+                    self.reader_macros.insert(ch, fn_val);
+                }
+            }
+            cur = self.heap.conses.cdr(cid);
+        }
+        let mut seen_disp = std::collections::HashSet::new();
+        let mut dcur = disp_list;
+        while let Some(cid) = dcur.as_cons() {
+            let entry = self.heap.conses.car(cid);
+            if let Some(ecid) = entry.as_cons()
+                && let Some(kcid) = self.heap.conses.car(ecid).as_cons()
+                && let (Some(dc), Some(sc)) = (
+                    self.heap.conses.car(kcid).as_char(),
+                    self.heap.conses.cdr(kcid).as_char(),
+                )
+            {
+                let key = (dc, sc.to_ascii_uppercase());
+                if seen_disp.insert(key) {
+                    let fn_val = self.heap.conses.cdr(ecid);
+                    if !fn_val.is_nil() {
+                        self.dispatch_reader_macros.insert(key, fn_val);
+                    }
+                }
+            }
+            dcur = self.heap.conses.cdr(cid);
+        }
+        !self.reader_macros.is_empty() || !self.dispatch_reader_macros.is_empty()
+    }
+
     pub(crate) fn read_one_from_str(
         &mut self,
         src: &str,
@@ -3595,21 +3740,20 @@ impl Vm {
     ) -> Result<Option<(Value, usize)>, ControlSignal> {
         let cur_pkg = self.current_package_id();
         self.heap.symbols.current_pkg = cur_pkg;
-        let processed: std::borrow::Cow<'_, str> =
-            if self.reader_macros.is_empty() && self.dispatch_reader_macros.is_empty() {
-                std::borrow::Cow::Borrowed(src)
-            } else {
-                std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
-            };
+        let has_rt_macros = self.sync_active_readtable_macros();
+        let processed: std::borrow::Cow<'_, str> = if !has_rt_macros {
+            std::borrow::Cow::Borrowed(src)
+        } else {
+            std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
+        };
         let mut reader = self.make_reader(&processed);
         let Some(val) = self.read_next_with_vm(&mut reader)? else {
             return Ok(None);
         };
         let mut pos = reader.position();
         if !preserve_whitespace
-            && let Some(b) = processed.as_bytes().get(pos)
-            && b.is_ascii_whitespace()
             && let Some(ch) = processed[pos..].chars().next()
+            && reader.syntax.classify(ch) == rucl_reader::CharSyntax::Whitespace
         {
             pos += ch.len_utf8();
         }
@@ -3854,6 +3998,35 @@ impl Vm {
             instance: Value::UNBOUND,
             handlers_invoked: false,
             datum_raw: form.0,
+        })
+    }
+
+    pub fn make_stream_error(&mut self, kind: &str, msg: &str, stream: Value) -> ControlSignal {
+        let cond_sym = self.heap.symbols.intern_in(self.heap.symbols.cl_pkg, kind);
+        let instance = if let Some(&cid) = self.class_by_name.get(&cond_sym) {
+            let nslots = self.classes[cid.0 as usize].slots.len();
+            let mut slot_vals = vec![Value::UNBOUND; nslots];
+            let msg_val = self.heap.alloc_str(msg);
+            for (i, (slot_sym, _, _)) in self.classes[cid.0 as usize].slots.iter().enumerate() {
+                match self.heap.symbols.name(*slot_sym) {
+                    "STREAM" => slot_vals[i] = stream,
+                    "FORMAT-CONTROL" => slot_vals[i] = msg_val,
+                    "FORMAT-ARGUMENTS" => slot_vals[i] = Value::NIL,
+                    _ => {}
+                }
+            }
+            self.heap.alloc_instance(cid, slot_vals)
+        } else {
+            Value::UNBOUND
+        };
+        ControlSignal::Condition(ConditionReport {
+            condition_type: kind.to_string(),
+            message: msg.to_string(),
+            form: self.heap.prin1(stream),
+            restarts: self.active_restarts.clone(),
+            instance,
+            handlers_invoked: false,
+            datum_raw: stream.0,
         })
     }
 
@@ -21877,10 +22050,16 @@ impl Vm {
                 }
                 None => {
                     if eof_error_p {
-                        Err(vm.make_error(
+                        let idx = vm.heap.vectors.len() as u32;
+                        vm.heap
+                            .vectors
+                            .push(SpecializedVector::String(String::new()));
+                        vm.string_stream_modes.insert(idx, 1);
+                        let err_stream = Value::from_vector(1, idx);
+                        Err(vm.make_stream_error(
                             "END-OF-FILE",
                             "End of string in READ-FROM-STRING",
-                            args[0],
+                            err_stream,
                         ))
                     } else {
                         let next_idx = Value::from_fixnum(end as i64);
@@ -22141,10 +22320,36 @@ impl Vm {
             let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
-            if args[1].is_nil() {
-                vm.reader_macros.remove(&ch);
-            } else {
-                vm.reader_macros.insert(ch, args[1]);
+            let fn_val = args[1];
+            let non_term = args.get(2).is_some_and(|v| !v.is_nil());
+            let rt = match args.get(3).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    v
+                }
+                _ => vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL),
+            };
+            if let Some((0, idx)) = rt.as_vector() {
+                let entry_val = vm.heap.cons(
+                    fn_val,
+                    if non_term { Value::T } else { Value::NIL },
+                );
+                let pair = vm.heap.cons(Value::from_char(ch), entry_val);
+                let cur = match &vm.heap.vectors[idx as usize] {
+                    SpecializedVector::General(elems) => {
+                        elems.get(3).copied().unwrap_or(Value::NIL)
+                    }
+                    _ => Value::NIL,
+                };
+                let updated = vm.heap.cons(pair, cur);
+                if let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize] {
+                    if elems.len() < 5 {
+                        elems.resize(5, Value::NIL);
+                    }
+                    elems[3] = updated;
+                }
             }
             Ok(Value::T)
         });
@@ -22159,7 +22364,66 @@ impl Vm {
             let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
-            Ok(vm.reader_macros.get(&ch).copied().unwrap_or(Value::NIL))
+            let rt = match args.get(1).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    Some(v)
+                }
+                Some(_) => None, // NIL means standard readtable
+                None => vm.cl_special_value("*READTABLE*"),
+            };
+            if let Some(rt_val) = rt
+                && let Some((0, idx)) = rt_val.as_vector()
+                && let Some(SpecializedVector::General(elems)) =
+                    vm.heap.vectors.get(idx as usize)
+            {
+                let mut cur = elems.get(3).copied().unwrap_or(Value::NIL);
+                while let Some(cid) = cur.as_cons() {
+                    let entry = vm.heap.conses.car(cid);
+                    if let Some(ecid) = entry.as_cons()
+                        && vm.heap.conses.car(ecid).as_char() == Some(ch)
+                    {
+                        let val = vm.heap.conses.cdr(ecid);
+                        let (fn_v, nt_v) = if let Some(vcid) = val.as_cons() {
+                            (vm.heap.conses.car(vcid), vm.heap.conses.cdr(vcid))
+                        } else {
+                            (val, Value::NIL)
+                        };
+                        vm.multiple_values = vec![fn_v, nt_v];
+                        return Ok(fn_v);
+                    }
+                    cur = vm.heap.conses.cdr(cid);
+                }
+            }
+            let syn = match rt {
+                Some(rt_val) => vm.readtable_syntax_for(rt_val),
+                None => rucl_reader::ReadtableSyntax::standard(),
+            };
+            let char_syn = syn.classify(ch);
+            if matches!(
+                char_syn,
+                rucl_reader::CharSyntax::TerminatingMacro
+                    | rucl_reader::CharSyntax::NonTerminatingMacro
+            ) {
+                let nt = if char_syn == rucl_reader::CharSyntax::NonTerminatingMacro {
+                    Value::T
+                } else {
+                    Value::NIL
+                };
+                let std_fn = vm
+                    .heap
+                    .symbols
+                    .find_in(vm.heap.symbols.cl_pkg, "IDENTITY")
+                    .map(|s| vm.heap.symbols.get(s).function)
+                    .filter(|&v| v != Value::UNBOUND)
+                    .unwrap_or(Value::T);
+                vm.multiple_values = vec![std_fn, nt];
+                return Ok(std_fn);
+            }
+            vm.multiple_values = vec![Value::NIL, Value::NIL];
+            Ok(Value::NIL)
         });
         self.def_builtin("MAKE-DISPATCH-MACRO-CHARACTER", |vm, args| {
             if args.is_empty() || args.len() > 3 {
@@ -22169,9 +22433,46 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let _ch = args[0]
+            let ch = args[0]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            let non_term = args.get(1).is_some_and(|v| !v.is_nil());
+            let rt = match args.get(2).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    v
+                }
+                _ => vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL),
+            };
+            let disp_fn = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_pkg, "IDENTITY")
+                .map(|s| vm.heap.symbols.get(s).function)
+                .filter(|&v| v != Value::UNBOUND)
+                .unwrap_or(Value::T);
+            if let Some((0, idx)) = rt.as_vector() {
+                let entry_val = vm.heap.cons(
+                    disp_fn,
+                    if non_term { Value::T } else { Value::NIL },
+                );
+                let pair = vm.heap.cons(Value::from_char(ch), entry_val);
+                let cur = match &vm.heap.vectors[idx as usize] {
+                    SpecializedVector::General(elems) => {
+                        elems.get(3).copied().unwrap_or(Value::NIL)
+                    }
+                    _ => Value::NIL,
+                };
+                let updated = vm.heap.cons(pair, cur);
+                if let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize] {
+                    if elems.len() < 5 {
+                        elems.resize(5, Value::NIL);
+                    }
+                    elems[3] = updated;
+                }
+            }
             Ok(Value::T)
         });
         self.def_builtin("SET-DISPATCH-MACRO-CHARACTER", |vm, args| {
@@ -22188,11 +22489,35 @@ impl Vm {
             let sub = args[1]
                 .as_char()
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?;
-            let key = (disp, sub.to_ascii_uppercase());
-            if args[2].is_nil() {
-                vm.dispatch_reader_macros.remove(&key);
-            } else {
-                vm.dispatch_reader_macros.insert(key, args[2]);
+            let fn_val = args[2];
+            let rt = match args.get(3).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    v
+                }
+                _ => vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL),
+            };
+            if let Some((0, idx)) = rt.as_vector() {
+                let key = vm.heap.cons(
+                    Value::from_char(disp),
+                    Value::from_char(sub.to_ascii_uppercase()),
+                );
+                let pair = vm.heap.cons(key, fn_val);
+                let cur = match &vm.heap.vectors[idx as usize] {
+                    SpecializedVector::General(elems) => {
+                        elems.get(4).copied().unwrap_or(Value::NIL)
+                    }
+                    _ => Value::NIL,
+                };
+                let updated = vm.heap.cons(pair, cur);
+                if let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize] {
+                    if elems.len() < 5 {
+                        elems.resize(5, Value::NIL);
+                    }
+                    elems[4] = updated;
+                }
             }
             Ok(Value::T)
         });
@@ -22209,13 +22534,37 @@ impl Vm {
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
             let sub = args[1]
                 .as_char()
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?;
-            let key = (disp, sub.to_ascii_uppercase());
-            Ok(vm
-                .dispatch_reader_macros
-                .get(&key)
-                .copied()
-                .unwrap_or(Value::NIL))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?
+                .to_ascii_uppercase();
+            let rt = match args.get(2).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    Some(v)
+                }
+                Some(_) => None,
+                None => vm.cl_special_value("*READTABLE*"),
+            };
+            if let Some(rt_val) = rt
+                && let Some((0, idx)) = rt_val.as_vector()
+                && let Some(SpecializedVector::General(elems)) =
+                    vm.heap.vectors.get(idx as usize)
+            {
+                let mut cur = elems.get(4).copied().unwrap_or(Value::NIL);
+                while let Some(cid) = cur.as_cons() {
+                    let entry = vm.heap.conses.car(cid);
+                    if let Some(ecid) = entry.as_cons()
+                        && let Some(kcid) = vm.heap.conses.car(ecid).as_cons()
+                        && vm.heap.conses.car(kcid).as_char() == Some(disp)
+                        && vm.heap.conses.cdr(kcid).as_char() == Some(sub)
+                    {
+                        return Ok(vm.heap.conses.cdr(ecid));
+                    }
+                    cur = vm.heap.conses.cdr(cid);
+                }
+            }
+            Ok(Value::NIL)
         });
         self.def_builtin("COPY-READTABLE", |vm, args| {
             let rt_sym_val = vm.heap.symbols.intern_cl("*READTABLE*");
@@ -22253,7 +22602,8 @@ impl Vm {
                 ));
             }
             let rt = args[0];
-            if let Some((0, idx)) = rt.as_vector()
+            if vm.is_readtable_val(rt)
+                && let Some((0, idx)) = rt.as_vector()
                 && let SpecializedVector::General(v) = &vm.heap.vectors[idx as usize]
                 && v.len() >= 2
             {
@@ -22262,16 +22612,25 @@ impl Vm {
             Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", rt))
         });
         self.def_builtin("COPY-READTABLE", |vm, args| {
+            if args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COPY-READTABLE requires 0 to 2 arguments",
+                    Value::NIL,
+                ));
+            }
             let rt_tag = vm.heap.symbols.intern(":RUCL-READTABLE");
             let upcase = vm.heap.symbols.intern(":UPCASE");
             let from_arg = args.first().copied();
             let to_arg = args.get(1).copied().filter(|v| !v.is_nil());
             let copied_elems = match from_arg {
-                Some(v) if v.is_nil() => vec![rt_tag, upcase, Value::NIL],
+                Some(v) if v.is_nil() => vec![rt_tag, upcase, Value::NIL, Value::NIL, Value::NIL],
                 Some(v) => {
-                    if let Some((0, idx)) = v.as_vector()
-                        && let SpecializedVector::General(elems) = &vm.heap.vectors[idx as usize]
-                    {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    let (_, idx) = v.as_vector().unwrap();
+                    if let SpecializedVector::General(elems) = &vm.heap.vectors[idx as usize] {
                         elems.clone()
                     } else {
                         vec![rt_tag, upcase, Value::NIL]
@@ -22293,16 +22652,88 @@ impl Vm {
                     }
                 }
             };
-            if let Some(target) = to_arg
-                && let Some((0, idx)) = target.as_vector()
-                && let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize]
-            {
-                *elems = copied_elems;
-                return Ok(target);
+            if let Some(target) = to_arg {
+                if !vm.is_readtable_val(target) {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", target));
+                }
+                let (_, idx) = target.as_vector().unwrap();
+                if let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize] {
+                    *elems = copied_elems;
+                    return Ok(target);
+                }
             }
             Ok(vm.heap.alloc_vector(copied_elems))
         });
-        self.def_builtin("SET-SYNTAX-FROM-CHAR", |_, _| Ok(Value::T));
+        self.def_builtin("SET-SYNTAX-FROM-CHAR", |vm, args| {
+            if args.len() < 2 || args.len() > 4 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SET-SYNTAX-FROM-CHAR requires 2 to 4 arguments",
+                    Value::NIL,
+                ));
+            }
+            let to_ch = args[0]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+            let from_ch = args[1]
+                .as_char()
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected CHARACTER", args[1]))?;
+            let to_rt = match args.get(2).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    v
+                }
+                _ => vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL),
+            };
+            let from_rt = match args.get(3).copied() {
+                Some(v) if !v.is_nil() => {
+                    if !vm.is_readtable_val(v) {
+                        return Err(vm.make_error("TYPE-ERROR", "Expected READTABLE", v));
+                    }
+                    Some(v)
+                }
+                _ => None,
+            };
+            let from_syntax = match from_rt {
+                Some(rt) => vm.readtable_syntax_for(rt),
+                None => rucl_reader::ReadtableSyntax::standard(),
+            };
+            let canonical_ch = match (from_syntax.classify(from_ch), from_syntax.behavior(from_ch))
+            {
+                (_, rucl_reader::MacroKind::LeftParen) => '(',
+                (_, rucl_reader::MacroKind::RightParen) => ')',
+                (_, rucl_reader::MacroKind::SingleQuote) => '\'',
+                (_, rucl_reader::MacroKind::Backquote) => '`',
+                (_, rucl_reader::MacroKind::Comma) => ',',
+                (_, rucl_reader::MacroKind::DoubleQuote) => '"',
+                (_, rucl_reader::MacroKind::Semicolon) => ';',
+                (_, rucl_reader::MacroKind::Dispatch) => '#',
+                (_, rucl_reader::MacroKind::SingleEscape) => '\\',
+                (_, rucl_reader::MacroKind::MultipleEscape) => '|',
+                (rucl_reader::CharSyntax::Whitespace, _) => ' ',
+                (rucl_reader::CharSyntax::Invalid, _) => '\x08',
+                _ => 'a',
+            };
+            if let Some((0, idx)) = to_rt.as_vector() {
+                let pair = vm
+                    .heap
+                    .cons(Value::from_char(to_ch), Value::from_char(canonical_ch));
+                let cur_overrides = match &vm.heap.vectors[idx as usize] {
+                    SpecializedVector::General(elems) => elems.get(2).copied().unwrap_or(Value::NIL),
+                    _ => Value::NIL,
+                };
+                let updated = vm.heap.cons(pair, cur_overrides);
+                if let SpecializedVector::General(elems) = &mut vm.heap.vectors[idx as usize] {
+                    if elems.len() < 3 {
+                        elems.resize(3, Value::NIL);
+                    }
+                    elems[2] = updated;
+                }
+            }
+            Ok(Value::T)
+        });
         self.def_builtin("COMPILE", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);
             vm.compile_definition(target, args.get(1).copied())
