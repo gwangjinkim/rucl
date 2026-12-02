@@ -5725,6 +5725,15 @@ impl Vm {
             ));
         }
         let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
+        let string_form = spec
+            .get(1)
+            .copied()
+            .filter(|v| !v.is_nil() && self.designator_str(*v) != "ELEMENT-TYPE");
+        let target_str = if let Some(sf) = string_form {
+            Some(self.eval(sf, env)?)
+        } else {
+            None
+        };
         let stream_idx = self.heap.vectors.len() as u32;
         self.heap
             .vectors
@@ -5746,12 +5755,21 @@ impl Vm {
         self.string_stream_modes.insert(stream_idx, 3);
         sub_env.local_specials.truncate(saved_specials_len);
         self.restore_dynamic_vars(dynamic_restores);
-        let _ = res?;
+        let body_val = res?;
         let content = match &self.heap.vectors[stream_idx as usize] {
             SpecializedVector::String(s) => s.clone(),
             _ => String::new(),
         };
-        Ok(self.heap.alloc_str(&content))
+        if let Some(dst) = target_str {
+            for ch in content.chars() {
+                if let Err(msg) = self.heap.vector_push(Value::from_char(ch), dst, Some(16)) {
+                    return Err(self.make_error("TYPE-ERROR", &msg, dst));
+                }
+            }
+            Ok(body_val)
+        } else {
+            Ok(self.heap.alloc_str(&content))
+        }
     }
 
     fn eval_with_open_file(
@@ -12533,6 +12551,35 @@ impl Vm {
         }
     }
 
+    fn check_real_bounds(&self, val: Value, args: &[Value]) -> bool {
+        let check_one = |bound_v: Value, is_lower: bool| -> bool {
+            if self.is_wildcard_type(bound_v) {
+                return true;
+            }
+            if let Ok(Some(ord)) = self.num_partial_cmp(val, bound_v) {
+                return if is_lower {
+                    ord != std::cmp::Ordering::Less
+                } else {
+                    ord != std::cmp::Ordering::Greater
+                };
+            }
+            if let Some(cid) = bound_v.as_cons()
+                && self.heap.conses.cdr(cid).is_nil()
+                && let Ok(Some(ord)) = self.num_partial_cmp(val, self.heap.conses.car(cid))
+            {
+                return if is_lower {
+                    ord == std::cmp::Ordering::Greater
+                } else {
+                    ord == std::cmp::Ordering::Less
+                };
+            }
+            false
+        };
+        let lo_ok = args.first().is_none_or(|&b| check_one(b, true));
+        let hi_ok = args.get(1).is_none_or(|&b| check_one(b, false));
+        lo_ok && hi_ok
+    }
+
     fn check_f64_bounds(&self, val: f64, args: &[Value]) -> bool {
         let check_one = |bound_v: Value, is_lower: bool| -> bool {
             if self.is_wildcard_type(bound_v) {
@@ -12831,10 +12878,7 @@ impl Vm {
                     .is_some_and(|f| self.check_f64_bounds(f, args))),
             "REAL" => Ok(
                 (self.heap.is_rational(val) || self.heap.get_f64(val).is_some())
-                    && self
-                        .heap
-                        .get_real_f64(val)
-                        .is_some_and(|f| self.check_f64_bounds(f, args)),
+                    && self.check_real_bounds(val, args),
             ),
             "FLOAT" => Ok(self
                 .heap
@@ -23317,7 +23361,15 @@ impl Vm {
             vm.string_stream_modes.insert(idx, 1);
             Ok(Value::from_vector(1, idx))
         });
-        self.def_builtin("MAKE-STRING-OUTPUT-STREAM", |vm, _args| {
+        self.def_builtin("MAKE-STRING-OUTPUT-STREAM", |vm, args| {
+            if !args.len().is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-STRING-OUTPUT-STREAM requires keyword-value pairs",
+                    Value::NIL,
+                ));
+            }
+            vm.validate_keyword_args(args, &["ELEMENT-TYPE"])?;
             let idx = vm.heap.vectors.len() as u32;
             vm.heap
                 .vectors
@@ -26750,28 +26802,62 @@ impl Vm {
 
         self.def_builtin("MAPCAN", |vm, args| {
             if args.len() < 2 {
-                return Err(vm.make_error("PROGRAM-ERROR", "MAPCAN requires at least 2 arguments", Value::NIL));
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAPCAN requires at least 2 arguments",
+                    Value::NIL,
+                ));
             }
             let fn_val = vm.resolve_callable(args[0])?;
-            let mut out = Vec::new();
-            let mut cur = args[1];
-            while let Some(cid) = cur.as_cons() {
-                let item = vm.heap.conses.car(cid);
-                let next = vm.heap.conses.cdr(cid);
-                let mut sub = vm.call_function_fast(fn_val, &[item])?;
-                while let Some(scid) = sub.as_cons() {
-                    out.push(vm.heap.conses.car(scid));
-                    sub = vm.heap.conses.cdr(scid);
+            let mut curs: Vec<Value> = args[1..].to_vec();
+            let mut results: Vec<Value> = Vec::new();
+            loop {
+                let mut call_args = Vec::with_capacity(curs.len());
+                for c in &mut curs {
+                    if c.is_nil() {
+                        call_args.clear();
+                        break;
+                    }
+                    let Some(cid) = c.as_cons() else {
+                        return Err(vm.make_error("TYPE-ERROR", "Proper list expected", *c));
+                    };
+                    call_args.push(vm.heap.conses.car(cid));
+                    *c = vm.heap.conses.cdr(cid);
                 }
-                if !sub.is_nil() {
-                    return Err(vm.make_error("TYPE-ERROR", "Proper list expected", sub));
+                if call_args.is_empty() {
+                    break;
                 }
-                cur = next;
+                results.push(vm.call_function_fast(fn_val, &call_args)?);
             }
-            if !cur.is_nil() {
-                return Err(vm.make_error("TYPE-ERROR", "Proper list expected", args[1]));
+            let mut result = Value::NIL;
+            let mut last_cons: Option<rucl_core::ConsId> = None;
+            for sub in results {
+                if sub.is_nil() {
+                    continue;
+                }
+                let next_last = if sub.as_cons().is_some() {
+                    let mut cur = sub;
+                    let mut found = None;
+                    while let Some(cid) = cur.as_cons() {
+                        let next = vm.heap.conses.cdr(cid);
+                        if !next.is_cons() {
+                            found = Some(cid);
+                            break;
+                        }
+                        cur = next;
+                    }
+                    found
+                } else {
+                    None
+                };
+                if let Some(prev) = last_cons {
+                    vm.heap.conses.set_cdr(prev, sub);
+                } else {
+                    result = sub;
+                }
+                last_cons = next_last;
             }
-            Ok(vm.heap.list(&out))
+            Ok(result)
         });
 
         self.def_builtin("COERCE", |vm, args| {

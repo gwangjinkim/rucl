@@ -1563,7 +1563,7 @@ line2\")
                  line-seq
                  rfs1 rfs2 rfs3 rfs4
                  ct-ok ct-err unimpl-err))))",
-    "((10 (+ 1 2) A B) (A #\\b #\\b NIL #\\b :EOF) (X #\\Space Y) :EOF-OK (\"line1\" \"line2\" :EOF) (123 5) (123 4) (999 7) :EMPTY NIL :CAUGHT :SIGNALED)"
+    "((10 (+ 1 2) A B) (A #\\b #\\b NIL #\\b :EOF) (X #\\  Y) :EOF-OK (\"line1\" \"line2\" :EOF) (123 5) (123 4) (999 7) :EMPTY NIL :CAUGHT :SIGNALED)"
 );
 
 deftest_ansi!(

@@ -2884,9 +2884,13 @@ impl Heap {
                 let c = val.as_char().unwrap_or('\0');
                 if readably {
                     match c {
-                        ' ' => out.push_str("#\\Space"),
+                        ' ' => out.push_str("#\\ "),
                         '\n' => out.push_str("#\\Newline"),
                         '\t' => out.push_str("#\\Tab"),
+                        '\x08' => out.push_str("#\\Backspace"),
+                        '\x0c' => out.push_str("#\\Page"),
+                        '\r' => out.push_str("#\\Return"),
+                        '\x7f' => out.push_str("#\\Rubout"),
                         _ => {
                             out.push_str("#\\");
                             out.push(c);

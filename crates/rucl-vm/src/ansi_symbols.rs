@@ -5698,15 +5698,67 @@ impl Vm {
             Ok(val)
         });
         self.def_builtin("RANDOM", |vm, args| {
-            let Some(&limit) = args.first() else {
-                return Err(vm.make_error("PROGRAM-ERROR", "RANDOM requires limit", Value::NIL));
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RANDOM requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let limit = args[0];
+            let rs_sym_val = vm.heap.symbols.intern_cl("RANDOM-STATE");
+            let star_rs_val = vm.heap.symbols.intern_cl("*RANDOM-STATE*");
+            let star_rs_sym = SymbolId(star_rs_val.as_symbol_raw().unwrap_or(0));
+            let state_obj = if let Some(&s) = args.get(1) {
+                if !vm.check_typep(s, rs_sym_val)? {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "RANDOM state must be a RANDOM-STATE",
+                        s,
+                    ));
+                }
+                s
+            } else {
+                let cur = vm.heap.symbols.get(star_rs_sym).value;
+                if cur.is_nil() || !vm.check_typep(cur, rs_sym_val)? {
+                    let cid = vm
+                        .class_by_name
+                        .get(&SymbolId(rs_sym_val.as_symbol_raw().unwrap_or(0)))
+                        .copied();
+                    if let Some(cid) = cid {
+                        let inst = vm
+                            .heap
+                            .alloc_instance(cid, vec![Value::from_fixnum(0x1234_5678_9ABC_DEF0)]);
+                        vm.heap.symbols.get_mut(star_rs_sym).value = inst;
+                        inst
+                    } else {
+                        Value::NIL
+                    }
+                } else {
+                    cur
+                }
             };
+            fn draw_u64(vm: &mut Vm, state_obj: Value) -> u64 {
+                if !state_obj.is_nil()
+                    && let Some(seed_val) = vm.heap.instance_slot(state_obj, 0)
+                {
+                    let mut x = (seed_val.as_fixnum().unwrap_or(1) as u64).max(1);
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let masked = (x & 0x0FFF_FFFF_FFFF_FFFF) as i64;
+                    vm.heap
+                        .set_instance_slot(state_obj, 0, Value::from_fixnum(masked.max(1)));
+                    return x;
+                }
+                next_random_u64()
+            }
             if let Some(lim) = vm.heap.get_bigint(limit) {
                 if !lim.is_positive() {
                     return Err(vm.make_error("TYPE-ERROR", "RANDOM limit must be > 0", limit));
                 }
                 if let Some(lim64) = lim.to_i64().map(|x| x as u64) {
-                    let r = next_random_u64() % lim64;
+                    let r = draw_u64(vm, state_obj) % lim64;
                     return Ok(vm.heap.alloc_int(i128::from(r)));
                 }
                 let bits = lim.bit_length();
@@ -5714,7 +5766,7 @@ impl Vm {
                     let mut cand = BigInt::ZERO;
                     let words = bits.div_ceil(64);
                     for w in 0..words {
-                        let mut r = next_random_u64();
+                        let mut r = draw_u64(vm, state_obj);
                         if w + 1 == words && bits % 64 != 0 {
                             r &= (1_u64 << (bits % 64)) - 1;
                         }
@@ -5730,7 +5782,7 @@ impl Vm {
             if f <= 0.0 || !f.is_finite() {
                 return Err(vm.make_error("TYPE-ERROR", "RANDOM limit must be > 0", limit));
             }
-            let u = ((next_random_u64() >> 11) as f64) / ((1_u64 << 53) as f64);
+            let u = ((draw_u64(vm, state_obj) >> 11) as f64) / ((1_u64 << 53) as f64);
             let res = u * f;
             if limit.as_f32().is_some() {
                 Ok(Value::from_f32(res as f32))
@@ -5747,24 +5799,53 @@ impl Vm {
                 ));
             }
             let rs_sym = vm.heap.symbols.intern_cl("RANDOM-STATE");
-            if let Some(&arg) = args.first()
-                && !arg.is_nil()
-                && arg != Value::T
-                && !vm.check_typep(arg, rs_sym)?
-            {
-                return Err(vm.make_error(
-                    "TYPE-ERROR",
-                    "MAKE-RANDOM-STATE expects NIL, T, or a RANDOM-STATE",
-                    arg,
-                ));
-            }
-            if let Some(sr) = rs_sym.as_symbol_raw()
-                && let Some(&cid) = vm.class_by_name.get(&SymbolId(sr))
-            {
-                let seed = std::time::SystemTime::now()
+            let star_rs_sym = SymbolId(
+                vm.heap
+                    .symbols
+                    .intern_cl("*RANDOM-STATE*")
+                    .as_symbol_raw()
+                    .unwrap_or(0),
+            );
+            let cid = vm
+                .class_by_name
+                .get(&SymbolId(rs_sym.as_symbol_raw().unwrap_or(0)))
+                .copied();
+            let seed = match args.first().copied() {
+                Some(Value::T) => std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |d| (d.as_nanos() & 0x0FFF_FFFF_FFFF_FFFF) as i64);
-                return Ok(vm.heap.alloc_instance(cid, vec![Value::from_fixnum(seed)]));
+                    .map_or(1, |d| (d.as_nanos() & 0x0FFF_FFFF_FFFF_FFFF) as i64)
+                    .max(1),
+                None | Some(Value::NIL) => {
+                    let mut cur = vm.heap.symbols.get(star_rs_sym).value;
+                    if (cur.is_nil() || !vm.check_typep(cur, rs_sym)?)
+                        && let Some(c) = cid
+                    {
+                        cur = vm
+                            .heap
+                            .alloc_instance(c, vec![Value::from_fixnum(0x1234_5678_9ABC_DEF0)]);
+                        vm.heap.symbols.get_mut(star_rs_sym).value = cur;
+                    }
+                    vm.heap
+                        .instance_slot(cur, 0)
+                        .and_then(Value::as_fixnum)
+                        .unwrap_or(0x1234_5678_9ABC_DEF0)
+                }
+                Some(arg) => {
+                    if !vm.check_typep(arg, rs_sym)? {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "MAKE-RANDOM-STATE expects NIL, T, or a RANDOM-STATE",
+                            arg,
+                        ));
+                    }
+                    vm.heap
+                        .instance_slot(arg, 0)
+                        .and_then(Value::as_fixnum)
+                        .unwrap_or(0x1234_5678_9ABC_DEF0)
+                }
+            };
+            if let Some(c) = cid {
+                return Ok(vm.heap.alloc_instance(c, vec![Value::from_fixnum(seed)]));
             }
             Ok(Value::T)
         });
@@ -5776,7 +5857,8 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            Ok(if args[0] == Value::T {
+            let rs_sym = vm.heap.symbols.intern_cl("RANDOM-STATE");
+            Ok(if vm.check_typep(args[0], rs_sym)? {
                 Value::T
             } else {
                 Value::NIL
@@ -6745,13 +6827,44 @@ impl Vm {
             Ok(Value::from_fixnum(secs))
         });
         self.def_builtin("NCONC", |vm, args| {
-            let mut out = Vec::new();
+            let mut result = Value::NIL;
+            let mut last_cons: Option<rucl_core::ConsId> = None;
             for &a in args {
-                if let Ok(items) = vm.heap.list_to_vec(a) {
-                    out.extend(items);
+                if a.is_nil() {
+                    continue;
                 }
+                let next_last = if a.as_cons().is_some() {
+                    let mut cur = a;
+                    let mut steps = 0usize;
+                    let mut found = None;
+                    while let Some(cid) = cur.as_cons() {
+                        let next = vm.heap.conses.cdr(cid);
+                        if !next.is_cons() {
+                            found = Some(cid);
+                            break;
+                        }
+                        cur = next;
+                        steps += 1;
+                        if steps > 10_000_000 {
+                            return Err(vm.make_error(
+                                "TYPE-ERROR",
+                                "Circular list in NCONC",
+                                a,
+                            ));
+                        }
+                    }
+                    found
+                } else {
+                    None
+                };
+                if let Some(prev) = last_cons {
+                    vm.heap.conses.set_cdr(prev, a);
+                } else {
+                    result = a;
+                }
+                last_cons = next_last;
             }
-            Ok(vm.heap.list(&out))
+            Ok(result)
         });
         self.def_builtin("LAST", |vm, args| {
             if args.is_empty() || args.len() > 2 {
