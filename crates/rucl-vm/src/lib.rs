@@ -269,6 +269,13 @@ pub enum MethodQualifier {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct TypedStructMeta {
+    pub slots: Vec<(SymbolId, Value, bool, usize)>,
+    pub fixed_entries: Vec<(usize, Value)>,
+    pub total_len: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct MethodEntry {
     pub qualifier: MethodQualifier,
     pub custom_qualifier: Option<SymbolId>,
@@ -835,6 +842,8 @@ pub struct Vm {
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
     pub multiple_values_zero: bool,
+    pub(crate) method_objects: HashMap<u64, Value>,
+    pub(crate) typed_structs: HashMap<SymbolId, TypedStructMeta>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
     pub active_restarts: Vec<RestartOption>,
     /// Active dynamic restart stack with invocation targets (`restart-case`, `restart-bind`, `with-simple-restart`).
@@ -1076,6 +1085,8 @@ impl Vm {
             dispatch_reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
             multiple_values_zero: false,
+            method_objects: HashMap::new(),
+            typed_structs: HashMap::new(),
             active_restarts: vec![
                 RestartOption {
                     name: "ABORT".to_string(),
@@ -7937,9 +7948,13 @@ impl Vm {
         let mut conc_name: Option<String> = Some(format!("{struct_name}-"));
         let mut constructors: Vec<(SymbolId, Option<Value>)> = Vec::new();
         let mut saw_constructor_opt = false;
+        let mut saw_predicate_opt = false;
         let mut predicate: Option<SymbolId> = Some(default_pred_sym);
         let mut copier: Option<SymbolId> = Some(default_copier_sym);
         let mut include_spec: Option<(SymbolId, Vec<Value>)> = None;
+        let mut seq_type: Option<(bool, Option<Value>)> = None; // (is_list, vector_elem_type)
+        let mut is_named = false;
+        let mut initial_offset: usize = 0;
 
         for opt in option_vals {
             if let Some(s) = opt.as_symbol_raw() {
@@ -7949,8 +7964,12 @@ impl Vm {
                         saw_constructor_opt = true;
                         constructors.push((default_ctor_sym, None));
                     }
-                    "PREDICATE" => predicate = Some(default_pred_sym),
+                    "PREDICATE" => {
+                        saw_predicate_opt = true;
+                        predicate = Some(default_pred_sym);
+                    }
                     "COPIER" => copier = Some(default_copier_sym),
+                    "NAMED" => is_named = true,
                     _ => {}
                 }
             } else if opt.is_cons() {
@@ -7988,6 +8007,7 @@ impl Vm {
                         }
                     }
                     "PREDICATE" => {
+                        saw_predicate_opt = true;
                         predicate = match opt_parts.get(1).copied() {
                             None => Some(default_pred_sym),
                             Some(v) if v.is_nil() => None,
@@ -8012,12 +8032,282 @@ impl Vm {
                             ));
                         }
                     }
+                    "TYPE" => {
+                        if let Some(&ty_v) = opt_parts.get(1) {
+                            if let Some(tsr) = ty_v.as_symbol_raw() {
+                                match self.heap.symbols.name(SymbolId(tsr)) {
+                                    "LIST" => seq_type = Some((true, None)),
+                                    "VECTOR" => seq_type = Some((false, None)),
+                                    _ => {}
+                                }
+                            } else if let Ok(tp) = self.heap.list_to_vec(ty_v)
+                                && tp
+                                    .first()
+                                    .and_then(|v| v.as_symbol_raw())
+                                    .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "VECTOR")
+                            {
+                                seq_type = Some((false, tp.get(1).copied()));
+                            }
+                        }
+                    }
+                    "NAMED" => is_named = true,
+                    "INITIAL-OFFSET" => {
+                        if let Some(n) = opt_parts.get(1).and_then(|v| v.as_fixnum())
+                            && n >= 0
+                        {
+                            initial_offset = n as usize;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         if !saw_constructor_opt {
             constructors.push((default_ctor_sym, None));
+        }
+
+        // Handle typed (`(:TYPE LIST)` / `(:TYPE VECTOR)`) DEFSTRUCTs directly via list/vector ops!
+        if let Some((is_list, elem_type)) = seq_type {
+            if !is_named && !saw_predicate_opt {
+                predicate = None;
+            }
+            let slot_start = if parts.len() > 1 && self.heap.get_str(parts[1]).is_some() {
+                2
+            } else {
+                1
+            };
+            let mut typed_slots: Vec<(SymbolId, Value, bool, usize)> = Vec::new();
+            let mut fixed_entries: Vec<(usize, Value)> = Vec::new();
+            let mut cur_len: usize = 0;
+            if let Some((parent_sym, overrides)) = include_spec {
+                let Some(parent_meta) = self.typed_structs.get(&parent_sym).cloned() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "DEFSTRUCT :include parent typed structure not found",
+                        Value::from_symbol_raw(parent_sym.0),
+                    ));
+                };
+                typed_slots = parent_meta.slots;
+                fixed_entries = parent_meta.fixed_entries;
+                cur_len = parent_meta.total_len;
+                for ov in overrides {
+                    let (ov_sym, ov_init, ov_ro) = self.parse_defstruct_slot_spec(ov, form)?;
+                    let ov_name = self.heap.symbols.name(ov_sym);
+                    if let Some(slot) = typed_slots.iter_mut().find(|(ps, _, _, _)| {
+                        *ps == ov_sym || self.heap.symbols.name(*ps) == ov_name
+                    }) {
+                        slot.1 = ov_init;
+                        slot.2 = slot.2 || ov_ro;
+                    }
+                }
+            }
+            cur_len += initial_offset;
+            let name_offset = if is_named {
+                let pos = cur_len;
+                fixed_entries.push((pos, name_val));
+                cur_len += 1;
+                Some(pos)
+            } else {
+                None
+            };
+            for &s_val in &parts[slot_start..] {
+                let (s_sym, initform, read_only) = self.parse_defstruct_slot_spec(s_val, form)?;
+                typed_slots.push((s_sym, initform, read_only, cur_len));
+                cur_len += 1;
+            }
+            let total_len = cur_len;
+            self.typed_structs.insert(
+                struct_sym,
+                TypedStructMeta {
+                    slots: typed_slots.clone(),
+                    fixed_entries: fixed_entries.clone(),
+                    total_len,
+                },
+            );
+            let plain_slots: Vec<(SymbolId, Value, bool)> = typed_slots
+                .iter()
+                .map(|&(s, init, ro, _)| (s, init, ro))
+                .collect();
+            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+            let list_sym = self.heap.symbols.intern_cl("LIST");
+            let vector_sym = self.heap.symbols.intern_cl("VECTOR");
+            let make_arr_sym = self.heap.symbols.intern_cl("MAKE-ARRAY");
+            let kw_et = self.heap.symbols.intern_in(self.heap.symbols.keyword_pkg, "ELEMENT-TYPE");
+            let kw_ic = self.heap.symbols.intern_in(self.heap.symbols.keyword_pkg, "INITIAL-CONTENTS");
+
+            for (ctor_sym, boa_opt) in constructors {
+                let (ll, slot_arg_syms) = if let Some(boa_raw) = boa_opt {
+                    let mut ll = self.parse_lambda_list(boa_raw, false)?;
+                    self.fill_boa_omitted_defaults(boa_raw, &mut ll, &plain_slots);
+                    let mut bound = Vec::new();
+                    Self::collect_lambda_bound_syms(&ll, &mut bound);
+                    let mut arg_syms = Vec::with_capacity(plain_slots.len());
+                    for &(slot_sym, slot_init, _) in &plain_slots {
+                        let sname = self.heap.symbols.name(slot_sym);
+                        if let Some(&bs) = bound
+                            .iter()
+                            .find(|&&b| b == slot_sym || self.heap.symbols.name(b) == sname)
+                        {
+                            arg_syms.push(Value::from_symbol_raw(bs.0));
+                        } else {
+                            ll.aux.push((slot_sym, slot_init));
+                            arg_syms.push(Value::from_symbol_raw(slot_sym.0));
+                        }
+                    }
+                    (ll, arg_syms)
+                } else {
+                    let mut keys = Vec::with_capacity(plain_slots.len());
+                    let mut arg_syms = Vec::with_capacity(plain_slots.len());
+                    for &(slot_sym, slot_init, _) in &plain_slots {
+                        let sname = self.heap.symbols.name(slot_sym).to_string();
+                        let kw = self
+                            .heap
+                            .symbols
+                            .intern_in(self.heap.symbols.keyword_pkg, &sname);
+                        keys.push(KeyParam {
+                            keyword: kw,
+                            pattern: ParamPattern::Symbol(slot_sym),
+                            default: slot_init,
+                            supplied_p: None,
+                        });
+                        arg_syms.push(Value::from_symbol_raw(slot_sym.0));
+                    }
+                    (
+                        LambdaList {
+                            has_keys: !keys.is_empty(),
+                            keys,
+                            ..LambdaList::default()
+                        },
+                        arg_syms,
+                    )
+                };
+                let mut cell_exprs = vec![Value::NIL; total_len];
+                for &(pos, fv) in &fixed_entries {
+                    cell_exprs[pos] = self.heap.list(&[quote_sym, fv]);
+                }
+                for (si, &(_, _, _, pos)) in typed_slots.iter().enumerate() {
+                    cell_exprs[pos] = slot_arg_syms[si];
+                }
+                let ctor_body = if is_list {
+                    let mut items = vec![list_sym];
+                    items.extend(cell_exprs);
+                    self.heap.list(&items)
+                } else if let Some(et) = elem_type {
+                    let mut ic_items = vec![list_sym];
+                    ic_items.extend(cell_exprs);
+                    let ic_form = self.heap.list(&ic_items);
+                    let q_et = self.heap.list(&[quote_sym, et]);
+                    self.heap.list(&[
+                        make_arr_sym,
+                        Value::from_fixnum(total_len as i64),
+                        Value::from_symbol_raw(kw_et.0),
+                        q_et,
+                        Value::from_symbol_raw(kw_ic.0),
+                        ic_form,
+                    ])
+                } else {
+                    let mut items = vec![vector_sym];
+                    items.extend(cell_exprs);
+                    self.heap.list(&items)
+                };
+                self.invalidate_struct_fn(ctor_sym);
+                self.register_struct_closure(ctor_sym, ll, ctor_body, env);
+            }
+
+            let obj_sym_val = self.heap.symbols.intern("OBJ");
+            let obj_sym = SymbolId(obj_sym_val.as_symbol_raw().unwrap());
+            let single_obj_ll = LambdaList {
+                required: vec![ParamPattern::Symbol(obj_sym)],
+                ..LambdaList::default()
+            };
+
+            if let (Some(pred_sym), Some(n_off)) = (predicate, name_offset) {
+                self.invalidate_struct_fn(pred_sym);
+                let and_sym = self.heap.symbols.intern_cl("AND");
+                let eq_sym = self.heap.symbols.intern_cl("EQ");
+                let q_name = self.heap.list(&[quote_sym, name_val]);
+                let pred_body = if is_list {
+                    let consp_sym = self.heap.symbols.intern_cl("CONSP");
+                    let nth_sym = self.heap.symbols.intern_cl("NTH");
+                    let c1 = self.heap.list(&[consp_sym, obj_sym_val]);
+                    let nth_call =
+                        self.heap
+                            .list(&[nth_sym, Value::from_fixnum(n_off as i64), obj_sym_val]);
+                    let c2 = self.heap.list(&[eq_sym, nth_call, q_name]);
+                    self.heap.list(&[and_sym, c1, c2])
+                } else {
+                    let vecp_sym = self.heap.symbols.intern_cl("VECTORP");
+                    let gt_sym = self.heap.symbols.intern_cl(">");
+                    let len_sym = self.heap.symbols.intern_cl("LENGTH");
+                    let aref_sym = self.heap.symbols.intern_cl("AREF");
+                    let c1 = self.heap.list(&[vecp_sym, obj_sym_val]);
+                    let lcall = self.heap.list(&[len_sym, obj_sym_val]);
+                    let c2 = self
+                        .heap
+                        .list(&[gt_sym, lcall, Value::from_fixnum(n_off as i64)]);
+                    let acall =
+                        self.heap
+                            .list(&[aref_sym, obj_sym_val, Value::from_fixnum(n_off as i64)]);
+                    let c3 = self.heap.list(&[eq_sym, acall, q_name]);
+                    self.heap.list(&[and_sym, c1, c2, c3])
+                };
+                self.register_struct_closure(pred_sym, single_obj_ll.clone(), pred_body, env);
+            }
+
+            if let Some(copier_sym) = copier {
+                self.invalidate_struct_fn(copier_sym);
+                let copy_fn = self
+                    .heap
+                    .symbols
+                    .intern_cl(if is_list { "COPY-LIST" } else { "COPY-SEQ" });
+                let copy_body = self.heap.list(&[copy_fn, obj_sym_val]);
+                self.register_struct_closure(copier_sym, single_obj_ll.clone(), copy_body, env);
+            }
+
+            let val_sym_val = self.heap.symbols.intern("VAL");
+            let val_sym = SymbolId(val_sym_val.as_symbol_raw().unwrap());
+            let setf_ll = LambdaList {
+                required: vec![ParamPattern::Symbol(val_sym), ParamPattern::Symbol(obj_sym)],
+                ..LambdaList::default()
+            };
+            let setf_sym = self.heap.symbols.intern_cl("SETF");
+            let nth_sym = self.heap.symbols.intern_cl("NTH");
+            let aref_sym = self.heap.symbols.intern_cl("AREF");
+            for &(slot_sym, _, read_only, phys_idx) in &typed_slots {
+                let acc_sym = match &conc_name {
+                    None => slot_sym,
+                    Some(prefix) => {
+                        let slot_name = self.heap.symbols.name(slot_sym).to_string();
+                        let acc_name = format!("{prefix}{slot_name}");
+                        intern_sym_id(self, &acc_name)
+                    }
+                };
+                self.invalidate_struct_fn(acc_sym);
+                let idx_v = Value::from_fixnum(phys_idx as i64);
+                let acc_body = if is_list {
+                    self.heap.list(&[nth_sym, idx_v, obj_sym_val])
+                } else {
+                    self.heap.list(&[aref_sym, obj_sym_val, idx_v])
+                };
+                self.register_struct_closure(acc_sym, single_obj_ll.clone(), acc_body, env);
+                if !read_only {
+                    let setf_body = self.heap.list(&[setf_sym, acc_body, val_sym_val]);
+                    let closure_idx = self.closures.len() as u32;
+                    self.closures.push(Closure {
+                        name: Some(acc_sym),
+                        params: Rc::new(setf_ll.clone()),
+                        body: Rc::new(vec![setf_body]),
+                        env: env.clone(),
+                        compiled_bc: None,
+                        call_count: 0,
+                        docstring: None,
+                        upval_cells: Vec::new(),
+                    });
+                    self.setf_functions
+                        .insert(acc_sym, Value::from_function(0, closure_idx));
+                }
+            }
+            return Ok(name_val);
         }
 
         // Assemble slots (inheriting parent slots first when `:include` is given)
@@ -9223,7 +9513,9 @@ impl Vm {
         if let Some(sr) = std_m_sym.as_symbol_raw()
             && let Some(&m_cid) = self.class_by_name.get(&SymbolId(sr))
         {
-            return Ok(self.heap.alloc_instance(m_cid, vec![closure_val]));
+            let m_obj = self.heap.alloc_instance(m_cid, vec![closure_val]);
+            self.method_objects.insert(closure_val.0, m_obj);
+            return Ok(m_obj);
         }
         Ok(closure_val)
     }
@@ -20390,7 +20682,44 @@ impl Vm {
             }
             let (a, b, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
             if !is_cx {
-                return Ok(vm.alloc_float_prec(a.exp(), is_double));
+                if is_double {
+                    let res = a.exp();
+                    if !res.is_finite() {
+                        return Err(vm.make_arithmetic_error(
+                            "FLOATING-POINT-OVERFLOW",
+                            "EXP",
+                            args,
+                            "Floating-point overflow in EXP",
+                        ));
+                    }
+                    if res == 0.0 {
+                        return Err(vm.make_arithmetic_error(
+                            "FLOATING-POINT-UNDERFLOW",
+                            "EXP",
+                            args,
+                            "Floating-point underflow in EXP",
+                        ));
+                    }
+                    return Ok(vm.heap.alloc_f64(res));
+                }
+                let res = (a as f32).exp();
+                if !res.is_finite() {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-OVERFLOW",
+                        "EXP",
+                        args,
+                        "Floating-point overflow in EXP",
+                    ));
+                }
+                if res == 0.0 {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-UNDERFLOW",
+                        "EXP",
+                        args,
+                        "Floating-point underflow in EXP",
+                    ));
+                }
+                return Ok(Value::from_f32(res));
             }
             let ea = a.exp();
             Ok(vm.alloc_complex_prec(ea * b.cos(), ea * b.sin(), is_double))
@@ -21364,25 +21693,40 @@ impl Vm {
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
             let char_count = raw_s.chars().count();
-            let mut start = 0usize;
-            let mut end = char_count;
+            let mut start_seen = false;
+            let mut start_val: Option<Value> = None;
+            let mut end_seen = false;
+            let mut end_val: Option<Value> = None;
+            let mut pws_seen = false;
             let mut preserve_ws = false;
             if args.len() > 3 {
+                if !(args.len() - 3).is_multiple_of(2) {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Odd number of keyword arguments to READ-FROM-STRING",
+                        Value::NIL,
+                    ));
+                }
+                vm.validate_keyword_args(&args[3..], &["START", "END", "PRESERVE-WHITESPACE"])?;
                 for pair in args[3..].as_chunks::<2>().0 {
                     match vm.designator_str(pair[0]).as_str() {
-                        "START" => {
-                            start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
+                        "START" if !start_seen => {
+                            start_seen = true;
+                            start_val = Some(pair[1]);
                         }
-                        "END" if !pair[1].is_nil() => {
-                            end = pair[1].as_fixnum().unwrap_or(char_count as i64).max(0) as usize;
+                        "END" if !end_seen => {
+                            end_seen = true;
+                            end_val = Some(pair[1]);
                         }
-                        "PRESERVE-WHITESPACE" => preserve_ws = !pair[1].is_nil(),
+                        "PRESERVE-WHITESPACE" if !pws_seen => {
+                            pws_seen = true;
+                            preserve_ws = !pair[1].is_nil();
+                        }
                         _ => {}
                     }
                 }
             }
-            let start = start.min(char_count);
-            let end = end.clamp(start, char_count);
+            let (start, end) = vm.parse_seq_bounds(char_count, start_val, end_val, args[0])?;
             let byte_start = raw_s
                 .char_indices()
                 .nth(start)

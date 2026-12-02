@@ -1140,10 +1140,13 @@ impl Vm {
                 "LEAST-NEGATIVE-NORMALIZED-SINGLE-FLOAT",
                 Value::from_f32(-f32::MIN_POSITIVE),
             ),
-            ("SINGLE-FLOAT-EPSILON", Value::from_f32(f32::EPSILON)),
+            (
+                "SINGLE-FLOAT-EPSILON",
+                Value::from_f32((f32::EPSILON * 0.5).next_up()),
+            ),
             (
                 "SINGLE-FLOAT-NEGATIVE-EPSILON",
-                Value::from_f32(f32::EPSILON * 0.5),
+                Value::from_f32((f32::EPSILON * 0.25).next_up()),
             ),
             ("MOST-POSITIVE-SHORT-FLOAT", Value::from_f32(f32::MAX)),
             ("MOST-NEGATIVE-SHORT-FLOAT", Value::from_f32(-f32::MAX)),
@@ -1163,10 +1166,13 @@ impl Vm {
                 "LEAST-NEGATIVE-NORMALIZED-SHORT-FLOAT",
                 Value::from_f32(-f32::MIN_POSITIVE),
             ),
-            ("SHORT-FLOAT-EPSILON", Value::from_f32(f32::EPSILON)),
+            (
+                "SHORT-FLOAT-EPSILON",
+                Value::from_f32((f32::EPSILON * 0.5).next_up()),
+            ),
             (
                 "SHORT-FLOAT-NEGATIVE-EPSILON",
-                Value::from_f32(f32::EPSILON * 0.5),
+                Value::from_f32((f32::EPSILON * 0.25).next_up()),
             ),
             ("MOST-POSITIVE-DOUBLE-FLOAT", self.heap.alloc_f64(f64::MAX)),
             ("MOST-NEGATIVE-DOUBLE-FLOAT", self.heap.alloc_f64(-f64::MAX)),
@@ -1186,10 +1192,13 @@ impl Vm {
                 "LEAST-NEGATIVE-NORMALIZED-DOUBLE-FLOAT",
                 self.heap.alloc_f64(-f64::MIN_POSITIVE),
             ),
-            ("DOUBLE-FLOAT-EPSILON", self.heap.alloc_f64(f64::EPSILON)),
+            (
+                "DOUBLE-FLOAT-EPSILON",
+                self.heap.alloc_f64((f64::EPSILON * 0.5).next_up()),
+            ),
             (
                 "DOUBLE-FLOAT-NEGATIVE-EPSILON",
-                self.heap.alloc_f64(f64::EPSILON * 0.5),
+                self.heap.alloc_f64((f64::EPSILON * 0.25).next_up()),
             ),
             ("MOST-POSITIVE-LONG-FLOAT", self.heap.alloc_f64(f64::MAX)),
             ("MOST-NEGATIVE-LONG-FLOAT", self.heap.alloc_f64(-f64::MAX)),
@@ -1201,10 +1210,13 @@ impl Vm {
                 "LEAST-NEGATIVE-LONG-FLOAT",
                 self.heap.alloc_f64(-f64::from_bits(1)),
             ),
-            ("LONG-FLOAT-EPSILON", self.heap.alloc_f64(f64::EPSILON)),
+            (
+                "LONG-FLOAT-EPSILON",
+                self.heap.alloc_f64((f64::EPSILON * 0.5).next_up()),
+            ),
             (
                 "LONG-FLOAT-NEGATIVE-EPSILON",
-                self.heap.alloc_f64(f64::EPSILON * 0.5),
+                self.heap.alloc_f64((f64::EPSILON * 0.25).next_up()),
             ),
         ];
         for (name, val) in float_consts {
@@ -4164,6 +4176,7 @@ impl Vm {
         self.def_builtin("APROPOS", |vm, args| {
             let _ = vm.eval_apropos(args, false)?;
             vm.multiple_values.clear();
+            vm.multiple_values_zero = true;
             Ok(Value::NIL)
         });
         self.def_builtin("USER-HOMEDIR-PATHNAME", |vm, args| {
@@ -4190,6 +4203,7 @@ impl Vm {
             let report = vm.format_room_report();
             vm.write_str_to_stream(None, &report);
             vm.multiple_values.clear();
+            vm.multiple_values_zero = true;
             Ok(Value::NIL)
         });
         // `INSPECT` and `DESCRIBE` are registered in `Vm::register_debug_builtins` (`debug.rs`).
@@ -5229,7 +5243,36 @@ impl Vm {
                 Ok(vm.heap.alloc_f64(res))
             }
         });
-        self.def_builtin("MAKE-RANDOM-STATE", |_, _| Ok(Value::T));
+        self.def_builtin("MAKE-RANDOM-STATE", |vm, args| {
+            if args.len() > 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MAKE-RANDOM-STATE takes at most 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let rs_sym = vm.heap.symbols.intern_cl("RANDOM-STATE");
+            if let Some(&arg) = args.first()
+                && !arg.is_nil()
+                && arg != Value::T
+                && !vm.check_typep(arg, rs_sym)?
+            {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "MAKE-RANDOM-STATE expects NIL, T, or a RANDOM-STATE",
+                    arg,
+                ));
+            }
+            if let Some(sr) = rs_sym.as_symbol_raw()
+                && let Some(&cid) = vm.class_by_name.get(&SymbolId(sr))
+            {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| (d.as_nanos() & 0x0FFF_FFFF_FFFF_FFFF) as i64);
+                return Ok(vm.heap.alloc_instance(cid, vec![Value::from_fixnum(seed)]));
+            }
+            Ok(Value::T)
+        });
         self.def_builtin("RANDOM-STATE-P", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error(
@@ -6780,7 +6823,15 @@ impl Vm {
                                 slot-entries)
                      ,@body))))
 
-            (defmacro time (form) form)
+            (defmacro time (form)
+              (let ((t0 (gensym "T0"))
+                    (vals (gensym "VALS")))
+                `(let* ((,t0 (get-internal-real-time))
+                        (,vals (multiple-value-list ,form)))
+                   (format *trace-output* "~&Evaluation took ~,6F seconds of real time.~%"
+                           (/ (- (get-internal-real-time) ,t0)
+                              (float internal-time-units-per-second 1.0d0)))
+                   (values-list ,vals))))
 
             (defmacro loop-finish () '(return nil))
 
@@ -7609,7 +7660,7 @@ impl Vm {
         }
     }
 
-    fn parse_seq_bounds(
+    pub(crate) fn parse_seq_bounds(
         &mut self,
         len: usize,
         start_val: Option<Value>,
