@@ -9030,24 +9030,19 @@ impl Vm {
         }
         let a_val = args[0];
         let b_val = args.get(1).copied().unwrap_or_else(|| Value::from_fixnum(1));
-        let x = self.num_to_f64(a_val)?;
-        let d = self.num_to_f64(b_val)?;
-        if d == 0.0 {
-            return Err(self.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
-        }
-        let q = match mode {
-            0 => (x / d).floor(),
-            1 => (x / d).trunc(),
-            2 => (x / d).ceil(),
-            _ => (x / d).round_ties_even(),
+        let (q_int, rv) = match mode {
+            0 => crate::real_div_rem::<0>(self, a_val, b_val)?,
+            1 => crate::real_div_rem::<1>(self, a_val, b_val)?,
+            2 => crate::real_div_rem::<2>(self, a_val, b_val)?,
+            _ => crate::real_div_rem::<3>(self, a_val, b_val)?,
         };
-        let r = x - q * d;
+        let q = self.num_to_f64(q_int)?;
         let is_double = self.heap.get_double_f64(a_val).is_some()
             || self.heap.get_double_f64(b_val).is_some();
-        let (qv, rv) = if is_double {
-            (self.heap.alloc_f64(q), self.heap.alloc_f64(r))
+        let qv = if is_double {
+            self.heap.alloc_f64(q)
         } else {
-            (Value::from_f32(q as f32), Value::from_f32(r as f32))
+            Value::from_f32(q as f32)
         };
         self.multiple_values = vec![qv, rv];
         Ok(qv)
