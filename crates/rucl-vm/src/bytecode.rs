@@ -8079,6 +8079,13 @@ impl Vm {
         if spec.is_empty() {
             return Err(self.make_error("PROGRAM-ERROR", "Missing stream variable", items[1]));
         }
+        if spec.len() > 1 && !spec[1].is_nil() {
+            return Err(self.make_error(
+                "COMPILE-BAILOUT",
+                "WITH-OUTPUT-TO-STRING with string-form or options stays in Tier-0 AST",
+                items[1],
+            ));
+        }
         let stream_var = spec[0];
         let let_sym = self.heap.symbols.intern_cl("LET");
         let make_sym = self.heap.symbols.intern_cl("MAKE-STRING-OUTPUT-STREAM");
@@ -9566,7 +9573,7 @@ impl Vm {
             Some(bc)
         } else if self.evaluator_mode() != crate::EvaluatorMode::Interpret {
             self.closures[ci].call_count += 1;
-            self.compile_closure_idx(ci)?
+            self.compile_closure_idx(ci).ok().flatten()
         } else {
             None
         };
