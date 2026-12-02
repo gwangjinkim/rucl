@@ -1883,9 +1883,11 @@ impl Vm {
                     }
                 }
                 if matched {
+                    vm.clear_stale_mv();
                     return Ok(Value::from_fixnum((s2 + i) as i64));
                 }
             }
+            vm.clear_stale_mv();
             Ok(Value::NIL)
         });
         self.def_builtin("VALUES-LIST", |vm, args| {
@@ -3793,6 +3795,7 @@ impl Vm {
             if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let Some(val) = vm.read_binary_int_from_stream(s_idx)
             {
+                vm.echo_byte_for_stream(stream_val, val)?;
                 return Ok(val);
             }
             if eof_error_p {
@@ -4979,6 +4982,10 @@ impl Vm {
                     }
                     None => (std::mem::take(buf), Value::T),
                 };
+                vm.echo_str_for_stream(stream_val, &line);
+                if missing_nl.is_nil() {
+                    vm.echo_str_for_stream(stream_val, "\n");
+                }
                 let line_val = vm.heap.alloc_str(&line);
                 vm.multiple_values = vec![line_val, missing_nl];
                 return Ok(line_val);
@@ -6692,10 +6699,18 @@ impl Vm {
               `(return-from nil ,val))
 
             (defmacro prog (vars &rest body)
-              `(block nil (let ,vars (tagbody ,@body))))
+              (let ((decls nil) (rest body))
+                (loop while (and (consp rest) (consp (car rest)) (eq (caar rest) 'declare)) do
+                  (push (car rest) decls)
+                  (setq rest (cdr rest)))
+                `(block nil (let ,vars ,@(nreverse decls) (tagbody ,@rest)))))
 
             (defmacro prog* (vars &rest body)
-              `(block nil (let* ,vars (tagbody ,@body))))
+              (let ((decls nil) (rest body))
+                (loop while (and (consp rest) (consp (car rest)) (eq (caar rest) 'declare)) do
+                  (push (car rest) decls)
+                  (setq rest (cdr rest)))
+                `(block nil (let* ,vars ,@(nreverse decls) (tagbody ,@rest)))))
 
             (defmacro check-type (place typespec &optional string)
               (let ((val (gensym "VAL"))
@@ -7958,6 +7973,7 @@ impl Vm {
             }
         }
         out.extend_from_slice(&elems[end..]);
+        self.clear_stale_mv();
         self.build_seq_like(seq, out)
     }
 
@@ -8078,6 +8094,7 @@ impl Vm {
                 }
             }
         }
+        self.clear_stale_mv();
         if in_place {
             if seq.is_list() {
                 let mut cur = seq;
@@ -8281,9 +8298,11 @@ impl Vm {
                     self.values_eql(a, b)
                 };
                 if !eq {
+                    self.clear_stale_mv();
                     return Ok(Value::from_fixnum((e1 - i) as i64));
                 }
             }
+            self.clear_stale_mv();
             if len1 != len2 {
                 Ok(Value::from_fixnum((e1 - min_len) as i64))
             } else {
@@ -8334,6 +8353,7 @@ impl Vm {
         }
         out.extend_from_slice(&elems1[i..]);
         out.extend_from_slice(&elems2[j..]);
+        self.clear_stale_mv();
         self.build_seq_of_type(result_type, out)
     }
 
@@ -8372,6 +8392,7 @@ impl Vm {
                 cur = self.heap.conses.cdr(cid);
                 idx += 1;
             }
+            self.clear_stale_mv();
             return Ok(res);
         }
         let has_fp = self.heap.vector_fill_pointer(res).is_some();
@@ -8523,7 +8544,7 @@ impl Vm {
         Some(self.heap.alloc_bigint(bi))
     }
 
-    fn write_binary_int_to_stream(
+    pub(crate) fn write_binary_int_to_stream(
         &mut self,
         idx: u32,
         val: Value,
@@ -9007,7 +9028,7 @@ impl Vm {
         None
     }
 
-    fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
+    pub(crate) fn eval_open(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
         if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
             return Err(self.make_error(
                 "PROGRAM-ERROR",

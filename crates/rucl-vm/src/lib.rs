@@ -23,6 +23,7 @@ pub mod gc;
 pub mod loop_expander;
 pub mod os_compat;
 pub mod quicklisp;
+pub mod real_types;
 pub mod sbcl;
 pub mod threads;
 pub mod timeline;
@@ -745,7 +746,7 @@ enum RadixMode {
     Show,
 }
 
-type IntSet = Vec<(Option<BigInt>, Option<BigInt>)>;
+pub(crate) type IntSet = Vec<(Option<BigInt>, Option<BigInt>)>;
 type ArrayClause = (bool, &'static str, Option<Vec<Option<usize>>>);
 
 struct PrintContext<'a> {
@@ -2032,6 +2033,86 @@ impl Vm {
             break;
         }
         target
+    }
+
+    pub(crate) fn echo_str_for_stream(&mut self, stream: Value, text: &str) {
+        let mut cur = stream;
+        for _ in 0..8 {
+            let Some(kind) = self.stream_compound_kind(cur) else {
+                break;
+            };
+            let Some((_, v_idx)) = cur.as_vector() else {
+                break;
+            };
+            let (next_in, echo_out) =
+                if let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize] {
+                    match kind {
+                        "SYNONYM" => {
+                            let sym = items.get(2).and_then(|x| x.as_symbol_raw());
+                            (
+                                sym.map(|sr| self.heap.symbols.get(SymbolId(sr)).value),
+                                None,
+                            )
+                        }
+                        "TWO-WAY" => (items.get(2).copied(), None),
+                        "ECHO" => (items.get(2).copied(), items.get(3).copied()),
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+            if let Some(out) = echo_out {
+                self.write_str_to_stream(Some(out), text);
+            }
+            match next_in {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+    }
+
+    pub(crate) fn echo_byte_for_stream(
+        &mut self,
+        stream: Value,
+        byte_val: Value,
+    ) -> Result<(), ControlSignal> {
+        let mut cur = stream;
+        for _ in 0..8 {
+            let Some(kind) = self.stream_compound_kind(cur) else {
+                break;
+            };
+            let Some((_, v_idx)) = cur.as_vector() else {
+                break;
+            };
+            let (next_in, echo_out) =
+                if let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize] {
+                    match kind {
+                        "SYNONYM" => {
+                            let sym = items.get(2).and_then(|x| x.as_symbol_raw());
+                            (
+                                sym.map(|sr| self.heap.symbols.get(SymbolId(sr)).value),
+                                None,
+                            )
+                        }
+                        "TWO-WAY" => (items.get(2).copied(), None),
+                        "ECHO" => (items.get(2).copied(), items.get(3).copied()),
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+            if let Some(out) = echo_out {
+                let target = self.resolve_stream_target(out, true);
+                if let Some((1, idx)) = target.as_vector() {
+                    self.write_binary_int_to_stream(idx, byte_val)?;
+                }
+            }
+            match next_in {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn is_input_stream(&self, v: Value) -> bool {
@@ -3760,6 +3841,44 @@ impl Vm {
         })
     }
 
+    pub fn make_arithmetic_error(
+        &mut self,
+        kind: &str,
+        op_name: &str,
+        operands: &[Value],
+        msg: &str,
+    ) -> ControlSignal {
+        let op_sym = self.heap.symbols.intern_cl(op_name);
+        let ops_list = self.heap.list(operands);
+        let cond_sym = self.heap.symbols.intern_in(self.heap.symbols.cl_pkg, kind);
+        let instance = if let Some(&cid) = self.class_by_name.get(&cond_sym) {
+            let nslots = self.classes[cid.0 as usize].slots.len();
+            let mut slot_vals = vec![Value::UNBOUND; nslots];
+            let msg_val = self.heap.alloc_str(msg);
+            for (i, (slot_sym, _, _)) in self.classes[cid.0 as usize].slots.iter().enumerate() {
+                match self.heap.symbols.name(*slot_sym) {
+                    "OPERATION" => slot_vals[i] = op_sym,
+                    "OPERANDS" => slot_vals[i] = ops_list,
+                    "FORMAT-CONTROL" => slot_vals[i] = msg_val,
+                    "FORMAT-ARGUMENTS" => slot_vals[i] = Value::NIL,
+                    _ => {}
+                }
+            }
+            self.heap.alloc_instance(cid, slot_vals)
+        } else {
+            Value::UNBOUND
+        };
+        ControlSignal::Condition(ConditionReport {
+            condition_type: kind.to_string(),
+            message: msg.to_string(),
+            form: self.heap.prin1(ops_list),
+            restarts: self.active_restarts.clone(),
+            instance,
+            handlers_invoked: false,
+            datum_raw: ops_list.0,
+        })
+    }
+
     #[inline]
     fn tick_fuel(&mut self, form: Value) -> Result<(), ControlSignal> {
         if let Some(rem) = &mut self.fuel_remaining {
@@ -4609,31 +4728,88 @@ impl Vm {
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let (var_sym, count_expr, result_form, body) = self.unpack_loop_header(tail, form)?;
-        let count = self.eval(count_expr, env)?.as_fixnum().unwrap_or(0).max(0);
-        let saved_vars_len = env.vars.len();
-        let cell = Rc::new(RefCell::new(Value::from_fixnum(0)));
-        env.vars.push((var_sym, Rc::clone(&cell)));
+        let count_val = match self.eval(count_expr, env) {
+            Ok(v) => v,
+            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => return Ok(value),
+            Err(other) => return Err(other),
+        };
+        let count = count_val.as_fixnum().unwrap_or(0).max(0);
+        let body_forms = self
+            .heap
+            .list_to_vec(body)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let mut decl_end = 0usize;
+        while decl_end < body_forms.len() {
+            if let Some(cid) = body_forms[decl_end].as_cons()
+                && let Some(sr) = self.heap.conses.car(cid).as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "DECLARE"
+            {
+                decl_end += 1;
+            } else {
+                break;
+            }
+        }
+        let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
+        let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
+        let mut sub_env = env.clone();
+        let saved_specials_len = sub_env.local_specials.len();
+        let mut dynamic_restores = Vec::new();
+        let is_special = body_specials.contains(&var_sym)
+            || self.heap.symbols.get(var_sym).is_special
+            || env.is_locally_special(var_sym);
+        let cell = if is_special {
+            self.bind_var_respecting_special(
+                var_sym,
+                Value::from_fixnum(0),
+                &body_specials,
+                &mut sub_env,
+                &mut dynamic_restores,
+            );
+            None
+        } else {
+            let c = Rc::new(RefCell::new(Value::from_fixnum(0)));
+            sub_env.vars.push((var_sym, Rc::clone(&c)));
+            Some(c)
+        };
         for i in 0..count {
-            *cell.borrow_mut() = Value::from_fixnum(i);
-            match self.eval_progn(body, env) {
+            let iv = Value::from_fixnum(i);
+            if let Some(ref c) = cell {
+                *c.borrow_mut() = iv;
+            } else {
+                self.heap.symbols.get_mut(var_sym).value = iv;
+            }
+            match self.eval_tagbody(tagbody_tail, &mut sub_env, form) {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                    env.vars.truncate(saved_vars_len);
+                    sub_env.local_specials.truncate(saved_specials_len);
+                    self.restore_dynamic_vars(dynamic_restores);
                     return Ok(value);
                 }
                 Err(other) => {
-                    env.vars.truncate(saved_vars_len);
+                    sub_env.local_specials.truncate(saved_specials_len);
+                    self.restore_dynamic_vars(dynamic_restores);
                     return Err(other);
                 }
             }
         }
-        *cell.borrow_mut() = Value::from_fixnum(count);
-        let res = if let Some(rf) = result_form {
-            self.eval(rf, env)
+        let end_v = Value::from_fixnum(count);
+        if let Some(ref c) = cell {
+            *c.borrow_mut() = end_v;
         } else {
+            self.heap.symbols.get_mut(var_sym).value = end_v;
+        }
+        let res = if let Some(rf) = result_form {
+            match self.eval(rf, &mut sub_env) {
+                Ok(v) => Ok(v),
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => Ok(value),
+                Err(other) => Err(other),
+            }
+        } else {
+            self.multiple_values.clear();
             Ok(Value::NIL)
         };
-        env.vars.truncate(saved_vars_len);
+        sub_env.local_specials.truncate(saved_specials_len);
+        self.restore_dynamic_vars(dynamic_restores);
         res
     }
 
@@ -4921,122 +5097,15 @@ impl Vm {
             ));
         }
         let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
-        let path_val = self.eval(spec[1], env)?;
-        let orig_pn = self.pathname_from_designator(path_val)?;
-        let path_str = self.resolve_pathspec_str(orig_pn)?;
-        if path_str.contains('*') || path_str.contains('?') {
-            return Err(self.make_error(
-                "FILE-ERROR",
-                "Wildcard pathnames are not allowed in WITH-OPEN-FILE",
-                orig_pn,
-            ));
+        let mut open_args = Vec::with_capacity(spec.len() - 1);
+        for &arg_form in &spec[1..] {
+            open_args.push(self.eval(arg_form, env)?);
         }
-        let resolved_path = self.resolve_default_pathname(std::path::Path::new(&path_str));
-        let mut is_output = false;
-        let mut if_exists_opt: Option<String> = None;
-        let mut if_dne_opt: Option<String> = None;
-        for pair in spec[2..].as_chunks::<2>().0 {
-            let arg_v = self.eval(pair[1], env)?;
-            match self.designator_str(pair[0]).as_str() {
-                "DIRECTION" => {
-                    let dir = self.designator_str(arg_v);
-                    is_output = dir == "OUTPUT" || dir == "IO";
-                }
-                "IF-EXISTS" => {
-                    if arg_v.is_nil() {
-                        if_exists_opt = Some("NIL".to_string());
-                    } else {
-                        if_exists_opt = Some(self.designator_str(arg_v));
-                    }
-                }
-                "IF-DOES-NOT-EXIST" => {
-                    if arg_v.is_nil() {
-                        if_dne_opt = Some("NIL".to_string());
-                    } else {
-                        if_dne_opt = Some(self.designator_str(arg_v));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let eff_exists = if_exists_opt.as_deref().unwrap_or("NEW-VERSION");
-        let eff_dne = if_dne_opt.as_deref().unwrap_or_else(|| {
-            if is_output && eff_exists != "OVERWRITE" && eff_exists != "APPEND" {
-                "CREATE"
-            } else {
-                "ERROR"
-            }
-        });
-        let (stream_val, stream_idx_opt) = if is_output {
-            let exists = resolved_path.exists();
-            if exists && eff_exists == "NIL" {
-                (Value::NIL, None)
-            } else if exists && eff_exists == "ERROR" {
-                return Err(self.make_error("FILE-ERROR", "File already exists", orig_pn));
-            } else if !exists && eff_dne == "NIL" {
-                (Value::NIL, None)
-            } else if !exists && eff_dne == "ERROR" {
-                return Err(self.make_error("FILE-ERROR", "File does not exist", orig_pn));
-            } else {
-                let initial_buf = if exists && eff_exists == "APPEND" {
-                    std::fs::read(&resolved_path)
-                        .map(|bytes| {
-                            String::from_utf8(bytes).unwrap_or_else(|e| {
-                                e.into_bytes().into_iter().map(char::from).collect()
-                            })
-                        })
-                        .unwrap_or_default()
-                } else {
-                    if !exists {
-                        std::fs::write(&resolved_path, b"")
-                            .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
-                    }
-                    String::new()
-                };
-                let stream_idx = self.heap.vectors.len() as u32;
-                self.heap
-                    .vectors
-                    .push(SpecializedVector::String(initial_buf));
-                self.string_stream_modes.insert(stream_idx, 2);
-                self.file_streams
-                    .insert(stream_idx, (resolved_path.clone(), true));
-                self.file_stream_pathnames.insert(stream_idx, orig_pn);
-                (Value::from_vector(1, stream_idx), Some(stream_idx))
-            }
+        let stream_val = self.eval_open(&open_args)?;
+        let stream_idx_opt = if let Some((1, idx)) = stream_val.as_vector() {
+            Some(idx)
         } else {
-            let exists = resolved_path.exists();
-            if !exists && eff_dne == "NIL" {
-                (Value::NIL, None)
-            } else if !exists && eff_dne == "CREATE" {
-                std::fs::write(&resolved_path, b"")
-                    .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
-                let stream_idx = self.heap.vectors.len() as u32;
-                self.heap
-                    .vectors
-                    .push(SpecializedVector::String(String::new()));
-                self.string_stream_modes.insert(stream_idx, 1);
-                self.file_streams
-                    .insert(stream_idx, (resolved_path.clone(), false));
-                self.file_stream_pathnames.insert(stream_idx, orig_pn);
-                (Value::from_vector(1, stream_idx), Some(stream_idx))
-            } else {
-                let initial_buf = std::fs::read(&resolved_path)
-                    .map(|bytes| {
-                        String::from_utf8(bytes).unwrap_or_else(|e| {
-                            e.into_bytes().into_iter().map(char::from).collect()
-                        })
-                    })
-                    .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), orig_pn))?;
-                let stream_idx = self.heap.vectors.len() as u32;
-                self.heap
-                    .vectors
-                    .push(SpecializedVector::String(initial_buf));
-                self.string_stream_modes.insert(stream_idx, 1);
-                self.file_streams
-                    .insert(stream_idx, (resolved_path.clone(), false));
-                self.file_stream_pathnames.insert(stream_idx, orig_pn);
-                (Value::from_vector(1, stream_idx), Some(stream_idx))
-            }
+            None
         };
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
@@ -5054,12 +5123,8 @@ impl Vm {
         self.restore_dynamic_vars(dynamic_restores);
         if let Some(stream_idx) = stream_idx_opt {
             let was_open = self.string_stream_modes.insert(stream_idx, 3) != Some(3);
-            if was_open
-                && is_output
-                && let SpecializedVector::String(s) = &self.heap.vectors[stream_idx as usize]
-            {
-                std::fs::write(&resolved_path, s)
-                    .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), path_val))?;
+            if was_open && res.is_ok() {
+                self.flush_file_stream(stream_idx);
             }
         }
         res
@@ -6645,7 +6710,7 @@ impl Vm {
                         slot_vals[i] = datum;
                     }
                     "NAME" => slot_vals[i] = cell_name,
-                    "EXPECTED-TYPE" => slot_vals[i] = Value::NIL,
+                    "EXPECTED-TYPE" | "OPERATION" | "OPERANDS" => slot_vals[i] = Value::NIL,
                     "FORMAT-CONTROL" => slot_vals[i] = msg_val,
                     _ => {}
                 }
@@ -12488,6 +12553,12 @@ impl Vm {
         if a.is_nil() || b.is_nil() {
             return Ok(true);
         }
+        if let (Some(ra), Some(rb)) = (
+            self.type_spec_to_realset(a, depth + 1)?,
+            self.type_spec_to_realset(b, depth + 1)?,
+        ) {
+            return Ok(ra.intersect(&rb).is_empty());
+        }
         if let Ok(pa) = self.heap.list_to_vec(a)
             && let Some(ha) = pa.first().and_then(|v| v.as_symbol_raw())
         {
@@ -12856,6 +12927,17 @@ impl Vm {
             return Ok((true, true));
         }
 
+        if let (Some(s1), Some(s2)) = (
+            self.type_spec_to_realset(t1, 0)?,
+            self.type_spec_to_realset(t2, 0)?,
+        ) {
+            return Ok((s1.is_subset(&s2), true));
+        }
+        if let Some(s1) = self.type_spec_to_realset(t1, 0)?
+            && s1.is_empty()
+        {
+            return Ok((true, true));
+        }
         if let (Some(s1), Some(s2)) = (
             self.type_spec_to_intset(t1, 0)?,
             self.type_spec_to_intset(t2, 0)?,
@@ -16703,35 +16785,130 @@ impl Vm {
     }
 
     pub fn num_div(&mut self, a: Value, b: Value) -> Result<Value, ControlSignal> {
+        // Complex division (exact rational complex or Smith's overflow-safe float complex)
+        if self.heap.get_complex(a).is_some() || self.heap.get_complex(b).is_some() {
+            let (ar_v, ai_v) = self
+                .heap
+                .get_complex(a)
+                .unwrap_or((a, Value::from_fixnum(0)));
+            let (br_v, bi_v) = self
+                .heap
+                .get_complex(b)
+                .unwrap_or((b, Value::from_fixnum(0)));
+            if let (Some(_), Some(_), Some(_), Some(_)) = (
+                self.heap.get_rational_big(ar_v),
+                self.heap.get_rational_big(ai_v),
+                self.heap.get_rational_big(br_v),
+                self.heap.get_rational_big(bi_v),
+            ) {
+                let br2 = self.num_mul(br_v, br_v)?;
+                let bi2 = self.num_mul(bi_v, bi_v)?;
+                let denom = self.num_add(br2, bi2)?;
+                if denom == Value::from_fixnum(0) {
+                    return Err(self.make_arithmetic_error(
+                        "DIVISION-BY-ZERO",
+                        "/",
+                        &[a, b],
+                        "Arithmetic error DIVISION-BY-ZERO",
+                    ));
+                }
+                let p1 = self.num_mul(ar_v, br_v)?;
+                let p2 = self.num_mul(ai_v, bi_v)?;
+                let num_re = self.num_add(p1, p2)?;
+                let q1 = self.num_mul(ai_v, br_v)?;
+                let q2 = self.num_mul(ar_v, bi_v)?;
+                let num_im = self.num_sub(q1, q2)?;
+                let re = self.num_div(num_re, denom)?;
+                let im = self.num_div(num_im, denom)?;
+                return Ok(self.heap.alloc_complex(re, im));
+            }
+            let (ar, ai, _, a_dbl) = self.complex_parts_f64(a)?;
+            let (br, bi, _, b_dbl) = self.complex_parts_f64(b)?;
+            if br == 0.0 && bi == 0.0 {
+                return Err(self.make_arithmetic_error(
+                    "DIVISION-BY-ZERO",
+                    "/",
+                    &[a, b],
+                    "Arithmetic error DIVISION-BY-ZERO",
+                ));
+            }
+            let is_double = a_dbl || b_dbl;
+            let (re, im) = if br.abs() >= bi.abs() {
+                let r = bi / br;
+                let den = br + bi * r;
+                ((ar + ai * r) / den, (ai - ar * r) / den)
+            } else {
+                let r = br / bi;
+                let den = bi + br * r;
+                ((ar * r + ai) / den, (ai * r - ar) / den)
+            };
+            return Ok(self.alloc_complex_prec(re, im, is_double));
+        }
         // Exact rational division produces exact Ratios (or demotes to Integer when divisible)!
         if let (Some((n1, d1)), Some((n2, d2))) =
             (self.heap.get_rational_big(a), self.heap.get_rational_big(b))
         {
             if n2.is_zero() {
-                return Err(self.make_error(
+                return Err(self.make_arithmetic_error(
                     "DIVISION-BY-ZERO",
+                    "/",
+                    &[a, b],
                     "Arithmetic error DIVISION-BY-ZERO",
-                    b,
                 ));
             }
             return self
                 .heap
                 .alloc_ratio_big(n1.mul(&d2), d1.mul(&n2))
-                .map_err(|m| self.make_error("DIVISION-BY-ZERO", &m, b));
+                .map_err(|m| self.make_arithmetic_error("DIVISION-BY-ZERO", "/", &[a, b], &m));
         }
         let fa = self.num_to_f64(a)?;
         let fb = self.num_to_f64(b)?;
         if fb == 0.0 {
-            return Err(self.make_error(
+            return Err(self.make_arithmetic_error(
                 "DIVISION-BY-ZERO",
+                "/",
+                &[a, b],
                 "Arithmetic error DIVISION-BY-ZERO",
-                b,
             ));
         }
         if self.use_single_float(a, b) {
-            Ok(Value::from_f32((fa as f32) / (fb as f32)))
+            let q = (fa as f32) / (fb as f32);
+            if !q.is_finite() {
+                return Err(self.make_arithmetic_error(
+                    "FLOATING-POINT-OVERFLOW",
+                    "/",
+                    &[a, b],
+                    "Floating-point overflow in /",
+                ));
+            }
+            if q == 0.0 && fa != 0.0 {
+                return Err(self.make_arithmetic_error(
+                    "FLOATING-POINT-UNDERFLOW",
+                    "/",
+                    &[a, b],
+                    "Floating-point underflow in /",
+                ));
+            }
+            Ok(Value::from_f32(q))
         } else {
-            Ok(self.heap.alloc_f64(fa / fb))
+            let q = fa / fb;
+            if !q.is_finite() {
+                return Err(self.make_arithmetic_error(
+                    "FLOATING-POINT-OVERFLOW",
+                    "/",
+                    &[a, b],
+                    "Floating-point overflow in /",
+                ));
+            }
+            if q == 0.0 && fa != 0.0 {
+                return Err(self.make_arithmetic_error(
+                    "FLOATING-POINT-UNDERFLOW",
+                    "/",
+                    &[a, b],
+                    "Floating-point underflow in /",
+                ));
+            }
+            Ok(self.heap.alloc_f64(q))
         }
     }
 
@@ -19000,6 +19177,7 @@ impl Vm {
             self.values_eql(query, target)
         };
         let _ = env;
+        self.clear_stale_mv();
         Ok(if NEGATE { !matched } else { matched })
     }
 
@@ -19258,6 +19436,7 @@ impl Vm {
                 removed += 1;
             }
         }
+        self.clear_stale_mv();
         let kept: Vec<Value> = items
             .into_iter()
             .zip(remove_flags)
@@ -20005,7 +20184,12 @@ impl Vm {
                             vm.alloc_float_prec(1.0, is_double)
                         });
                     }
-                    return Err(vm.make_error("DIVISION-BY-ZERO", "EXPT 0 to non-positive power", base));
+                    return Err(vm.make_arithmetic_error(
+                        "DIVISION-BY-ZERO",
+                        "EXPT",
+                        &[base, power],
+                        "EXPT 0 to non-positive power",
+                    ));
                 }
                 let lr = br.hypot(bi).ln();
                 let li = bi.atan2(br);
@@ -20014,10 +20198,52 @@ impl Vm {
                 let mag = prod_r.exp();
                 return Ok(vm.alloc_complex_prec(mag * prod_i.cos(), mag * prod_i.sin(), is_double));
             }
+            if br == 0.0 && pr < 0.0 {
+                return Err(vm.make_arithmetic_error(
+                    "DIVISION-BY-ZERO",
+                    "EXPT",
+                    &[base, power],
+                    "EXPT 0 to negative power",
+                ));
+            }
             if is_double {
-                Ok(vm.heap.alloc_f64(br.powf(pr)))
+                let res = br.powf(pr);
+                if !res.is_finite() {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-OVERFLOW",
+                        "EXPT",
+                        &[base, power],
+                        "Floating-point overflow in EXPT",
+                    ));
+                }
+                if res == 0.0 && br != 0.0 {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-UNDERFLOW",
+                        "EXPT",
+                        &[base, power],
+                        "Floating-point underflow in EXPT",
+                    ));
+                }
+                Ok(vm.heap.alloc_f64(res))
             } else {
-                Ok(Value::from_f32((br as f32).powf(pr as f32)))
+                let res = (br as f32).powf(pr as f32);
+                if !res.is_finite() {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-OVERFLOW",
+                        "EXPT",
+                        &[base, power],
+                        "Floating-point overflow in EXPT",
+                    ));
+                }
+                if res == 0.0 && br != 0.0 {
+                    return Err(vm.make_arithmetic_error(
+                        "FLOATING-POINT-UNDERFLOW",
+                        "EXPT",
+                        &[base, power],
+                        "Floating-point underflow in EXPT",
+                    ));
+                }
+                Ok(Value::from_f32(res))
             }
         });
 
@@ -21042,6 +21268,8 @@ impl Vm {
                 && let Some(ch) = buf.chars().next()
             {
                 buf.drain(..ch.len_utf8());
+                let mut cs = [0u8; 4];
+                vm.echo_str_for_stream(stream_val, ch.encode_utf8(&mut cs));
                 return Ok(Value::from_char(ch));
             }
             if eof_error_p {
@@ -21738,41 +21966,122 @@ impl Vm {
             )?;
             let arr = args[0];
             let dim_arg = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
-            let new_len = if let Some(n) = dim_arg.as_fixnum() {
-                n.max(0) as usize
-            } else if dim_arg.is_list() {
-                let dims = vm
-                    .heap
-                    .list_to_vec(dim_arg)
-                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, dim_arg))?;
-                dims.iter()
-                    .map(|v| v.as_fixnum().unwrap_or(1).max(0) as usize)
-                    .product()
-            } else {
-                0
-            };
+            let (new_len, dims_opt): (usize, Option<Vec<usize>>) =
+                if let Some(n) = dim_arg.as_fixnum() {
+                    (n.max(0) as usize, None)
+                } else if dim_arg.is_list() {
+                    let dims = vm
+                        .heap
+                        .list_to_vec(dim_arg)
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, dim_arg))?;
+                    let dv: Vec<usize> = dims
+                        .iter()
+                        .map(|v| v.as_fixnum().unwrap_or(1).max(0) as usize)
+                        .collect();
+                    let total = dv.iter().copied().product();
+                    let opt = if dv.len() != 1 { Some(dv) } else { None };
+                    (total, opt)
+                } else {
+                    (0, None)
+                };
             let mut init_elem: Option<Value> = None;
             let mut init_contents: Option<Vec<Value>> = None;
             let mut fill_pointer: Option<usize> = None;
+            let mut displaced_to_seen = false;
+            let mut displaced_to: Option<Value> = None;
+            let mut displaced_offset_seen = false;
+            let mut displaced_offset: usize = 0;
             for pair in args.get(2..).unwrap_or(&[]).chunks(2) {
                 if pair.len() == 2 {
                     match vm.designator_str(pair[0]).as_str() {
-                        "INITIAL-ELEMENT" => init_elem = Some(pair[1]),
-                        "INITIAL-CONTENTS" => {
+                        "INITIAL-ELEMENT" if init_elem.is_none() => init_elem = Some(pair[1]),
+                        "INITIAL-CONTENTS" if init_contents.is_none() => {
                             init_contents = Some(vm.sequence_elements(pair[1])?);
                         }
-                        "FILL-POINTER" => {
+                        "FILL-POINTER" if fill_pointer.is_none() => {
                             if pair[1] == Value::T {
                                 fill_pointer = Some(new_len);
                             } else if let Some(fp) = pair[1].as_fixnum() {
                                 fill_pointer = Some(fp.max(0) as usize);
                             }
                         }
+                        "DISPLACED-TO" if !displaced_to_seen => {
+                            displaced_to_seen = true;
+                            if !pair[1].is_nil() {
+                                displaced_to = Some(pair[1]);
+                            }
+                        }
+                        "DISPLACED-INDEX-OFFSET" if !displaced_offset_seen => {
+                            displaced_offset_seen = true;
+                            if let Some(off) = pair[1].as_fixnum()
+                                && off >= 0
+                            {
+                                displaced_offset = off as usize;
+                            } else {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    ":DISPLACED-INDEX-OFFSET must be a non-negative integer",
+                                    pair[1],
+                                ));
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
-            vm.heap
+            if displaced_to.is_some() && (init_elem.is_some() || init_contents.is_some()) {
+                return Err(vm.make_error(
+                    "ERROR",
+                    ":DISPLACED-TO cannot be combined with :INITIAL-ELEMENT or :INITIAL-CONTENTS",
+                    arr,
+                ));
+            }
+            if displaced_offset_seen && displaced_to.is_none() {
+                return Err(vm.make_error(
+                    "ERROR",
+                    ":DISPLACED-INDEX-OFFSET requires non-NIL :DISPLACED-TO",
+                    arr,
+                ));
+            }
+            // If `arr` was previously displaced and is now being adjusted into a non-displaced array
+            // without explicit :INITIAL-CONTENTS, materialize its current displaced contents first!
+            if displaced_to.is_none()
+                && init_contents.is_none()
+                && let Some((_, old_idx)) = arr.as_vector()
+                && vm
+                    .heap
+                    .vector_meta
+                    .get(&old_idx)
+                    .is_some_and(|m| m.displaced_to.is_some())
+            {
+                let old_total = vm.heap.vector_total_size(arr).unwrap_or(0);
+                let fill = init_elem.unwrap_or(Value::NIL);
+                let mut snap = Vec::with_capacity(new_len);
+                for i in 0..new_len {
+                    if i < old_total {
+                        let iv = Value::from_fixnum(i as i64);
+                        let v = vm.read_array_elem(arr, iv, iv).unwrap_or(fill);
+                        snap.push(v);
+                    } else {
+                        snap.push(fill);
+                    }
+                }
+                init_contents = Some(snap);
+            }
+            if let Some(target) = displaced_to {
+                let target_total = vm.heap.vector_total_size(target).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", ":DISPLACED-TO must be an array", target)
+                })?;
+                if displaced_offset.saturating_add(new_len) > target_total {
+                    return Err(vm.make_error(
+                        "ERROR",
+                        "Displaced array exceeds target array bounds",
+                        target,
+                    ));
+                }
+            }
+            let res = vm
+                .heap
                 .adjust_array(
                     arr,
                     new_len,
@@ -21780,7 +22089,19 @@ impl Vm {
                     init_contents.as_deref(),
                     fill_pointer,
                 )
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, arr))
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, arr))?;
+            if let Some(target) = displaced_to {
+                vm.heap
+                    .set_vector_displacement(res, target, displaced_offset);
+            } else if let Some((_, v_idx)) = res.as_vector()
+                && let Some(meta) = vm.heap.vector_meta.get_mut(&v_idx)
+            {
+                meta.displaced_to = None;
+            }
+            if let Some(dv) = dims_opt {
+                vm.heap.set_vector_dimensions(res, dv);
+            }
+            Ok(res)
         });
         self.def_builtin("ARRAY-ELEMENT-TYPE", |vm, args| {
             if args.len() != 1 {
@@ -22309,15 +22630,29 @@ impl Vm {
         });
         self.def_builtin("ARRAY-DISPLACEMENT", |vm, args| {
             if args.len() != 1 {
-                return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-DISPLACEMENT requires 1 argument", Value::NIL));
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "ARRAY-DISPLACEMENT requires 1 argument",
+                    Value::NIL,
+                ));
             }
             let _ = vm
                 .heap
                 .vector_total_size(args[0])
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))?;
-            let offset = Value::from_fixnum(0);
-            vm.multiple_values = vec![Value::NIL, offset];
-            Ok(Value::NIL)
+            let (target, offset) = if let Some((_, v_idx)) = args[0].as_vector()
+                && let Some((t, off)) = vm
+                    .heap
+                    .vector_meta
+                    .get(&v_idx)
+                    .and_then(|m| m.displaced_to)
+            {
+                (t, Value::from_fixnum(off as i64))
+            } else {
+                (Value::NIL, Value::from_fixnum(0))
+            };
+            vm.multiple_values = vec![target, offset];
+            Ok(target)
         });
         self.def_builtin("FILL-POINTER", |vm, args| {
             if args.len() != 1 {
@@ -23404,6 +23739,7 @@ impl Vm {
                         vm.values_eql(key, target)
                     };
                     if matched {
+                        vm.clear_stale_mv();
                         return Ok(entry);
                     }
                 }
@@ -23412,6 +23748,7 @@ impl Vm {
             if !cur.is_nil() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected proper list in ASSOC", cur));
             }
+            vm.clear_stale_mv();
             Ok(Value::NIL)
         });
         self.def_builtin("MEMBER", |vm, args| {
@@ -23465,10 +23802,12 @@ impl Vm {
                     vm.values_eql(item, target)
                 };
                 if matched {
+                    vm.clear_stale_mv();
                     return Ok(cur);
                 }
                 cur = vm.heap.conses.cdr(cid);
             }
+            vm.clear_stale_mv();
             Ok(Value::NIL)
         });
         self.def_builtin("FIND", |vm, args| {
@@ -23502,9 +23841,11 @@ impl Vm {
                     let next = vm.heap.conses.cdr(cid);
                     let res = vm.call_function_fast(pred, &[elem])?;
                     if STOP_ON_TRUTHY && res.is_truthy() {
+                        vm.clear_stale_mv();
                         return Ok(if INVERT { Value::NIL } else { res });
                     }
                     if !STOP_ON_TRUTHY && res.is_nil() {
+                        vm.clear_stale_mv();
                         return Ok(if INVERT { Value::T } else { Value::NIL });
                     }
                     cur = next;
@@ -23512,6 +23853,7 @@ impl Vm {
                 if !cur.is_nil() {
                     return Err(vm.make_error("TYPE-ERROR", "Proper list expected", args[1]));
                 }
+                vm.clear_stale_mv();
                 return Ok(match (STOP_ON_TRUTHY, INVERT) {
                     (false, false) | (true, true) => Value::T,
                     (false, true) | (true, false) => Value::NIL,
@@ -23530,12 +23872,15 @@ impl Vm {
                 }
                 let res = vm.call_function_fast(pred, &call_args)?;
                 if STOP_ON_TRUTHY && res.is_truthy() {
+                    vm.clear_stale_mv();
                     return Ok(if INVERT { Value::NIL } else { res });
                 }
                 if !STOP_ON_TRUTHY && res.is_nil() {
+                    vm.clear_stale_mv();
                     return Ok(if INVERT { Value::T } else { Value::NIL });
                 }
             }
+            vm.clear_stale_mv();
             Ok(match (STOP_ON_TRUTHY, INVERT) {
                 (false, false) | (true, true) => Value::T,
                 (false, true) | (true, false) => Value::NIL,
@@ -23576,6 +23921,7 @@ impl Vm {
                     out.push(res);
                 }
             }
+            vm.clear_stale_mv();
             if result_type.is_nil() {
                 return Ok(Value::NIL);
             }

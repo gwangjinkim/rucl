@@ -9595,7 +9595,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn clear_stale_mv(&mut self) {
+    pub(crate) fn clear_stale_mv(&mut self) {
         if !self.multiple_values.is_empty() {
             self.multiple_values.clear();
         }
