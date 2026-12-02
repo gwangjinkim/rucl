@@ -51,6 +51,7 @@ pub use timeline::{
 pub struct LexicalEnv {
     vars: Vec<(SymbolId, Rc<RefCell<Value>>)>,
     funcs: Vec<(SymbolId, Value)>,
+    setf_funcs: Vec<(SymbolId, Value)>,
     symbol_macros: Vec<(SymbolId, Value)>,
     local_macros: Vec<(SymbolId, Value)>,
     local_specials: Vec<(SymbolId, usize)>,
@@ -174,6 +175,19 @@ impl LexicalEnv {
         self.funcs.truncate(len);
     }
 
+    pub fn bind_setf_func(&mut self, sym: SymbolId, fn_val: Value) {
+        self.setf_funcs.push((sym, fn_val));
+    }
+
+    pub fn lookup_setf_func(&self, sym: SymbolId) -> Option<Value> {
+        for (s, fn_val) in self.setf_funcs.iter().rev() {
+            if *s == sym {
+                return Some(*fn_val);
+            }
+        }
+        None
+    }
+
     pub fn to_value(&self, heap: &mut Heap) -> Value {
         if self.symbol_macros.is_empty() && self.local_macros.is_empty() {
             return Value::NIL;
@@ -201,6 +215,7 @@ impl LexicalEnv {
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
             && self.funcs.is_empty()
+            && self.setf_funcs.is_empty()
             && self.symbol_macros.is_empty()
             && self.local_macros.is_empty()
     }
@@ -6250,7 +6265,10 @@ impl Vm {
             }
             Ok(g_fn)
         } else if let Some(base_sym) = self.parse_setf_fn_name(target) {
-            if let Some(&setf_fn) = self.setf_functions.get(&base_sym) {
+            if let Some(setf_fn) = env
+                .lookup_setf_func(base_sym)
+                .or_else(|| self.setf_functions.get(&base_sym).copied())
+            {
                 return Ok(setf_fn);
             }
             Err(self.make_error(
@@ -6938,7 +6956,7 @@ impl Vm {
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
 
         let mut new_env = env.clone();
-        let mut created = Vec::new();
+        let mut created: Vec<(bool, SymbolId, Value)> = Vec::new();
 
         for def in defs {
             let def_parts = self
@@ -6952,32 +6970,43 @@ impl Vm {
                     def,
                 ));
             }
-            let Some(fn_sym_raw) = def_parts[0].as_symbol_raw() else {
+            let (is_setf, fn_sym) = if let Some(fn_sym_raw) = def_parts[0].as_symbol_raw() {
+                (false, SymbolId(fn_sym_raw))
+            } else if let Some(base_sym) = self.parse_setf_fn_name(def_parts[0]) {
+                (true, base_sym)
+            } else {
                 return Err(self.make_error(
                     "PROGRAM-ERROR",
-                    "Function name must be a symbol",
+                    "Function name must be a symbol or (SETF symbol)",
                     def,
                 ));
             };
-            let fn_sym = SymbolId(fn_sym_raw);
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
             let closure_val = self.make_closure(Some(fn_sym), lambda_tail, &new_env)?;
             if is_labels {
-                new_env.bind_func(fn_sym, closure_val);
+                if is_setf {
+                    new_env.bind_setf_func(fn_sym, closure_val);
+                } else {
+                    new_env.bind_func(fn_sym, closure_val);
+                }
             }
-            created.push((fn_sym, closure_val));
+            created.push((is_setf, fn_sym, closure_val));
         }
 
         if is_labels {
             // Backpatch closure environments so mutually recursive `labels` functions see each other!
-            for &(_, closure_val) in &created {
+            for &(_, _, closure_val) in &created {
                 if let Some((0, idx)) = closure_val.as_function() {
                     self.closures[idx as usize].env = new_env.clone();
                 }
             }
         } else {
-            for (fn_sym, closure_val) in created {
-                new_env.bind_func(fn_sym, closure_val);
+            for (is_setf, fn_sym, closure_val) in created {
+                if is_setf {
+                    new_env.bind_setf_func(fn_sym, closure_val);
+                } else {
+                    new_env.bind_func(fn_sym, closure_val);
+                }
             }
         }
 
@@ -11617,7 +11646,10 @@ impl Vm {
                     }
                     return Ok(new_val);
                 }
-                if let Some(&setf_fn) = self.setf_functions.get(&op_sym) {
+                if let Some(setf_fn) = env
+                    .lookup_setf_func(op_sym)
+                    .or_else(|| self.setf_functions.get(&op_sym).copied())
+                {
                     let mut sub_vals = Vec::with_capacity(p_items.len());
                     sub_vals.push(Value::NIL);
                     for &sub_expr in &p_items[1..] {
@@ -12450,6 +12482,15 @@ impl Vm {
     }
 
     fn expand_type_spec(&mut self, mut spec: Value) -> Result<Value, ControlSignal> {
+        if spec.as_symbol_raw().is_none()
+            && spec.as_cons().is_none()
+            && let Some(cid) = self.resolve_class_id(spec)
+        {
+            let name = self.classes[cid.0 as usize].name;
+            if self.class_by_name.get(&name) == Some(&cid) {
+                return Ok(Value::from_symbol_raw(name.0));
+            }
+        }
         if self.deftypes.is_empty() {
             return Ok(spec);
         }
@@ -12717,9 +12758,12 @@ impl Vm {
                         || self.heap.get_f64(val).is_some()
                         || self.heap.get_complex(val).is_some()
                 }
-                "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" | "EXTENDED-CHAR" => {
-                    val.as_char().is_some()
-                }
+                "CHARACTER" => val.as_char().is_some(),
+                "BASE-CHAR" => val.as_char().is_some_and(|c| (c as u32) < 128),
+                "STANDARD-CHAR" => val
+                    .as_char()
+                    .is_some_and(|c| c == '\n' || (' '..='~').contains(&c)),
+                "EXTENDED-CHAR" => val.as_char().is_some_and(|c| (c as u32) >= 128),
                 "SYMBOL" => val.is_symbol(),
                 "KEYWORD" => val
                     .as_symbol_raw()
@@ -21904,6 +21948,33 @@ impl Vm {
                         .map_err(|m| vm.make_error("DIVISION-BY-ZERO", &m, power));
                 }
             }
+            if let (Some((br_val, bi_val)), Some(p)) =
+                (vm.heap.get_complex(base), vm.heap.get_bigint(power))
+                && vm.heap.is_rational(br_val)
+                && vm.heap.is_rational(bi_val)
+            {
+                if p.is_zero() {
+                    return Ok(Value::from_fixnum(1));
+                }
+                if let Some(exp) = p.abs().to_i64().and_then(|e| u32::try_from(e).ok()) {
+                    let mut acc = Value::from_fixnum(1);
+                    let mut b_pow = base;
+                    let mut e = exp;
+                    while e > 0 {
+                        if (e & 1) != 0 {
+                            acc = vm.num_mul(acc, b_pow)?;
+                        }
+                        e >>= 1;
+                        if e > 0 {
+                            b_pow = vm.num_mul(b_pow, b_pow)?;
+                        }
+                    }
+                    if p.is_negative() {
+                        acc = vm.num_div(Value::from_fixnum(1), acc)?;
+                    }
+                    return Ok(acc);
+                }
+            }
             let (br, bi, b_cx, b_dbl) = vm.complex_parts_f64(base)?;
             let (pr, pi, p_cx, p_dbl) = vm.complex_parts_f64(power)?;
             let is_double = b_dbl || p_dbl;
@@ -24669,15 +24740,81 @@ impl Vm {
             }
         });
         self.def_builtin("LOAD", |vm, args| {
-            if args.is_empty() {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "LOAD requires at least 1 argument",
+                    "LOAD requires a filespec and keyword pairs",
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(
+                &args[1..],
+                &["VERBOSE", "PRINT", "IF-DOES-NOT-EXIST", "EXTERNAL-FORMAT"],
+            )?;
+            let mut verbose: Option<bool> = None;
+            let mut print: Option<bool> = None;
+            let mut if_does_not_exist: Option<bool> = None;
+            for pair in args[1..].as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "VERBOSE" if verbose.is_none() => verbose = Some(pair[1].is_truthy()),
+                    "PRINT" if print.is_none() => print = Some(pair[1].is_truthy()),
+                    "IF-DOES-NOT-EXIST" if if_does_not_exist.is_none() => {
+                        if_does_not_exist = Some(pair[1].is_truthy());
+                    }
+                    _ => {}
+                }
+            }
+            let verbose = verbose.unwrap_or_else(|| {
+                vm.cl_special_value("*LOAD-VERBOSE*")
+                    .is_some_and(Value::is_truthy)
+            });
+            let print = print.unwrap_or_else(|| {
+                vm.cl_special_value("*LOAD-PRINT*")
+                    .is_some_and(Value::is_truthy)
+            });
+            let if_does_not_exist = if_does_not_exist.unwrap_or(true);
+            if vm.is_stream_value(args[0]) && vm.pathname_from_designator(args[0]).is_err() {
+                if verbose {
+                    vm.write_str_to_stream(None, "; Loading stream\n");
+                }
+                let sentinel = vm.heap.symbols.make_uninterned("EOF");
+                let read_sym = vm.heap.symbols.intern_cl("READ");
+                let read_fn = vm
+                    .heap
+                    .symbols
+                    .get(SymbolId(read_sym.as_symbol_raw().unwrap_or(0)))
+                    .function;
+                let mut env = LexicalEnv::new();
+                loop {
+                    let form = vm.apply_function(
+                        read_fn,
+                        &[args[0], Value::NIL, sentinel],
+                        &mut env,
+                    )?;
+                    if form == sentinel {
+                        break;
+                    }
+                    let val = vm.eval_toplevel(form)?;
+                    if print {
+                        let s = format!("{}\n", vm.heap.prin1(val));
+                        vm.write_str_to_stream(None, &s);
+                    }
+                }
+                return Ok(Value::T);
+            }
             let p = vm.resolve_pathspec_str(args[0])?;
-            vm.load_file_with_context(std::path::Path::new(&p), None)?;
+            let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
+            if !resolved.exists() && !if_does_not_exist {
+                return Ok(Value::NIL);
+            }
+            if verbose {
+                let msg = format!("; Loading {}\n", resolved.display());
+                vm.write_str_to_stream(None, &msg);
+            }
+            vm.load_file_with_context(&resolved, None)?;
+            if print {
+                vm.write_str_to_stream(None, "; Loaded\n");
+            }
             Ok(Value::T)
         });
         self.def_builtin("COMPILE-FILE-PATHNAME", |vm, args| {
@@ -24711,24 +24848,50 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(
+                &args[1..],
+                &["OUTPUT-FILE", "VERBOSE", "PRINT", "EXTERNAL-FORMAT"],
+            )?;
             let p = vm.resolve_pathspec_str(args[0])?;
             let resolved = vm.resolve_default_pathname(std::path::Path::new(&p));
             let mut out_opt: Option<std::path::PathBuf> = None;
+            let mut verbose: Option<bool> = None;
+            let mut print: Option<bool> = None;
             for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
-                if pair.len() == 2
-                    && let Some(sr) = pair[0].as_symbol_raw()
-                    && vm.heap.symbols.name(SymbolId(sr)) == "OUTPUT-FILE"
-                    && let Ok(op) = vm.resolve_pathspec_str(pair[1])
-                {
-                    out_opt = Some(vm.resolve_default_pathname(std::path::Path::new(&op)));
+                if pair.len() != 2 {
+                    continue;
                 }
+                match vm.designator_str(pair[0]).as_str() {
+                    "OUTPUT-FILE" if out_opt.is_none() => {
+                        if !pair[1].is_nil() {
+                            let op = vm.resolve_pathspec_str(pair[1])?;
+                            out_opt = Some(vm.resolve_default_pathname(std::path::Path::new(&op)));
+                        }
+                    }
+                    "VERBOSE" if verbose.is_none() => verbose = Some(pair[1].is_truthy()),
+                    "PRINT" if print.is_none() => print = Some(pair[1].is_truthy()),
+                    _ => {}
+                }
+            }
+            let verbose = verbose.unwrap_or_else(|| {
+                vm.cl_special_value("*COMPILE-VERBOSE*")
+                    .is_some_and(Value::is_truthy)
+            });
+            let print = print.unwrap_or_else(|| {
+                vm.cl_special_value("*COMPILE-PRINT*")
+                    .is_some_and(Value::is_truthy)
+            });
+            if verbose || print {
+                let msg = format!("; Compiling {}\n", resolved.display());
+                vm.write_str_to_stream(None, &msg);
             }
             let (out_path, warnings_p, failure_p) = crate::fasl::compile_file_to_fasl(
                 vm,
                 &resolved,
                 out_opt.as_deref(),
             )?;
-            let out_s = out_path.to_string_lossy().into_owned();
+            let canon_out = std::fs::canonicalize(&out_path).unwrap_or(out_path);
+            let out_s = canon_out.to_string_lossy().into_owned();
             let out_val = vm.parse_pathname_str(&out_s);
             let w_val = if warnings_p { Value::T } else { Value::NIL };
             let f_val = if failure_p { Value::T } else { Value::NIL };

@@ -2027,7 +2027,14 @@ impl Vm {
             Ok(Value::from_fixnum((h & 0x0FFF_FFFF_FFFF_FFFF) as i64))
         });
         self.def_builtin("FDEFINITION", |vm, args| {
-            let spec = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "FDEFINITION requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let spec = args[0];
             let Some((is_setf, base_sym)) = vm.parse_fn_specifier(spec) else {
                 return Err(vm.make_error("TYPE-ERROR", "Invalid function name", spec));
             };
@@ -6416,8 +6423,51 @@ impl Vm {
             Ok(vm.alloc_complex_prec((sr * cr + si * ci) / denom, (si * cr - sr * ci) / denom, is_double))
         });
         self.def_builtin("ASINH", |vm, args| vm.eval_unary_float_math(args, "ASINH", f64::asinh));
-        self.def_builtin("ACOSH", |vm, args| vm.eval_unary_float_math(args, "ACOSH", f64::acosh));
-        self.def_builtin("ATANH", |vm, args| vm.eval_unary_float_math(args, "ATANH", f64::atanh));
+        self.def_builtin("ACOSH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ACOSH requires 1 argument", Value::NIL));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx && re >= 1.0 {
+                return Ok(vm.alloc_float_prec(re.acosh(), is_double));
+            }
+            // acosh(z) = log(z + sqrt(z + 1) * sqrt(z - 1))
+            fn c_sqrt(re_in: f64, im_in: f64) -> (f64, f64) {
+                let rad = re_in.hypot(im_in);
+                if re_in >= 0.0 {
+                    let sr = f64::midpoint(rad, re_in).sqrt();
+                    let si = if sr == 0.0 { 0.0 } else { im_in / (2.0 * sr) };
+                    (sr, si)
+                } else {
+                    let si = f64::midpoint(rad, -re_in).sqrt().copysign(im_in);
+                    let sr = if si == 0.0 { 0.0 } else { im_in / (2.0 * si) };
+                    (sr, si)
+                }
+            }
+            let (p_r, p_i) = c_sqrt(re + 1.0, im);
+            let (m_r, m_i) = c_sqrt(re - 1.0, im);
+            let wr = re + (p_r * m_r - p_i * m_i);
+            let wi = im + (p_r * m_i + p_i * m_r);
+            Ok(vm.alloc_complex_prec(wr.hypot(wi).ln(), wi.atan2(wr), is_double))
+        });
+        self.def_builtin("ATANH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ATANH requires 1 argument", Value::NIL));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx && re > -1.0 && re < 1.0 {
+                return Ok(vm.alloc_float_prec(re.atanh(), is_double));
+            }
+            if re == 0.0 && im == 0.0 && is_cx {
+                return Ok(vm.alloc_complex_prec(0.0, 0.0, is_double));
+            }
+            // atanh(z) = 0.5 * (log(1 + z) - log(1 - z))
+            let (a_r, a_i) = (1.0 + re, im);
+            let (b_r, b_i) = (1.0 - re, -im);
+            let lr = 0.5 * (a_r.hypot(a_i).ln() - b_r.hypot(b_i).ln());
+            let li = 0.5 * (a_i.atan2(a_r) - b_i.atan2(b_r));
+            Ok(vm.alloc_complex_prec(lr, li, is_double))
+        });
         self.def_builtin("ATAN", |vm, args| {
             if args.is_empty() || args.len() > 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ATAN requires 1 or 2 arguments", Value::NIL));
