@@ -3687,6 +3687,56 @@ impl Vm {
                 return;
             }
         }
+        if let Some(f) = val.as_f32()
+            && f.is_finite()
+        {
+            let default_is_double = self
+                .cl_special_value("*READ-DEFAULT-FLOAT-FORMAT*")
+                .is_some_and(|v| {
+                    matches!(
+                        self.designator_str(v).as_str(),
+                        "DOUBLE-FLOAT" | "LONG-FLOAT"
+                    )
+                });
+            let mut s = format!("{f:?}");
+            if !s.contains('.') && !s.contains(['e', 'E']) {
+                s.push_str(".0");
+            }
+            if default_is_double {
+                if s.contains(['e', 'E']) {
+                    s = s.replace(['e', 'E'], "f");
+                } else {
+                    s.push_str("f0");
+                }
+            }
+            out.push_str(&s);
+            return;
+        }
+        if let Some(d) = self.heap.get_double_f64(val)
+            && d.is_finite()
+        {
+            let default_is_double = self
+                .cl_special_value("*READ-DEFAULT-FLOAT-FORMAT*")
+                .is_some_and(|v| {
+                    matches!(
+                        self.designator_str(v).as_str(),
+                        "DOUBLE-FLOAT" | "LONG-FLOAT"
+                    )
+                });
+            let mut s = format!("{d:?}");
+            if !s.contains('.') && !s.contains(['e', 'E']) {
+                s.push_str(".0");
+            }
+            if !default_is_double {
+                if s.contains(['e', 'E']) {
+                    s = s.replace(['e', 'E'], "d");
+                } else {
+                    s.push_str("d0");
+                }
+            }
+            out.push_str(&s);
+            return;
+        }
         if let Some(ns) = self.pathname_to_namestring(val) {
             if ctx.escape {
                 out.push_str("#P\"");
@@ -19773,7 +19823,8 @@ impl Vm {
                     }
                 }
                 '*' => {
-                    let count = param_int(0).unwrap_or(1).max(0) as usize;
+                    let default_count = i64::from(!at_mod);
+                    let count = param_int(0).unwrap_or(default_count).max(0) as usize;
                     if at_mod {
                         arg_idx = count.min(args.len());
                     } else if colon_mod {
@@ -21733,6 +21784,7 @@ impl Vm {
                     Value::NIL,
                 ));
             };
+            let _ = vm.num_to_f64(first)?;
             let mut best = first;
             for &a in &args[1..] {
                 if vm.num_cmp(a, best)? == std::cmp::Ordering::Less {
@@ -21750,6 +21802,7 @@ impl Vm {
                     Value::NIL,
                 ));
             };
+            let _ = vm.num_to_f64(first)?;
             let mut best = first;
             for &a in &args[1..] {
                 if vm.num_cmp(a, best)? == std::cmp::Ordering::Greater {
@@ -27219,7 +27272,23 @@ pub(crate) fn real_div_rem<const MODE: u8>(
     a_val: Value,
     b_val: Value,
 ) -> Result<(Value, Value), ControlSignal> {
-    // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING
+    // MODE: 0 = FLOOR, 1 = TRUNCATE, 2 = CEILING, 3 = ROUND (ties to even)
+    let round_adjust = |q: &mut BigInt, num: &BigInt, den: &BigInt, rem: &BigInt| {
+        if rem.is_zero() {
+            return;
+        }
+        let abs_2r = rem.abs().shl_bits(1);
+        let abs_d = den.abs();
+        let cmp = abs_2r.cmp(&abs_d);
+        let is_odd = !q.bitand(&BigInt::one()).is_zero();
+        if cmp == std::cmp::Ordering::Greater || (cmp == std::cmp::Ordering::Equal && is_odd) {
+            if num.is_negative() == den.is_negative() {
+                *q = q.add(&BigInt::one());
+            } else {
+                *q = q.sub(&BigInt::one());
+            }
+        }
+    };
     if let (Some(a), Some(b)) = (vm.heap.get_bigint(a_val), vm.heap.get_bigint(b_val)) {
         let Some((mut q, _)) = a.div_rem(&b) else {
             return Err(vm.make_error("DIVISION-BY-ZERO", "Division by zero", b_val));
@@ -27232,6 +27301,7 @@ pub(crate) fn real_div_rem<const MODE: u8>(
             2 if !r_trunc.is_zero() && (a.is_negative() == b.is_negative()) => {
                 q = q.add(&BigInt::one());
             }
+            3 => round_adjust(&mut q, &a, &b, &r_trunc),
             _ => {}
         }
         let r = a.sub(&q.mul(&b));
@@ -27253,6 +27323,7 @@ pub(crate) fn real_div_rem<const MODE: u8>(
             2 if !rem.is_zero() && (num.is_negative() == den.is_negative()) => {
                 q = q.add(&BigInt::one());
             }
+            3 => round_adjust(&mut q, &num, &den, &rem),
             _ => {}
         }
         let r_num = num.sub(&q.mul(&den));
@@ -27272,7 +27343,8 @@ pub(crate) fn real_div_rem<const MODE: u8>(
     let qf = match MODE {
         0 => ratio.floor(),
         1 => ratio.trunc(),
-        _ => ratio.ceil(),
+        2 => ratio.ceil(),
+        _ => ratio.round_ties_even(),
     };
     let rf = fa - qf * fb;
     let is_double =
