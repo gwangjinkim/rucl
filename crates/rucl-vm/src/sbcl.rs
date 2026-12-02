@@ -819,7 +819,12 @@ impl Vm {
                                 _ => false,
                             })
                     {
-                        return Ok(m.closure);
+                        let m_obj = vm
+                            .method_objects
+                            .get(&m.closure.0)
+                            .copied()
+                            .unwrap_or(m.closure);
+                        return Ok(m_obj);
                     }
                 }
             }
