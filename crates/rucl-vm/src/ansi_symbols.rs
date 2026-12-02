@@ -4554,39 +4554,61 @@ impl Vm {
             Ok(vm.package_value(pid))
         });
         self.def_builtin("MAKE-PACKAGE", |vm, args| {
-            if args.is_empty() {
+            if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error(
                     "PROGRAM-ERROR",
-                    "MAKE-PACKAGE requires package-name",
+                    "MAKE-PACKAGE requires package-name and keyword pairs",
                     Value::NIL,
                 ));
             }
-            let name = vm.designator_str(args[0]);
+            vm.validate_keyword_args(&args[1..], &["NICKNAMES", "USE"])?;
+            let name = vm.string_designator_exact(args[0])?;
+            let mut saw_nicks = false;
             let mut nicknames = Vec::new();
             let mut saw_use = false;
             let mut uses = Vec::new();
-            for pair in args[1..].chunks(2) {
-                if pair.len() != 2 {
-                    break;
-                }
-                let kw = vm.designator_str(pair[0]);
-                match kw.as_str() {
-                    "NICKNAMES" => {
-                        let items = vm.heap.list_to_vec(pair[1]).unwrap_or_default();
+            for pair in args[1..].as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "NICKNAMES" if !saw_nicks => {
+                        saw_nicks = true;
+                        let items = vm
+                            .heap
+                            .list_to_vec(pair[1])
+                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
                         for it in items {
-                            nicknames.push(vm.designator_str(it));
+                            nicknames.push(vm.string_designator_exact(it)?);
                         }
                     }
-                    "USE" => {
+                    "USE" if !saw_use => {
                         saw_use = true;
-                        let items = vm.heap.list_to_vec(pair[1]).unwrap_or_default();
+                        let items = vm
+                            .heap
+                            .list_to_vec(pair[1])
+                            .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
                         for it in items {
-                            if let Some(pid) = vm.resolve_package_id(it) {
-                                uses.push(pid);
-                            }
+                            let pid = vm.resolve_package_id(it).ok_or_else(|| {
+                                vm.make_error("PACKAGE-ERROR", "Used package does not exist", it)
+                            })?;
+                            uses.push(pid);
                         }
                     }
                     _ => {}
+                }
+            }
+            if vm.heap.symbols.find_package(&name).is_some() {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {name} already exists"),
+                    args[0],
+                ));
+            }
+            for nick in &nicknames {
+                if vm.heap.symbols.find_package(nick).is_some() {
+                    return Err(vm.make_error(
+                        "PACKAGE-ERROR",
+                        &format!("Package nickname {nick} already exists"),
+                        args[0],
+                    ));
                 }
             }
             let default_uses = [vm.heap.symbols.cl_pkg];

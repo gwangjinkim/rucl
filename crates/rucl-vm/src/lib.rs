@@ -9219,7 +9219,13 @@ impl Vm {
             },
         );
         self.maybe_compile_closure_eager(closure_val);
-        Ok(parts[0])
+        let std_m_sym = self.heap.symbols.intern_cl("STANDARD-METHOD");
+        if let Some(sr) = std_m_sym.as_symbol_raw()
+            && let Some(&m_cid) = self.class_by_name.get(&SymbolId(sr))
+        {
+            return Ok(self.heap.alloc_instance(m_cid, vec![closure_val]));
+        }
+        Ok(closure_val)
     }
 
     fn write_instance_slot(
@@ -18139,14 +18145,10 @@ impl Vm {
                         let spec = &fmt_str[pos..pos + close_rel];
                         pos += close_rel + 1;
                         let spec_up = spec.to_ascii_uppercase();
-                        let sym = if let Some((pkg_s, sym_s)) = spec_up.split_once("::") {
-                            let pkg = self
-                                .heap
-                                .symbols
-                                .find_package(pkg_s)
-                                .unwrap_or(self.heap.symbols.cl_user_pkg);
-                            self.heap.symbols.intern_in(pkg, sym_s)
-                        } else if let Some((pkg_s, sym_s)) = spec_up.split_once(':') {
+                        let sym = if let Some(first_colon) = spec_up.find(':') {
+                            let pkg_s = &spec_up[..first_colon];
+                            let rest = &spec_up[first_colon + 1..];
+                            let sym_s = rest.strip_prefix(':').unwrap_or(rest);
                             let pkg = self
                                 .heap
                                 .symbols
@@ -18218,6 +18220,16 @@ impl Vm {
                             }
                             if let Some(prec) = d {
                                 let _ = write!(s, "{scaled:.prec$}");
+                            } else if let Some(f32_v) = v.as_f32() {
+                                let scaled32 = if k == 0 {
+                                    f32_v
+                                } else {
+                                    f32_v * 10f32.powi(k as i32)
+                                };
+                                let _ = write!(s, "{scaled32}");
+                                if !s.contains('.') {
+                                    s.push_str(".0");
+                                }
                             } else {
                                 let _ = write!(s, "{scaled}");
                                 if !s.contains('.') {
@@ -18691,10 +18703,13 @@ impl Vm {
                     }
                 }
                 '^' => {
-                    let pcount = int_params.len().max(char_params.len());
+                    let mut pcount = int_params.len().max(char_params.len());
                     let pval = |idx: usize| -> Option<i64> {
                         param_int(idx).or_else(|| param_char(idx).map(|c| i64::from(c as u32)))
                     };
+                    while pcount > 0 && pval(pcount - 1).is_none() {
+                        pcount -= 1;
+                    }
                     let should_escape = match pcount {
                         0 => {
                             if colon_mod {
@@ -20642,8 +20657,19 @@ impl Vm {
                         && vm.num_partial_cmp(i1, i2)? == Some(std::cmp::Ordering::Equal),
                 );
             }
-            if vm.heap.get_complex(a).is_some() || vm.heap.get_complex(b).is_some() {
-                return Ok(false);
+            if let Some((r1, i1)) = vm.heap.get_complex(a) {
+                return Ok(
+                    vm.num_partial_cmp(r1, b)? == Some(std::cmp::Ordering::Equal)
+                        && vm.num_partial_cmp(i1, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Equal),
+                );
+            }
+            if let Some((r2, i2)) = vm.heap.get_complex(b) {
+                return Ok(
+                    vm.num_partial_cmp(a, r2)? == Some(std::cmp::Ordering::Equal)
+                        && vm.num_partial_cmp(i2, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Equal),
+                );
             }
             Ok(vm.num_partial_cmp(a, b)? == Some(std::cmp::Ordering::Equal))
         }
@@ -23562,8 +23588,14 @@ impl Vm {
                     args[0],
                 ));
             };
+            let target_closure = if args[1].as_instance().is_some() {
+                vm.heap.instance_slot(args[1], 0).unwrap_or(args[1])
+            } else {
+                args[1]
+            };
             if let Some(g) = vm.generics.get_mut(gf_idx as usize) {
-                g.methods.retain(|m| m.closure != args[1]);
+                g.methods
+                    .retain(|m| m.closure != target_closure && m.closure != args[1]);
                 g.dispatch_cache.clear();
                 g.gf_epoch = g.gf_epoch.wrapping_add(1);
             }
@@ -23643,8 +23675,94 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            vm.validate_keyword_args(&args[1..], &["SLOT-NAMES", "ENVIRONMENT"])?;
+            let obj = args[0];
+            let Some((cid, _)) = vm.instance_class_and_idx(obj) else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "MAKE-LOAD-FORM-SAVING-SLOTS requires a standard or structure object",
+                    obj,
+                ));
+            };
+            let mut slot_names_opt: Option<Vec<SymbolId>> = None;
+            for pair in args[1..].as_chunks::<2>().0 {
+                if vm.designator_str(pair[0]) == "SLOT-NAMES" && slot_names_opt.is_none() {
+                    let list = vm
+                        .heap
+                        .list_to_vec(pair[1])
+                        .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
+                    let mut syms = Vec::with_capacity(list.len());
+                    for s in list {
+                        let Some(sr) = s.as_symbol_raw() else {
+                            return Err(vm.make_error("TYPE-ERROR", "Slot name must be a symbol", s));
+                        };
+                        syms.push(SymbolId(sr));
+                    }
+                    slot_names_opt = Some(syms);
+                }
+            }
+            let meta = &vm.classes[cid.0 as usize];
+            let class_name_val = Value::from_symbol_raw(meta.name.0);
+            let slots_to_save: Vec<(usize, SymbolId)> = if let Some(req) = slot_names_opt {
+                req.into_iter()
+                    .filter_map(|req_sym| {
+                        let req_name = vm.heap.symbols.name(req_sym);
+                        meta.slots
+                            .iter()
+                            .position(|(s, _, _)| {
+                                *s == req_sym || vm.heap.symbols.name(*s) == req_name
+                            })
+                            .map(|idx| (idx, req_sym))
+                    })
+                    .collect()
+            } else {
+                meta.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        meta.slot_class_owner
+                            .get(*idx)
+                            .copied()
+                            .flatten()
+                            .is_none()
+                    })
+                    .map(|(idx, (sym, _, _))| (idx, *sym))
+                    .collect()
+            };
             let quote_sym = vm.heap.symbols.intern_cl("QUOTE");
-            Ok(vm.heap.list(&[quote_sym, args[0]]))
+            let alloc_sym = vm.heap.symbols.intern_cl("ALLOCATE-INSTANCE");
+            let find_cls_sym = vm.heap.symbols.intern_cl("FIND-CLASS");
+            let setf_sym = vm.heap.symbols.intern_cl("SETF");
+            let sv_sym = vm.heap.symbols.intern_cl("SLOT-VALUE");
+            let mkunb_sym = vm.heap.symbols.intern_cl("SLOT-MAKUNBOUND");
+            let progn_sym = vm.heap.symbols.intern_cl("PROGN");
+
+            let q_cls = vm.heap.list(&[quote_sym, class_name_val]);
+            let fc = vm.heap.list(&[find_cls_sym, q_cls]);
+            let creation_form = vm.heap.list(&[alloc_sym, fc]);
+
+            let mut init_forms = vec![progn_sym];
+            for (slot_idx, slot_sym) in slots_to_save {
+                let q_slot = vm.heap.list(&[quote_sym, Value::from_symbol_raw(slot_sym.0)]);
+                let val = vm.heap.instance_slot(obj, slot_idx).unwrap_or(Value::UNBOUND);
+                if val == Value::UNBOUND {
+                    init_forms.push(vm.heap.list(&[mkunb_sym, obj, q_slot]));
+                } else {
+                    let place = vm.heap.list(&[sv_sym, obj, q_slot]);
+                    let q_val = vm.heap.list(&[quote_sym, val]);
+                    init_forms.push(vm.heap.list(&[setf_sym, place, q_val]));
+                }
+            }
+            let init_form = if init_forms.len() == 1 {
+                Value::NIL
+            } else if init_forms.len() == 2 {
+                init_forms[1]
+            } else {
+                vm.heap.list(&init_forms)
+            };
+            vm.multiple_values = vec![creation_form, init_form];
+            vm.multiple_values_zero = false;
+            Ok(creation_form)
         });
 
         self.def_builtin("NEXT-METHOD-P", |vm, _| {
