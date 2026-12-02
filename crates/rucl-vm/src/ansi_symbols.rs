@@ -1758,6 +1758,17 @@ impl Vm {
         self.def_builtin("MERGE", Vm::eval_seq_merge);
         self.def_builtin("MAP-INTO", Vm::eval_seq_map_into);
         let dedup_fn: crate::BuiltinFn = |vm, args| vm.eval_seq_remove_duplicates(args);
+        let set_union: crate::BuiltinFn = |vm, args| vm.eval_list_set_op(args, 0);
+        let set_inter: crate::BuiltinFn = |vm, args| vm.eval_list_set_op(args, 1);
+        let set_diff: crate::BuiltinFn = |vm, args| vm.eval_list_set_op(args, 2);
+        let set_subset: crate::BuiltinFn = |vm, args| vm.eval_list_set_op(args, 3);
+        self.def_builtin("UNION", set_union);
+        self.def_builtin("NUNION", set_union);
+        self.def_builtin("INTERSECTION", set_inter);
+        self.def_builtin("NINTERSECTION", set_inter);
+        self.def_builtin("SET-DIFFERENCE", set_diff);
+        self.def_builtin("NSET-DIFFERENCE", set_diff);
+        self.def_builtin("SUBSETP", set_subset);
         self.def_builtin("REMOVE-DUPLICATES", dedup_fn);
         self.def_builtin("DELETE-DUPLICATES", dedup_fn);
         self.def_builtin("SEARCH", |vm, args| {
@@ -6399,29 +6410,7 @@ impl Vm {
               (let ((ktail (member :key keys)))
                 (if (and ktail (cdr ktail)) (cadr ktail) nil)))
 
-            (defun union (list1 list2 &rest keys)
-              (let ((res list2)
-                    (kf (%extract-key keys)))
-                (dolist (x (reverse list1) res)
-                  (let ((probe (if kf (funcall kf x) x)))
-                    (unless (apply #'member probe res keys)
-                      (push x res))))))
-
-            (defun intersection (list1 list2 &rest keys)
-              (let ((acc nil)
-                    (kf (%extract-key keys)))
-                (dolist (x list1 (reverse acc))
-                  (let ((probe (if kf (funcall kf x) x)))
-                    (when (apply #'member probe list2 keys)
-                      (push x acc))))))
-
-            (defun set-difference (list1 list2 &rest keys)
-              (let ((acc nil)
-                    (kf (%extract-key keys)))
-                (dolist (x list1 (reverse acc))
-                  (let ((probe (if kf (funcall kf x) x)))
-                    (unless (apply #'member probe list2 keys)
-                      (push x acc))))))
+            ;; UNION, INTERSECTION, SET-DIFFERENCE, SUBSETP, and N* variants are native Rust builtins.
 
             (defun set-exclusive-or (list1 list2 &key key (test #'eql test-p) (test-not nil test-not-p))
               (declare (ignore test-p))
@@ -6448,13 +6437,6 @@ impl Vm {
 
             (defun nset-exclusive-or (list1 list2 &rest keys)
               (apply #'set-exclusive-or list1 list2 keys))
-
-            (defun subsetp (list1 list2 &rest keys)
-              (let ((kf (%extract-key keys)))
-                (every (lambda (x)
-                         (let ((probe (if kf (funcall kf x) x)))
-                           (apply #'member probe list2 keys)))
-                       list1)))
 
             (defun notany (pred list)
               (not (some pred list)))
@@ -6611,9 +6593,7 @@ impl Vm {
                    (when ,found (setf ,place ,new-plist))
                    ,found)))
 
-            (defun nunion (l1 l2 &rest keys) (apply #'union l1 l2 keys))
-            (defun nintersection (l1 l2 &rest keys) (apply #'intersection l1 l2 keys))
-            (defun nset-difference (l1 l2 &rest keys) (apply #'set-difference l1 l2 keys))
+            ;; NUNION/NINTERSECTION/NSET-DIFFERENCE are native Rust builtins.
             (defun nbutlast (list &optional (n 1)) (butlast list n))
 
             (defun replace (seq1 seq2 &key (start1 0) end1 (start2 0) end2)
@@ -7939,6 +7919,151 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Native `UNION`/`NUNION` (`mode=0`), `INTERSECTION`/`NINTERSECTION` (`1`),
+    /// `SET-DIFFERENCE`/`NSET-DIFFERENCE` (`2`), and `SUBSETP` (`3`) with strict ANSI
+    /// keyword, proper-list, and `:KEY`/`:TEST`/`:TEST-NOT` validation.
+    pub(crate) fn eval_list_set_op(
+        &mut self,
+        args: &[Value],
+        mode: u8,
+    ) -> Result<Value, crate::ControlSignal> {
+        if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Set operation requires 2 lists and optional keyword pairs",
+                Value::NIL,
+            ));
+        }
+        self.validate_keyword_args(&args[2..], &["KEY", "TEST", "TEST-NOT"])?;
+        let mut key_seen = false;
+        let mut key_fn: Option<Value> = None;
+        let mut test_fn: Option<(Value, bool)> = None;
+        for pair in args[2..].as_chunks::<2>().0 {
+            match self.designator_str(pair[0]).as_str() {
+                "KEY" if !key_seen => {
+                    key_seen = true;
+                    if !pair[1].is_nil() {
+                        key_fn = Some(self.resolve_callable(pair[1])?);
+                    }
+                }
+                "TEST" if test_fn.is_none() => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, false));
+                    }
+                }
+                "TEST-NOT" if test_fn.is_none() => {
+                    if !pair[1].is_nil() {
+                        test_fn = Some((self.resolve_callable(pair[1])?, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let elems1 = self
+            .heap
+            .list_to_vec(args[0])
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, args[0]))?;
+        let elems2 = self
+            .heap
+            .list_to_vec(args[1])
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, args[1]))?;
+        let mut keys1 = Vec::with_capacity(elems1.len());
+        for &e in &elems1 {
+            keys1.push(if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[e])?
+            } else {
+                e
+            });
+        }
+        let mut keys2 = Vec::with_capacity(elems2.len());
+        for &e in &elems2 {
+            keys2.push(if let Some(kf) = key_fn {
+                self.call_function_fast(kf, &[e])?
+            } else {
+                e
+            });
+        }
+        let matches = |vm: &mut Self, k1: Value, k2: Value| -> Result<bool, crate::ControlSignal> {
+            if let Some((tf, inv)) = test_fn {
+                let r = vm.call_function_fast(tf, &[k1, k2])?.is_truthy();
+                Ok(if inv { !r } else { r })
+            } else {
+                Ok(vm.values_eql(k1, k2))
+            }
+        };
+        let out = match mode {
+            0 => {
+                let mut res = Vec::new();
+                for (i, &e1) in elems1.iter().enumerate() {
+                    let k1 = keys1[i];
+                    let mut found = false;
+                    for &k2 in &keys2 {
+                        if matches(self, k1, k2)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        res.push(e1);
+                    }
+                }
+                res.extend(elems2);
+                self.clear_stale_mv();
+                self.heap.list(&res)
+            }
+            1 => {
+                let mut res = Vec::new();
+                for (i, &e1) in elems1.iter().enumerate() {
+                    let k1 = keys1[i];
+                    for &k2 in &keys2 {
+                        if matches(self, k1, k2)? {
+                            res.push(e1);
+                            break;
+                        }
+                    }
+                }
+                self.clear_stale_mv();
+                self.heap.list(&res)
+            }
+            2 => {
+                let mut res = Vec::new();
+                for (i, &e1) in elems1.iter().enumerate() {
+                    let k1 = keys1[i];
+                    let mut found = false;
+                    for &k2 in &keys2 {
+                        if matches(self, k1, k2)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        res.push(e1);
+                    }
+                }
+                self.clear_stale_mv();
+                self.heap.list(&res)
+            }
+            _ => {
+                for &k1 in &keys1 {
+                    let mut found = false;
+                    for &k2 in &keys2 {
+                        if matches(self, k1, k2)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        self.clear_stale_mv();
+                        return Ok(Value::NIL);
+                    }
+                }
+                self.clear_stale_mv();
+                Value::T
+            }
+        };
+        Ok(out)
     }
 
     fn eval_seq_remove_duplicates(

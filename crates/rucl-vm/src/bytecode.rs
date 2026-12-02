@@ -3283,7 +3283,7 @@ impl Vm {
                     args.push(self.try_eval_pure_const(arg, scope, macro_env, depth + 1)?);
                 }
                 let saved_mv = std::mem::take(&mut self.multiple_values);
-                let res = self.builtins[b_idx as usize].1(self, &args);
+                let res = self.invoke_builtin(b_idx, &args);
                 let mv_dirty = !self.multiple_values.is_empty();
                 self.multiple_values = saved_mv;
                 if mv_dirty {
@@ -8664,8 +8664,7 @@ impl Vm {
             }
             host_op::CALL_BUILTIN => {
                 self.clear_stale_mv();
-                let (_, f) = self.builtins[op_arg as usize];
-                f(self, args)
+                self.invoke_builtin(op_arg as u32, args)
             }
             host_op::CALL_BC => self.exec_bytecode_idx(op_arg as u32, args),
             host_op::CALL_INDIRECT => {
@@ -9562,8 +9561,7 @@ impl Vm {
         match fn_val.as_function() {
             Some((1, idx)) => {
                 self.clear_stale_mv();
-                let (_, f) = self.builtins[idx as usize];
-                f(self, args)
+                self.invoke_builtin(idx, args)
             }
             Some((2, idx)) => self.exec_bytecode_idx(idx, args),
             Some((0, idx)) => self.call_closure_fast(idx, args),
@@ -9571,8 +9569,7 @@ impl Vm {
                 crate::CachedDispatch::SinglePrimary(m_fn) => match m_fn.as_function() {
                     Some((1, idx)) => {
                         self.clear_stale_mv();
-                        let (_, f) = self.builtins[idx as usize];
-                        f(self, args)
+                        self.invoke_builtin(idx, args)
                     }
                     Some((2, idx)) => self.exec_bytecode_idx(idx, args),
                     Some((0, idx)) => self.call_closure_fast(idx, args),
@@ -10937,7 +10934,6 @@ impl Vm {
                             1 => {
                                 self.clear_stale_mv();
                                 let arg_start = fn_pos + 1;
-                                let (_, f) = self.builtins[idx as usize];
                                 let res = bc_try_call!(if self.debug_flags != 0 || idx == self.gc_builtin_idx {
                                     let args_copy = stack[arg_start..].to_vec();
                                     if self.debug_flags != 0 {
@@ -10957,7 +10953,7 @@ impl Vm {
                                         let tent = self.debug_call_enter(sym_opt, &args_copy);
                                         let r = match tent {
                                             Ok(t) => {
-                                                let out = f(self, &args_copy);
+                                                let out = self.invoke_builtin(idx, &args_copy);
                                                 self.debug_call_exit(sym_opt, t, &out);
                                                 out
                                             }
@@ -10984,7 +10980,7 @@ impl Vm {
                                             dyn_saves.iter().map(|(_, v, _)| *v).collect();
                                         self.active_bc_stacks.push(std::mem::take(stack));
                                         self.active_bc_stacks.push(dyn_vals);
-                                        let r = f(self, &args_copy);
+                                        let r = self.invoke_builtin(idx, &args_copy);
                                         if let Some(updated_dyn) = self.active_bc_stacks.pop() {
                                             for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn) {
                                                 slot.1 = nv;
@@ -10994,7 +10990,7 @@ impl Vm {
                                         r
                                     }
                                 } else {
-                                    f(self, &stack[arg_start..])
+                                    self.invoke_builtin(idx, &stack[arg_start..])
                                 });
                                 stack.truncate(fn_pos);
                                 stack.push(res);
@@ -11274,7 +11270,6 @@ impl Vm {
                                 1 => {
                                     // Zero-allocation native builtin call via stack slice!
                                     self.clear_stale_mv();
-                                    let (_, f) = self.builtins[idx as usize];
                                     let res = bc_try_call!(if self.debug_flags != 0 || idx == self.gc_builtin_idx {
                                         let args_copy = stack[start..].to_vec();
                                         if self.debug_flags != 0 {
@@ -11293,7 +11288,7 @@ impl Vm {
                                             let tent = self.debug_call_enter(Some(sym), &args_copy);
                                             let r = match tent {
                                                 Ok(t) => {
-                                                    let out = f(self, &args_copy);
+                                                    let out = self.invoke_builtin(idx, &args_copy);
                                                     self.debug_call_exit(Some(sym), t, &out);
                                                     out
                                                 }
@@ -11321,7 +11316,7 @@ impl Vm {
                                                 dyn_saves.iter().map(|(_, v, _)| *v).collect();
                                             self.active_bc_stacks.push(std::mem::take(stack));
                                             self.active_bc_stacks.push(dyn_vals);
-                                            let r = f(self, &args_copy);
+                                            let r = self.invoke_builtin(idx, &args_copy);
                                             if let Some(updated_dyn) = self.active_bc_stacks.pop() {
                                                 for (slot, nv) in dyn_saves.iter_mut().zip(updated_dyn)
                                                 {
@@ -11332,7 +11327,7 @@ impl Vm {
                                             r
                                         }
                                     } else {
-                                        f(self, &stack[start..])
+                                        self.invoke_builtin(idx, &stack[start..])
                                     });
                                     stack.truncate(start);
                                     stack.push(res);

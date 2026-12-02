@@ -2091,6 +2091,7 @@ impl Vm {
     fn def_builtin_anonymous(&mut self, func: crate::BuiltinFn) -> Value {
         let idx = self.builtins.len() as u32;
         self.builtins.push(("ANONYMOUS-BUILTIN", func));
+        self.builtin_arities.push((0, u8::MAX));
         Value::from_function(1, idx)
     }
 
