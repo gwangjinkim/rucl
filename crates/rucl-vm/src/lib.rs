@@ -10219,6 +10219,16 @@ impl Vm {
                 self.heap.conses.set_car(cid, new_val);
             }
             _ => {
+                if kind == 2
+                    && let Some(active_len) = self.heap.vector_active_len(seq)
+                    && idx >= active_len
+                {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Sequence index out of bounds in SETF ELT",
+                        site,
+                    ));
+                }
                 self.write_array_elem(seq, idx, new_val, site)?;
             }
         }
@@ -12192,8 +12202,28 @@ impl Vm {
     }
 
     #[inline]
+    pub(crate) fn is_internal_rucl_struct(&self, val: Value) -> bool {
+        if let Some((0, idx)) = val.as_vector()
+            && let Some(SpecializedVector::General(v)) = self.heap.vectors.get(idx as usize)
+            && let Some(first) = v.first()
+            && let Some(sr) = first.as_symbol_raw()
+        {
+            self.heap.symbols.is_keyword(SymbolId(sr))
+                && matches!(
+                    self.heap.symbols.name(SymbolId(sr)),
+                    "RUCL-READTABLE"
+                        | "RUCL-PPRINT-DISPATCH"
+                        | "RUCL-STREAM"
+                        | "RUCL-PATHNAME"
+                        | "RUCL-RANDOM-STATE"
+                )
+        } else {
+            false
+        }
+    }
+
     fn is_vector_or_str(&self, val: Value) -> bool {
-        if self.is_stream_value(val) || self.is_readtable_val(val) {
+        if self.is_stream_value(val) || self.is_internal_rucl_struct(val) {
             return false;
         }
         (val.as_vector().is_some() && self.heap.hash_table_id(val).is_none())
@@ -12453,6 +12483,34 @@ impl Vm {
                     && !self.is_wildcard_type(len_v)
                 {
                     return Ok(self.heap.get_int(len_v) == Some(s.chars().count() as i128));
+                }
+                Ok(true)
+            }
+            "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => {
+                if val.as_vector().is_none_or(|(sub, _)| sub != 5)
+                    || self.heap.vector_dimensions(val).is_some_and(|d| d.len() != 1)
+                {
+                    return Ok(false);
+                }
+                if head_name == "SIMPLE-BIT-VECTOR"
+                    && (self.heap.vector_fill_pointer(val).is_some()
+                        || self.heap.vector_adjustable(val)
+                        || val.as_vector().is_some_and(|(_, idx)| {
+                            self.heap
+                                .vector_meta
+                                .get(&idx)
+                                .is_some_and(|m| m.displaced_to.is_some())
+                        }))
+                {
+                    return Ok(false);
+                }
+                if let Some(&len_v) = args.first()
+                    && !self.is_wildcard_type(len_v)
+                {
+                    return Ok(self
+                        .heap
+                        .vector_total_size(val)
+                        .is_some_and(|n| self.heap.get_int(len_v) == Some(n as i128)));
                 }
                 Ok(true)
             }
@@ -19948,6 +20006,12 @@ impl Vm {
                 .list_to_vec(seq)
                 .map_err(|m| self.make_error("TYPE-ERROR", &m, seq));
         }
+        if self.is_stream_value(seq)
+            || self.is_internal_rucl_struct(seq)
+            || self.heap.hash_table_id(seq).is_some()
+        {
+            return Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq));
+        }
         if let Some(s) = self.heap.get_str(seq) {
             let active = self
                 .heap
@@ -19983,6 +20047,12 @@ impl Vm {
     /// Parse `(LIST | STRING | VECTOR | (VECTOR elem) ...)` into `(base_type, optional_elem_type)`.
     fn parse_seq_type_spec(&mut self, result_type: Value) -> (String, Option<String>) {
         let expanded = self.expand_type_spec(result_type).unwrap_or(result_type);
+        if expanded.as_symbol_raw().is_none()
+            && let Some(cid) = self.resolve_class_id(expanded)
+        {
+            let name_sym = self.classes[cid.0 as usize].name;
+            return (self.heap.symbols.name(name_sym).to_string(), None);
+        }
         if let Some(s_raw) = expanded.as_symbol_raw() {
             (self.heap.symbols.name(SymbolId(s_raw)).to_string(), None)
         } else if let Ok(parts) = self.heap.list_to_vec(expanded)
@@ -24191,7 +24261,7 @@ impl Vm {
             }
             vm.heap
                 .vector_pop(args[0])
-                .map_err(|m| vm.make_error("ERROR", &m, args[0]))
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))
         });
 
         // AI-Agent & World-Branching Primitives (`FORK-WORLD`, `ROLLBACK-WORLD`)
@@ -25987,6 +26057,41 @@ impl Vm {
             } else if vm.heap.get_str(seq).is_some() {
                 let s: String = elems.into_iter().filter_map(Value::as_char).collect();
                 Ok(vm.heap.alloc_mutable_string(s))
+            } else if let Some((sub, v_idx)) = seq.as_vector() {
+                if sub == 5 {
+                    let bits: Vec<u8> = elems
+                        .into_iter()
+                        .map(|v| u8::from(v.as_fixnum().unwrap_or(0) != 0))
+                        .collect();
+                    return Ok(vm.heap.alloc_bit_vector(bits, None, false));
+                }
+                match &vm.heap.vectors[v_idx as usize] {
+                    SpecializedVector::U8(_) => {
+                        let bytes: Vec<u8> = elems
+                            .into_iter()
+                            .map(|v| v.as_fixnum().unwrap_or(0) as u8)
+                            .collect();
+                        let idx = vm.heap.vectors.alloc(SpecializedVector::U8(bytes));
+                        Ok(Value::from_vector(sub, idx))
+                    }
+                    SpecializedVector::I32(_) => {
+                        let ints: Vec<i32> = elems
+                            .into_iter()
+                            .map(|v| v.as_fixnum().unwrap_or(0) as i32)
+                            .collect();
+                        let idx = vm.heap.vectors.alloc(SpecializedVector::I32(ints));
+                        Ok(Value::from_vector(sub, idx))
+                    }
+                    SpecializedVector::F64(_) => {
+                        let floats: Vec<f64> = elems
+                            .into_iter()
+                            .map(|v| vm.num_to_f64(v).unwrap_or(0.0))
+                            .collect();
+                        let idx = vm.heap.vectors.alloc(SpecializedVector::F64(floats));
+                        Ok(Value::from_vector(sub, idx))
+                    }
+                    _ => Ok(vm.heap.alloc_vector(elems)),
+                }
             } else {
                 Ok(vm.heap.alloc_vector(elems))
             }
