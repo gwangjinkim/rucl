@@ -4363,6 +4363,26 @@ impl Vm {
                     args[0],
                 ));
             }
+            if vm.stream_compound_kind(args[0]) == Some("BROADCAST")
+                && let Some((_, v_idx)) = args[0].as_vector()
+                && let rucl_core::SpecializedVector::General(items) =
+                    &vm.heap.vectors[v_idx as usize]
+            {
+                let sub = vm
+                    .heap
+                    .list_to_vec(items.get(2).copied().unwrap_or(Value::NIL))
+                    .unwrap_or_default();
+                if sub.is_empty() {
+                    if args[1].as_char().is_some() || vm.heap.get_str(args[1]).is_some() {
+                        return Ok(Value::from_fixnum(1));
+                    }
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected STRING or CHARACTER in FILE-STRING-LENGTH",
+                        args[1],
+                    ));
+                }
+            }
             if let Some(ch) = args[1].as_char() {
                 let mut buf = [0u8; 4];
                 return Ok(Value::from_fixnum(ch.encode_utf8(&mut buf).len() as i64));
@@ -4375,6 +4395,23 @@ impl Vm {
                 "Expected STRING or CHARACTER in FILE-STRING-LENGTH",
                 args[1],
             ))
+        });
+        self.def_builtin("STREAM-EXTERNAL-FORMAT", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "STREAM-EXTERNAL-FORMAT requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            if !vm.is_stream_value(args[0]) {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "STREAM-EXTERNAL-FORMAT expects a STREAM",
+                    args[0],
+                ));
+            }
+            Ok(vm.heap.symbols.intern(":DEFAULT"))
         });
         self.def_builtin("OPEN", Vm::eval_open);
         self.def_builtin("FILE-POSITION", Vm::eval_file_position);
@@ -5537,21 +5574,44 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let mut start = 0usize;
-            let mut end_arg: Option<usize> = None;
-            let mut radix: u32 = 10;
-            let mut junk_allowed = false;
+            vm.validate_keyword_args(&args[1..], &["START", "END", "RADIX", "JUNK-ALLOWED"])?;
+            let mut start: Option<usize> = None;
+            let mut end_arg: Option<Option<usize>> = None;
+            let mut radix: Option<u32> = None;
+            let mut junk_allowed: Option<bool> = None;
             for pair in args[1..].as_chunks::<2>().0 {
                 match vm.designator_str(pair[0]).as_str() {
-                    "START" => start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize,
-                    "END" if !pair[1].is_nil() => {
-                        end_arg = Some(pair[1].as_fixnum().unwrap_or(i64::MAX).max(0) as usize);
+                    "START" => {
+                        if start.is_none() {
+                            start = Some(pair[1].as_fixnum().unwrap_or(0).max(0) as usize);
+                        }
                     }
-                    "RADIX" => radix = pair[1].as_fixnum().unwrap_or(10).clamp(2, 36) as u32,
-                    "JUNK-ALLOWED" => junk_allowed = !pair[1].is_nil(),
+                    "END" => {
+                        if end_arg.is_none() {
+                            end_arg = Some(if pair[1].is_nil() {
+                                None
+                            } else {
+                                Some(pair[1].as_fixnum().unwrap_or(i64::MAX).max(0) as usize)
+                            });
+                        }
+                    }
+                    "RADIX" => {
+                        if radix.is_none() {
+                            radix = Some(pair[1].as_fixnum().unwrap_or(10).clamp(2, 36) as u32);
+                        }
+                    }
+                    "JUNK-ALLOWED" => {
+                        if junk_allowed.is_none() {
+                            junk_allowed = Some(!pair[1].is_nil());
+                        }
+                    }
                     _ => {}
                 }
             }
+            let start = start.unwrap_or(0);
+            let end_arg = end_arg.flatten();
+            let radix = radix.unwrap_or(10);
+            let junk_allowed = junk_allowed.unwrap_or(false);
 
             let not_displaced = args[0].as_vector().is_none_or(|(_, idx)| {
                 vm.heap
@@ -9551,6 +9611,10 @@ impl Vm {
         if want_list {
             Ok(self.heap.list(&matched))
         } else {
+            for &sym_val in &matched {
+                let line = format!("{}\n", self.heap.prin1(sym_val));
+                self.write_str_to_stream(None, &line);
+            }
             Ok(Value::NIL)
         }
     }

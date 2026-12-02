@@ -16,8 +16,8 @@ fn phase1_tail_recursion_emits_tail_call_self_and_runs_deep() {
                    (if (<= n 0)
                        acc
                        (sum-tail-let (- n step) (+ acc n)))))
-               (list (disassemble #'sum-tail)
-                     (disassemble #'sum-tail-let)
+               (list (with-output-to-string (*standard-output*) (disassemble #'sum-tail))
+                     (with-output-to-string (*standard-output*) (disassemble #'sum-tail-let))
                      (sum-tail 200000 0)
                      (sum-tail-let 50000 0)))",
         )
@@ -68,7 +68,7 @@ fn phase1_loop_superinstructions_and_semantic_edge_cases() {
                          (cond ((< i 2) (setq s (+ s 10)))
                                (t (setq s (+ s i))))
                          (setq s (+ s (- i 1)))))))
-               (list (disassemble #'sum-loop)
+               (list (with-output-to-string (*standard-output*) (disassemble #'sum-loop))
                      (sum-loop 200000)
                      (sum-loop 0)
                      (sum-loop -5)
@@ -690,8 +690,8 @@ fn p25_subseq_jit_strings_lists_and_vectors() {
                      (incf acc (length (subseq s 1 5)))
                      (incf acc (length (subseq sh 2 5)))
                      (incf acc (length (subseq s 3))))))
-               (list (disassemble #'p25-subseq3)
-                     (disassemble #'p25-subseq2)
+               (list (with-output-to-string (*standard-output*) (disassemble #'p25-subseq3))
+                     (with-output-to-string (*standard-output*) (disassemble #'p25-subseq2))
                      (compiled-function-p #'p25-subseq3)
                      (compiled-function-p #'p25-subseq2)
                      (compiled-function-p #'p25-subseq-loop)
@@ -752,9 +752,9 @@ fn p26_nreverse_reverse_copy_list_jit() {
                       (dot (cons 10 (cons 20 30)))
                       (dot-cp (p26-copy dot)))
                  (rplaca dot-cp 99)
-                 (list (disassemble #'p26-nrev)
-                       (disassemble #'p26-rev)
-                       (disassemble #'p26-copy)
+                 (list (with-output-to-string (*standard-output*) (disassemble #'p26-nrev))
+                       (with-output-to-string (*standard-output*) (disassemble #'p26-rev))
+                       (with-output-to-string (*standard-output*) (disassemble #'p26-copy))
                        (compiled-function-p #'p26-nrev)
                        (compiled-function-p #'p26-rev)
                        (compiled-function-p #'p26-copy)
@@ -804,7 +804,7 @@ fn p27_assoc_opcode_and_jit() {
                  (setf sb-ext:*evaluator-mode* :compile)
                  (defun p27-assoc-lookup (k al)
                    (assoc k al))
-                 (let ((dis (disassemble #'p27-assoc-lookup))
+                 (let ((dis (with-output-to-string (*standard-output*) (disassemble #'p27-assoc-lookup)))
                        (al (list nil '(a . 1) '(42 . :forty-two) (cons 1.5d0 :flt) '(b . 2))))
                    (list
                     dis
@@ -842,7 +842,7 @@ fn p28_logbitp_opcode_and_jit() {
                  (defun p28-bit-branch (pos n)
                    (if (logbitp pos n) :set :clear))
                  (list
-                  (disassemble #'p28-bitp)
+                  (with-output-to-string (*standard-output*) (disassemble #'p28-bitp))
                   (p28-bitp 0 5)
                   (p28-bitp 1 5)
                   (p28-bitp 2 5)
@@ -920,7 +920,7 @@ fn p30_first_second_third_and_labels_inline_jit() {
                  (list (p30-cxr-step '(10 20 30))
                        (p30-labels-dfs #b0110 '((1 2 3)))
                        (with-output-to-string (*standard-output*)
-                         (disassemble 'p30-cxr-step))))"#,
+                         (with-output-to-string (*standard-output*) (disassemble 'p30-cxr-step)))))"#,
         )
         .expect("cxr + labels inline test");
     let items = vm.heap.list_to_vec(res).expect("list");
@@ -960,7 +960,7 @@ fn p31_jit_get_global_member2_and_const_cons() {
         assert!(matches!(tier.as_fixnum(), Some(1 | 2)));
     }
     let dis_val = vm
-        .eval_str("(disassemble 'test-member-and-global)")
+        .eval_str("(with-output-to-string (*standard-output*) (disassemble 'test-member-and-global))")
         .expect("disassemble");
     let dis = vm.heap.get_str(dis_val).expect("disassemble string");
     assert!(
@@ -1109,8 +1109,8 @@ fn clos_reader_inline_and_setf_direct_emission() {
                                (svref v 1)
                                (direct-setf-gh ht 'k 99)
                                (gethash 'k ht)
-                               (not (search "TrimLocals" (disassemble 'direct-setf-sv)))
-                               (not (search "TrimLocals" (disassemble 'direct-setf-gh)))))))))"#,
+                               (not (search "TrimLocals" (with-output-to-string (*standard-output*) (disassemble 'direct-setf-sv))))
+                               (not (search "TrimLocals" (with-output-to-string (*standard-output*) (disassemble 'direct-setf-gh))))))))))"#,
         )
         .unwrap();
     assert_eq!(
