@@ -573,6 +573,7 @@ pub(crate) enum SpecialOp {
     RestartCase,
     RestartBind,
     WithSimpleRestart,
+    WithConditionRestarts,
     Loop,
     Do,
     DoStar,
@@ -664,6 +665,7 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "RESTART-CASE" => SpecialOp::RestartCase,
         "RESTART-BIND" => SpecialOp::RestartBind,
         "WITH-SIMPLE-RESTART" => SpecialOp::WithSimpleRestart,
+        "WITH-CONDITION-RESTARTS" => SpecialOp::WithConditionRestarts,
         "LOOP" => SpecialOp::Loop,
         "DO" => SpecialOp::Do,
         "DO*" => SpecialOp::DoStar,
@@ -5026,6 +5028,9 @@ impl Vm {
             Some(SpecialOp::RestartCase) => self.eval_restart_case(tail, env, form),
             Some(SpecialOp::RestartBind) => self.eval_restart_bind(tail, env, form),
             Some(SpecialOp::WithSimpleRestart) => self.eval_with_simple_restart(tail, env, form),
+            Some(SpecialOp::WithConditionRestarts) => {
+                self.eval_with_condition_restarts(tail, env, form)
+            }
             Some(SpecialOp::Loop) => self.eval_loop(tail, env, form),
             Some(SpecialOp::Do | SpecialOp::DoStar) => {
                 let is_star = op_kind == Some(SpecialOp::DoStar);
@@ -5110,39 +5115,98 @@ impl Vm {
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let (var_sym, list_expr, result_form, body) = self.unpack_loop_header(tail, form)?;
-        let list_val = self.eval(list_expr, env)?;
-        let saved_vars_len = env.vars.len();
-        let cell = Rc::new(RefCell::new(Value::NIL));
-        env.vars.push((var_sym, Rc::clone(&cell)));
+        let list_val = match self.eval(list_expr, env) {
+            Ok(v) => v,
+            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => return Ok(value),
+            Err(other) => return Err(other),
+        };
+        let body_forms = self
+            .heap
+            .list_to_vec(body)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let mut decl_end = 0usize;
+        while decl_end < body_forms.len() {
+            if let Some(cid) = body_forms[decl_end].as_cons()
+                && let Some(sr) = self.heap.conses.car(cid).as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "DECLARE"
+            {
+                decl_end += 1;
+            } else {
+                break;
+            }
+        }
+        let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
+        let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
+        let mut sub_env = env.clone();
+        let saved_specials_len = sub_env.local_specials.len();
+        let mut dynamic_restores = Vec::new();
+        for &sp in &body_specials {
+            if sp != var_sym {
+                sub_env.local_specials.push((sp, sub_env.vars.len()));
+            }
+        }
+        let is_special = body_specials.contains(&var_sym)
+            || self.heap.symbols.get(var_sym).is_special;
+        let cell = if is_special {
+            self.bind_var_respecting_special(
+                var_sym,
+                Value::NIL,
+                &body_specials,
+                &mut sub_env,
+                &mut dynamic_restores,
+            );
+            None
+        } else {
+            let c = Rc::new(RefCell::new(Value::NIL));
+            sub_env.vars.push((var_sym, Rc::clone(&c)));
+            Some(c)
+        };
         let mut cur = list_val;
         while let Some(cid) = cur.as_cons() {
             let item = self.heap.conses.car(cid);
             let next = self.heap.conses.cdr(cid);
-            *cell.borrow_mut() = item;
-            match self.eval_progn(body, env) {
+            if let Some(ref c) = cell {
+                *c.borrow_mut() = item;
+            } else {
+                self.heap.symbols.get_mut(var_sym).value = item;
+            }
+            match self.eval_tagbody(tagbody_tail, &mut sub_env, form) {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                    env.vars.truncate(saved_vars_len);
+                    sub_env.local_specials.truncate(saved_specials_len);
+                    self.restore_dynamic_vars(dynamic_restores);
                     return Ok(value);
                 }
                 Err(other) => {
-                    env.vars.truncate(saved_vars_len);
+                    sub_env.local_specials.truncate(saved_specials_len);
+                    self.restore_dynamic_vars(dynamic_restores);
                     return Err(other);
                 }
             }
             cur = next;
         }
         if !cur.is_nil() {
-            env.vars.truncate(saved_vars_len);
+            sub_env.local_specials.truncate(saved_specials_len);
+            self.restore_dynamic_vars(dynamic_restores);
             return Err(self.make_error("TYPE-ERROR", "Expected proper list", list_val));
         }
-        *cell.borrow_mut() = Value::NIL;
-        let res = if let Some(rf) = result_form {
-            self.eval(rf, env)
+        if let Some(ref c) = cell {
+            *c.borrow_mut() = Value::NIL;
         } else {
+            self.heap.symbols.get_mut(var_sym).value = Value::NIL;
+        }
+        let res = if let Some(rf) = result_form {
+            match self.eval(rf, &mut sub_env) {
+                Ok(v) => Ok(v),
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => Ok(value),
+                Err(other) => Err(other),
+            }
+        } else {
+            self.multiple_values.clear();
             Ok(Value::NIL)
         };
-        env.vars.truncate(saved_vars_len);
+        sub_env.local_specials.truncate(saved_specials_len);
+        self.restore_dynamic_vars(dynamic_restores);
         res
     }
 
@@ -5179,9 +5243,13 @@ impl Vm {
         let mut sub_env = env.clone();
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
+        for &sp in &body_specials {
+            if sp != var_sym {
+                sub_env.local_specials.push((sp, sub_env.vars.len()));
+            }
+        }
         let is_special = body_specials.contains(&var_sym)
-            || self.heap.symbols.get(var_sym).is_special
-            || env.is_locally_special(var_sym);
+            || self.heap.symbols.get(var_sym).is_special;
         let cell = if is_special {
             self.bind_var_respecting_special(
                 var_sym,
@@ -7886,6 +7954,60 @@ impl Vm {
             }
             other => other,
         }
+    }
+
+    fn eval_with_condition_restarts(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        if args.len() < 2 {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "WITH-CONDITION-RESTARTS requires condition-form and restarts-form",
+                form,
+            ));
+        }
+        let cond_val = self.eval(args[0], env)?;
+        let restarts_val = self.eval(args[1], env)?;
+        let restart_list = self
+            .heap
+            .list_to_vec(restarts_val)
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, restarts_val))?;
+        let mut target_ids = Vec::with_capacity(restart_list.len());
+        for rv in restart_list {
+            let Some((cid, idx)) = rv.as_instance() else {
+                return Err(self.make_error("TYPE-ERROR", "Expected RESTART", rv));
+            };
+            if cid != self.restart_class_id {
+                return Err(self.make_error("TYPE-ERROR", "Expected RESTART", rv));
+            }
+            if let Some(rid) = self.heap.instances[idx as usize]
+                .first()
+                .and_then(|v| v.as_fixnum())
+            {
+                target_ids.push(rid as u64);
+            }
+        }
+        let mut pushed_indices = Vec::new();
+        for (i, r) in self.restart_stack.iter_mut().enumerate() {
+            if target_ids.contains(&r.id) {
+                r.associated_conditions.push(cond_val);
+                pushed_indices.push(i);
+            }
+        }
+        let res = self.eval_body(&args[2..], env);
+        for i in pushed_indices {
+            if let Some(r) = self.restart_stack.get_mut(i) {
+                r.associated_conditions.pop();
+            }
+        }
+        res
     }
 
     fn eval_loop(
@@ -16250,6 +16372,19 @@ impl Vm {
             &[]
         };
         let body = &args[2..];
+        let mut decl_end = 0usize;
+        while decl_end < body.len() {
+            if let Some(cid) = body[decl_end].as_cons()
+                && let Some(sr) = self.heap.conses.car(cid).as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "DECLARE"
+            {
+                decl_end += 1;
+            } else {
+                break;
+            }
+        }
+        let body_specials = self.collect_declared_specials(&body[..decl_end]);
+        let tagbody_tail = self.heap.list(&body[decl_end..]);
 
         // Parse `(var init-form [step-form])`
         let mut specs: Vec<(SymbolId, Value, Option<Value>)> =
@@ -16270,56 +16405,144 @@ impl Vm {
         }
 
         let mut loop_env = env.clone();
+        let mut dynamic_restores = Vec::new();
+        let bound_syms: Vec<SymbolId> = specs.iter().map(|&(s, _, _)| s).collect();
         if is_star {
             for &(sym, init, _) in &specs {
-                let v = self.eval(init, &mut loop_env)?;
-                loop_env.bind_var(sym, v);
+                let v = match self.eval(init, &mut loop_env) {
+                    Ok(v) => v,
+                    Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                        self.restore_dynamic_vars(dynamic_restores);
+                        return Ok(value);
+                    }
+                    Err(e) => {
+                        self.restore_dynamic_vars(dynamic_restores);
+                        return Err(e);
+                    }
+                };
+                self.bind_var_respecting_special(
+                    sym,
+                    v,
+                    &body_specials,
+                    &mut loop_env,
+                    &mut dynamic_restores,
+                );
             }
         } else {
             let mut inits = Vec::with_capacity(specs.len());
             for &(sym, init, _) in &specs {
-                inits.push((sym, self.eval(init, env)?));
+                let v = match self.eval(init, env) {
+                    Ok(v) => v,
+                    Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                        self.restore_dynamic_vars(dynamic_restores);
+                        return Ok(value);
+                    }
+                    Err(e) => {
+                        self.restore_dynamic_vars(dynamic_restores);
+                        return Err(e);
+                    }
+                };
+                inits.push((sym, v));
             }
             for (sym, v) in inits {
-                loop_env.bind_var(sym, v);
+                self.bind_var_respecting_special(
+                    sym,
+                    v,
+                    &body_specials,
+                    &mut loop_env,
+                    &mut dynamic_restores,
+                );
             }
         }
+        for &sp in &body_specials {
+            if !bound_syms.contains(&sp) {
+                loop_env.local_specials.push((sp, loop_env.vars.len()));
+            }
+        }
+        let set_do_var = |vm: &mut Self, lenv: &mut LexicalEnv, sym: SymbolId, val: Value| {
+            let is_sp = body_specials.contains(&sym) || vm.heap.symbols.get(sym).is_special;
+            if is_sp {
+                vm.heap.symbols.get_mut(sym).value = val;
+            } else {
+                lenv.set_var(sym, val);
+            }
+        };
 
-        loop {
-            self.tick_fuel(form)?;
-            if self.eval(end_test, &mut loop_env)?.is_truthy() {
-                return if result_forms.is_empty() {
+        let loop_res = loop {
+            if let Err(e) = self.tick_fuel(form) {
+                break Err(e);
+            }
+            let test_val = match self.eval(end_test, &mut loop_env) {
+                Ok(v) => v,
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => break Ok(value),
+                Err(e) => break Err(e),
+            };
+            if test_val.is_truthy() {
+                break if result_forms.is_empty() {
                     Ok(Value::NIL)
                 } else {
-                    self.eval_body(result_forms, &mut loop_env)
+                    match self.eval_body(result_forms, &mut loop_env) {
+                        Ok(v) => Ok(v),
+                        Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => Ok(value),
+                        Err(e) => Err(e),
+                    }
                 };
             }
-            match self.eval_body(body, &mut loop_env) {
+            match self.eval_tagbody(tagbody_tail, &mut loop_env, form) {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
-                    return Ok(value);
+                    break Ok(value);
                 }
-                Err(other) => return Err(other),
+                Err(other) => break Err(other),
             }
             if is_star {
+                let mut early = None;
                 for &(sym, _, step_opt) in &specs {
                     if let Some(step) = step_opt {
-                        let next_v = self.eval(step, &mut loop_env)?;
-                        loop_env.set_var(sym, next_v);
+                        match self.eval(step, &mut loop_env) {
+                            Ok(next_v) => set_do_var(self, &mut loop_env, sym, next_v),
+                            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                                early = Some(Ok(value));
+                                break;
+                            }
+                            Err(e) => {
+                                early = Some(Err(e));
+                                break;
+                            }
+                        }
                     }
+                }
+                if let Some(r) = early {
+                    break r;
                 }
             } else {
                 let mut steps = Vec::new();
+                let mut early = None;
                 for &(sym, _, step_opt) in &specs {
                     if let Some(step) = step_opt {
-                        steps.push((sym, self.eval(step, &mut loop_env)?));
+                        match self.eval(step, &mut loop_env) {
+                            Ok(v) => steps.push((sym, v)),
+                            Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                                early = Some(Ok(value));
+                                break;
+                            }
+                            Err(e) => {
+                                early = Some(Err(e));
+                                break;
+                            }
+                        }
                     }
                 }
+                if let Some(r) = early {
+                    break r;
+                }
                 for (sym, next_v) in steps {
-                    loop_env.set_var(sym, next_v);
+                    set_do_var(self, &mut loop_env, sym, next_v);
                 }
             }
-        }
+        };
+        self.restore_dynamic_vars(dynamic_restores);
+        loop_res
     }
 
     fn designator_str(&self, val: Value) -> String {
@@ -22355,26 +22578,34 @@ impl Vm {
                 stream_opt = Some(s);
                 kw_start = 2;
             }
-            let mut start = 0usize;
-            let mut end_opt: Option<usize> = None;
-            for pair in args.get(kw_start..).unwrap_or(&[]).chunks(2) {
-                if pair.len() == 2 {
-                    match vm.designator_str(pair[0]).as_str() {
-                        "START" => {
-                            start = pair[1].as_fixnum().unwrap_or(0).max(0) as usize;
-                        }
-                        "END" if !pair[1].is_nil() => {
-                            end_opt = pair[1].as_fixnum().map(|n| n.max(0) as usize);
-                        }
-                        _ => {}
+            let kw_slice = args.get(kw_start..).unwrap_or(&[]);
+            if !kw_slice.len().is_multiple_of(2) {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Odd number of keyword arguments to WRITE-STRING/WRITE-LINE",
+                    Value::NIL,
+                ));
+            }
+            vm.validate_keyword_args(kw_slice, &["START", "END"])?;
+            let mut start_seen = false;
+            let mut start_val: Option<Value> = None;
+            let mut end_seen = false;
+            let mut end_val: Option<Value> = None;
+            for pair in kw_slice.as_chunks::<2>().0 {
+                match vm.designator_str(pair[0]).as_str() {
+                    "START" if !start_seen => {
+                        start_seen = true;
+                        start_val = Some(pair[1]);
                     }
+                    "END" if !end_seen => {
+                        end_seen = true;
+                        end_val = Some(pair[1]);
+                    }
+                    _ => {}
                 }
             }
             let chars: Vec<char> = raw.chars().collect();
-            let s_idx = start.min(chars.len());
-            let e_idx = end_opt
-                .map_or(chars.len(), |e| e.min(chars.len()))
-                .max(s_idx);
+            let (s_idx, e_idx) = vm.parse_seq_bounds(chars.len(), start_val, end_val, str_val)?;
             let mut piece: String = chars[s_idx..e_idx].iter().collect();
             if NEWLINE {
                 piece.push('\n');

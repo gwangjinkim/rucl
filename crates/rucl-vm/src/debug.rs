@@ -1605,7 +1605,18 @@ impl Vm {
         });
 
         self.def_builtin("INVOKE-DEBUGGER", |vm, args| {
-            let cond = args.first().copied().unwrap_or(Value::NIL);
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "INVOKE-DEBUGGER requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let cond = args[0];
+            let cond_sym = vm.heap.symbols.intern_cl("CONDITION");
+            if !vm.check_typep(cond, cond_sym)? {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a CONDITION", cond));
+            }
             let msg = vm
                 .format_condition_str(cond)
                 .unwrap_or_else(|| vm.heap.princ(cond));
