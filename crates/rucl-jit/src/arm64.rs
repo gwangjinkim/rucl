@@ -334,6 +334,16 @@ mod enc {
     }
 
     #[inline]
+    pub fn add_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+        0x8b00_0000 | (u32::from(rm) << 16) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn sub_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+        0xcb00_0000 | (u32::from(rm) << 16) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
     pub fn neg_reg(rd: u8, rm: u8) -> u32 {
         0xcb00_03e0 | (u32::from(rm) << 16) | u32::from(rd)
     }
@@ -924,6 +934,12 @@ mod enc {
     #[inline]
     pub fn ldp_base(rt1: u8, rt2: u8, rn: u8, byte_off: u16) -> u32 {
         let imm7 = u32::from((byte_off >> 3) & 0x7f);
+        0xa940_0000 | (imm7 << 15) | (u32::from(rt2) << 10) | (u32::from(rn) << 5) | u32::from(rt1)
+    }
+
+    #[inline]
+    pub fn ldp_base_signed(rt1: u8, rt2: u8, rn: u8, byte_off: i16) -> u32 {
+        let imm7 = ((byte_off >> 3) as u32) & 0x7f;
         0xa940_0000 | (imm7 << 15) | (u32::from(rt2) << 10) | (u32::from(rn) << 5) | u32::from(rt1)
     }
 
@@ -3218,13 +3234,17 @@ impl Arm64Assembler {
         let even_start = self.here();
         self.code[br_even_start] = enc::tbz(9, 3, (even_start - br_even_start) as i32);
 
-        // Runtime-guarded Exact IEEE-754 Dyadic Associativity Fast Path:
-        // If `acc == +0.0`, `count < 2^28`, both `d0` and `d1` have >= 38 trailing zero mantissa bits
-        // (`(bits << 26) == 0`), and `exp(d0), exp(d1) in [1020, 1026]` (`0.125 <= |d| < 16.0`),
-        // then every partial sum fits in <= 49 significand bits (< 53 bits -> ZERO rounding error!).
-        // Therefore 4-way NEON `FADD.2D` reduction (16 iterations per loop step) is mathematically
-        // bit-for-bit identical to the sequential IEEE-754 loop. Any non-dyadic input (e.g. `0.1d0`)
-        // falls straight through to the exact sequential `loop2` below.
+        // Runtime-guarded Exact IEEE-754 Fast Path to 4-way NEON `FADD.2D`:
+        // Preconditions common to both guards: `acc == +0.0` and `count = (n - i) < 2^28`.
+        // Guard A (Exact Dyadic Mantissas): both `d0` and `d1` have >= 38 trailing zero mantissa
+        //   bits and `exp in [1020, 1026]` -> every partial sum has 0 rounding error.
+        // Guard B (Binade-Induction Theorem): `s = fl(d0 + d1)` is a positive power of 2 with
+        //   `0 < d0, d1 < s`, 4 sequential warmup pairs yield `acc_4 == 4*s`, and for every
+        //   binade `p = 2..floor(log2(pairs-1))` both endpoints `k_lo = 2^p` and
+        //   `k_hi = min(2^(p+1)-1, pairs-1)` satisfy `fl(fl(k*s + d0) + d1) == (k+1)*s`.
+        //   Because `p < 28 < 52`, `s` is a multiple of `2^25 * ulp(2^p * s)`, so every `k`
+        //   inside binade `p` has the exact same rounding bits as `k_lo` (and `k_hi` checks
+        //   the binade transition), proving `acc_k == k*s` bit-for-bit for ALL `k in 4..pairs`!
         self.emit(enc::fmov_x_from_d(14, d_acc));
         let br_seq_acc = self.here();
         self.emit(0); // cbnz x14, seq_loop
@@ -3232,26 +3252,132 @@ impl Arm64Assembler {
         self.emit(enc::lsr_imm(15, 15, 31)); // count >= 2^28?
         let br_seq_cnt = self.here();
         self.emit(0); // cbnz x15, seq_loop
+
+        // Guard A: Exact Dyadic Mantissas -> jump directly to neon_entry; otherwise try Guard B
         self.emit(enc::fmov_x_from_d(12, 0)); // d0 bits
         self.emit(enc::fmov_x_from_d(13, 1)); // d1 bits
         self.emit(enc::orr_reg(15, 12, 13));
         self.emit(enc::lsl_imm(15, 15, 26)); // lower 38 bits must be 0
-        let br_seq_frac = self.here();
-        self.emit(0); // cbnz x15, seq_loop
+        let br_try_b_frac = self.here();
+        self.emit(0); // cbnz x15, binade_check
         self.emit(enc::lsr_imm(15, 12, 52));
         self.emit(enc::and_imm_0x7ff(15, 15));
         self.emit(enc::sub_x_imm12(15, 15, 1020));
         self.emit(enc::cmp_imm12(15, 6));
-        let br_seq_e0 = self.here();
-        self.emit(0); // b.hi seq_loop
+        let br_try_b_e0 = self.here();
+        self.emit(0); // b.hi binade_check
         self.emit(enc::lsr_imm(15, 13, 52));
         self.emit(enc::and_imm_0x7ff(15, 15));
         self.emit(enc::sub_x_imm12(15, 15, 1020));
         self.emit(enc::cmp_imm12(15, 6));
-        let br_seq_e1 = self.here();
-        self.emit(0); // b.hi seq_loop
+        let br_try_b_e1 = self.here();
+        self.emit(0); // b.hi binade_check
+        let br_dyadic_ok = self.here();
+        self.emit(0); // b neon_entry
+
+        // Guard B: O(log pairs) Binade-Induction Exactness Proof
+        let binade_check = self.here();
+        self.code[br_try_b_frac] = enc::cbnz(15, (binade_check - br_try_b_frac) as i32);
+        self.code[br_try_b_e0] = enc::b_cond_off(Cond::Hi, (binade_check - br_try_b_e0) as i32);
+        self.code[br_try_b_e1] = enc::b_cond_off(Cond::Hi, (binade_check - br_try_b_e1) as i32);
+        let mut br_binade_fail: Vec<(usize, Cond)> = Vec::new();
+        let mut br_binade_cbnz: Vec<(usize, u8)> = Vec::new();
+
+        // Need pairs >= 16 so warmup (4) + at least 1 NEON chunk (8) is worthwhile
+        self.emit(enc::subs_reg(11, 10, 9));
+        self.emit(enc::asr_imm(11, 11, 4)); // x11 = pairs = (n - i) / 2
+        self.emit(enc::cmp_imm12(11, 16));
+        br_binade_fail.push((self.here(), Cond::Lo));
+        self.emit(0);
+
+        // s = fl(d0 + d1) must be positive finite exact power of 2 with exp in [823, 1223]
+        self.emit(enc::fadd_d(2, 0, 1)); // d2 = s
+        self.emit(enc::fmov_x_from_d(12, 2));
+        self.emit(enc::lsl_imm(15, 12, 12)); // mantissa bits must be 0
+        br_binade_cbnz.push((self.here(), 15));
+        self.emit(0);
+        self.emit(enc::lsr_imm(15, 12, 52)); // sign|exp; sign=1 => >= 2048 => fails cmp 400
+        self.emit(enc::sub_x_imm12(15, 15, 823));
+        self.emit(enc::cmp_imm12(15, 400));
+        br_binade_fail.push((self.here(), Cond::Hi));
+        self.emit(0);
+
+        // Require 0.0 < d0 < s and 0.0 < d1 < s (NaN rejected by both B.LE and B.HS!)
+        self.emit(enc::fcmp_d_zero(0));
+        br_binade_fail.push((self.here(), Cond::Le));
+        self.emit(0);
+        self.emit(enc::fcmp_d(0, 2));
+        br_binade_fail.push((self.here(), Cond::Hs));
+        self.emit(0);
+        self.emit(enc::fcmp_d_zero(1));
+        br_binade_fail.push((self.here(), Cond::Le));
+        self.emit(0);
+        self.emit(enc::fcmp_d(1, 2));
+        br_binade_fail.push((self.here(), Cond::Hs));
+        self.emit(0);
+
+        // Execute 4 exact sequential warmup pairs directly into d_acc and advance i += 8 (+64 tagged)
+        for _ in 0..4 {
+            self.emit(enc::fadd_d(d_acc, d_acc, 0));
+            self.emit(enc::fadd_d(d_acc, d_acc, 1));
+        }
+        self.emit(enc::add_x_imm12(9, 9, 64));
+
+        // Verify bit-exact acc_4 == 4.0 * s (if not, seq_loop seamlessly finishes from i+8!)
+        self.emit(enc::fadd_d(4, 2, 2)); // 2*s
+        self.emit(enc::fadd_d(4, 4, 4)); // 4*s
+        self.emit(enc::fmov_x_from_d(14, d_acc));
+        self.emit(enc::fmov_x_from_d(15, 4));
+        self.emit(enc::cmp_reg(14, 15));
+        br_binade_fail.push((self.here(), Cond::Ne));
+        self.emit(0);
+
+        // Verify binade endpoints k_lo = 2^p and k_hi = min(2^(p+1)-1, pairs-1) for p >= 2
+        self.emit(enc::movz(12, 4, 0)); // k_lo = 4
+        self.emit(enc::sub_x_imm12(13, 11, 1)); // max_k = pairs - 1
+        let binade_loop = self.here();
+        // Check k_lo
+        self.emit(enc::scvtf_d_from_x(4, 12));
+        self.emit(enc::fmul_d(4, 4, 2)); // d4 = k_lo * s
+        self.emit(enc::fadd_d(5, 4, 0));
+        self.emit(enc::fadd_d(5, 5, 1)); // d5 = ((k_lo*s) + d0) + d1
+        self.emit(enc::fadd_d(6, 4, 2)); // d6 = (k_lo + 1) * s
+        self.emit(enc::fmov_x_from_d(14, 5));
+        self.emit(enc::fmov_x_from_d(15, 6));
+        self.emit(enc::cmp_reg(14, 15));
+        br_binade_fail.push((self.here(), Cond::Ne));
+        self.emit(0);
+        // k_hi = min(2 * k_lo - 1, pairs - 1)
+        self.emit(enc::lsl_imm(16, 12, 1));
+        self.emit(enc::sub_x_imm12(16, 16, 1));
+        self.emit(enc::cmp_reg(16, 13));
+        let br_khi_ok = self.here();
+        self.emit(0); // b.ls khi_ready
+        self.emit(enc::mov_reg(16, 13));
+        let khi_ready = self.here();
+        self.code[br_khi_ok] = enc::b_cond_off(Cond::Ls, (khi_ready - br_khi_ok) as i32);
+        // Check k_hi
+        self.emit(enc::scvtf_d_from_x(4, 16));
+        self.emit(enc::fmul_d(4, 4, 2)); // d4 = k_hi * s
+        self.emit(enc::fadd_d(5, 4, 0));
+        self.emit(enc::fadd_d(5, 5, 1));
+        self.emit(enc::fadd_d(6, 4, 2)); // d6 = (k_hi + 1) * s
+        self.emit(enc::fmov_x_from_d(14, 5));
+        self.emit(enc::fmov_x_from_d(15, 6));
+        self.emit(enc::cmp_reg(14, 15));
+        br_binade_fail.push((self.here(), Cond::Ne));
+        self.emit(0);
+        // Next binade: k_lo <<= 1; loop while k_lo < pairs
+        self.emit(enc::lsl_imm(12, 12, 1));
+        self.emit(enc::cmp_reg(12, 11));
+        self.emit(enc::b_cond_off(
+            Cond::Lo,
+            binade_loop.wrapping_sub(self.here()) as i32,
+        ));
 
         // 4-way NEON `FADD.2D` loop: 8 pairs = 16 iterations (`+128` tagged fixnum) per cycle!
+        let neon_entry = self.here();
+        self.code[br_dyadic_ok] = enc::b_off((neon_entry - br_dyadic_ok) as i32);
         self.emit(enc::sub_x_imm12(11, 10, 120));
         self.emit(enc::cmp_reg(9, 11));
         let br_seq_short = self.here();
@@ -3282,42 +3408,44 @@ impl Arm64Assembler {
         self.emit(enc::faddp_d(4, 4));
         self.emit(enc::fadd_d(d_acc, d_acc, 4));
 
-        // Exact sequential 2x-unrolled loop (also drains 0..15 remaining iterations after NEON!)
+        // Exact sequential loop (also drains 0..15 remaining iterations after NEON!)
         let seq_loop = self.here();
         self.code[br_seq_acc] = enc::cbnz(14, (seq_loop - br_seq_acc) as i32);
         self.code[br_seq_cnt] = enc::cbnz(15, (seq_loop - br_seq_cnt) as i32);
-        self.code[br_seq_frac] = enc::cbnz(15, (seq_loop - br_seq_frac) as i32);
-        self.code[br_seq_e0] = enc::b_cond_off(Cond::Hi, (seq_loop - br_seq_e0) as i32);
-        self.code[br_seq_e1] = enc::b_cond_off(Cond::Hi, (seq_loop - br_seq_e1) as i32);
+        for (pos, cond) in br_binade_fail {
+            self.code[pos] = enc::b_cond_off(cond, (seq_loop - pos) as i32);
+        }
+        for (pos, reg) in br_binade_cbnz {
+            self.code[pos] = enc::cbnz(reg, (seq_loop - pos) as i32);
+        }
         self.code[br_seq_short] = enc::b_cond_off(Cond::Ge, (seq_loop - br_seq_short) as i32);
 
-        // Exact sequential 14-FADD (7-pair) macro-fused `SUBS + B.GE` inverted loop (64 bytes = 4 aligned quads!)
+        // Exact sequential 16-FADD (8-pair) macro-fused `SUBS X12, X12, #1; B.NE` down-counting loop!
         self.emit(enc::subs_reg(11, 10, 9)); // x11 = (n - i) << 3
         self.emit(enc::asr_imm(11, 11, 4)); // x11 = pairs = (n - i) / 2
         let br_skip_seq = self.here();
-        self.emit(0); // cbz x11, tail_lbl
-        // Pre-subtract 7 so the loop backedge is a single macro-fused `SUBS X11, X11, #7; B.GE loop14`!
-        self.emit(enc::subs_x_imm12(11, 11, 7));
-        let br_skip_14 = self.here();
-        self.emit(0); // b.lt restore_pairs
+        self.emit(0); // cbz x11, pairs_done
+        self.emit(enc::lsr_imm(12, 11, 3)); // x12 = pairs / 8
+        let br_skip_16 = self.here();
+        self.emit(0); // cbz x12, pair_tail_chk
         while self.here() & 15 != 0 {
             self.emit(enc::nop());
         }
-        let loop14 = self.here();
-        for _ in 0..7 {
+        let loop16 = self.here();
+        for _ in 0..8 {
             self.emit(enc::fadd_d(d_acc, d_acc, 0));
             self.emit(enc::fadd_d(d_acc, d_acc, 1));
         }
-        self.emit(enc::subs_x_imm12(11, 11, 7));
+        self.emit(enc::subs_x_imm12(12, 12, 1));
         self.emit(enc::b_cond_off(
-            Cond::Ge,
-            loop14.wrapping_sub(self.here()) as i32,
+            Cond::Ne,
+            loop16.wrapping_sub(self.here()) as i32,
         ));
 
-        // Restore x11 = remaining pairs in 0..6 and drain
-        let pair_loop_chk = self.here();
-        self.code[br_skip_14] = enc::b_cond_off(Cond::Lt, (pair_loop_chk - br_skip_14) as i32);
-        self.emit(enc::add_x_imm12(11, 11, 7));
+        // Drain remaining 0..7 pairs
+        let pair_tail_chk = self.here();
+        self.code[br_skip_16] = enc::cbz(12, (pair_tail_chk - br_skip_16) as i32);
+        self.emit(enc::and_imm_0x7(11, 11));
         let br_pairs_done = self.here();
         self.emit(0); // cbz x11, pairs_done
         let pair_loop = self.here();
@@ -3355,9 +3483,264 @@ impl Arm64Assembler {
         self.code[br_huge_n] = enc::b_cond_off(Cond::Ne, (fb_target - br_huge_n) as i32);
     }
 
+    /// Emits a single-arena cons-traversal loop (`nursery` or `old_gen`) with a 4x-unrolled
+    /// contiguous-arena speculative linear-scan fast path for both `-1` (`cons`/`push`) and `+1`
+    /// (`nreverse`/`list`/`mapcar`) strides, breaking the 4-cycle pointer-chase latency chain
+    /// while falling back seamlessly on any non-contiguous link, non-fixnum car, or overflow.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cons_arena_loop(
+        &mut self,
+        base_reg: u8,
+        len_reg: u8,
+        tag_byte: u16,
+        hoist_pow2_mask: bool,
+        mask_val: Option<Value>,
+        loop_head: usize,
+        br_oobs: &mut Vec<usize>,
+        br_car_nfs: &mut Vec<usize>,
+        br_ovfs: &mut Vec<usize>,
+    ) -> usize {
+        let can_4x = hoist_pow2_mask || mask_val.is_none();
+
+        while self.here() & 3 != 0 {
+            self.emit(enc::nop());
+        }
+        let single_loop = self.here();
+        self.emit(enc::lsr_32(10, 9));
+        self.emit(enc::cmp_w_reg(10, len_reg));
+        let br_oob = self.here();
+        self.emit(0);
+        br_oobs.push(br_oob);
+        self.emit(enc::add_lsl(7, base_reg, 10, 4));
+        self.emit(enc::mov_reg(15, 9)); // save old cur for cold fallback + stride check
+        self.emit(enc::ldp_base(10, 9, 7, 0)); // x10 = car, x9 = cdr
+        self.emit(enc::tst_imm7(10));
+        let br_car_nf = self.here();
+        self.emit(0);
+        br_car_nfs.push(br_car_nf);
+        if hoist_pow2_mask {
+            self.emit(enc::add_reg(17, 17, 10));
+        } else {
+            self.emit(enc::adds_reg(16, 17, 10));
+            let br_ovf = self.here();
+            self.emit(0);
+            br_ovfs.push(br_ovf);
+            if mask_val.is_some() {
+                self.emit(enc::and_reg(17, 16, 6));
+            } else {
+                self.emit(enc::mov_reg(17, 16));
+            }
+        }
+
+        let mut br_to_fast_neg = None;
+        let mut br_to_fast_pos = None;
+        if can_4x {
+            // Detect stride -1 (cdr == old_cur - (1 << 32)) with >= 4 cells remaining before base
+            self.emit(enc::sub_reg(16, 15, 8));
+            self.emit(enc::cmp_reg(9, 16));
+            let br_not_neg = self.here();
+            self.emit(0); // b.ne check_pos
+            self.emit(enc::add_x_imm12(1, base_reg, 64)); // old_idx >= 4 => new_idx >= 3
+            self.emit(enc::cmp_reg(7, 1));
+            self.emit(enc::b_cond_off(
+                Cond::Lo,
+                single_loop.wrapping_sub(self.here()) as i32,
+            ));
+            self.emit(enc::sub_x_imm12(7, 7, 16));
+            let b_neg = self.here();
+            self.emit(0); // b fast_neg_loop
+            br_to_fast_neg = Some(b_neg);
+
+            // Detect stride +1 (cdr == old_cur + (1 << 32)) with >= 4 cells remaining before len
+            let check_pos = self.here();
+            self.code[br_not_neg] = enc::b_cond_off(Cond::Ne, (check_pos - br_not_neg) as i32);
+            self.emit(enc::add_reg(16, 15, 8));
+            self.emit(enc::cmp_reg(9, 16));
+            let br_not_pos = self.here();
+            self.emit(0); // b.ne check_same_arena
+            self.emit(enc::add_x_imm12(2, 7, 80)); // base + (old_idx + 5) * 16
+            self.emit(enc::add_lsl(1, base_reg, len_reg, 4)); // base + len * 16
+            self.emit(enc::cmp_reg(2, 1));
+            self.emit(enc::b_cond_off(
+                Cond::Hi,
+                single_loop.wrapping_sub(self.here()) as i32,
+            ));
+            self.emit(enc::add_x_imm12(7, 7, 16));
+            let b_pos = self.here();
+            self.emit(0); // b fast_pos_loop
+            br_to_fast_pos = Some(b_pos);
+
+            let check_same_arena = self.here();
+            self.code[br_not_pos] =
+                enc::b_cond_off(Cond::Ne, (check_same_arena - br_not_pos) as i32);
+        }
+
+        // General non-contiguous stay-in-arena check
+        self.emit(0x9240_112f); // AND X15, X9, #0x1f
+        self.emit(enc::cmp_imm12(15, tag_byte));
+        self.emit(enc::b_cond_off(
+            Cond::Eq,
+            single_loop.wrapping_sub(self.here()) as i32,
+        ));
+        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+
+        if can_4x {
+            let mut br_fast_exits: Vec<(usize, Cond)> = Vec::new();
+
+            // 4x-unrolled stride -1 loop (zero pointer-chase latency on x7/x9!)
+            while self.here() & 3 != 0 {
+                self.emit(enc::nop());
+            }
+            let fast_neg_loop = self.here();
+            if let Some(b_neg) = br_to_fast_neg {
+                self.code[b_neg] = enc::b_off((fast_neg_loop - b_neg) as i32);
+            }
+            self.emit(enc::ldp_base_signed(0, 1, 7, 0));
+            self.emit(enc::ldp_base_signed(2, 3, 7, -16));
+            self.emit(enc::ldp_base_signed(4, 5, 7, -32));
+            self.emit(enc::ldp_base_signed(10, 15, 7, -48));
+            self.emit(enc::sub_reg(16, 9, 8));
+            self.emit(enc::eor_reg(1, 1, 16));
+            self.emit(enc::sub_reg(16, 16, 8));
+            self.emit(enc::eor_reg(3, 3, 16));
+            self.emit(enc::sub_reg(16, 16, 8));
+            self.emit(enc::eor_reg(5, 5, 16));
+            self.emit(enc::orr_reg(1, 1, 3));
+            self.emit(enc::orr_reg(1, 1, 5));
+            self.emit(enc::cbnz(1, single_loop.wrapping_sub(self.here()) as i32));
+            self.emit(enc::orr_reg(1, 0, 2));
+            self.emit(enc::orr_reg(3, 4, 10));
+            self.emit(enc::orr_reg(1, 1, 3));
+            self.emit(enc::tst_imm7(1));
+            self.emit(enc::b_cond_off(
+                Cond::Ne,
+                single_loop.wrapping_sub(self.here()) as i32,
+            ));
+            if hoist_pow2_mask {
+                self.emit(enc::add_reg(0, 0, 2));
+                self.emit(enc::add_reg(4, 4, 10));
+                self.emit(enc::add_reg(0, 0, 4));
+                self.emit(enc::add_reg(17, 17, 0));
+            } else {
+                self.emit(enc::adds_reg(1, 17, 0));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 2));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 4));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 10));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::mov_reg(17, 1));
+            }
+            self.emit(enc::sub_reg(16, 16, 8)); // e3 = cur - (4 << 32)
+            self.emit(enc::cmp_reg(15, 16));
+            br_fast_exits.push((self.here(), Cond::Ne));
+            self.emit(0);
+            self.emit(enc::add_x_imm12(1, base_reg, 112)); // old_idx >= 7 => next_idx >= 3
+            self.emit(enc::cmp_reg(7, 1));
+            br_fast_exits.push((self.here(), Cond::Lo));
+            self.emit(0);
+            self.emit(enc::mov_reg(9, 16)); // zero load dependency!
+            self.emit(enc::sub_x_imm12(7, 7, 64));
+            self.emit(enc::b_off(fast_neg_loop.wrapping_sub(self.here()) as i32));
+
+            // 4x-unrolled stride +1 loop (zero pointer-chase latency on x7/x9!)
+            while self.here() & 3 != 0 {
+                self.emit(enc::nop());
+            }
+            let fast_pos_loop = self.here();
+            if let Some(b_pos) = br_to_fast_pos {
+                self.code[b_pos] = enc::b_off((fast_pos_loop - b_pos) as i32);
+            }
+            self.emit(enc::ldp_base_signed(0, 1, 7, 0));
+            self.emit(enc::ldp_base_signed(2, 3, 7, 16));
+            self.emit(enc::ldp_base_signed(4, 5, 7, 32));
+            self.emit(enc::ldp_base_signed(10, 15, 7, 48));
+            self.emit(enc::add_reg(16, 9, 8));
+            self.emit(enc::eor_reg(1, 1, 16));
+            self.emit(enc::add_reg(16, 16, 8));
+            self.emit(enc::eor_reg(3, 3, 16));
+            self.emit(enc::add_reg(16, 16, 8));
+            self.emit(enc::eor_reg(5, 5, 16));
+            self.emit(enc::orr_reg(1, 1, 3));
+            self.emit(enc::orr_reg(1, 1, 5));
+            self.emit(enc::cbnz(1, single_loop.wrapping_sub(self.here()) as i32));
+            self.emit(enc::orr_reg(1, 0, 2));
+            self.emit(enc::orr_reg(3, 4, 10));
+            self.emit(enc::orr_reg(1, 1, 3));
+            self.emit(enc::tst_imm7(1));
+            self.emit(enc::b_cond_off(
+                Cond::Ne,
+                single_loop.wrapping_sub(self.here()) as i32,
+            ));
+            if hoist_pow2_mask {
+                self.emit(enc::add_reg(0, 0, 2));
+                self.emit(enc::add_reg(4, 4, 10));
+                self.emit(enc::add_reg(0, 0, 4));
+                self.emit(enc::add_reg(17, 17, 0));
+            } else {
+                self.emit(enc::adds_reg(1, 17, 0));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 2));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 4));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::adds_reg(1, 1, 10));
+                self.emit(enc::b_cond_off(
+                    Cond::Vs,
+                    single_loop.wrapping_sub(self.here()) as i32,
+                ));
+                self.emit(enc::mov_reg(17, 1));
+            }
+            self.emit(enc::add_reg(16, 16, 8)); // e3 = cur + (4 << 32)
+            self.emit(enc::cmp_reg(15, 16));
+            br_fast_exits.push((self.here(), Cond::Ne));
+            self.emit(0);
+            self.emit(enc::add_x_imm12(2, 7, 128)); // base + (old_idx + 8) * 16
+            self.emit(enc::add_lsl(1, base_reg, len_reg, 4));
+            self.emit(enc::cmp_reg(2, 1));
+            br_fast_exits.push((self.here(), Cond::Hi));
+            self.emit(0);
+            self.emit(enc::mov_reg(9, 16)); // zero load dependency!
+            self.emit(enc::add_x_imm12(7, 7, 64));
+            self.emit(enc::b_off(fast_pos_loop.wrapping_sub(self.here()) as i32));
+
+            let fast_exit_x15 = self.here();
+            for (pos, cond) in br_fast_exits {
+                self.code[pos] = enc::b_cond_off(cond, (fast_exit_x15 - pos) as i32);
+            }
+            self.emit(enc::mov_reg(9, 15));
+            self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+        }
+
+        single_loop
+    }
+
     /// Hoisted Cons-list fixnum sum loop (`while cur: acc = (acc + car(cur)) [& mask]; cur = cdr(cur)`).
-    /// Hoists nursery/old-gen base pointers & lengths once before the loop, uses single `TBZ` + `LDP`
-    /// per cons cell, and falls through to general loop on non-fixnum/overflow/improper list.
+    /// Hoists nursery/old-gen base pointers & lengths once before the loop, uses a 4x-unrolled
+    /// contiguous-arena linear scan when consecutive cells have stride `±1`, and falls back to
+    /// single-cell pointer chasing or the general loop on non-fixnum/overflow/improper list.
     fn emit_cons_sum_fast_loop(
         &mut self,
         acc_slot: u16,
@@ -3386,9 +3769,12 @@ impl Arm64Assembler {
             self.emit_mov_imm64(6, mv.0);
         }
 
-        // Hoist nursery (x11=ptr, x12=len) and old-gen (x13=ptr, x14=len) once!
+        // Hoist nursery (x11=ptr, x12=u32 len), old-gen (x13=ptr, x14=u32 len), and x8 = (1 << 32) once!
         self.emit(enc::ldp_base(11, 12, 28, 0));
         self.emit(enc::ldp_base(13, 14, 28, 16));
+        self.emit(enc::mov_w_reg(12, 12)); // zero-extend nursery_len (low 32 bits)
+        self.emit(enc::mov_w_reg(14, 14)); // zero-extend old_len (low 32 bits)
+        self.emit(enc::movz(8, 1, 2)); // x8 = 0x0000_0001_0000_0000 (1 << 32)
 
         let loop_head = self.here();
         self.emit(enc::and_imm_0xf(15, 9));
@@ -3398,82 +3784,36 @@ impl Arm64Assembler {
         let br_old = self.here();
         self.emit(0); // tbz x9, #4, old_loop
 
-        // Tight self-looping nursery path (stays in nursery with 1 backward branch!)
-        while self.here() & 3 != 0 {
-            self.emit(enc::nop());
-        }
-        let nursery_loop = self.here();
-        self.emit(enc::lsr_32(10, 9));
-        self.emit(enc::cmp_w_reg(10, 12));
-        let br_oob_n = self.here();
-        self.emit(0);
-        self.emit(enc::add_lsl(7, 11, 10, 4));
-        self.emit(enc::mov_reg(15, 9)); // save old cur for cold fallback (off critical path!)
-        self.emit(enc::ldp_base(10, 9, 7, 0)); // x10 = car, x9 = cdr directly!
-        self.emit(enc::tst_imm7(10));
-        let br_car_nf_n = self.here();
-        self.emit(0);
-        let br_ovf_n = if hoist_pow2_mask {
-            self.emit(enc::adds_reg(17, 17, 10));
-            None
-        } else {
-            self.emit(enc::adds_reg(16, 17, 10));
-            let b = self.here();
-            self.emit(0);
-            if mask_val.is_some() {
-                self.emit(enc::and_reg(17, 16, 6));
-            } else {
-                self.emit(enc::mov_reg(17, 16));
-            }
-            Some(b)
-        };
-        // If next cdr is still a nursery cons ((cdr & 0x1f) == 0x11), loop directly!
-        self.emit(0x9240_112f); // AND X15, X9, #0x1f
-        self.emit(enc::cmp_imm12(15, 0x11));
-        self.emit(enc::b_cond_off(
-            Cond::Eq,
-            nursery_loop.wrapping_sub(self.here()) as i32,
-        ));
-        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
+        let mut br_oobs = Vec::new();
+        let mut br_car_nfs = Vec::new();
+        let mut br_ovfs = Vec::new();
 
-        // Tight self-looping old-gen path (stays in old-gen with 1 backward branch!)
-        while self.here() & 3 != 0 {
-            self.emit(enc::nop());
-        }
-        let old_lbl = self.here();
+        // Nursery arena loop (tag 0x11)
+        let _nursery_entry = self.emit_cons_arena_loop(
+            11,
+            12,
+            0x11,
+            hoist_pow2_mask,
+            mask_val,
+            loop_head,
+            &mut br_oobs,
+            &mut br_car_nfs,
+            &mut br_ovfs,
+        );
+
+        // Old-gen arena loop (tag 0x01)
+        let old_lbl = self.emit_cons_arena_loop(
+            13,
+            14,
+            0x01,
+            hoist_pow2_mask,
+            mask_val,
+            loop_head,
+            &mut br_oobs,
+            &mut br_car_nfs,
+            &mut br_ovfs,
+        );
         self.code[br_old] = enc::tbz(9, 4, (old_lbl - br_old) as i32);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit(enc::cmp_w_reg(10, 14));
-        let br_oob_o = self.here();
-        self.emit(0);
-        self.emit(enc::add_lsl(7, 13, 10, 4));
-        self.emit(enc::mov_reg(15, 9)); // save old cur for cold fallback (off critical path!)
-        self.emit(enc::ldp_base(10, 9, 7, 0)); // x10 = car, x9 = cdr directly!
-        self.emit(enc::tst_imm7(10));
-        let br_car_nf_o = self.here();
-        self.emit(0);
-        let br_ovf_o = if hoist_pow2_mask {
-            self.emit(enc::adds_reg(17, 17, 10));
-            None
-        } else {
-            self.emit(enc::adds_reg(16, 17, 10));
-            let b = self.here();
-            self.emit(0);
-            if mask_val.is_some() {
-                self.emit(enc::and_reg(17, 16, 6));
-            } else {
-                self.emit(enc::mov_reg(17, 16));
-            }
-            Some(b)
-        };
-        // If next cdr is still an old-gen cons ((cdr & 0x1f) == 0x01), loop directly!
-        self.emit(0x9240_112f); // AND X15, X9, #0x1f
-        self.emit(enc::cmp_imm12(15, 0x01));
-        self.emit(enc::b_cond_off(
-            Cond::Eq,
-            old_lbl.wrapping_sub(self.here()) as i32,
-        ));
-        self.emit(enc::b_off(loop_head.wrapping_sub(self.here()) as i32));
 
         // Check NIL termination
         let chk_nil = self.here();
@@ -3491,20 +3831,19 @@ impl Arm64Assembler {
 
         // Cold fallback when x9 was already overwritten with cdr (restore old cur from x15)
         let restore_cur_fb = self.here();
-        self.code[br_car_nf_n] = enc::b_cond_off(Cond::Ne, (restore_cur_fb - br_car_nf_n) as i32);
-        self.code[br_car_nf_o] = enc::b_cond_off(Cond::Ne, (restore_cur_fb - br_car_nf_o) as i32);
-        if let Some(b) = br_ovf_n {
-            self.code[b] = enc::b_cond_off(Cond::Vs, (restore_cur_fb - b) as i32);
+        for b in br_car_nfs {
+            self.code[b] = enc::b_cond_off(Cond::Ne, (restore_cur_fb - b) as i32);
         }
-        if let Some(b) = br_ovf_o {
+        for b in br_ovfs {
             self.code[b] = enc::b_cond_off(Cond::Vs, (restore_cur_fb - b) as i32);
         }
         self.emit(enc::mov_reg(9, 15));
 
         // Mid-loop fallback: sync acc & cur and fall through to general loop
         let sync_fb = self.here();
-        self.code[br_oob_n] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_n) as i32);
-        self.code[br_oob_o] = enc::b_cond_off(Cond::Hs, (sync_fb - br_oob_o) as i32);
+        for b in br_oobs {
+            self.code[b] = enc::b_cond_off(Cond::Hs, (sync_fb - b) as i32);
+        }
         self.code[br_not_nil] = enc::b_cond_off(Cond::Ne, (sync_fb - br_not_nil) as i32);
         if hoist_pow2_mask {
             self.emit(enc::and_reg(17, 17, 6));
