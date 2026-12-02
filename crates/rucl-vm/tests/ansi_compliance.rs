@@ -678,7 +678,7 @@ deftest_ansi!(
              (c1 (compile 'fib-comp))
              (c2 (compile 'ratio-comp))
              (after (compiled-function-p #'fib-comp))
-             (asm (disassemble 'fib-comp)))
+             (asm (with-output-to-string (*standard-output*) (disassemble 'fib-comp))))
          (list before c1 c2 after (fib-comp 10) (ratio-comp 1/3 1/6) (> (length asm) 10))))",
     "(NIL FIB-COMP RATIO-COMP T 55 1/2 T)"
 );
@@ -2409,8 +2409,8 @@ fn ansi_p26_fast_opcodes_and_const_fold() {
                (compile 'p26-fast-ops)
                (list (p26-folded)
                      (p26-fast-ops \"abc\" #(10 20 30) 19)
-                     (disassemble #'p26-folded)
-                     (disassemble #'p26-fast-ops)))",
+                     (with-output-to-string (*standard-output*) (disassemble #'p26-folded))
+                     (with-output-to-string (*standard-output*) (disassemble #'p26-fast-ops))))",
         )
         .expect("Fast opcodes & const fold test should evaluate");
     let items = vm.heap.list_to_vec(val).unwrap();
@@ -2943,7 +2943,7 @@ fn ansi_p29_nth_value_zero_cons() {
                        (p29-nv-loop 200 ht)
                        (sb-ext:function-tier #'p29-nv-const)
                        (sb-ext:function-tier #'p29-nv-loop)
-                       (disassemble #'p29-nv-loop))))",
+                       (with-output-to-string (*standard-output*) (disassemble #'p29-nv-loop)))))",
         )
         .unwrap();
     let printed = vm.heap.prin1(res);
@@ -2997,8 +2997,8 @@ fn ansi_p29_jit_defstruct_slot_ref_and_set() {
                          (sb-ext:function-tier #'p29-box-val)
                          (sb-ext:function-tier #'p29-box-p)
                          (sb-ext:function-tier #'p29-box-bump)
-                         (disassemble #'p29-box-val)
-                         (disassemble #'p29-box-p)))))",
+                         (with-output-to-string (*standard-output*) (disassemble #'p29-box-val))
+                         (with-output-to-string (*standard-output*) (disassemble #'p29-box-p))))))",
         )
         .unwrap();
     let printed = vm.heap.prin1(res);
@@ -3051,8 +3051,8 @@ fn ansi_p29_eql_char_case_position_fill_pointer() {
                        (flet ((eql (a b) (+ a b))) (eql 4 5))
                        (sb-ext:function-tier #'p29-c3a-kern)
                        (sb-ext:function-tier #'p29-c3a-vec)
-                       (disassemble #'p29-c3a-kern)
-                       (disassemble #'p29-c3a-vec))))",
+                       (with-output-to-string (*standard-output*) (disassemble #'p29-c3a-kern))
+                       (with-output-to-string (*standard-output*) (disassemble #'p29-c3a-vec)))))",
         )
         .unwrap();
     let printed = vm.heap.prin1(res);
@@ -3121,8 +3121,8 @@ fn ansi_p29_member_typep_seq_search_and_parse_int() {
                        (multiple-value-list (parse-integer \"123xyz\" :junk-allowed t))
                        (multiple-value-list (parse-integer \"abc\" :junk-allowed t))
                        (parse-integer \"123456789012345678901234567890\")
-                       (disassemble #'p29-ws-p)
-                       (disassemble #'p29-str-check))))",
+                       (with-output-to-string (*standard-output*) (disassemble #'p29-ws-p))
+                       (with-output-to-string (*standard-output*) (disassemble #'p29-str-check)))))",
         )
         .unwrap();
     let printed = vm.heap.prin1(res);
@@ -3180,11 +3180,11 @@ fn ansi_p29_struct_reader_gethash_values_push_extend() {
                        (arr-last (aref arr 299))
                        (pair-mv (multiple-value-list (p29-pair 10 20)))
                        (val1-mv (multiple-value-list (values 42)))
-                       (d-read (disassemble #'p29-read-tag))
-                       (d-pred (disassemble #'p29-is-box))
-                       (d-ht (disassemble #'p29-in-ht))
-                       (d-push (disassemble #'p29-push))
-                       (d-pair (disassemble #'p29-pair)))
+                       (d-read (with-output-to-string (*standard-output*) (disassemble #'p29-read-tag)))
+                       (d-pred (with-output-to-string (*standard-output*) (disassemble #'p29-is-box)))
+                       (d-ht (with-output-to-string (*standard-output*) (disassemble #'p29-in-ht)))
+                       (d-push (with-output-to-string (*standard-output*) (disassemble #'p29-push)))
+                       (d-pair (with-output-to-string (*standard-output*) (disassemble #'p29-pair))))
                    (defun p29-box-tag (x) (declare (ignore x)) :redefined)
                    (defun p29-after-redef (x) (p29-box-tag x))
                    (list before-redef
@@ -3285,9 +3285,9 @@ fn ansi_p29_place_read_and_seq_search_fast_paths() {
                          (multiple-value-list (floor 17 5))
                          (multiple-value-list (truncate -17 5))
                          (multiple-value-list (ceiling 17 5))
-                         (disassemble #'p29-incf-slot)
-                         (disassemble #'p29-incf-ht)
-                         (disassemble #'p29-swap-schar)))))",
+                         (with-output-to-string (*standard-output*) (disassemble #'p29-incf-slot))
+                         (with-output-to-string (*standard-output*) (disassemble #'p29-incf-ht))
+                         (with-output-to-string (*standard-output*) (disassemble #'p29-swap-schar))))))",
         )
         .unwrap();
     let printed = vm.heap.prin1(res);

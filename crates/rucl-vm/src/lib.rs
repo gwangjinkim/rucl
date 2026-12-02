@@ -7745,7 +7745,10 @@ impl Vm {
                     if ne_parts.len() < 2 {
                         return Ok(Value::NIL);
                     }
-                    let vals = if self.multiple_values.is_empty() {
+                    let vals = if self.multiple_values_zero {
+                        self.multiple_values_zero = false;
+                        Vec::new()
+                    } else if self.multiple_values.is_empty() {
                         vec![v]
                     } else {
                         std::mem::take(&mut self.multiple_values)
@@ -19791,9 +19794,7 @@ impl Vm {
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
                         if let Some(ch) = v.as_char() {
-                            if at_mod {
-                                out.push_str(&self.heap.prin1(v));
-                            } else if colon_mod {
+                            if colon_mod {
                                 match ch {
                                     ' ' => out.push_str("Space"),
                                     '\n' => out.push_str("Newline"),
@@ -19808,6 +19809,8 @@ impl Vm {
                                     }
                                     c => out.push(c),
                                 }
+                            } else if at_mod {
+                                out.push_str(&self.heap.prin1(v));
                             } else {
                                 out.push(ch);
                             }
@@ -21814,8 +21817,23 @@ impl Vm {
             if args.is_empty() || args.len() > 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "COMPLEX requires 1 or 2 arguments", Value::NIL));
             }
-            let real = args[0];
-            let imag = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
+            let r_in = args[0];
+            let i_in = args.get(1).copied().unwrap_or(Value::from_fixnum(0));
+            let r_is_d = vm.heap.get_double_f64(r_in).is_some();
+            let i_is_d = vm.heap.get_double_f64(i_in).is_some();
+            let r_is_f = r_in.as_f32().is_some();
+            let i_is_f = i_in.as_f32().is_some();
+            let (real, imag) = if r_is_d || i_is_d {
+                let rf = vm.num_to_f64(r_in)?;
+                let imf = vm.num_to_f64(i_in)?;
+                (vm.heap.alloc_f64(rf), vm.heap.alloc_f64(imf))
+            } else if r_is_f || i_is_f {
+                let rf = vm.num_to_f64(r_in)? as f32;
+                let imf = vm.num_to_f64(i_in)? as f32;
+                (Value::from_f32(rf), Value::from_f32(imf))
+            } else {
+                (r_in, i_in)
+            };
             Ok(vm.heap.alloc_complex(real, imag))
         });
 
@@ -21836,6 +21854,10 @@ impl Vm {
             }
             if let Some((_, i)) = vm.heap.get_complex(args[0]) {
                 Ok(i)
+            } else if vm.heap.get_double_f64(args[0]).is_some() {
+                Ok(vm.heap.alloc_f64(0.0))
+            } else if args[0].as_f32().is_some() {
+                Ok(Value::from_f32(0.0))
             } else {
                 Ok(Value::from_fixnum(0))
             }
@@ -22543,7 +22565,14 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("SIGNAL", |vm, args| {
-            let sig = vm.signal_condition_datum(args, Value::NIL);
+            let sig = if let Some(&first) = args.first()
+                && let Some(fmt_str) = vm.heap.get_str(first)
+            {
+                let (msg, _, _) = vm.format_control(&fmt_str, &args[1..])?;
+                vm.make_error("SIMPLE-CONDITION", &msg, Value::NIL)
+            } else {
+                vm.signal_condition_datum(args, Value::NIL)
+            };
             let _ = vm.dispatch_condition_signal(sig)?;
             Ok(Value::NIL)
         });
@@ -23849,27 +23878,48 @@ impl Vm {
             Ok(if is_compiled { Value::T } else { Value::NIL })
         });
         self.def_builtin("DISASSEMBLE", |vm, args| {
-            let target = args.first().copied().unwrap_or(Value::NIL);
-            let fn_val = if let Some(sym_raw) = target.as_symbol_raw() {
-                vm.heap.symbols.get(SymbolId(sym_raw)).function
-            } else {
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "DISASSEMBLE requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            let target = args[0];
+            let fn_val = if target.as_function().is_some() {
                 target
+            } else if let Some(key) = vm.parse_fn_specifier(target) {
+                match key {
+                    (false, sym) => {
+                        let entry = vm.heap.symbols.get(sym);
+                        if entry.function == Value::UNBOUND {
+                            return Err(vm.make_error("UNDEFINED-FUNCTION", "Function is undefined", target));
+                        }
+                        entry.function
+                    }
+                    (true, sym) => vm.setf_functions.get(&sym).copied().ok_or_else(|| {
+                        vm.make_error("UNDEFINED-FUNCTION", "SETF function is undefined", target)
+                    })?,
+                }
+            } else if target.is_cons() {
+                let mut env = LexicalEnv::new();
+                vm.eval(target, &mut env)?
+            } else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected function designator", target));
             };
             let bc_idx_opt = match fn_val.as_function() {
                 Some((2, bc_idx)) => Some(bc_idx),
-                Some((0, c_idx)) => vm.compile_closure_idx(c_idx as usize)?,
+                Some((0, c_idx)) => vm.compile_closure_idx(c_idx as usize).ok().flatten(),
                 _ => None,
             };
-            if let Some(bc_idx) = bc_idx_opt {
+            let asm = if let Some(bc_idx) = bc_idx_opt {
                 let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
-                let asm = vm.disassemble_chunk(&chunk);
-                vm.stdout_capture.push_str(&asm);
-                Ok(vm.heap.alloc_str(&asm))
+                vm.disassemble_chunk(&chunk)
             } else {
-                let asm = "; Native Builtin Function\n";
-                vm.stdout_capture.push_str(asm);
-                Ok(vm.heap.alloc_str(asm))
-            }
+                "; Native Builtin / Generic / Interpreted Function\n".to_string()
+            };
+            vm.write_str_to_stream(None, &asm);
+            Ok(Value::NIL)
         });
         self.def_builtin("MAKE-ARRAY", |vm, args| {
             let dim_arg = args.first().copied().unwrap_or(Value::from_fixnum(0));
@@ -24430,20 +24480,24 @@ impl Vm {
                     .as_symbol_raw()
                     .unwrap_or(0),
             );
-            let sym = type_val.as_symbol_raw().map(SymbolId).ok_or_else(|| {
-                vm.make_type_error_with_expected(
+            let cid = if let Some(sr) = type_val.as_symbol_raw() {
+                let sym = SymbolId(sr);
+                vm.class_by_name.get(&sym).copied().ok_or_else(|| {
+                    vm.make_type_error_with_expected(
+                        type_val,
+                        Value::from_symbol_raw(cond_base_sym.0),
+                        "Unknown condition type",
+                    )
+                })?
+            } else if let Some(pos) = vm.classes.iter().position(|m| m.class_object == type_val) {
+                rucl_core::ClassId(pos as u32)
+            } else {
+                return Err(vm.make_type_error_with_expected(
                     type_val,
                     Value::from_symbol_raw(cond_base_sym.0),
-                    "Expected condition type symbol",
-                )
-            })?;
-            let cid = vm.class_by_name.get(&sym).copied().ok_or_else(|| {
-                vm.make_type_error_with_expected(
-                    type_val,
-                    Value::from_symbol_raw(cond_base_sym.0),
-                    "Unknown condition type",
-                )
-            })?;
+                    "Expected condition type symbol or class",
+                ));
+            };
             let cond_cid = vm.class_by_name.get(&cond_base_sym).copied();
             let meta = vm.classes[cid.0 as usize].clone();
             if let Some(cond_cid) = cond_cid

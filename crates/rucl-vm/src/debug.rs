@@ -1650,9 +1650,34 @@ impl Vm {
                 ));
             }
             let stream_opt = args.get(1).copied();
-            let text = vm.describe_string(args[0]);
-            vm.write_str_to_stream(stream_opt, &text);
+            let resolved_stream = match stream_opt {
+                None | Some(Value::NIL) => vm
+                    .heap
+                    .symbols
+                    .find_in(vm.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
+                    .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value),
+                Some(Value::T) => vm
+                    .heap
+                    .symbols
+                    .find_in(vm.heap.symbols.cl_pkg, "*TERMINAL-IO*")
+                    .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value),
+                Some(v) => v,
+            };
+            let do_fn = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_pkg, "DESCRIBE-OBJECT")
+                .map_or(Value::UNBOUND, |sym| vm.heap.symbols.get(sym).function);
+            if matches!(do_fn.as_function(), Some((3, gf_idx)) if vm.generics.get(gf_idx as usize).is_some_and(|g| g.methods.len() > 1))
+            {
+                let mut env = LexicalEnv::new();
+                let _ = vm.apply_function(do_fn, &[args[0], resolved_stream], &mut env)?;
+            } else {
+                let text = vm.describe_string(args[0]);
+                vm.write_str_to_stream(stream_opt, &text);
+            }
             vm.multiple_values.clear();
+            vm.multiple_values_zero = true;
             Ok(Value::NIL)
         });
 
@@ -1667,6 +1692,7 @@ impl Vm {
             let text = vm.describe_string(args[0]);
             vm.write_str_to_stream(Some(args[1]), &text);
             vm.multiple_values.clear();
+            vm.multiple_values_zero = true;
             Ok(Value::NIL)
         });
 

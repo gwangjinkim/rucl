@@ -167,7 +167,9 @@ impl SymbolTable {
 
     #[inline]
     pub fn package_name(&self, pkg_id: PackageId) -> &str {
-        &self.packages[pkg_id.0 as usize].name
+        self.packages
+            .get(pkg_id.0 as usize)
+            .map_or("#:", |p| p.name.as_str())
     }
 
     /// Create a fresh uninterned symbol (`#:SYM`) without adding it to any package's symbol map.
