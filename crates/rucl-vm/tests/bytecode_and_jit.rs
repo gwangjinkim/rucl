@@ -1118,3 +1118,110 @@ fn clos_reader_inline_and_setf_direct_emission() {
         "(600 1000 :NO-METHOD :UNBOUND 206 42 42 99 99 T T)"
     );
 }
+
+#[test]
+fn jit_cons_sum_4x_contiguous_and_fallback_exactness() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun cons-sum-masked (lst)
+                   (let ((acc 0) (cur lst))
+                     (loop while cur do
+                       (setf acc (logand (+ acc (car cur)) #x3fffffff))
+                       (setf cur (cdr cur)))
+                     acc))
+                 (defun cons-sum-plain (lst)
+                   (let ((acc 0) (cur lst))
+                     (loop while cur do
+                       (setf acc (+ acc (car cur)))
+                       (setf cur (cdr cur)))
+                     acc))
+                 (defun build-rev (n)
+                   (let ((acc nil))
+                     (dotimes (i n acc)
+                       (setf acc (cons i acc)))))
+                 (compile 'cons-sum-masked)
+                 (compile 'cons-sum-plain)
+                 (compile 'build-rev)
+                 ;; 1. Reverse-built (stride -1) in nursery (various lengths 0..19)
+                 (let ((rev-ok t)
+                       (fwd-ok t))
+                   (dotimes (n 20)
+                     (let* ((expected (floor (* n (1- n)) 2))
+                            (r (build-rev n))
+                            (f (nreverse (copy-list r))))
+                       (unless (and (= (cons-sum-masked r) expected)
+                                    (= (cons-sum-plain r) expected))
+                         (setf rev-ok nil))
+                       (unless (and (= (cons-sum-masked f) expected)
+                                    (= (cons-sum-plain f) expected))
+                         (setf fwd-ok nil))))
+                   ;; 2. Large list promoted across nursery -> old-gen (stride -1 and +1)
+                   (let* ((big-rev (build-rev 20000))
+                          (big-fwd (nreverse (copy-list big-rev)))
+                          (exp-big (logand (floor (* 20000 19999) 2) #x3fffffff))
+                          ;; 3. Spliced / non-contiguous list (mix of stride -1, jump, stride +1)
+                          (a (build-rev 25))
+                          (b (nreverse (build-rev 25)))
+                          (spliced (append a (list 1000) b))
+                          ;; 4. Non-fixnum car mid-list -> fallback to general loop
+                          (with-float (list 1 2 3 4 5 0.5d0 6 7 8 9))
+                          ;; 5. Fixnum overflow to bignum in unmasked loop
+                          (big-val (ash 1 58))
+                          (ovf-list (list big-val big-val big-val big-val big-val big-val)))
+                     (list rev-ok
+                           fwd-ok
+                           (= (cons-sum-masked big-rev) exp-big)
+                           (= (cons-sum-masked big-fwd) exp-big)
+                           (= (cons-sum-plain big-rev) (floor (* 20000 19999) 2))
+                           (= (cons-sum-plain big-fwd) (floor (* 20000 19999) 2))
+                           (cons-sum-plain spliced)
+                           (cons-sum-plain with-float)
+                           (= (cons-sum-plain ovf-list) (* 6 big-val))))))"#,
+        )
+        .unwrap();
+    assert_eq!(vm.heap.prin1(res), "(T T T T T T 1600 45.5 T)");
+}
+
+#[test]
+fn jit_dfloat_alt_step_binade_induction_exactness() {
+    let mut vm = Vm::new();
+    let res = vm
+        .eval_str(
+            r#"(progn
+                 (defun alt-dfloat-sum (n step)
+                   (declare (type fixnum n) (type double-float step))
+                   (let ((acc 0.0d0))
+                     (declare (type double-float acc))
+                     (dotimes (i n acc)
+                       (if (evenp i)
+                           (incf acc (+ 1.0d0 step))
+                           (incf acc (- 1.0d0 step))))))
+                 (compile 'alt-dfloat-sum)
+                 (list
+                  (alt-dfloat-sum 0 0.000125d0)
+                  (alt-dfloat-sum 1 0.000125d0)
+                  (alt-dfloat-sum 2 0.000125d0)
+                  (alt-dfloat-sum 5 0.000125d0)
+                  (alt-dfloat-sum 100000 0.000125d0)
+                  (alt-dfloat-sum 100001 0.000125d0)
+                  (alt-dfloat-sum 100000 0.1d0)
+                  (alt-dfloat-sum 100000 0.3d0)
+                  (alt-dfloat-sum 100000 0.001d0)
+                  (alt-dfloat-sum 100000 -0.000125d0)
+                  ;; 1.0d-12 fails binade exactness and must match exact sequential IEEE-754 rounding
+                  (let ((jit-v (alt-dfloat-sum 20000 1.0d-12))
+                        (ref 0.0d0)
+                        (d0 (+ 1.0d0 1.0d-12))
+                        (d1 (- 1.0d0 1.0d-12)))
+                    (dotimes (i 20000)
+                      (setf ref (+ ref (if (evenp i) d0 d1))))
+                    (= jit-v ref))))"#,
+        )
+        .unwrap();
+    assert_eq!(
+        vm.heap.prin1(res),
+        "(0.0 1.000125 2.0 5.000125 100000.0 100001.000125 100000.0 100000.0 100000.0 100000.0 T)"
+    );
+}

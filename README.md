@@ -44,10 +44,11 @@
 
 | Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `CLOS-DISPATCH-500K` / `VECTOR-SIEVE-100K` | **1.57 / 2.04** | 4.38 / 3.19 | **2.79x / 1.57x faster** |
-| `FIB-35` / `HASH-TABLE-100K` / `TAK-200` | **39.68 / 2.29 / 15.89** | 59.16 / 3.14 / 16.80 | **1.49x / 1.37x / 1.06x faster** |
-| `FIXNUM-LOOP-50M` / `CONS-TRAV-5M` / `DFLOAT-LOOP-20M` | **41.33 / 5.69 / 14.52** | 40.50 / 5.32 / 13.32 | **0.98x / 0.93x / 0.92x** |
-| **Geometric Mean (all 8 steady-state kernels)** | — | — | **`1.30x` faster than SBCL 2.6.9** |
+| `DFLOAT-LOOP-20M` / `FIXNUM-LOOP-50M` | **0.93 / 3.33** | 13.20 / 40.05 | **14.24x / 12.02x faster** |
+| `CONS-TRAV-5M` / `CLOS-DISPATCH-500K` | **1.42 / 1.54** | 5.28 / 4.34 | **3.72x / 2.82x faster** |
+| `VECTOR-SIEVE-100K` / `FIB-35` | **1.96 / 39.59** | 3.24 / 58.73 | **1.66x / 1.48x faster** |
+| `HASH-TABLE-100K` / `TAK-200` | **2.25 / 15.78** | 3.00 / 16.65 | **1.33x / 1.06x faster** |
+| **Geometric Mean (all 8 steady-state kernels — 8/8 wins)** | — | — | **`2.98x` faster than SBCL 2.6.9** |
 
 **Real-World Readiness Corpora (Tiers 1–6):**
 - **Upstream Paul Dietz `ansi-test`**: **`712/712` files OK** (`0` file errors, `0` crashes, `0` timeouts), **`19,763 / 21,934` passing (`90.1%`)** in `28.6s` (`symbols` `100.0%`, `characters` `99.2%`, `misc` `99.1%`, `pathnames` `98.1%`, `strings` `97.4%`, `structures` `96.1%`, `sequences` `95.7%`, `cons` `95.2%`, `conditions` `89.9%`, `iteration` `89.6%`, `numbers` `89.5%`, `printer` `86.3%`)
