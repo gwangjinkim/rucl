@@ -1156,6 +1156,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         | "RESTART-CASE"
         | "RESTART-BIND"
         | "WITH-SIMPLE-RESTART"
+        | "WITH-CONDITION-RESTARTS"
         | "WITH-OPEN-FILE"
         | "DEFPACKAGE"
         | "IN-PACKAGE"

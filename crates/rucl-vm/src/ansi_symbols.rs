@@ -9823,6 +9823,22 @@ impl Vm {
             ));
         }
         let stream = args[0];
+        if self.stream_compound_kind(stream) == Some("BROADCAST")
+            && let Some((_, v_idx)) = stream.as_vector()
+            && let rucl_core::SpecializedVector::General(items) =
+                &self.heap.vectors[v_idx as usize]
+            && let Some(&list_v) = items.get(2)
+        {
+            let subs = self.heap.list_to_vec(list_v).unwrap_or_default();
+            if let Some(&last_sub) = subs.last() {
+                return if args.len() == 2 {
+                    self.eval_file_position(&[last_sub, args[1]])
+                } else {
+                    self.eval_file_position(&[last_sub])
+                };
+            }
+            return Ok(Value::from_fixnum(0));
+        }
         let Some((1, idx)) = stream.as_vector() else {
             return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
         };
@@ -9926,6 +9942,18 @@ impl Vm {
             ));
         }
         let stream = args[0];
+        if self.stream_compound_kind(stream) == Some("BROADCAST")
+            && let Some((_, v_idx)) = stream.as_vector()
+            && let rucl_core::SpecializedVector::General(items) =
+                &self.heap.vectors[v_idx as usize]
+            && let Some(&list_v) = items.get(2)
+        {
+            let subs = self.heap.list_to_vec(list_v).unwrap_or_default();
+            if let Some(&last_sub) = subs.last() {
+                return self.eval_file_length(&[last_sub]);
+            }
+            return Ok(Value::from_fixnum(0));
+        }
         let Some((1, idx)) = stream.as_vector() else {
             return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
         };
