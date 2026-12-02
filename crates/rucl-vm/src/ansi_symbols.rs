@@ -6505,39 +6505,37 @@ impl Vm {
                     .heap
                     .list_to_vec(seq)
                     .map_err(|m| vm.make_error("TYPE-ERROR", &m, seq))?;
-                Ok(items.get(idx).copied().unwrap_or(Value::NIL))
+                items.get(idx).copied().ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "List index out of bounds in ELT", args[1])
+                })
             } else if vm.heap.get_str(seq).is_some() {
                 let active_len = vm.heap.vector_active_len(seq).unwrap_or(0);
                 if idx >= active_len {
                     return Err(vm.make_error(
-                        "INDEX-ERROR",
-                        "String index out of bounds",
+                        "TYPE-ERROR",
+                        "String index out of bounds in ELT",
                         args[1],
                     ));
                 }
                 let ch = vm
                     .heap
                     .get_char_at(seq, idx)
-                    .map_err(|m| vm.make_error("INDEX-ERROR", &m, args[1]))?;
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[1]))?;
                 Ok(Value::from_char(ch))
-            } else if let Some((_, v_idx)) = seq.as_vector() {
+            } else if seq.as_vector().is_some()
+                && !vm.is_stream_value(seq)
+                && !vm.is_internal_rucl_struct(seq)
+                && vm.heap.hash_table_id(seq).is_none()
+            {
                 let active_len = vm.heap.vector_active_len(seq).unwrap_or(0);
                 if idx >= active_len {
                     return Err(vm.make_error(
-                        "INDEX-ERROR",
-                        "Vector index out of bounds",
+                        "TYPE-ERROR",
+                        "Vector index out of bounds in ELT",
                         args[1],
                     ));
                 }
-                match &vm.heap.vectors[v_idx as usize] {
-                    SpecializedVector::General(vec) => {
-                        Ok(vec.get(idx).copied().unwrap_or(Value::NIL))
-                    }
-                    SpecializedVector::F64(vec) => Ok(vm.heap.alloc_f64(vec[idx])),
-                    SpecializedVector::I32(vec) => Ok(Value::from_fixnum(i64::from(vec[idx]))),
-                    SpecializedVector::U8(vec) => Ok(Value::from_fixnum(i64::from(vec[idx]))),
-                    SpecializedVector::String(_) => Ok(Value::NIL),
-                }
+                vm.read_array_elem(seq, args[1], args[1])
             } else {
                 Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
             }
