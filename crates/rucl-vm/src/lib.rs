@@ -52,6 +52,7 @@ pub struct LexicalEnv {
     vars: Vec<(SymbolId, Rc<RefCell<Value>>)>,
     funcs: Vec<(SymbolId, Value)>,
     symbol_macros: Vec<(SymbolId, Value)>,
+    local_macros: Vec<(SymbolId, Value)>,
     local_specials: Vec<(SymbolId, usize)>,
 }
 
@@ -152,8 +153,56 @@ impl LexicalEnv {
         None
     }
 
+    pub fn bind_local_macro(&mut self, sym: SymbolId, macro_fn: Value) {
+        self.local_macros.push((sym, macro_fn));
+    }
+
+    pub fn lookup_local_macro(&self, sym: SymbolId) -> Option<Value> {
+        for (s, fn_val) in self.local_macros.iter().rev() {
+            if *s == sym {
+                return Some(*fn_val);
+            }
+        }
+        None
+    }
+
+    pub fn truncate_local_macros(&mut self, len: usize) {
+        self.local_macros.truncate(len);
+    }
+
+    pub fn truncate_funcs(&mut self, len: usize) {
+        self.funcs.truncate(len);
+    }
+
+    pub fn to_value(&self, heap: &mut Heap) -> Value {
+        if self.symbol_macros.is_empty() && self.local_macros.is_empty() {
+            return Value::NIL;
+        }
+        let mut sm_alist = Value::NIL;
+        for &(sym, exp) in &self.symbol_macros {
+            let pair = heap.cons(Value::from_symbol_raw(sym.0), exp);
+            sm_alist = heap.cons(pair, sm_alist);
+        }
+        let mut lm_alist = Value::NIL;
+        for &(sym, fn_val) in &self.local_macros {
+            let pair = heap.cons(Value::from_symbol_raw(sym.0), fn_val);
+            lm_alist = heap.cons(pair, lm_alist);
+        }
+        heap.alloc_vector(vec![
+            Value::NIL,
+            Value::NIL,
+            Value::NIL,
+            Value::NIL,
+            sm_alist,
+            lm_alist,
+        ])
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.vars.is_empty() && self.funcs.is_empty() && self.symbol_macros.is_empty()
+        self.vars.is_empty()
+            && self.funcs.is_empty()
+            && self.symbol_macros.is_empty()
+            && self.local_macros.is_empty()
     }
 
     pub fn var_syms(&self) -> Vec<SymbolId> {
@@ -165,7 +214,7 @@ impl LexicalEnv {
     }
 
     pub fn has_funcs_or_symbol_macros(&self) -> bool {
-        !self.funcs.is_empty() || !self.symbol_macros.is_empty()
+        !self.funcs.is_empty() || !self.symbol_macros.is_empty() || !self.local_macros.is_empty()
     }
 }
 
@@ -375,6 +424,9 @@ pub enum NativeClosure {
         params: Rc<LambdaList>,
     },
     CompilerMacro {
+        inner: Value,
+    },
+    MacroExpander {
         inner: Value,
     },
     ShortDefsetf {
@@ -4414,15 +4466,27 @@ impl Vm {
             let head = self.heap.conses.car(cid);
             if let Some(sym_raw) = head.as_symbol_raw() {
                 let sym = SymbolId(sym_raw);
-                let entry = self.heap.symbols.get(sym);
-                if entry.is_macro && entry.function != Value::UNBOUND {
-                    let macro_fn = entry.function;
-                    let arg_datum = self.heap.conses.cdr(cid);
-                    let expanded = self.invoke_macro_expander(macro_fn, form, arg_datum, env)?;
-                    self.source_table
-                        .propagate_macro_span(&self.heap, form, expanded, sym);
-                    return Ok((expanded, true));
+                if env.lookup_func(sym).is_none() {
+                    if let Some(local_mac) = env.lookup_local_macro(sym) {
+                        let arg_datum = self.heap.conses.cdr(cid);
+                        let expanded =
+                            self.invoke_macro_expander(local_mac, form, arg_datum, env)?;
+                        self.source_table
+                            .propagate_macro_span(&self.heap, form, expanded, sym);
+                        return Ok((expanded, true));
+                    }
+                    let entry = self.heap.symbols.get(sym);
+                    if entry.is_macro && entry.function != Value::UNBOUND {
+                        let macro_fn = entry.function;
+                        let arg_datum = self.heap.conses.cdr(cid);
+                        let expanded =
+                            self.invoke_macro_expander(macro_fn, form, arg_datum, env)?;
+                        self.source_table
+                            .propagate_macro_span(&self.heap, form, expanded, sym);
+                        return Ok((expanded, true));
+                    }
                 }
+                let entry = self.heap.symbols.get(sym);
                 if entry.package == self.heap.symbols.cl_pkg
                     && self.heap.symbols.name(sym) == "LOOP"
                     && env.lookup_func(sym).is_none()
@@ -4468,6 +4532,11 @@ impl Vm {
                 let closure_body = Rc::clone(&self.closures[c_idx].body);
                 let mut call_env = self.closures[c_idx].env.clone();
                 let mut dynamic_restores = Vec::new();
+                let env_val = if params.environment.is_some() {
+                    caller_env.to_value(&mut self.heap)
+                } else {
+                    Value::NIL
+                };
                 self.bind_destructuring_value(
                     &params,
                     arg_datum,
@@ -4476,9 +4545,15 @@ impl Vm {
                     &mut dynamic_restores,
                     whole_form,
                 )?;
+                if let Some(e_sym) = params.environment {
+                    self.bind_param(e_sym, env_val, &mut call_env, &mut dynamic_restores);
+                }
                 self.exec_closure_body(closure_name, &closure_body, &mut call_env, dynamic_restores)
             }
             Some((4, idx)) => {
+                if let NativeClosure::MacroExpander { inner } = self.native_closures[idx as usize] {
+                    return self.invoke_macro_expander(inner, whole_form, arg_datum, caller_env);
+                }
                 if let NativeClosure::ModifyMacro { fn_sym, params } =
                     self.native_closures[idx as usize].clone()
                 {
@@ -4664,15 +4739,14 @@ impl Vm {
                     return self.eval_special_op(op_kind, sym, tail, env, form);
                 }
 
-                // 2. Check if `sym` is a Macro
-                if self.heap.symbols.get(sym).is_macro {
-                    let expanded = self.macroexpand(form, env)?;
-                    return self.eval(expanded, env);
-                }
-
-                // 3. Normal function call (check lexical `flet`/`labels` first, then global `SymbolEntry::function`)
+                // 2. Check lexical `flet`/`labels` first (shadows both `macrolet` and global `defmacro`)
                 let func_val = if let Some(local_fn) = env.lookup_func(sym) {
                     local_fn
+                } else if env.lookup_local_macro(sym).is_some()
+                    || self.heap.symbols.get(sym).is_macro
+                {
+                    let expanded = self.macroexpand(form, env)?;
+                    return self.eval(expanded, env);
                 } else {
                     let g_fn = self.heap.symbols.get(sym).function;
                     if g_fn == Value::UNBOUND {
@@ -4803,12 +4877,14 @@ impl Vm {
                     let test_val = self.eval(parts[0], env)?;
                     if test_val.is_truthy() {
                         return if parts.len() == 1 {
+                            self.clear_stale_mv();
                             Ok(test_val)
                         } else {
                             self.eval_body(&parts[1..], env)
                         };
                     }
                 }
+                self.clear_stale_mv();
                 Ok(Value::NIL)
             }
             Some(SpecialOp::And) => {
@@ -4816,10 +4892,15 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.is_empty() {
+                    self.clear_stale_mv();
+                    return Ok(Value::T);
+                }
                 let mut last = Value::T;
-                for a in args {
-                    last = self.eval(a, env)?;
-                    if last.is_nil() {
+                for (i, a) in args.iter().enumerate() {
+                    last = self.eval(*a, env)?;
+                    if i + 1 < args.len() && last.is_nil() {
+                        self.clear_stale_mv();
                         return Ok(Value::NIL);
                     }
                 }
@@ -4830,12 +4911,21 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                for a in args {
-                    let v = self.eval(a, env)?;
+                if args.is_empty() {
+                    self.clear_stale_mv();
+                    return Ok(Value::NIL);
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let v = self.eval(*a, env)?;
+                    if i + 1 == args.len() {
+                        return Ok(v);
+                    }
                     if v.is_truthy() {
+                        self.clear_stale_mv();
                         return Ok(v);
                     }
                 }
+                self.clear_stale_mv();
                 Ok(Value::NIL)
             }
             Some(SpecialOp::Prog1) => {
@@ -4844,10 +4934,15 @@ impl Vm {
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
                 if args.is_empty() {
-                    return Ok(Value::NIL);
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "PROG1 requires at least 1 form",
+                        form,
+                    ));
                 }
                 let first = self.eval(args[0], env)?;
                 let _ = self.eval_body(&args[1..], env)?;
+                self.clear_stale_mv();
                 Ok(first)
             }
             Some(SpecialOp::Return) => {
@@ -5881,6 +5976,16 @@ impl Vm {
                 ));
             };
             let sym = SymbolId(sym_raw);
+            let val_expr = self.heap.conses.car(c1);
+            let next = self.heap.conses.cdr(c1);
+            if let Some(sm_exp) = env
+                .lookup_symbol_macro(sym)
+                .or_else(|| self.global_symbol_macros.get(&sym).copied())
+            {
+                last = self.eval_setf_pair(sm_exp, val_expr, env)?;
+                cur = next;
+                continue;
+            }
             if self.heap.symbols.get(sym).is_constant {
                 return Err(self.make_error(
                     "PROGRAM-ERROR",
@@ -5888,8 +5993,6 @@ impl Vm {
                     form,
                 ));
             }
-            let val_expr = self.heap.conses.car(c1);
-            let next = self.heap.conses.cdr(c1);
             let val = self.eval(val_expr, env)?;
             self.set_symbol_var(sym, val, env)?;
             last = val;
@@ -6835,7 +6938,7 @@ impl Vm {
             .heap
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        let mut saved = Vec::new();
+        let mut new_env = env.clone();
         for def in defs {
             let def_parts = self
                 .heap
@@ -6845,22 +6948,11 @@ impl Vm {
                 continue;
             };
             let sym = SymbolId(sym_raw);
-            let prev_fn = self.heap.symbols.get(sym).function;
-            let prev_mac = self.heap.symbols.get(sym).is_macro;
-            saved.push((sym, prev_fn, prev_mac));
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
             let cval = self.make_macro_closure(Some(sym), lambda_tail, env)?;
-            let entry = self.heap.symbols.get_mut(sym);
-            entry.function = cval;
-            entry.is_macro = true;
+            new_env.bind_local_macro(sym, cval);
         }
-        let res = self.eval_body(&args[1..], env);
-        for (sym, prev_fn, prev_mac) in saved.into_iter().rev() {
-            let entry = self.heap.symbols.get_mut(sym);
-            entry.function = prev_fn;
-            entry.is_macro = prev_mac;
-        }
-        res
+        self.eval_body(&args[1..], &mut new_env)
     }
 
     fn eval_block(
@@ -10082,6 +10174,55 @@ impl Vm {
         Ok(closure_val)
     }
 
+    fn invoke_slot_missing(
+        &mut self,
+        class_id: rucl_core::ClassId,
+        inst: Value,
+        slot_sym: SymbolId,
+        op_name: &str,
+        new_val: Option<Value>,
+    ) -> Result<Value, ControlSignal> {
+        let class_obj = self
+            .classes
+            .get(class_id.0 as usize)
+            .map_or(Value::NIL, |m| m.class_object);
+        let op_sym = self.heap.symbols.intern_cl(op_name);
+        let sm_sym_val = self.heap.symbols.intern_cl("SLOT-MISSING");
+        let sm_fn = self
+            .heap
+            .symbols
+            .get(SymbolId(sm_sym_val.as_symbol_raw().unwrap_or(0)))
+            .function;
+        let slot_val = Value::from_symbol_raw(slot_sym.0);
+        let mut args = vec![class_obj, inst, slot_val, op_sym];
+        if let Some(nv) = new_val {
+            args.push(nv);
+        }
+        let mut env = LexicalEnv::new();
+        self.apply_function(sm_fn, &args, &mut env)
+    }
+
+    fn invoke_slot_unbound(
+        &mut self,
+        class_id: rucl_core::ClassId,
+        inst: Value,
+        slot_sym: SymbolId,
+    ) -> Result<Value, ControlSignal> {
+        let class_obj = self
+            .classes
+            .get(class_id.0 as usize)
+            .map_or(Value::NIL, |m| m.class_object);
+        let su_sym_val = self.heap.symbols.intern_cl("SLOT-UNBOUND");
+        let su_fn = self
+            .heap
+            .symbols
+            .get(SymbolId(su_sym_val.as_symbol_raw().unwrap_or(0)))
+            .function;
+        let slot_val = Value::from_symbol_raw(slot_sym.0);
+        let mut env = LexicalEnv::new();
+        self.apply_function(su_fn, &[class_obj, inst, slot_val], &mut env)
+    }
+
     fn write_instance_slot(
         &mut self,
         inst: Value,
@@ -10094,11 +10235,15 @@ impl Vm {
             .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected INSTANCE", inst))?;
         let slot_name = self.heap.symbols.name(slot_sym);
         let meta = &self.classes[class_id.0 as usize];
-        if let Some(slot_idx) = meta
+        let Some(slot_idx) = meta
             .slots
             .iter()
             .position(|(s, _, _)| *s == slot_sym || self.heap.symbols.name(*s) == slot_name)
-        {
+        else {
+            self.invoke_slot_missing(class_id, inst, slot_sym, "SETF", Some(new_val))?;
+            return Ok(());
+        };
+        if true {
             if meta.read_only_slots.get(slot_idx).copied().unwrap_or(false) {
                 return Err(self.make_error(
                     "PROGRAM-ERROR",
@@ -16814,11 +16959,40 @@ impl Vm {
                     Value::from_symbol_raw(sym.0),
                 ))
             }
-            NativeClosure::ModifyMacro { .. } | NativeClosure::CompilerMacro { .. } => {
+            NativeClosure::ModifyMacro { .. }
+            | NativeClosure::CompilerMacro { .. }
+            | NativeClosure::MacroExpander { .. } => {
                 let mut env = LexicalEnv::new();
                 self.apply_native_closure(idx, args, &mut env)
             }
         }
+    }
+
+    pub(crate) fn lexical_env_from_value(&self, env_val: Value) -> LexicalEnv {
+        let mut env = LexicalEnv::new();
+        if let Some((0, e_idx)) = env_val.as_vector()
+            && let Some(SpecializedVector::General(items)) = self.heap.vectors.get(e_idx as usize)
+        {
+            if let Some(&sm_alist) = items.get(4) {
+                for pair in self.heap.list_to_vec(sm_alist).unwrap_or_default() {
+                    if let Some(pc) = pair.as_cons()
+                        && let Some(sr) = self.heap.conses.car(pc).as_symbol_raw()
+                    {
+                        env.bind_symbol_macro(SymbolId(sr), self.heap.conses.cdr(pc));
+                    }
+                }
+            }
+            if let Some(&lm_alist) = items.get(5) {
+                for pair in self.heap.list_to_vec(lm_alist).unwrap_or_default() {
+                    if let Some(pc) = pair.as_cons()
+                        && let Some(sr) = self.heap.conses.car(pc).as_symbol_raw()
+                    {
+                        env.bind_local_macro(SymbolId(sr), self.heap.conses.cdr(pc));
+                    }
+                }
+            }
+        }
+        env
     }
 
     fn apply_native_closure(
@@ -16828,6 +17002,27 @@ impl Vm {
         caller_env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
         match &self.native_closures[idx as usize] {
+            NativeClosure::MacroExpander { inner } => {
+                let inner = *inner;
+                if args.len() != 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Macro expander requires 2 arguments (form and environment)",
+                        Value::NIL,
+                    ));
+                }
+                let m_form = args[0];
+                let Some(cid) = m_form.as_cons() else {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        "Macro form must be a cons",
+                        m_form,
+                    ));
+                };
+                let arg_datum = self.heap.conses.cdr(cid);
+                let mut call_env = self.lexical_env_from_value(args[1]);
+                self.invoke_macro_expander(inner, m_form, arg_datum, &mut call_env)
+            }
             NativeClosure::ModifyMacro { fn_sym, params } => {
                 let fn_sym = *fn_sym;
                 let params = Rc::clone(params);
@@ -18070,6 +18265,32 @@ impl Vm {
         } else {
             Some((num, BigInt::from_i64(1).shl_bits((-e) as u32)))
         }
+    }
+
+    pub(crate) fn numbers_equal_checked(&self, a: Value, b: Value) -> Result<bool, ControlSignal> {
+        if let (Some((r1, i1)), Some((r2, i2))) =
+            (self.heap.get_complex(a), self.heap.get_complex(b))
+        {
+            return Ok(
+                self.num_partial_cmp(r1, r2)? == Some(std::cmp::Ordering::Equal)
+                    && self.num_partial_cmp(i1, i2)? == Some(std::cmp::Ordering::Equal),
+            );
+        }
+        if let Some((r1, i1)) = self.heap.get_complex(a) {
+            return Ok(
+                self.num_partial_cmp(r1, b)? == Some(std::cmp::Ordering::Equal)
+                    && self.num_partial_cmp(i1, Value::from_fixnum(0))?
+                        == Some(std::cmp::Ordering::Equal),
+            );
+        }
+        if let Some((r2, i2)) = self.heap.get_complex(b) {
+            return Ok(
+                self.num_partial_cmp(a, r2)? == Some(std::cmp::Ordering::Equal)
+                    && self.num_partial_cmp(i2, Value::from_fixnum(0))?
+                        == Some(std::cmp::Ordering::Equal),
+            );
+        }
+        Ok(self.num_partial_cmp(a, b)? == Some(std::cmp::Ordering::Equal))
     }
 
     pub fn num_partial_cmp(
@@ -21963,29 +22184,7 @@ impl Vm {
         });
 
         fn numbers_equal(vm: &mut Vm, a: Value, b: Value) -> Result<bool, ControlSignal> {
-            if let (Some((r1, i1)), Some((r2, i2))) =
-                (vm.heap.get_complex(a), vm.heap.get_complex(b))
-            {
-                return Ok(
-                    vm.num_partial_cmp(r1, r2)? == Some(std::cmp::Ordering::Equal)
-                        && vm.num_partial_cmp(i1, i2)? == Some(std::cmp::Ordering::Equal),
-                );
-            }
-            if let Some((r1, i1)) = vm.heap.get_complex(a) {
-                return Ok(
-                    vm.num_partial_cmp(r1, b)? == Some(std::cmp::Ordering::Equal)
-                        && vm.num_partial_cmp(i1, Value::from_fixnum(0))?
-                            == Some(std::cmp::Ordering::Equal),
-                );
-            }
-            if let Some((r2, i2)) = vm.heap.get_complex(b) {
-                return Ok(
-                    vm.num_partial_cmp(a, r2)? == Some(std::cmp::Ordering::Equal)
-                        && vm.num_partial_cmp(i2, Value::from_fixnum(0))?
-                            == Some(std::cmp::Ordering::Equal),
-                );
-            }
-            Ok(vm.num_partial_cmp(a, b)? == Some(std::cmp::Ordering::Equal))
+            vm.numbers_equal_checked(a, b)
         }
 
         // Numeric Comparisons (`=`, `/=`, `<`, `<=`, `>`, `>=`) across the entire Numerical Tower!
@@ -24745,11 +24944,9 @@ impl Vm {
             };
             let slot_sym = SymbolId(slot_raw);
             let meta = &vm.classes[class_id.0 as usize];
-            let slot_idx = meta
-                .slots
-                .iter()
-                .position(|(s, _, _)| *s == slot_sym)
-                .ok_or_else(|| vm.make_error("ERROR", "Missing slot on instance", args[1]))?;
+            let Some(slot_idx) = meta.slots.iter().position(|(s, _, _)| *s == slot_sym) else {
+                return vm.invoke_slot_missing(class_id, args[0], slot_sym, "SLOT-VALUE", None);
+            };
             let val = if let Some(owner_cid) =
                 meta.slot_class_owner.get(slot_idx).copied().flatten()
             {
@@ -24766,7 +24963,7 @@ impl Vm {
                     .unwrap_or(Value::UNBOUND)
             };
             if val == Value::UNBOUND {
-                return Err(vm.make_unbound_slot_error(args[0], args[1]));
+                return vm.invoke_slot_unbound(class_id, args[0], slot_sym);
             }
             Ok(val)
         });
@@ -24828,7 +25025,12 @@ impl Vm {
             let slot_sym = SymbolId(slot_raw);
             let meta = &vm.classes[class_id.0 as usize];
             let Some(slot_idx) = meta.slots.iter().position(|(s, _, _)| *s == slot_sym) else {
-                return Err(vm.make_error("ERROR", "Missing slot on instance", args[1]));
+                let res = vm.invoke_slot_missing(class_id, args[0], slot_sym, "SLOT-BOUNDP", None)?;
+                return Ok(if res.is_truthy() {
+                    Value::T
+                } else {
+                    Value::NIL
+                });
             };
             let val = if let Some(owner_cid) =
                 meta.slot_class_owner.get(slot_idx).copied().flatten()
@@ -24896,11 +25098,10 @@ impl Vm {
             };
             let slot_sym = SymbolId(slot_raw);
             let meta = &vm.classes[class_id.0 as usize];
-            let slot_idx = meta
-                .slots
-                .iter()
-                .position(|(s, _, _)| *s == slot_sym)
-                .ok_or_else(|| vm.make_error("ERROR", "Missing slot on instance", args[1]))?;
+            let Some(slot_idx) = meta.slots.iter().position(|(s, _, _)| *s == slot_sym) else {
+                vm.invoke_slot_missing(class_id, args[0], slot_sym, "SLOT-MAKUNBOUND", None)?;
+                return Ok(args[0]);
+            };
             if let Some(owner_cid) = meta.slot_class_owner.get(slot_idx).copied().flatten() {
                 vm.classes[owner_cid.0 as usize]
                     .class_slot_values
@@ -25238,7 +25439,10 @@ impl Vm {
                 }
             }
             applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
-            let closures: Vec<Value> = applicable.into_iter().map(|(_, c)| c).collect();
+            let closures: Vec<Value> = applicable
+                .into_iter()
+                .map(|(_, c)| vm.method_objects.get(&c.0).copied().unwrap_or(c))
+                .collect();
             Ok(vm.heap.list(&closures))
         });
 
@@ -25311,7 +25515,9 @@ impl Vm {
                 return Ok(vm.heap.list(&[q]));
             }
             for g in &vm.generics {
-                if let Some(m) = g.methods.iter().find(|m| m.closure == args[0]) {
+                if let Some(m) = g.methods.iter().find(|m| {
+                    m.closure == args[0] || vm.method_objects.get(&m.closure.0) == Some(&args[0])
+                }) {
                     if let Some(cq) = m.custom_qualifier {
                         let qv = Value::from_symbol_raw(cq.0);
                         return Ok(vm.heap.list(&[qv]));

@@ -4717,6 +4717,7 @@ impl Vm {
                     CompileOp::Cond => {
                         let base_depth = scope.stack_depth;
                         let mut end_jumps = Vec::new();
+                        let mut clear_jumps = Vec::new();
                         for &clause in &items[1..] {
                             let parts = self
                                 .heap
@@ -4729,8 +4730,7 @@ impl Vm {
                             self.compile_expr(parts[0], chunk, scope, macro_env)?;
                             if parts.len() == 1 {
                                 chunk.emit(Op::Dup);
-                                let jmp_end = chunk.emit(Op::JumpIfTruthy(0));
-                                end_jumps.push(jmp_end);
+                                clear_jumps.push(chunk.emit(Op::JumpIfTruthy(0)));
                                 chunk.emit(Op::Pop);
                             } else {
                                 let jmp_next = chunk.emit(Op::JumpIfNil(0));
@@ -4742,12 +4742,14 @@ impl Vm {
                             }
                         }
                         chunk.emit(Op::Nil);
+                        let clear_pc = chunk.code.len() as u32;
+                        for j in clear_jumps {
+                            chunk.code[j] = Op::JumpIfTruthy(clear_pc);
+                        }
+                        chunk.emit(Op::ClearMV);
                         let end_pc = chunk.code.len() as u32;
                         for j in end_jumps {
-                            chunk.code[j] = match chunk.code[j] {
-                                Op::JumpIfTruthy(_) => Op::JumpIfTruthy(end_pc),
-                                _ => Op::Jump(end_pc),
-                            };
+                            chunk.code[j] = Op::Jump(end_pc);
                         }
                         scope.stack_depth = base_depth + 1;
                     }
@@ -4755,6 +4757,7 @@ impl Vm {
                         let args = &items[1..];
                         if args.is_empty() {
                             chunk.emit(Op::True);
+                            chunk.emit(Op::ClearMV);
                             scope.stack_depth += 1;
                         } else {
                             let base_depth = scope.stack_depth;
@@ -4772,6 +4775,7 @@ impl Vm {
                                 chunk.code[j] = Op::JumpIfNil(fail_pc);
                             }
                             chunk.emit(Op::Nil);
+                            chunk.emit(Op::ClearMV);
                             let done_pc = chunk.code.len() as u32;
                             chunk.code[jmp_done] = Op::Jump(done_pc);
                             scope.stack_depth = base_depth + 1;
@@ -4781,6 +4785,7 @@ impl Vm {
                         let args = &items[1..];
                         if args.is_empty() {
                             chunk.emit(Op::Nil);
+                            chunk.emit(Op::ClearMV);
                             scope.stack_depth += 1;
                         } else {
                             let base_depth = scope.stack_depth;
@@ -4794,10 +4799,14 @@ impl Vm {
                                     chunk.emit(Op::Pop);
                                 }
                             }
-                            let done_pc = chunk.code.len() as u32;
+                            let jmp_done = chunk.emit(Op::Jump(0));
+                            let win_pc = chunk.code.len() as u32;
                             for j in win_jumps {
-                                chunk.code[j] = Op::JumpIfTruthy(done_pc);
+                                chunk.code[j] = Op::JumpIfTruthy(win_pc);
                             }
+                            chunk.emit(Op::ClearMV);
+                            let done_pc = chunk.code.len() as u32;
+                            chunk.code[jmp_done] = Op::Jump(done_pc);
                             scope.stack_depth = base_depth + 1;
                         }
                     }
@@ -4805,33 +4814,33 @@ impl Vm {
                         let is_prog2 = matches!(compile_op, CompileOp::Prog2);
                         let min_len = if is_prog2 { 3 } else { 2 };
                         if items.len() < min_len {
-                            if is_prog2 {
-                                return Err(self.make_error(
-                                    "PROGRAM-ERROR",
-                                    "PROG2 requires at least 2 forms",
-                                    form,
-                                ));
-                            }
-                            chunk.emit(Op::Nil);
-                            scope.stack_depth += 1;
-                        } else {
-                            let base_depth = scope.stack_depth;
-                            let keep_idx = if is_prog2 {
-                                self.compile_expr(items[1], chunk, scope, macro_env)?;
-                                chunk.emit(Op::Pop);
-                                scope.stack_depth -= 1;
-                                2
-                            } else {
-                                1
-                            };
-                            self.compile_expr(items[keep_idx], chunk, scope, macro_env)?;
-                            for &rest in &items[keep_idx + 1..] {
-                                self.compile_expr(rest, chunk, scope, macro_env)?;
-                                chunk.emit(Op::Pop);
-                                scope.stack_depth -= 1;
-                            }
-                            scope.stack_depth = base_depth + 1;
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                if is_prog2 {
+                                    "PROG2 requires at least 2 forms"
+                                } else {
+                                    "PROG1 requires at least 1 form"
+                                },
+                                form,
+                            ));
                         }
+                        let base_depth = scope.stack_depth;
+                        let keep_idx = if is_prog2 {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            chunk.emit(Op::Pop);
+                            scope.stack_depth -= 1;
+                            2
+                        } else {
+                            1
+                        };
+                        self.compile_expr(items[keep_idx], chunk, scope, macro_env)?;
+                        for &rest in &items[keep_idx + 1..] {
+                            self.compile_expr(rest, chunk, scope, macro_env)?;
+                            chunk.emit(Op::Pop);
+                            scope.stack_depth -= 1;
+                        }
+                        chunk.emit(Op::ClearMV);
+                        scope.stack_depth = base_depth + 1;
                     }
                     CompileOp::Typecase { exhaustive } => {
                         if items.len() < 2 {
@@ -5766,6 +5775,13 @@ impl Vm {
                                 ));
                             }
                             let Some(sr) = dparts[0].as_symbol_raw() else {
+                                if self.parse_setf_fn_name(dparts[0]).is_some() {
+                                    return Err(self.make_error(
+                                        "COMPILE-BAILOUT",
+                                        "SETF function in FLET/LABELS stays in Tier-0 AST",
+                                        dparts[0],
+                                    ));
+                                }
                                 return Err(self.make_error(
                                     "PROGRAM-ERROR",
                                     "FLET/LABELS name must be a symbol",
@@ -5933,7 +5949,13 @@ impl Vm {
                             scope.local_fns.extend(pending_fns);
                         }
 
-                        self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
+                        let saved_macro_funcs_len = macro_env.funcs.len();
+                        for &fn_sym in &sibling_syms {
+                            macro_env.bind_func(fn_sym, Value::T);
+                        }
+                        let body_res = self.compile_sequence(&items[2..], chunk, scope, macro_env);
+                        macro_env.truncate_funcs(saved_macro_funcs_len);
+                        body_res?;
                         scope.local_fns.truncate(saved_local_fns_len);
                         if scope.stack_depth > saved_depth + 1 {
                             chunk.emit(Op::TrimLocals(saved_depth));
@@ -7955,7 +7977,7 @@ impl Vm {
             .heap
             .list_to_vec(items[1])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, items[1]))?;
-        let mut saved = Vec::with_capacity(defs.len());
+        let saved_lm_len = macro_env.local_macros.len();
         for def in defs {
             let def_parts = self
                 .heap
@@ -7968,21 +7990,12 @@ impl Vm {
                 continue;
             };
             let sym = SymbolId(sym_raw);
-            let prev_fn = self.heap.symbols.get(sym).function;
-            let prev_mac = self.heap.symbols.get(sym).is_macro;
-            saved.push((sym, prev_fn, prev_mac));
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
             let cval = self.make_macro_closure(Some(sym), lambda_tail, macro_env)?;
-            let entry = self.heap.symbols.get_mut(sym);
-            entry.function = cval;
-            entry.is_macro = true;
+            macro_env.bind_local_macro(sym, cval);
         }
         let res = self.compile_sequence(&items[2..], chunk, scope, macro_env);
-        for (sym, prev_fn, prev_mac) in saved.into_iter().rev() {
-            let entry = self.heap.symbols.get_mut(sym);
-            entry.function = prev_fn;
-            entry.is_macro = prev_mac;
-        }
+        macro_env.truncate_local_macros(saved_lm_len);
         res
     }
 

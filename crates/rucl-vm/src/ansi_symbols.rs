@@ -3201,7 +3201,22 @@ impl Vm {
             let sym = SymbolId(sym_raw);
             let entry = vm.heap.symbols.get(sym);
             if entry.is_macro && entry.function != Value::UNBOUND {
-                Ok(entry.function)
+                let fn_val = entry.function;
+                let needs_wrap = match fn_val.as_function() {
+                    Some((0, _)) => true,
+                    Some((4, idx)) => !matches!(
+                        vm.native_closures[idx as usize],
+                        crate::NativeClosure::MacroExpander { .. }
+                    ),
+                    _ => false,
+                };
+                if needs_wrap {
+                    Ok(vm.alloc_native_closure(crate::NativeClosure::MacroExpander {
+                        inner: fn_val,
+                    }))
+                } else {
+                    Ok(fn_val)
+                }
             } else if vm.is_builtin_cl_macro(sym) {
                 Ok(vm.builtin_macro_stub)
             } else {
@@ -3216,15 +3231,29 @@ impl Vm {
             Ok(vm.compiler_macros.get(&key).copied().unwrap_or(Value::NIL))
         });
         self.def_builtin("MACROEXPAND-1", |vm, args| {
-            let form = args.first().copied().unwrap_or(Value::NIL);
-            let mut env = crate::LexicalEnv::new();
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MACROEXPAND-1 requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let form = args[0];
+            let mut env = vm.lexical_env_from_value(args.get(1).copied().unwrap_or(Value::NIL));
             let (expanded, did) = vm.macroexpand_1_step(form, &mut env)?;
             vm.multiple_values = vec![expanded, if did { Value::T } else { Value::NIL }];
             Ok(expanded)
         });
         self.def_builtin("MACROEXPAND", |vm, args| {
-            let mut cur = args.first().copied().unwrap_or(Value::NIL);
-            let mut env = crate::LexicalEnv::new();
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "MACROEXPAND requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let mut cur = args[0];
+            let mut env = vm.lexical_env_from_value(args.get(1).copied().unwrap_or(Value::NIL));
             let mut ever = false;
             loop {
                 let (next, did) = vm.macroexpand_1_step(cur, &mut env)?;
@@ -3237,8 +3266,15 @@ impl Vm {
             }
         });
         self.def_builtin("GET-SETF-EXPANSION", |vm, args| {
-            let place = args.first().copied().unwrap_or(Value::NIL);
-            let mut env = crate::LexicalEnv::new();
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "GET-SETF-EXPANSION requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let place = args[0];
+            let mut env = vm.lexical_env_from_value(args.get(1).copied().unwrap_or(Value::NIL));
             let (dummies, vals, store_vars, writer, reader) =
                 vm.get_setf_expansion_parts(place, &mut env)?;
             let d_list = vm.heap.list(&dummies);
@@ -6381,17 +6417,33 @@ impl Vm {
                 if let (Some((ca, ia)), Some((cb, ib))) =
                     (vm.instance_class_and_idx(a), vm.instance_class_and_idx(b))
                     && ca == cb
-                    && (ca == vm.pathname_cid || ca == vm.logical_pathname_cid)
-                    && let (Some(sa), Some(sb)) = (
-                        vm.heap.instances.get(ia as usize),
-                        vm.heap.instances.get(ib as usize),
-                    )
                 {
-                    return sa.len() == sb.len()
-                        && sa
-                            .iter()
-                            .zip(sb.iter())
-                            .all(|(&va, &vb)| equalp_vals(vm, va, vb));
+                    let is_struct = vm
+                        .heap
+                        .symbols
+                        .find_in(vm.heap.symbols.cl_pkg, "STRUCTURE-OBJECT")
+                        .and_then(|s| vm.class_by_name.get(&s).copied())
+                        .is_some_and(|scid| {
+                            vm.classes
+                                .get(ca.0 as usize)
+                                .is_some_and(|m| m.cpl.contains(&scid))
+                        });
+                    if (ca == vm.pathname_cid || ca == vm.logical_pathname_cid || is_struct)
+                        && let (Some(sa), Some(sb)) = (
+                            vm.heap.instances.get(ia as usize),
+                            vm.heap.instances.get(ib as usize),
+                        )
+                    {
+                        return sa.len() == sb.len()
+                            && sa
+                                .iter()
+                                .zip(sb.iter())
+                                .all(|(&va, &vb)| equalp_vals(vm, va, vb));
+                    }
+                    return false;
+                }
+                if let Ok(eq) = vm.numbers_equal_checked(a, b) {
+                    return eq;
                 }
                 if let (Some((9, ht_a)), Some((9, ht_b))) = (a.as_vector(), b.as_vector()) {
                     let ta = &vm.heap.hash_tables[ht_a as usize];
