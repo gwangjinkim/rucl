@@ -1899,6 +1899,7 @@ impl Vm {
                 .list_to_vec(args[0])
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[0]))?;
             let first = items.first().copied().unwrap_or(Value::NIL);
+            vm.multiple_values_zero = items.is_empty();
             vm.multiple_values = items;
             Ok(first)
         });

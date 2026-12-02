@@ -939,4 +939,237 @@ impl Vm {
             _ => Ok(None),
         }
     }
+
+    fn make_and2(&mut self, a: Value, b: Value) -> Value {
+        if a == Value::T {
+            return b;
+        }
+        if b == Value::T {
+            return a;
+        }
+        if a.is_nil() || b.is_nil() {
+            return Value::NIL;
+        }
+        let and_sym = self.heap.symbols.intern_cl("AND");
+        self.heap.list(&[and_sym, a, b])
+    }
+
+    fn make_not1(&mut self, a: Value) -> Value {
+        if let Some(inner) = self.unwrap_not_type(a) {
+            return inner;
+        }
+        if a == Value::T {
+            return Value::NIL;
+        }
+        if a.is_nil() {
+            return Value::T;
+        }
+        let not_sym = self.heap.symbols.intern_cl("NOT");
+        self.heap.list(&[not_sym, a])
+    }
+
+    fn parse_single_cons_rect(&mut self, spec: Value) -> Option<(Value, Value)> {
+        if let Some(sr) = spec.as_symbol_raw()
+            && self.heap.symbols.name(SymbolId(sr)) == "CONS"
+        {
+            return Some((Value::T, Value::T));
+        }
+        let parts = self.heap.list_to_vec(spec).ok()?;
+        let head = parts.first().and_then(|v| v.as_symbol_raw())?;
+        if self.heap.symbols.name(SymbolId(head)) != "CONS" || parts.len() > 3 {
+            return None;
+        }
+        let norm_arg = |v: Value| -> Value {
+            if let Some(sr) = v.as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "*"
+            {
+                Value::T
+            } else {
+                v
+            }
+        };
+        let car_t = parts.get(1).copied().map_or(Value::T, norm_arg);
+        let cdr_t = parts.get(2).copied().map_or(Value::T, norm_arg);
+        Some((car_t, cdr_t))
+    }
+
+    /// Decompose any pure-`CONS` subtype expression (`CONS`, `(CONS a b)`, `OR`, `AND`, `NOT`,
+    /// `EQL`/`MEMBER` of conses) into a finite union of 2D `(car_type, cdr_type)` rectangles.
+    pub(crate) fn type_spec_to_cons_rects(
+        &mut self,
+        raw: Value,
+        depth: usize,
+    ) -> Result<Option<Vec<(Value, Value)>>, ControlSignal> {
+        if depth > 10 {
+            return Ok(None);
+        }
+        let spec = self.expand_type_spec(raw)?;
+        if spec.is_nil() {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some((a, b)) = self.parse_single_cons_rect(spec) {
+            if self.check_subtypep_depth(a, Value::NIL, depth + 1)?.0
+                || self.check_subtypep_depth(b, Value::NIL, depth + 1)?.0
+            {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(Some(vec![(a, b)]));
+        }
+        let Ok(parts) = self.heap.list_to_vec(spec) else {
+            return Ok(None);
+        };
+        let Some(h) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return Ok(None);
+        };
+        match self.heap.symbols.name(SymbolId(h)) {
+            "OR" => {
+                let mut out = Vec::new();
+                for &sub in &parts[1..] {
+                    let Some(rs) = self.type_spec_to_cons_rects(sub, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    out.extend(rs);
+                    if out.len() > 32 {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(out))
+            }
+            "AND" => {
+                let mut pos: Option<Vec<(Value, Value)>> = None;
+                let mut negs: Vec<(Value, Value)> = Vec::new();
+                let mut others: Vec<Value> = Vec::new();
+                for &sub in &parts[1..] {
+                    if let Some(rs) = self.type_spec_to_cons_rects(sub, depth + 1)? {
+                        pos = Some(match pos {
+                            None => rs,
+                            Some(cur) => {
+                                let mut next = Vec::new();
+                                for (a1, b1) in &cur {
+                                    for (a2, b2) in &rs {
+                                        let a = self.make_and2(*a1, *a2);
+                                        let b = self.make_and2(*b1, *b2);
+                                        if !self.check_subtypep_depth(a, Value::NIL, depth + 1)?.0
+                                            && !self
+                                                .check_subtypep_depth(b, Value::NIL, depth + 1)?
+                                                .0
+                                        {
+                                            next.push((a, b));
+                                        }
+                                    }
+                                }
+                                if next.len() > 32 {
+                                    return Ok(None);
+                                }
+                                next
+                            }
+                        });
+                    } else if let Some(inner) = self.unwrap_not_type(sub) {
+                        if let Some(nrs) = self.type_spec_to_cons_rects(inner, depth + 1)? {
+                            negs.extend(nrs);
+                        } else {
+                            others.push(sub);
+                        }
+                    } else {
+                        others.push(sub);
+                    }
+                }
+                let Some(mut cur) = pos else {
+                    return Ok(None);
+                };
+                for (c, d) in negs {
+                    let mut next = Vec::new();
+                    for (a, b) in cur {
+                        let a_sub_c = self.check_subtypep_depth(a, c, depth + 1)?.0;
+                        let b_sub_d = self.check_subtypep_depth(b, d, depth + 1)?.0;
+                        if a_sub_c && b_sub_d {
+                            continue;
+                        }
+                        if !a_sub_c {
+                            let nc = self.make_not1(c);
+                            let a_diff = self.make_and2(a, nc);
+                            if !self.check_subtypep_depth(a_diff, Value::NIL, depth + 1)?.0 {
+                                next.push((a_diff, b));
+                            }
+                        }
+                        if !b_sub_d {
+                            let nd = self.make_not1(d);
+                            let b_diff = self.make_and2(b, nd);
+                            if !self.check_subtypep_depth(b_diff, Value::NIL, depth + 1)?.0 {
+                                next.push((a, b_diff));
+                            }
+                        }
+                    }
+                    if next.len() > 32 {
+                        return Ok(None);
+                    }
+                    cur = next;
+                }
+                let cons_sym = self.heap.symbols.intern_cl("CONS");
+                for other in others {
+                    if self.check_subtypep_depth(cons_sym, other, depth + 1)?.0 {
+                        continue;
+                    }
+                    if self.types_are_disjoint(cons_sym, other, 0)? {
+                        return Ok(Some(Vec::new()));
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(cur))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn cons_rect_covered_by(
+        &mut self,
+        car_t: Value,
+        cdr_t: Value,
+        cover: &[(Value, Value)],
+        depth: usize,
+    ) -> Result<(bool, bool), ControlSignal> {
+        if depth > 14 {
+            return Ok((false, false));
+        }
+        if self.check_subtypep_depth(car_t, Value::NIL, depth + 1)?.0
+            || self.check_subtypep_depth(cdr_t, Value::NIL, depth + 1)?.0
+        {
+            return Ok((true, true));
+        }
+        if cover.is_empty() {
+            let (a_empty, a_val) = self.check_subtypep_depth(car_t, Value::NIL, depth + 1)?;
+            let (b_empty, b_val) = self.check_subtypep_depth(cdr_t, Value::NIL, depth + 1)?;
+            if a_empty || b_empty {
+                return Ok((true, true));
+            }
+            return Ok((false, a_val && b_val));
+        }
+        let (cov_car, cov_cdr) = cover[0];
+        let rest = &cover[1..];
+        let a_sub_c = self.check_subtypep_depth(car_t, cov_car, depth + 1)?.0;
+        let b_sub_d = self.check_subtypep_depth(cdr_t, cov_cdr, depth + 1)?.0;
+        if a_sub_c && b_sub_d {
+            return Ok((true, true));
+        }
+        let mut all_valid = true;
+        if !a_sub_c {
+            let not_c = self.make_not1(cov_car);
+            let a_diff = self.make_and2(car_t, not_c);
+            let (sub, valid) = self.cons_rect_covered_by(a_diff, cdr_t, rest, depth + 1)?;
+            if !sub {
+                return Ok((false, valid));
+            }
+            all_valid &= valid;
+        }
+        if !b_sub_d {
+            let not_d = self.make_not1(cov_cdr);
+            let b_diff = self.make_and2(cdr_t, not_d);
+            let (sub, valid) = self.cons_rect_covered_by(car_t, b_diff, rest, depth + 1)?;
+            if !sub {
+                return Ok((false, valid));
+            }
+            all_valid &= valid;
+        }
+        Ok((true, all_valid))
+    }
 }

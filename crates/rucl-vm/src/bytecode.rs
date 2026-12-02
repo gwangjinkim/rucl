@@ -9599,6 +9599,7 @@ impl Vm {
         if !self.multiple_values.is_empty() {
             self.multiple_values.clear();
         }
+        self.multiple_values_zero = false;
     }
 
     /// Fill `out` (`len == eff_arity`) from raw call `args` according to `bytecode_chunks[bc_idx]`'s lambda list.
@@ -12095,21 +12096,29 @@ impl Vm {
                 }
                 Op::CollectMV => {
                     let primary = stack.pop().unwrap_or(Value::NIL);
-                    let list_val = if self.multiple_values.is_empty() {
-                        self.heap.list(&[primary])
-                    } else {
+                    let list_val = if !self.multiple_values.is_empty() {
                         let mvs = std::mem::take(&mut self.multiple_values);
                         self.heap.list(&mvs)
+                    } else if self.multiple_values_zero {
+                        self.multiple_values_zero = false;
+                        Value::NIL
+                    } else {
+                        self.heap.list(&[primary])
                     };
                     stack.push(list_val);
                 }
                 Op::NthValueConst(idx) => {
                     let primary = stack.pop().unwrap_or(Value::NIL);
-                    let val = if self.multiple_values.is_empty() {
-                        if idx == 0 { primary } else { Value::NIL }
-                    } else {
+                    let val = if !self.multiple_values.is_empty() {
                         let mvs = std::mem::take(&mut self.multiple_values);
                         mvs.get(idx as usize).copied().unwrap_or(Value::NIL)
+                    } else if self.multiple_values_zero {
+                        self.multiple_values_zero = false;
+                        Value::NIL
+                    } else if idx == 0 {
+                        primary
+                    } else {
+                        Value::NIL
                     };
                     stack.push(val);
                 }
