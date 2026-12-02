@@ -389,10 +389,9 @@ impl<'a> LoopExpander<'a> {
     fn parse_single_for(&mut self) -> Result<ForSub, ControlSignal> {
         let pattern = self.next_token("FOR variable")?;
         self.skip_optional_type_spec();
-        self.bind_pattern_vars_to_nil(pattern);
 
         let prep = self.kw_at(self.pos).map(str::to_string).unwrap_or_default();
-        match prep.as_str() {
+        let sub = match prep.as_str() {
             "IN" | "ON" => {
                 self.pos += 1;
                 let list_expr = self.next_token("FOR IN/ON list")?;
@@ -502,14 +501,23 @@ impl<'a> LoopExpander<'a> {
                 })
             }
             "FROM" | "UPFROM" | "DOWNFROM" | "TO" | "UPTO" | "BELOW" | "DOWNTO" | "ABOVE"
-            | "BY" => self.parse_numeric_for(pattern),
+            | "BY" => {
+                let num_sub = self.parse_numeric_for(pattern)?;
+                if pattern.as_symbol_raw().is_some() && !pattern.is_nil() {
+                    self.wrappers.push(Wrap::SeqBind(pattern, num_sub.rhs_expr));
+                    return Ok(num_sub);
+                }
+                Ok(num_sub)
+            }
             "BEING" => self.parse_being_for(pattern),
             _ => Err(self.vm.make_error(
                 "PROGRAM-ERROR",
                 &format!("Unsupported FOR clause preposition: {prep}"),
                 self.form,
             )),
-        }
+        }?;
+        self.bind_pattern_vars_to_nil(pattern);
+        Ok(sub)
     }
 
     fn runtime_sym(&mut self, name: &str) -> Value {
