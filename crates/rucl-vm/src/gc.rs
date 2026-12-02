@@ -109,7 +109,9 @@ impl Vm {
             NativeClosure::Conjoin { preds } | NativeClosure::Disjoin { preds } => {
                 out.extend_from_slice(preds);
             }
-            NativeClosure::CompilerMacro { inner } => out.push(*inner),
+            NativeClosure::CompilerMacro { inner } | NativeClosure::MacroExpander { inner } => {
+                out.push(*inner);
+            }
             NativeClosure::ShortDefsetf { update_fn } => out.push(*update_fn),
             NativeClosure::LongDefsetf {
                 params, body, env, ..
@@ -164,7 +166,7 @@ impl Vm {
             NativeClosure::Conjoin { preds } | NativeClosure::Disjoin { preds } => {
                 take_slice(preds, root_vals, cursor);
             }
-            NativeClosure::CompilerMacro { inner } => {
+            NativeClosure::CompilerMacro { inner } | NativeClosure::MacroExpander { inner } => {
                 *inner = root_vals[*cursor];
                 *cursor += 1;
             }
