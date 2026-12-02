@@ -1792,35 +1792,84 @@ impl Vm {
                     "END2",
                 ],
             )?;
-            let mut from_end = false;
-            let mut start1: Option<usize> = None;
-            let mut end1: Option<usize> = None;
-            let mut start2: Option<usize> = None;
-            let mut end2: Option<usize> = None;
-            let mut test_fn: Option<Value> = None;
+            let mut from_end: Option<bool> = None;
+            let mut start1_val: Option<Value> = None;
+            let mut end1_val: Option<Value> = None;
+            let mut start2_val: Option<Value> = None;
+            let mut end2_val: Option<Value> = None;
+            let mut test_fn: Option<Option<Value>> = None;
+            let mut test_not_fn: Option<Option<Value>> = None;
+            let mut key_fn: Option<Option<Value>> = None;
             for pair in args.get(2..).unwrap_or(&[]).chunks(2) {
                 if pair.len() != 2 {
                     break;
                 }
                 match vm.designator_str(pair[0]).as_str() {
-                    "FROM-END" => from_end = pair[1].is_truthy(),
+                    "FROM-END" => {
+                        if from_end.is_none() {
+                            from_end = Some(pair[1].is_truthy());
+                        }
+                    }
                     "START1" => {
-                        start1 = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize);
+                        if start1_val.is_none() {
+                            start1_val = Some(pair[1]);
+                        }
                     }
-                    "END1" => end1 = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize),
+                    "END1" => {
+                        if end1_val.is_none() {
+                            end1_val = Some(pair[1]);
+                        }
+                    }
                     "START2" => {
-                        start2 = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize);
+                        if start2_val.is_none() {
+                            start2_val = Some(pair[1]);
+                        }
                     }
-                    "END2" => end2 = pair[1].as_fixnum().filter(|&n| n >= 0).map(|n| n as usize),
+                    "END2" => {
+                        if end2_val.is_none() {
+                            end2_val = Some(pair[1]);
+                        }
+                    }
                     "TEST" => {
-                        test_fn = if pair[1].is_nil() {
-                            None
-                        } else {
-                            Some(pair[1])
+                        if test_fn.is_none() {
+                            test_fn = Some(if pair[1].is_nil() {
+                                None
+                            } else {
+                                Some(pair[1])
+                            });
+                        }
+                    }
+                    "TEST-NOT" => {
+                        if test_not_fn.is_none() {
+                            test_not_fn = Some(if pair[1].is_nil() {
+                                None
+                            } else {
+                                Some(pair[1])
+                            });
+                        }
+                    }
+                    "KEY" => {
+                        if key_fn.is_none() {
+                            key_fn = Some(if pair[1].is_nil() {
+                                None
+                            } else {
+                                Some(pair[1])
+                            });
                         }
                     }
                     _ => {}
                 }
+            }
+            let from_end = from_end.unwrap_or(false);
+            let test_fn = test_fn.flatten();
+            let test_not_fn = test_not_fn.flatten();
+            let key_fn = key_fn.flatten();
+            if test_fn.is_some() && test_not_fn.is_some() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "SEARCH cannot specify both :TEST and :TEST-NOT",
+                    Value::NIL,
+                ));
             }
             let seq_to_vec =
                 |vm: &mut Vm, seq: Value| -> Result<Vec<Value>, crate::ControlSignal> {
@@ -1865,13 +1914,12 @@ impl Vm {
                 };
             let sub_all = seq_to_vec(vm, args[0])?;
             let seq_all = seq_to_vec(vm, args[1])?;
-            let s1 = start1.unwrap_or(0).min(sub_all.len());
-            let e1 = end1.unwrap_or(sub_all.len()).min(sub_all.len());
-            let s2 = start2.unwrap_or(0).min(seq_all.len());
-            let e2 = end2.unwrap_or(seq_all.len()).min(seq_all.len());
-            let sub = &sub_all[s1..e1.max(s1)];
-            let hay = &seq_all[s2..e2.max(s2)];
+            let (s1, e1) = vm.parse_seq_bounds(sub_all.len(), start1_val, end1_val, args[0])?;
+            let (s2, e2) = vm.parse_seq_bounds(seq_all.len(), start2_val, end2_val, args[1])?;
+            let sub = &sub_all[s1..e1];
+            let hay = &seq_all[s2..e2];
             if sub.is_empty() {
+                vm.clear_stale_mv();
                 return Ok(Value::from_fixnum(if from_end {
                     e2 as i64
                 } else {
@@ -1879,10 +1927,21 @@ impl Vm {
                 }));
             }
             if sub.len() > hay.len() {
+                vm.clear_stale_mv();
                 return Ok(Value::NIL);
             }
             let max_i = hay.len() - sub.len();
             let mut env = crate::LexicalEnv::new();
+            let mut sub_keyed = sub.to_vec();
+            let mut hay_keyed = hay.to_vec();
+            if let Some(kf) = key_fn {
+                for v in &mut sub_keyed {
+                    *v = vm.apply_function(kf, &[*v], &mut env)?;
+                }
+                for v in &mut hay_keyed {
+                    *v = vm.apply_function(kf, &[*v], &mut env)?;
+                }
+            }
             let indices: Box<dyn Iterator<Item = usize>> = if from_end {
                 Box::new((0..=max_i).rev())
             } else {
@@ -1890,15 +1949,15 @@ impl Vm {
             };
             for i in indices {
                 let mut matched = true;
-                for j in 0..sub.len() {
+                for j in 0..sub_keyed.len() {
                     let eq = if let Some(tf) = test_fn {
-                        vm.apply_function(tf, &[sub[j], hay[i + j]], &mut env)?
+                        vm.apply_function(tf, &[sub_keyed[j], hay_keyed[i + j]], &mut env)?
+                            .is_truthy()
+                    } else if let Some(tnf) = test_not_fn {
+                        !vm.apply_function(tnf, &[sub_keyed[j], hay_keyed[i + j]], &mut env)?
                             .is_truthy()
                     } else {
-                        sub[j] == hay[i + j]
-                            || (vm.heap.get_double_f64(sub[j]).is_some()
-                                && vm.heap.get_double_f64(sub[j])
-                                    == vm.heap.get_double_f64(hay[i + j]))
+                        vm.values_eql(sub_keyed[j], hay_keyed[i + j])
                     };
                     if !eq {
                         matched = false;
@@ -3199,9 +3258,20 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "MACRO-FUNCTION expects SYMBOL", sym_val));
             };
             let sym = SymbolId(sym_raw);
+            let local_mac = if args.len() == 2 {
+                vm.lexical_env_from_value(args[1]).lookup_local_macro(sym)
+            } else {
+                None
+            };
             let entry = vm.heap.symbols.get(sym);
-            if entry.is_macro && entry.function != Value::UNBOUND {
-                let fn_val = entry.function;
+            let mac_fn_opt = if let Some(lm) = local_mac {
+                Some(lm)
+            } else if entry.is_macro && entry.function != Value::UNBOUND {
+                Some(entry.function)
+            } else {
+                None
+            };
+            if let Some(fn_val) = mac_fn_opt {
                 let needs_wrap = match fn_val.as_function() {
                     Some((0, _)) => true,
                     Some((4, idx)) => !matches!(
@@ -4987,6 +5057,13 @@ impl Vm {
             }
             vm.validate_keyword_args(&args[1..], &["NICKNAMES", "USE"])?;
             let name = vm.string_designator_exact(args[0])?;
+            if vm.heap.symbols.find_package(&name).is_some() {
+                return Err(vm.make_error(
+                    "PACKAGE-ERROR",
+                    &format!("Package {name} already exists"),
+                    args[0],
+                ));
+            }
             let mut saw_nicks = false;
             let mut nicknames = Vec::new();
             let mut saw_use = false;
@@ -5000,7 +5077,15 @@ impl Vm {
                             .list_to_vec(pair[1])
                             .map_err(|m| vm.make_error("TYPE-ERROR", &m, pair[1]))?;
                         for it in items {
-                            nicknames.push(vm.string_designator_exact(it)?);
+                            let nick = vm.string_designator_exact(it)?;
+                            if vm.heap.symbols.find_package(&nick).is_some() {
+                                return Err(vm.make_error(
+                                    "PACKAGE-ERROR",
+                                    &format!("Package nickname {nick} already exists"),
+                                    it,
+                                ));
+                            }
+                            nicknames.push(nick);
                         }
                     }
                     "USE" if !saw_use => {
@@ -7935,6 +8020,28 @@ impl Vm {
         Ok((v_idx, dims))
     }
 
+    fn read_bit_at(&self, arr: Value, i: usize) -> Result<u8, crate::ControlSignal> {
+        let (root, root_idx) = self.heap.resolve_displaced(arr, i);
+        if let Some((5, v_idx)) = root.as_vector()
+            && let rucl_core::SpecializedVector::U8(bits) = &self.heap.vectors[v_idx as usize]
+        {
+            return Ok(bits.get(root_idx).copied().unwrap_or(0) & 1);
+        }
+        Err(self.make_error("TYPE-ERROR", "Expected BIT-ARRAY storage", arr))
+    }
+
+    fn write_bit_at(&mut self, arr: Value, i: usize, bit: u8) {
+        let (root, root_idx) = self.heap.resolve_displaced(arr, i);
+        if let Some((5, v_idx)) = root.as_vector()
+            && let rucl_core::SpecializedVector::U8(dst) = &mut self.heap.vectors[v_idx as usize]
+        {
+            if dst.len() <= root_idx {
+                dst.resize(root_idx + 1, 0);
+            }
+            dst[root_idx] = bit & 1;
+        }
+    }
+
     fn eval_bit_binary(
         &mut self,
         args: &[Value],
@@ -7948,7 +8055,7 @@ impl Vm {
             ));
         }
         let (idx1, dims1) = self.bit_array_info(args[0])?;
-        let (idx2, dims2) = self.bit_array_info(args[1])?;
+        let (_idx2, dims2) = self.bit_array_info(args[1])?;
         if dims1 != dims2 {
             return Err(self.make_error(
                 "ERROR",
@@ -7957,28 +8064,12 @@ impl Vm {
             ));
         }
         let total: usize = dims1.iter().product();
-        let out_bits: Vec<u8> = match (
-            &self.heap.vectors[idx1 as usize],
-            &self.heap.vectors[idx2 as usize],
-        ) {
-            (
-                rucl_core::SpecializedVector::U8(b1),
-                rucl_core::SpecializedVector::U8(b2),
-            ) => (0..total)
-                .map(|i| {
-                    let a = b1.get(i).copied().unwrap_or(0) & 1;
-                    let b = b2.get(i).copied().unwrap_or(0) & 1;
-                    op(a, b) & 1
-                })
-                .collect(),
-            _ => {
-                return Err(self.make_error(
-                    "TYPE-ERROR",
-                    "Expected BIT-ARRAY storage",
-                    args[0],
-                ));
-            }
-        };
+        let mut out_bits = Vec::with_capacity(total);
+        for i in 0..total {
+            let a = self.read_bit_at(args[0], i)?;
+            let b = self.read_bit_at(args[1], i)?;
+            out_bits.push(op(a, b) & 1);
+        }
         self.write_bit_result(args[0], idx1, dims1, args.get(2).copied(), out_bits)
     }
 
@@ -7992,25 +8083,18 @@ impl Vm {
         }
         let (idx1, dims1) = self.bit_array_info(args[0])?;
         let total: usize = dims1.iter().product();
-        let out_bits: Vec<u8> = match &self.heap.vectors[idx1 as usize] {
-            rucl_core::SpecializedVector::U8(b1) => (0..total)
-                .map(|i| (!b1.get(i).copied().unwrap_or(0)) & 1)
-                .collect(),
-            _ => {
-                return Err(self.make_error(
-                    "TYPE-ERROR",
-                    "Expected BIT-ARRAY storage",
-                    args[0],
-                ));
-            }
-        };
+        let mut out_bits = Vec::with_capacity(total);
+        for i in 0..total {
+            let a = self.read_bit_at(args[0], i)?;
+            out_bits.push((!a) & 1);
+        }
         self.write_bit_result(args[0], idx1, dims1, args.get(1).copied(), out_bits)
     }
 
     fn write_bit_result(
         &mut self,
         first_arr: Value,
-        idx1: u32,
+        _idx1: u32,
         dims1: Vec<usize>,
         opt_arg: Option<Value>,
         out_bits: Vec<u8>,
@@ -8024,18 +8108,13 @@ impl Vm {
                 Ok(res)
             }
             Some(Value::T) => {
-                if let rucl_core::SpecializedVector::U8(dst) =
-                    &mut self.heap.vectors[idx1 as usize]
-                {
-                    if dst.len() < out_bits.len() {
-                        dst.resize(out_bits.len(), 0);
-                    }
-                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                for (i, &bit) in out_bits.iter().enumerate() {
+                    self.write_bit_at(first_arr, i, bit);
                 }
                 Ok(first_arr)
             }
             Some(dest) => {
-                let (dest_idx, dest_dims) = self.bit_array_info(dest)?;
+                let (_dest_idx, dest_dims) = self.bit_array_info(dest)?;
                 if dest_dims != dims1 {
                     return Err(self.make_error(
                         "ERROR",
@@ -8043,13 +8122,8 @@ impl Vm {
                         dest,
                     ));
                 }
-                if let rucl_core::SpecializedVector::U8(dst) =
-                    &mut self.heap.vectors[dest_idx as usize]
-                {
-                    if dst.len() < out_bits.len() {
-                        dst.resize(out_bits.len(), 0);
-                    }
-                    dst[..out_bits.len()].copy_from_slice(&out_bits);
+                for (i, &bit) in out_bits.iter().enumerate() {
+                    self.write_bit_at(dest, i, bit);
                 }
                 Ok(dest)
             }
