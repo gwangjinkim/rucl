@@ -6200,8 +6200,16 @@ impl Vm {
                 if mag == 0.0 {
                     return Ok(v);
                 }
-                let nr = vm.heap.alloc_f64(rf / mag);
-                let ni = vm.heap.alloc_f64(if_ / mag);
+                let is_double = vm.heap.get_double_f64(r).is_some()
+                    || vm.heap.get_double_f64(i).is_some();
+                let (nr, ni) = if is_double {
+                    (vm.heap.alloc_f64(rf / mag), vm.heap.alloc_f64(if_ / mag))
+                } else {
+                    (
+                        Value::from_f32((rf / mag) as f32),
+                        Value::from_f32((if_ / mag) as f32),
+                    )
+                };
                 return Ok(vm.heap.alloc_complex(nr, ni));
             }
             Err(vm.make_error("TYPE-ERROR", "SIGNUM expects a NUMBER", v))
@@ -6798,12 +6806,6 @@ impl Vm {
 
             (defun nset-exclusive-or (list1 list2 &rest keys)
               (apply #'set-exclusive-or list1 list2 keys))
-
-            (defun notany (pred list)
-              (not (some pred list)))
-
-            (defun notevery (pred list)
-              (not (every pred list)))
 
             (defun nsubst (new old tree &rest keys) (apply #'subst new old tree keys))
             (defun subst-if (new pred tree &key key)

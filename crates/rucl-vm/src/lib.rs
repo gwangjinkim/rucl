@@ -441,6 +441,7 @@ pub struct ActiveRestart {
     pub unwinds: bool,
     pub func: Value,
     pub test_fn: Option<Value>,
+    pub interactive_fn: Option<Value>,
     pub associated_conditions: Vec<Value>,
 }
 
@@ -1040,6 +1041,8 @@ pub struct Vm {
     pub(crate) pprint_stack: Vec<pprint::PprintBlockFrame>,
     /// Active `FORMAT` `~<...~:>` / `PPRINT-LOGICAL-BLOCK` op buffer stack.
     pub(crate) format_pprint_stack: Vec<Vec<pprint::PprintOp>>,
+    /// Cached `RESTART` CLOS instances keyed by `ActiveRestart::id` for `EQ` identity.
+    pub(crate) restart_objects: HashMap<u64, Value>,
     /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
     pub(crate) ffi_meta: FfiRegistry,
 }
@@ -1218,6 +1221,7 @@ impl Vm {
             pprint_dispatch_active: Vec::new(),
             pprint_stack: Vec::new(),
             format_pprint_stack: Vec::new(),
+            restart_objects: HashMap::new(),
             ffi_meta: FfiRegistry::default(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
@@ -7155,6 +7159,15 @@ impl Vm {
         rep: &ConditionReport,
         type_spec: Value,
     ) -> Result<bool, ControlSignal> {
+        if type_spec.as_symbol_raw().is_none()
+            && let Some(target_cid) = self.resolve_class_id(type_spec)
+        {
+            let cond_val = self.condition_value_for_report(rep);
+            if let Some((cid, _)) = cond_val.as_instance() {
+                return Ok(self.classes[cid.0 as usize].cpl.contains(&target_cid));
+            }
+            return Ok(false);
+        }
         if let Some(sym_raw) = type_spec.as_symbol_raw() {
             let sym = SymbolId(sym_raw);
             let name = self.heap.symbols.name(sym);
@@ -7303,13 +7316,19 @@ impl Vm {
     }
 
     fn alloc_restart_value(&mut self, restart: &ActiveRestart) -> Value {
+        if let Some(&cached) = self.restart_objects.get(&restart.id) {
+            return cached;
+        }
         let id_val = Value::from_fixnum(restart.id as i64);
         let name_val = restart
             .name
             .map_or(Value::NIL, |s| Value::from_symbol_raw(s.0));
         let report_val = self.heap.alloc_str(&restart.report);
-        self.heap
-            .alloc_instance(self.restart_class_id, vec![id_val, name_val, report_val])
+        let inst = self
+            .heap
+            .alloc_instance(self.restart_class_id, vec![id_val, name_val, report_val]);
+        self.restart_objects.insert(restart.id, inst);
+        inst
     }
 
     fn restart_visible(&mut self, r: &ActiveRestart, cond: Option<Value>) -> bool {
@@ -7576,7 +7595,7 @@ impl Vm {
         let saved_active_len = self.active_restarts.len();
         let saved_stack_len = self.restart_stack.len();
         let mut handlers: Vec<(u64, Value)> = Vec::new();
-        for &clause in &args[1..] {
+        for &clause in args[1..].iter().rev() {
             if let Ok(parts) = self.heap.list_to_vec(clause)
                 && parts.len() >= 2
             {
@@ -7589,6 +7608,7 @@ impl Vm {
                 let mut body_idx = 2_usize;
                 let mut report_desc = format!("Invoke restart {rname}");
                 let mut test_fn: Option<Value> = None;
+                let mut interactive_fn: Option<Value> = None;
                 while body_idx + 1 < parts.len() {
                     let Some(k_raw) = parts[body_idx].as_symbol_raw() else {
                         break;
@@ -7612,6 +7632,11 @@ impl Vm {
                             body_idx += 2;
                         }
                         "INTERACTIVE" => {
+                            let fn_sym = self.heap.symbols.intern_cl("FUNCTION");
+                            let fn_form = self.heap.list(&[fn_sym, kval]);
+                            if let Ok(fn_v) = self.eval(fn_form, env) {
+                                interactive_fn = Some(fn_v);
+                            }
                             body_idx += 2;
                         }
                         _ => break,
@@ -7634,6 +7659,7 @@ impl Vm {
                     unwinds: true,
                     func: closure_val,
                     test_fn,
+                    interactive_fn,
                     associated_conditions: Vec::new(),
                 });
             }
@@ -7775,6 +7801,7 @@ impl Vm {
                 unwinds: false,
                 func,
                 test_fn,
+                interactive_fn: None,
                 associated_conditions: Vec::new(),
             });
         }
@@ -7846,6 +7873,7 @@ impl Vm {
             unwinds: true,
             func: Value::NIL,
             test_fn: None,
+            interactive_fn: None,
             associated_conditions: Vec::new(),
         });
         let res = self.eval_body(&args[1..], env);
@@ -13727,6 +13755,21 @@ impl Vm {
         ) {
             return Ok((s1.is_subset(&s2), true));
         }
+        let is_complex_spec = |v: Value| -> bool {
+            if let Some(sr) = v.as_symbol_raw() {
+                return self.heap.symbols.name(SymbolId(sr)) == "COMPLEX";
+            }
+            if let Ok(parts) = self.heap.list_to_vec(v)
+                && let Some(sr) = parts.first().and_then(|x| x.as_symbol_raw())
+                && self.heap.symbols.name(SymbolId(sr)) == "COMPLEX"
+            {
+                return true;
+            }
+            false
+        };
+        if is_complex_spec(t1) && is_complex_spec(t2) {
+            return Ok((true, true));
+        }
         if let Some(s1) = self.type_spec_to_realset(t1, 0)?
             && s1.is_empty()
         {
@@ -15857,6 +15900,7 @@ impl Vm {
             unwinds: true,
             func: stub_fn,
             test_fn: None,
+            interactive_fn: None,
             associated_conditions: Vec::new(),
         });
         let sig_res = match expr_or_datum {
@@ -21904,6 +21948,16 @@ impl Vm {
             } else {
                 vm.signal_condition_datum(args, Value::NIL)
             };
+            if let ControlSignal::Condition(ref rep) = sig {
+                let warning_sym = vm.heap.symbols.intern_cl("WARNING");
+                if !vm.condition_matches_type(rep, warning_sym)? {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "WARN datum must denote a WARNING",
+                        args.first().copied().unwrap_or(Value::NIL),
+                    ));
+                }
+            }
             let msg = match &sig {
                 ControlSignal::Condition(rep) => rep.message.clone(),
                 _ => String::new(),
@@ -21927,6 +21981,7 @@ impl Vm {
                 unwinds: true,
                 func: Value::NIL,
                 test_fn: None,
+                interactive_fn: None,
                 associated_conditions: Vec::new(),
             });
             let res = vm.dispatch_condition_signal(sig);
@@ -21939,10 +21994,12 @@ impl Vm {
                 Err(e) => return Err(e),
                 Ok(_) => {}
             }
-            {
-                use std::fmt::Write;
-                let _ = writeln!(vm.stdout_capture, "WARNING: {msg}");
-            }
+            let err_out = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_pkg, "*ERROR-OUTPUT*")
+                .map(|s| vm.heap.symbols.get(s).value);
+            vm.write_str_to_stream(err_out, &format!("WARNING: {msg}\n"));
             Ok(Value::NIL)
         });
         self.def_builtin("CERROR", |vm, args| {
@@ -21977,6 +22034,7 @@ impl Vm {
                 unwinds: true,
                 func: Value::NIL,
                 test_fn: None,
+                interactive_fn: None,
                 associated_conditions: Vec::new(),
             });
             let res = vm.dispatch_error_datum(&args[1..], Value::NIL);
@@ -22052,7 +22110,15 @@ impl Vm {
             let Some(r) = vm.find_active_restart(desig, None) else {
                 return Err(vm.make_error("CONTROL-ERROR", "Restart not active", desig));
             };
-            vm.invoke_found_restart(&r, &[])
+            let iargs = if let Some(ifn) = r.interactive_fn {
+                let arg_list = vm.call_function_fast(ifn, &[])?;
+                vm.heap
+                    .list_to_vec(arg_list)
+                    .map_err(|m| vm.make_error("TYPE-ERROR", &m, arg_list))?
+            } else {
+                Vec::new()
+            };
+            vm.invoke_found_restart(&r, &iargs)
         });
         self.def_builtin("CONTINUE", |vm, args| {
             vm.invoke_named_restart("CONTINUE", &[], args.first().copied(), false)
