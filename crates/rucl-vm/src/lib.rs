@@ -5477,10 +5477,55 @@ impl Vm {
             if pair.len() == 2
                 && let Some(s) = pair[0].as_symbol_raw()
             {
-                sub_env.bind_symbol_macro(SymbolId(s), pair[1]);
+                let sym = SymbolId(s);
+                let sentry = self.heap.symbols.get(sym);
+                if sentry.is_constant || sentry.is_special {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "SYMBOL-MACROLET cannot bind special or constant variable",
+                        pair[0],
+                    ));
+                }
+                sub_env.bind_symbol_macro(sym, pair[1]);
             }
         }
-        self.eval_body(&args[1..], &mut sub_env)
+        let body = &args[1..];
+        for &bform in body {
+            let Ok(d_items) = self.heap.list_to_vec(bform) else {
+                break;
+            };
+            let is_declare = d_items
+                .first()
+                .and_then(|v| v.as_symbol_raw())
+                .is_some_and(|sr| {
+                    let s = SymbolId(sr);
+                    self.heap.symbols.get(s).package == self.heap.symbols.cl_pkg
+                        && self.heap.symbols.name(s) == "DECLARE"
+                });
+            if !is_declare {
+                break;
+            }
+            for &spec in d_items.iter().skip(1) {
+                if let Ok(sp) = self.heap.list_to_vec(spec)
+                    && sp.first().and_then(|v| v.as_symbol_raw()).is_some_and(|sr| {
+                        self.heap.symbols.name(SymbolId(sr)) == "SPECIAL"
+                    })
+                {
+                    for &sv in sp.iter().skip(1) {
+                        if let Some(sr) = sv.as_symbol_raw()
+                            && sub_env.lookup_symbol_macro(SymbolId(sr)).is_some()
+                        {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "SYMBOL-MACROLET variable cannot be declared SPECIAL",
+                                sv,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.eval_body(body, &mut sub_env)
     }
 
     fn eval_multiple_value_setq(
@@ -11324,6 +11369,9 @@ impl Vm {
             }
             "MACRO-FUNCTION" => {
                 let sym_val = self.eval(p_items[1], env)?;
+                if let Some(&env_expr) = p_items.get(2) {
+                    let _ = self.eval(env_expr, env)?;
+                }
                 let new_val = self.eval(val_expr, env)?;
                 let Some(sym_raw) = sym_val.as_symbol_raw() else {
                     return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
@@ -16362,8 +16410,8 @@ impl Vm {
         }
         let pkg_name = self.designator_str(parts[0]);
         let cl_pkg = self.heap.symbols.cl_pkg;
-        let existed = self.heap.symbols.find_package(&pkg_name).is_some();
-        let pkg_id = self.heap.symbols.make_package(&pkg_name, &[], &[cl_pkg]);
+        let existing_pkg = self.heap.symbols.find_package(&pkg_name);
+        let existed = existing_pkg.is_some();
 
         let mut nicknames = Vec::new();
         let mut shadows = Vec::new();
@@ -16373,6 +16421,9 @@ impl Vm {
         let mut imports: Vec<(String, Vec<String>)> = Vec::new();
         let mut interns = Vec::new();
         let mut exports = Vec::new();
+        let mut seen_size = false;
+        let mut seen_doc = false;
+        let mut doc_str_opt: Option<String> = None;
 
         for &opt in &parts[1..] {
             if let Ok(opt_items) = self.heap.list_to_vec(opt)
@@ -16382,14 +16433,42 @@ impl Vm {
                 match head.as_str() {
                     "NICKNAMES" => {
                         for &x in &opt_items[1..] {
-                            nicknames.push(self.designator_str(x));
+                            let nick = self.designator_str(x);
+                            if let Some(other) = self.heap.symbols.find_package(&nick)
+                                && existing_pkg != Some(other)
+                            {
+                                return Err(self.make_error(
+                                    "PACKAGE-ERROR",
+                                    &format!("Package nickname {nick} already in use"),
+                                    x,
+                                ));
+                            }
+                            nicknames.push(nick);
                         }
                     }
+                    "SIZE" => {
+                        if seen_size {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Duplicate :SIZE option in DEFPACKAGE",
+                                opt,
+                            ));
+                        }
+                        seen_size = true;
+                    }
                     "DOCUMENTATION" => {
+                        if seen_doc {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Duplicate :DOCUMENTATION option in DEFPACKAGE",
+                                opt,
+                            ));
+                        }
+                        seen_doc = true;
                         if let Some(&doc_val) = opt_items.get(1)
                             && let Some(doc_str) = self.heap.get_str(doc_val)
                         {
-                            self.docstrings.insert((6, pkg_id.0), doc_str);
+                            doc_str_opt = Some(doc_str);
                         }
                     }
                     "SHADOW" => {
@@ -16438,6 +16517,10 @@ impl Vm {
             }
         }
 
+        let pkg_id = self.heap.symbols.make_package(&pkg_name, &[], &[cl_pkg]);
+        if let Some(doc_str) = doc_str_opt {
+            self.docstrings.insert((6, pkg_id.0), doc_str);
+        }
         if !nicknames.is_empty() {
             self.heap.symbols.add_nicknames(pkg_id, &nicknames);
         }
@@ -22314,8 +22397,14 @@ impl Vm {
             vm.apply_function(args[0], &call_args, &mut env)
         });
         self.def_builtin("EVAL", |vm, args| {
-            let form = args.first().copied().unwrap_or(Value::NIL);
-            vm.eval_toplevel(form)
+            if args.len() != 1 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "EVAL requires 1 argument",
+                    Value::NIL,
+                ));
+            }
+            vm.eval_toplevel(args[0])
         });
         self.def_builtin("PROCLAIM", |vm, args| {
             if args.len() != 1 {
@@ -23689,8 +23778,14 @@ impl Vm {
             Ok(Value::T)
         });
         self.def_builtin("COMPILE", |vm, args| {
-            let target = args.first().copied().unwrap_or(Value::NIL);
-            vm.compile_definition(target, args.get(1).copied())
+            if args.is_empty() || args.len() > 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "COMPILE requires 1 or 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            vm.compile_definition(args[0], args.get(1).copied())
         });
         self.def_builtin("COMPILED-FUNCTION-P", |vm, args| {
             let target = args.first().copied().unwrap_or(Value::NIL);

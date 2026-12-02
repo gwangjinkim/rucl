@@ -5649,7 +5649,17 @@ impl Vm {
                                 if pair.len() == 2
                                     && let Some(s) = pair[0].as_symbol_raw()
                                 {
-                                    macro_env.bind_symbol_macro(SymbolId(s), pair[1]);
+                                    let sym = SymbolId(s);
+                                    let sentry = self.heap.symbols.get(sym);
+                                    if sentry.is_constant || sentry.is_special {
+                                        macro_env.symbol_macros.truncate(saved_sm_len);
+                                        return Err(self.make_error(
+                                            "PROGRAM-ERROR",
+                                            "SYMBOL-MACROLET cannot bind special or constant variable",
+                                            pair[0],
+                                        ));
+                                    }
+                                    macro_env.bind_symbol_macro(sym, pair[1]);
                                 }
                             }
                             let res = self.compile_sequence(&items[2..], chunk, scope, macro_env);
