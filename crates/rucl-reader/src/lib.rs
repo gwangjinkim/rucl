@@ -22,6 +22,17 @@ pub struct ReadError {
     pub agent_hint: Option<String>,
 }
 
+impl ReadError {
+    /// Returns `true` if this error was caused by encountering EOF mid-form
+    /// (which ANSI CL requires to signal `END-OF-FILE` rather than `READER-ERROR`).
+    pub fn is_eof(&self) -> bool {
+        self.message.starts_with("Unexpected EOF")
+            || self.message.starts_with("Unterminated ")
+            || self.message.starts_with("EOF ")
+            || self.message.starts_with("Unclosed '('")
+    }
+}
+
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -44,6 +55,139 @@ pub enum ReadtableCase {
     Downcase,
     Preserve,
     Invert,
+}
+
+/// ANSI CL Table 2-2 character syntax type.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CharSyntax {
+    Constituent,
+    Whitespace,
+    TerminatingMacro,
+    NonTerminatingMacro,
+    SingleEscape,
+    MultipleEscape,
+    Invalid,
+}
+
+/// Built-in reader macro behavior associated with a character in a readtable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MacroKind {
+    None,
+    LeftParen,
+    RightParen,
+    SingleQuote,
+    Backquote,
+    Comma,
+    DoubleQuote,
+    Semicolon,
+    Dispatch,
+    SingleEscape,
+    MultipleEscape,
+}
+
+/// Flat-table readtable syntax (O(1) 256-byte ASCII lookup + fallback map for Unicode).
+#[derive(Clone, Debug)]
+pub struct ReadtableSyntax {
+    ascii_syntax: [CharSyntax; 128],
+    ascii_behavior: [MacroKind; 128],
+    non_ascii: std::collections::HashMap<char, (CharSyntax, MacroKind)>,
+}
+
+impl Default for ReadtableSyntax {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl ReadtableSyntax {
+    /// Constructs the ANSI CL standard readtable (Table 2-2).
+    pub fn standard() -> Self {
+        let mut ascii_syntax = [CharSyntax::Constituent; 128];
+        let mut ascii_behavior = [MacroKind::None; 128];
+
+        // Invalid characters in standard syntax: Backspace (0x08) and Rubout/Delete (0x7F)
+        ascii_syntax[0x08] = CharSyntax::Invalid;
+        ascii_syntax[0x7F] = CharSyntax::Invalid;
+
+        // Whitespace characters: Tab, Newline/Linefeed, Page, Return, Space
+        for &b in &[b'\t', b'\n', 0x0C, b'\r', b' '] {
+            ascii_syntax[b as usize] = CharSyntax::Whitespace;
+        }
+
+        let macros: &[(u8, CharSyntax, MacroKind)] = &[
+            (b'(', CharSyntax::TerminatingMacro, MacroKind::LeftParen),
+            (b')', CharSyntax::TerminatingMacro, MacroKind::RightParen),
+            (b'\'', CharSyntax::TerminatingMacro, MacroKind::SingleQuote),
+            (b'`', CharSyntax::TerminatingMacro, MacroKind::Backquote),
+            (b',', CharSyntax::TerminatingMacro, MacroKind::Comma),
+            (b'"', CharSyntax::TerminatingMacro, MacroKind::DoubleQuote),
+            (b';', CharSyntax::TerminatingMacro, MacroKind::Semicolon),
+            (b'#', CharSyntax::NonTerminatingMacro, MacroKind::Dispatch),
+            (b'\\', CharSyntax::SingleEscape, MacroKind::SingleEscape),
+            (b'|', CharSyntax::MultipleEscape, MacroKind::MultipleEscape),
+        ];
+        for &(b, syn, kind) in macros {
+            ascii_syntax[b as usize] = syn;
+            ascii_behavior[b as usize] = kind;
+        }
+
+        Self {
+            ascii_syntax,
+            ascii_behavior,
+            non_ascii: std::collections::HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn classify(&self, ch: char) -> CharSyntax {
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii_syntax[code as usize]
+        } else {
+            self.non_ascii
+                .get(&ch)
+                .map_or(CharSyntax::Constituent, |v| v.0)
+        }
+    }
+
+    #[inline]
+    pub fn behavior(&self, ch: char) -> MacroKind {
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii_behavior[code as usize]
+        } else {
+            self.non_ascii.get(&ch).map_or(MacroKind::None, |v| v.1)
+        }
+    }
+
+    /// Copies syntax and macro behavior of `from_ch` in `from_rt` onto `to_ch` in `self`.
+    pub fn set_syntax_from_char(&mut self, to_ch: char, from_ch: char, from_rt: &ReadtableSyntax) {
+        let syn = from_rt.classify(from_ch);
+        let beh = from_rt.behavior(from_ch);
+        let code = to_ch as u32;
+        if code < 128 {
+            self.ascii_syntax[code as usize] = syn;
+            self.ascii_behavior[code as usize] = beh;
+        } else {
+            self.non_ascii.insert(to_ch, (syn, beh));
+        }
+    }
+
+    /// Sets `ch` to a terminating or non-terminating macro with `kind`.
+    pub fn set_macro_char(&mut self, ch: char, non_terminating: bool, kind: MacroKind) {
+        let syn = if non_terminating {
+            CharSyntax::NonTerminatingMacro
+        } else {
+            CharSyntax::TerminatingMacro
+        };
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii_syntax[code as usize] = syn;
+            self.ascii_behavior[code as usize] = kind;
+        } else {
+            self.non_ascii.insert(ch, (syn, kind));
+        }
+    }
 }
 
 /// Evaluation hook for `#.` read-time evaluation without forcing a dependency
@@ -76,6 +220,9 @@ impl ReadEvalContext for Heap {
     }
 }
 
+/// `(token_string, has_escape, optional_colon_byte_span)` returned by `read_symbol_token`.
+type SymbolToken = (String, bool, Option<(usize, usize)>);
+
 pub struct Reader<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -90,6 +237,12 @@ pub struct Reader<'a> {
     pub readtable_case: ReadtableCase,
     /// True when reading inside a skipped `#+`/`#-` branch or `*READ-SUPPRESS*`.
     pub read_suppress: bool,
+    /// True when `*READ-DEFAULT-FLOAT-FORMAT*` is `DOUBLE-FLOAT` or `LONG-FLOAT`.
+    pub default_float_double: bool,
+    /// Active readtable character syntax and macro dispatch table.
+    pub syntax: ReadtableSyntax,
+    /// Nesting depth of active backquote `` ` `` forms (for comma validation).
+    backquote_depth: usize,
     /// Reader labels for `#n=` and `#n#` shared/circular structures.
     labels: std::collections::HashMap<usize, Value>,
 }
@@ -117,6 +270,9 @@ impl<'a> Reader<'a> {
             read_base: 10,
             readtable_case: ReadtableCase::Upcase,
             read_suppress: false,
+            default_float_double: false,
+            syntax: ReadtableSyntax::standard(),
+            backquote_depth: 0,
             labels: std::collections::HashMap::new(),
         }
     }
@@ -219,23 +375,50 @@ impl<'a> Reader<'a> {
         Some(b)
     }
 
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        let b = *self.bytes.get(self.pos)?;
+        if b < 128 {
+            Some(b as char)
+        } else {
+            self.src[self.pos..].chars().next()
+        }
+    }
+
+    #[inline]
+    fn bump_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        if ch == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(ch)
+    }
+
     fn skip_whitespace_and_comments(&mut self) -> Result<(), ReadError> {
-        while let Some(b) = self.peek() {
-            if b.is_ascii_whitespace() {
-                self.bump();
-            } else if b == b';' {
-                // Line comment `; ... \n`
-                while let Some(c) = self.bump() {
-                    if c == b'\n' {
+        while let Some(ch) = self.peek_char() {
+            if self.syntax.classify(ch) == CharSyntax::Whitespace {
+                self.bump_char();
+            } else if self.syntax.behavior(ch) == MacroKind::Semicolon {
+                // Line comment `; ... \n` — consume the comment-starting char first
+                // so that even if `#\Newline` has semicolon syntax, it still skips to the next `#\Newline`.
+                self.bump_char();
+                while let Some(c) = self.bump_char() {
+                    if c == '\n' {
                         break;
                     }
                 }
-            } else if b == b'#' && self.bytes.get(self.pos + 1) == Some(&b'|') {
+            } else if self.syntax.behavior(ch) == MacroKind::Dispatch
+                && self.bytes.get(self.pos + 1) == Some(&b'|')
+            {
                 // Nested block comment `#| ... |#`
                 let start = self.pos;
                 let s_line = self.line;
                 let s_col = self.col;
-                self.bump();
+                self.bump_char();
                 self.bump();
                 let mut depth = 1;
                 while depth > 0 {
@@ -284,7 +467,7 @@ impl<'a> Reader<'a> {
         let s_line = self.line;
         let s_col = self.col;
 
-        let Some(b) = self.peek() else {
+        let Some(ch) = self.peek_char() else {
             return Err(ReadError {
                 message: "Unexpected EOF while reading form".to_string(),
                 span: self.current_span(start, s_line, s_col),
@@ -292,15 +475,24 @@ impl<'a> Reader<'a> {
             });
         };
 
-        match b {
-            b'(' => self.read_list_ctx(ctx).map(Some),
-            b')' => Err(ReadError {
-                message: "Unmatched closing parenthesis ')'".to_string(),
+        let syn = self.syntax.classify(ch);
+        if syn == CharSyntax::Invalid {
+            return Err(ReadError {
+                message: format!("Invalid character {:?} in input", ch),
+                span: self.current_span(start, s_line, s_col),
+                agent_hint: None,
+            });
+        }
+
+        match self.syntax.behavior(ch) {
+            MacroKind::LeftParen => self.read_list_ctx(ctx).map(Some),
+            MacroKind::RightParen => Err(ReadError {
+                message: format!("Unmatched closing parenthesis '{ch}'"),
                 span: self.current_span(start, s_line, s_col),
                 agent_hint: Some("Remove extra ')' or add matching '('".to_string()),
             }),
-            b'\'' => {
-                self.bump();
+            MacroKind::SingleQuote => {
+                self.bump_char();
                 let inner = self.read_form_ctx(ctx)?;
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
@@ -313,9 +505,12 @@ impl<'a> Reader<'a> {
                 ctx.record_form_span(val, self.current_span(start, s_line, s_col));
                 Ok(Some(val))
             }
-            b'`' => {
-                self.bump();
-                let inner = self.read_form_ctx(ctx)?;
+            MacroKind::Backquote => {
+                self.bump_char();
+                self.backquote_depth += 1;
+                let inner_res = self.read_form_ctx(ctx);
+                self.backquote_depth -= 1;
+                let inner = inner_res?;
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
                 }
@@ -323,15 +518,28 @@ impl<'a> Reader<'a> {
                 ctx.record_form_span(val, self.current_span(start, s_line, s_col));
                 Ok(Some(val))
             }
-            b',' => {
-                self.bump();
+            MacroKind::Comma => {
+                if self.backquote_depth == 0 && !self.read_suppress {
+                    return Err(ReadError {
+                        message: "Comma ',' not inside a backquote".to_string(),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                }
+                self.bump_char();
                 let is_splicing = if self.peek() == Some(b'@') {
                     self.bump();
                     true
                 } else {
                     false
                 };
-                let inner = self.read_form_ctx(ctx)?;
+                let prev_depth = self.backquote_depth;
+                if self.backquote_depth > 0 {
+                    self.backquote_depth -= 1;
+                }
+                let inner_res = self.read_form_ctx(ctx);
+                self.backquote_depth = prev_depth;
+                let inner = inner_res?;
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
                 }
@@ -347,15 +555,25 @@ impl<'a> Reader<'a> {
                 ctx.record_form_span(val, self.current_span(start, s_line, s_col));
                 Ok(Some(val))
             }
-            b'"' => self.read_string(ctx.heap_mut()).map(|s| {
+            MacroKind::DoubleQuote => self.read_string(ch, ctx.heap_mut()).map(|s| {
                 if self.read_suppress {
                     Some(Value::NIL)
                 } else {
                     Some(s)
                 }
             }),
-            b'#' => self.read_dispatch_ctx(ctx),
-            _ => self.read_atom_or_number(ctx.heap_mut()).map(Some),
+            MacroKind::Dispatch => self.read_dispatch_ctx(ctx),
+            MacroKind::Semicolon => {
+                while let Some(c) = self.bump_char() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                Ok(None)
+            }
+            MacroKind::None | MacroKind::SingleEscape | MacroKind::MultipleEscape => {
+                self.read_atom_or_number(ctx.heap_mut()).map(Some)
+            }
         }
     }
 
@@ -452,7 +670,7 @@ impl<'a> Reader<'a> {
         let start = self.pos;
         let s_line = self.line;
         let s_col = self.col;
-        self.bump(); // consume '('
+        self.bump_char(); // consume '(' (or custom LeftParen macro char)
 
         let mut elements = Vec::new();
         let mut dotted_tail = None;
@@ -466,16 +684,26 @@ impl<'a> Reader<'a> {
                     agent_hint: Some("Append ')' to close list form".to_string()),
                 });
             }
-            if self.peek() == Some(b')') {
-                self.bump();
+            if self
+                .peek_char()
+                .is_some_and(|c| self.syntax.behavior(c) == MacroKind::RightParen)
+            {
+                self.bump_char();
                 break;
             }
-            // Check for dotted pair `.` token
+            // Check for dotted pair `.` token ('.' followed by whitespace or terminating macro or EOF)
             if self.peek() == Some(b'.')
-                && self
-                    .bytes
-                    .get(self.pos + 1)
-                    .is_none_or(|c| c.is_ascii_whitespace() || *c == b'(' || *c == b')')
+                && self.bytes.get(self.pos + 1).is_none_or(|&next_b| {
+                    let next_ch = if next_b < 128 {
+                        next_b as char
+                    } else {
+                        self.src[self.pos + 1..].chars().next().unwrap_or(' ')
+                    };
+                    matches!(
+                        self.syntax.classify(next_ch),
+                        CharSyntax::Whitespace | CharSyntax::TerminatingMacro
+                    )
+                })
             {
                 self.bump();
                 if self.read_suppress {
@@ -492,14 +720,17 @@ impl<'a> Reader<'a> {
                 let tail = self.read_form_ctx(ctx)?;
                 dotted_tail = Some(tail);
                 self.skip_whitespace_and_comments()?;
-                if self.peek() != Some(b')') {
+                if !self
+                    .peek_char()
+                    .is_some_and(|c| self.syntax.behavior(c) == MacroKind::RightParen)
+                {
                     return Err(ReadError {
                         message: "Expected ')' immediately after dotted pair tail".to_string(),
                         span: self.current_span(start, s_line, s_col),
                         agent_hint: None,
                     });
                 }
-                self.bump();
+                self.bump_char();
                 break;
             }
 
@@ -524,35 +755,32 @@ impl<'a> Reader<'a> {
         Ok(acc)
     }
 
-    fn read_string(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
+    fn read_string(&mut self, delim: char, heap: &mut Heap) -> Result<Value, ReadError> {
         let start = self.pos;
         let s_line = self.line;
         let s_col = self.col;
-        self.bump(); // consume opening '"'
+        self.bump_char(); // consume opening '"' (or custom DoubleQuote macro char)
 
         let mut buf = String::new();
         loop {
-            let Some(b) = self.bump() else {
+            let Some(ch) = self.bump_char() else {
                 return Err(ReadError {
                     message: format!("Unterminated string literal starting at {s_line}:{s_col}"),
                     span: self.current_span(start, s_line, s_col),
                     agent_hint: Some("Append '\"' to close string literal".to_string()),
                 });
             };
-            if b == b'"' {
+            if ch == delim {
                 break;
             }
-            if b == b'\\' {
-                let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) else {
+            if self.syntax.classify(ch) == CharSyntax::SingleEscape {
+                let Some(esc_ch) = self.bump_char() else {
                     return Err(ReadError {
-                        message: "EOF after '\\' in string literal".to_string(),
+                        message: "Unexpected EOF after '\\' in string literal".to_string(),
                         span: self.current_span(start, s_line, s_col),
                         agent_hint: None,
                     });
                 };
-                for _ in 0..esc_ch.len_utf8() {
-                    self.bump();
-                }
                 match esc_ch {
                     'n' => buf.push('\n'),
                     't' => buf.push('\t'),
@@ -562,13 +790,6 @@ impl<'a> Reader<'a> {
                     other => buf.push(other),
                 }
             } else {
-                // Handle multi-byte UTF-8 properly
-                let char_start = self.pos - 1;
-                let rest = &self.src[char_start..];
-                let ch = rest.chars().next().unwrap_or('\0');
-                for _ in 1..ch.len_utf8() {
-                    self.bump();
-                }
                 buf.push(ch);
             }
         }
@@ -582,7 +803,7 @@ impl<'a> Reader<'a> {
         let start = self.pos;
         let s_line = self.line;
         let s_col = self.col;
-        self.bump(); // consume '#'
+        self.bump_char(); // consume '#' (or custom Dispatch macro char)
 
         let Some(d_first) = self.bump() else {
             return Err(ReadError {
@@ -667,11 +888,35 @@ impl<'a> Reader<'a> {
                     return Ok(Some(Value::NIL));
                 }
                 let heap = ctx.heap_mut();
-                let elems = heap.list_to_vec(list_val).map_err(|msg| ReadError {
+                let mut elems = heap.list_to_vec(list_val).map_err(|msg| ReadError {
                     message: msg,
                     span: self.current_span(start, s_line, s_col),
                     agent_hint: None,
                 })?;
+                if let Some(len) = infix {
+                    if elems.len() > len {
+                        return Err(ReadError {
+                            message: format!(
+                                "Vector literal #{len}(...) has too many elements ({})",
+                                elems.len()
+                            ),
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        });
+                    }
+                    if len > 0 && elems.is_empty() {
+                        return Err(ReadError {
+                            message: format!(
+                                "Vector literal #{len}() requires at least one element"
+                            ),
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        });
+                    }
+                    if let Some(&last) = elems.last() {
+                        elems.resize(len, last);
+                    }
+                }
                 Ok(Some(heap.alloc_vector(elems)))
             }
             b'\\' => {
@@ -720,7 +965,7 @@ impl<'a> Reader<'a> {
             }
             b'x' | b'X' => {
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 self.read_radix_int(16, start, s_line, s_col, ctx.heap_mut())
@@ -728,7 +973,7 @@ impl<'a> Reader<'a> {
             }
             b'b' | b'B' => {
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 self.read_radix_int(2, start, s_line, s_col, ctx.heap_mut())
@@ -736,7 +981,7 @@ impl<'a> Reader<'a> {
             }
             b'o' | b'O' => {
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 self.read_radix_int(8, start, s_line, s_col, ctx.heap_mut())
@@ -765,9 +1010,16 @@ impl<'a> Reader<'a> {
             }
             b':' => {
                 // Uninterned gensym `#:G1`
-                let (tok, _, _) = self.read_symbol_token();
+                let (tok, _, unescaped_colon) = self.read_symbol_token()?;
                 if self.read_suppress {
                     return Ok(Some(Value::NIL));
+                }
+                if unescaped_colon.is_some() {
+                    return Err(ReadError {
+                        message: format!("Package marker ':' not allowed in uninterned symbol '#:{tok}'"),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
                 }
                 let sym = ctx.heap_mut().symbols.make_uninterned(&tok);
                 Ok(Some(sym))
@@ -775,26 +1027,24 @@ impl<'a> Reader<'a> {
             b'*' => {
                 // Bit-vector literal `#*1010` or `#4*1`
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 let mut bits = Vec::new();
-                while let Some(b) = self.peek() {
-                    if b.is_ascii_whitespace()
-                        || matches!(b, b'(' | b')' | b'\'' | b'`' | b',' | b'"' | b';')
-                    {
+                while let Some(ch) = self.peek_char() {
+                    if matches!(
+                        self.syntax.classify(ch),
+                        CharSyntax::Whitespace | CharSyntax::TerminatingMacro
+                    ) {
                         break;
                     }
-                    self.bump();
-                    match b {
-                        b'0' => bits.push(0),
-                        b'1' => bits.push(1),
+                    self.bump_char();
+                    match ch {
+                        '0' => bits.push(0),
+                        '1' => bits.push(1),
                         _ => {
                             return Err(ReadError {
-                                message: format!(
-                                    "Illegal character '{}' in '#*' bit-vector",
-                                    b as char
-                                ),
+                                message: format!("Illegal character '{ch}' in '#*' bit-vector"),
                                 span: self.current_span(start, s_line, s_col),
                                 agent_hint: None,
                             });
@@ -942,7 +1192,7 @@ impl<'a> Reader<'a> {
             }
             b'r' | b'R' => {
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 let Some(radix_val) = infix else {
@@ -965,7 +1215,7 @@ impl<'a> Reader<'a> {
             }
             other => {
                 if self.read_suppress {
-                    self.read_symbol_token();
+                    let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
                 }
                 Err(ReadError {
@@ -1009,7 +1259,7 @@ impl<'a> Reader<'a> {
         s_col: u32,
         heap: &mut Heap,
     ) -> Result<Value, ReadError> {
-        let (tok, _, _) = self.read_symbol_token();
+        let (tok, _, _) = self.read_symbol_token()?;
         if let Some((lhs, rhs)) = tok.split_once('/')
             && !rhs.starts_with(['+', '-'])
             && let (Some(num), Some(den)) = (
@@ -1033,57 +1283,93 @@ impl<'a> Reader<'a> {
             })
     }
 
-    fn read_symbol_token(&mut self) -> (String, bool, Option<(usize, usize)>) {
+    fn read_symbol_token(&mut self) -> Result<SymbolToken, ReadError> {
+        let start = self.pos;
+        let s_line = self.line;
+        let s_col = self.col;
         let mut chars: Vec<(char, bool)> = Vec::new();
         let mut in_bars = false;
         let mut has_escape = false;
         let mut colon_char_idx: Option<(usize, usize)> = None;
-        while let Some(b) = self.peek() {
-            if !in_bars
-                && (b.is_ascii_whitespace()
-                    || matches!(b, b'(' | b')' | b'\'' | b'`' | b',' | b'"' | b';'))
-            {
+        loop {
+            let Some(ch) = self.peek_char() else {
+                if in_bars {
+                    return Err(ReadError {
+                        message: "Unexpected EOF inside multiple escape '|...|'".to_string(),
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    });
+                }
                 break;
-            }
-            self.bump();
-            if b == b'\\' {
-                has_escape = true;
-                if let Some(esc_ch) = self.src.get(self.pos..).and_then(|s| s.chars().next()) {
-                    for _ in 0..esc_ch.len_utf8() {
-                        self.bump();
+            };
+            let syn = self.syntax.classify(ch);
+            if !in_bars {
+                match syn {
+                    CharSyntax::Whitespace | CharSyntax::TerminatingMacro => break,
+                    CharSyntax::Invalid => {
+                        return Err(ReadError {
+                            message: format!("Invalid character {:?} in token", ch),
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        });
                     }
-                    chars.push((esc_ch, true));
-                }
-            } else if b == b'|' {
-                has_escape = true;
-                in_bars = !in_bars;
-            } else if in_bars {
-                let char_start = self.pos - 1;
-                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
-                for _ in 1..ch.len_utf8() {
-                    self.bump();
-                }
-                chars.push((ch, true));
-            } else if b == b':' {
-                let colon_idx = chars.len();
-                chars.push((':', false));
-                let clen = if self.peek() == Some(b':') {
-                    self.bump();
-                    chars.push((':', false));
-                    2
-                } else {
-                    1
-                };
-                if colon_char_idx.is_none() {
-                    colon_char_idx = Some((colon_idx, clen));
+                    CharSyntax::SingleEscape => {
+                        self.bump_char();
+                        has_escape = true;
+                        let Some(esc_ch) = self.bump_char() else {
+                            return Err(ReadError {
+                                message: "Unexpected EOF after single escape '\\'".to_string(),
+                                span: self.current_span(start, s_line, s_col),
+                                agent_hint: None,
+                            });
+                        };
+                        chars.push((esc_ch, true));
+                    }
+                    CharSyntax::MultipleEscape => {
+                        self.bump_char();
+                        has_escape = true;
+                        in_bars = true;
+                    }
+                    CharSyntax::Constituent | CharSyntax::NonTerminatingMacro => {
+                        self.bump_char();
+                        if ch == ':' {
+                            let colon_idx = chars.len();
+                            chars.push((':', false));
+                            let clen = if self.peek() == Some(b':') {
+                                self.bump();
+                                chars.push((':', false));
+                                2
+                            } else {
+                                1
+                            };
+                            if colon_char_idx.is_none() {
+                                colon_char_idx = Some((colon_idx, clen));
+                            }
+                        } else {
+                            chars.push((ch, false));
+                        }
+                    }
                 }
             } else {
-                let char_start = self.pos - 1;
-                let ch = self.src[char_start..].chars().next().unwrap_or(b as char);
-                for _ in 1..ch.len_utf8() {
-                    self.bump();
+                self.bump_char();
+                match syn {
+                    CharSyntax::SingleEscape => {
+                        let Some(esc_ch) = self.bump_char() else {
+                            return Err(ReadError {
+                                message: "Unexpected EOF after single escape '\\'".to_string(),
+                                span: self.current_span(start, s_line, s_col),
+                                agent_hint: None,
+                            });
+                        };
+                        chars.push((esc_ch, true));
+                    }
+                    CharSyntax::MultipleEscape => {
+                        in_bars = false;
+                    }
+                    _ => {
+                        chars.push((ch, true));
+                    }
                 }
-                chars.push((ch, false));
             }
         }
         match self.readtable_case {
@@ -1139,13 +1425,23 @@ impl<'a> Reader<'a> {
             }
             tok.push(ch);
         }
-        (tok, has_escape, unescaped_colon)
+        Ok((tok, has_escape, unescaped_colon))
     }
 
     fn read_atom_or_number(&mut self, heap: &mut Heap) -> Result<Value, ReadError> {
-        let (raw_tok, has_escape, unescaped_colon) = self.read_symbol_token();
+        let start = self.pos;
+        let s_line = self.line;
+        let s_col = self.col;
+        let (raw_tok, has_escape, unescaped_colon) = self.read_symbol_token()?;
         if self.read_suppress {
             return Ok(Value::NIL);
+        }
+        if !has_escape && !raw_tok.is_empty() && raw_tok.bytes().all(|b| b == b'.') {
+            return Err(ReadError {
+                message: format!("Illegal dot token '{raw_tok}'"),
+                span: self.current_span(start, s_line, s_col),
+                agent_hint: None,
+            });
         }
         let radix = self.read_base.clamp(2, 36);
         // Common Lisp `1+` and `1-` are standard functions, not numbers!
@@ -1176,24 +1472,44 @@ impl<'a> Reader<'a> {
                 if let (Ok(num), Ok(den)) = (
                     i128::from_str_radix(num_s, radix),
                     i128::from_str_radix(den_s, radix),
-                ) && den > 0
-                    && let Ok(ratio_val) = heap.alloc_ratio(num, den)
-                {
-                    return Ok(ratio_val);
+                ) {
+                    if den == 0 {
+                        return Err(ReadError {
+                            message: format!("Division by zero in ratio literal '{raw_tok}'"),
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        });
+                    }
+                    if den > 0
+                        && let Ok(ratio_val) = heap.alloc_ratio(num, den)
+                    {
+                        return Ok(ratio_val);
+                    }
                 }
                 if let (Some(num), Some(den)) = (
                     BigInt::from_str_radix(num_s, radix),
                     BigInt::from_str_radix(den_s, radix),
-                ) && den.is_positive()
-                    && let Ok(ratio_val) = heap.alloc_ratio_big(num, den)
-                {
-                    return Ok(ratio_val);
+                ) {
+                    if den.is_zero() {
+                        return Err(ReadError {
+                            message: format!("Division by zero in ratio literal '{raw_tok}'"),
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        });
+                    }
+                    if den.is_positive()
+                        && let Ok(ratio_val) = heap.alloc_ratio_big(num, den)
+                    {
+                        return Ok(ratio_val);
+                    }
                 }
             }
             // Check Common Lisp float markers (`1.5`, `1.5d0`, `1.5f0`, `1e-3`)
             if raw_tok.bytes().any(|b| b.is_ascii_digit()) {
                 let up = raw_tok.to_ascii_uppercase();
-                let is_double = up.contains('D') || up.contains('L');
+                let is_double = up.contains('D')
+                    || up.contains('L')
+                    || (self.default_float_double && !up.contains('F') && !up.contains('S'));
                 let normalized = up.replace(['D', 'F', 'S', 'L'], "E");
                 if up.contains('.')
                     || up.contains('D')
@@ -1294,6 +1610,8 @@ fn collect_array_dims_and_elems(
     }
     let items: Vec<Value> = if val.is_list() {
         heap.list_to_vec(val)?
+    } else if let Some(s) = heap.get_str(val) {
+        s.chars().map(Value::from_char).collect()
     } else if let Some((_, v_idx)) = val.as_vector() {
         match &heap.vectors[v_idx as usize] {
             rucl_core::SpecializedVector::General(v) => v.clone(),
