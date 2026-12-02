@@ -796,6 +796,7 @@ pub struct Vm {
     pub closures: Vec<Closure>,
     pub bytecode_chunks: Vec<BytecodeChunk>,
     pub builtins: Vec<(&'static str, BuiltinFn)>,
+    pub builtin_arities: Vec<(u8, u8)>,
     pub classes: Vec<ClassMeta>,
     pub class_by_name: HashMap<SymbolId, rucl_core::ClassId>,
     /// Map from `class_object` instance index -> represented `ClassId`.
@@ -1053,6 +1054,7 @@ impl Vm {
             closures: Vec::new(),
             bytecode_chunks: Vec::new(),
             builtins: Vec::new(),
+            builtin_arities: Vec::new(),
             classes: Vec::new(),
             class_by_name: HashMap::new(),
             class_id_by_object: HashMap::new(),
@@ -1215,6 +1217,7 @@ impl Vm {
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
         vm.register_asdf_and_uiop();
+        vm.init_ansi_builtin_arities();
         vm.init_package_var();
         vm.prune_cl_exports();
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_user_pkg;
@@ -16342,7 +16345,6 @@ impl Vm {
             }
             1 => {
                 // Builtin Rust Primitive
-                let (_, f) = self.builtins[idx as usize];
                 let tent = if self.debug_flags & (DEBUG_FLAG_TRACE | DEBUG_FLAG_BREAKPOINTS) != 0 {
                     self.debug_call_enter(fn_sym_opt, args)?
                 } else {
@@ -16353,12 +16355,12 @@ impl Vm {
                     for (_, rc) in caller_env.var_entries() {
                         self.tier0_root_cells.push(Rc::clone(rc));
                     }
-                    let res = f(self, args);
+                    let res = self.invoke_builtin(idx, args);
                     self.tier0_root_cells.truncate(saved_t0);
                     res
                 } else {
                     let _ = caller_env;
-                    f(self, args)
+                    self.invoke_builtin(idx, args)
                 };
                 if tent.0.is_some() {
                     self.debug_call_exit(fn_sym_opt, tent, &res);
@@ -19328,6 +19330,7 @@ impl Vm {
     fn def_builtin_in_pkg(&mut self, pkg: &str, name: &'static str, func: BuiltinFn) {
         let idx = self.builtins.len() as u32;
         self.builtins.push((name, func));
+        self.builtin_arities.push((0, u8::MAX));
         let pkg_id = self
             .heap
             .symbols
@@ -19341,9 +19344,138 @@ impl Vm {
     fn def_builtin(&mut self, name: &'static str, func: BuiltinFn) {
         let idx = self.builtins.len() as u32;
         self.builtins.push((name, func));
+        self.builtin_arities.push((0, u8::MAX));
         let sym_val = self.heap.symbols.intern_cl(name);
         let sym = SymbolId(sym_val.as_symbol_raw().unwrap());
         self.heap.symbols.get_mut(sym).function = Value::from_function(1, idx);
+    }
+
+    #[inline(always)]
+    pub(crate) fn invoke_builtin(&mut self, idx: u32, args: &[Value]) -> Result<Value, ControlSignal> {
+        let (min_a, max_a) = self.builtin_arities[idx as usize];
+        let argc = args.len();
+        if argc < usize::from(min_a) || (max_a != u8::MAX && argc > usize::from(max_a)) {
+            let name = self.builtins[idx as usize].0;
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                &format!("Invalid number of arguments ({argc}) to {name}"),
+                Value::NIL,
+            ));
+        }
+        let (_, f) = self.builtins[idx as usize];
+        f(self, args)
+    }
+
+    fn init_ansi_builtin_arities(&mut self) {
+        #[rustfmt::skip]
+        const ARITIES: &[(&str, u8, u8)] = &[
+            ("FINISH-OUTPUT", 0, 1), ("FORCE-OUTPUT", 0, 1), ("CLEAR-OUTPUT", 0, 1),
+            ("CLEAR-INPUT", 0, 1), ("LISTEN", 0, 1), ("TERPRI", 0, 1), ("FRESH-LINE", 0, 1),
+            ("READ-CHAR", 0, 4), ("READ-CHAR-NO-HANG", 0, 4), ("READ-LINE", 0, 4),
+            ("PEEK-CHAR", 0, 5), ("READ", 0, 4), ("READ-PRESERVING-WHITESPACE", 0, 4),
+            ("MAKE-RANDOM-STATE", 0, 1), ("ROOM", 0, 1), ("GENSYM", 0, 1),
+            ("LISP-IMPLEMENTATION-TYPE", 0, 0), ("LISP-IMPLEMENTATION-VERSION", 0, 0),
+            ("MACHINE-INSTANCE", 0, 0), ("MACHINE-TYPE", 0, 0), ("MACHINE-VERSION", 0, 0),
+            ("SHORT-SITE-NAME", 0, 0), ("LONG-SITE-NAME", 0, 0), ("SOFTWARE-TYPE", 0, 0),
+            ("SOFTWARE-VERSION", 0, 0), ("GET-UNIVERSAL-TIME", 0, 0),
+            ("GET-INTERNAL-REAL-TIME", 0, 0), ("GET-INTERNAL-RUN-TIME", 0, 0),
+            ("LIST-ALL-PACKAGES", 0, 0),
+            ("COPY-LIST", 1, 1), ("COPY-SEQ", 1, 1), ("REVERSE", 1, 1), ("NREVERSE", 1, 1),
+            ("COPY-TREE", 1, 1), ("COPY-ALIST", 1, 1),
+            ("CAR", 1, 1), ("CDR", 1, 1), ("FIRST", 1, 1), ("REST", 1, 1),
+            ("SECOND", 1, 1), ("THIRD", 1, 1), ("CADR", 1, 1), ("CDDR", 1, 1), ("CADDR", 1, 1),
+            ("LIST-LENGTH", 1, 1), ("LENGTH", 1, 1), ("NULL", 1, 1), ("ENDP", 1, 1),
+            ("CONSP", 1, 1), ("ATOM", 1, 1), ("LISTP", 1, 1), ("SYMBOLP", 1, 1),
+            ("KEYWORDP", 1, 1), ("NUMBERP", 1, 1), ("INTEGERP", 1, 1), ("RATIONALP", 1, 1),
+            ("REALP", 1, 1), ("FLOATP", 1, 1), ("COMPLEXP", 1, 1), ("CHARACTERP", 1, 1),
+            ("STRINGP", 1, 1), ("SIMPLE-STRING-P", 1, 1), ("VECTORP", 1, 1),
+            ("SIMPLE-VECTOR-P", 1, 1), ("BIT-VECTOR-P", 1, 1), ("SIMPLE-BIT-VECTOR-P", 1, 1),
+            ("ARRAYP", 1, 1), ("PACKAGEP", 1, 1), ("STREAMP", 1, 1),
+            ("INPUT-STREAM-P", 1, 1), ("OUTPUT-STREAM-P", 1, 1), ("OPEN-STREAM-P", 1, 1),
+            ("INTERACTIVE-STREAM-P", 1, 1), ("HASH-TABLE-P", 1, 1), ("READTABLEP", 1, 1),
+            ("PATHNAMEP", 1, 1), ("FUNCTIONP", 1, 1), ("COMPILED-FUNCTION-P", 1, 1),
+            ("SYMBOL-NAME", 1, 1), ("SYMBOL-PACKAGE", 1, 1), ("SYMBOL-PLIST", 1, 1),
+            ("SYMBOL-VALUE", 1, 1), ("SYMBOL-FUNCTION", 1, 1), ("FBOUNDP", 1, 1),
+            ("BOUNDP", 1, 1), ("MAKUNBOUND", 1, 1), ("FMAKUNBOUND", 1, 1),
+            ("PACKAGE-NAME", 1, 1), ("PACKAGE-NICKNAMES", 1, 1), ("PACKAGE-USE-LIST", 1, 1),
+            ("PACKAGE-USED-BY-LIST", 1, 1), ("PACKAGE-SHADOWING-SYMBOLS", 1, 1),
+            ("DELETE-PACKAGE", 1, 1), ("FIND-PACKAGE", 1, 1),
+            ("HASH-TABLE-COUNT", 1, 1), ("HASH-TABLE-SIZE", 1, 1),
+            ("HASH-TABLE-REHASH-SIZE", 1, 1), ("HASH-TABLE-REHASH-THRESHOLD", 1, 1),
+            ("HASH-TABLE-TEST", 1, 1), ("CLRHASH", 1, 1), ("FILE-LENGTH", 1, 1),
+            ("STREAM-ELEMENT-TYPE", 1, 1), ("ARRAY-RANK", 1, 1), ("ARRAY-DIMENSIONS", 1, 1),
+            ("ARRAY-TOTAL-SIZE", 1, 1), ("ARRAY-ELEMENT-TYPE", 1, 1),
+            ("ARRAY-HAS-FILL-POINTER-P", 1, 1), ("ADJUSTABLE-ARRAY-P", 1, 1),
+            ("FILL-POINTER", 1, 1), ("ARRAY-DISPLACEMENT", 1, 1),
+            ("NOT", 1, 1), ("IDENTITY", 1, 1), ("1+", 1, 1), ("1-", 1, 1),
+            ("ZEROP", 1, 1), ("PLUSP", 1, 1), ("MINUSP", 1, 1), ("EVENP", 1, 1), ("ODDP", 1, 1),
+            ("ABS", 1, 1), ("SIGNUM", 1, 1), ("NUMERATOR", 1, 1), ("DENOMINATOR", 1, 1),
+            ("REALPART", 1, 1), ("IMAGPART", 1, 1), ("CONJUGATE", 1, 1), ("PHASE", 1, 1),
+            ("CIS", 1, 1), ("EXP", 1, 1), ("SIN", 1, 1), ("COS", 1, 1), ("TAN", 1, 1),
+            ("ASIN", 1, 1), ("ACOS", 1, 1), ("SINH", 1, 1), ("COSH", 1, 1), ("TANH", 1, 1),
+            ("ASINH", 1, 1), ("ACOSH", 1, 1), ("ATANH", 1, 1), ("SQRT", 1, 1), ("ISQRT", 1, 1),
+            ("INTEGER-LENGTH", 1, 1), ("LOGCOUNT", 1, 1), ("CHAR-CODE", 1, 1),
+            ("CHAR-INT", 1, 1), ("CODE-CHAR", 1, 1), ("CHAR-NAME", 1, 1), ("NAME-CHAR", 1, 1),
+            ("CHAR-UPCASE", 1, 1), ("CHAR-DOWNCASE", 1, 1), ("ALPHA-CHAR-P", 1, 1),
+            ("ALPHANUMERICP", 1, 1), ("UPPER-CASE-P", 1, 1), ("LOWER-CASE-P", 1, 1),
+            ("BOTH-CASE-P", 1, 1), ("GRAPHIC-CHAR-P", 1, 1), ("STANDARD-CHAR-P", 1, 1),
+            ("STRING", 1, 1), ("TYPE-OF", 1, 1), ("CLASS-OF", 1, 1), ("CLASS-NAME", 1, 1),
+            ("RATIONAL", 1, 1), ("RATIONALIZE", 1, 1), ("CONSTANTLY", 1, 1),
+            ("VALUES-LIST", 1, 1), ("MAKE-SYNONYM-STREAM", 1, 1),
+            ("SYNONYM-STREAM-SYMBOL", 1, 1), ("BROADCAST-STREAM-STREAMS", 1, 1),
+            ("CONCATENATED-STREAM-STREAMS", 1, 1), ("TWO-WAY-STREAM-INPUT-STREAM", 1, 1),
+            ("TWO-WAY-STREAM-OUTPUT-STREAM", 1, 1), ("ECHO-STREAM-INPUT-STREAM", 1, 1),
+            ("ECHO-STREAM-OUTPUT-STREAM", 1, 1),
+            ("LAST", 1, 2), ("BUTLAST", 1, 2), ("NBUTLAST", 1, 2), ("INTERN", 1, 2),
+            ("FIND-SYMBOL", 1, 2), ("EXPORT", 1, 2), ("UNEXPORT", 1, 2), ("IMPORT", 1, 2),
+            ("SHADOW", 1, 2), ("SHADOWING-IMPORT", 1, 2), ("USE-PACKAGE", 1, 2),
+            ("UNUSE-PACKAGE", 1, 2), ("UNINTERN", 1, 2), ("FLOAT", 1, 2), ("LOG", 1, 2),
+            ("ATAN", 1, 2), ("ROUND", 1, 2), ("FLOOR", 1, 2), ("CEILING", 1, 2),
+            ("TRUNCATE", 1, 2), ("FROUND", 1, 2), ("FFLOOR", 1, 2), ("FCEILING", 1, 2),
+            ("FTRUNCATE", 1, 2), ("COMPLEX", 1, 2), ("RANDOM", 1, 2), ("DIGIT-CHAR-P", 1, 2),
+            ("UNREAD-CHAR", 1, 2), ("APROPOS", 1, 2), ("APROPOS-LIST", 1, 2),
+            ("READ-BYTE", 1, 3), ("CLOSE", 1, 3), ("FIND-CLASS", 1, 3),
+            ("CONS", 2, 2), ("EQ", 2, 2), ("EQL", 2, 2), ("EQUAL", 2, 2), ("EQUALP", 2, 2),
+            ("NTH", 2, 2), ("NTHCDR", 2, 2), ("RPLACA", 2, 2), ("RPLACD", 2, 2),
+            ("EXPT", 2, 2), ("MOD", 2, 2), ("REM", 2, 2), ("ASH", 2, 2),
+            ("LOGTEST", 2, 2), ("LOGBITP", 2, 2), ("SVREF", 2, 2), ("CHAR", 2, 2),
+            ("SCHAR", 2, 2), ("WRITE-BYTE", 2, 2), ("MAKE-TWO-WAY-STREAM", 2, 2),
+            ("MAKE-ECHO-STREAM", 2, 2), ("REMHASH", 2, 2), ("MAPHASH", 2, 2),
+            ("SUBSEQ", 2, 3), ("TYPEP", 2, 3), ("SUBTYPEP", 2, 3),
+            ("=", 1, u8::MAX), ("/=", 1, u8::MAX), ("<", 1, u8::MAX), ("<=", 1, u8::MAX),
+            (">", 1, u8::MAX), (">=", 1, u8::MAX), ("MAX", 1, u8::MAX), ("MIN", 1, u8::MAX),
+            ("CHAR=", 1, u8::MAX), ("CHAR/=", 1, u8::MAX), ("CHAR<", 1, u8::MAX),
+            ("CHAR<=", 1, u8::MAX), ("CHAR>", 1, u8::MAX), ("CHAR>=", 1, u8::MAX),
+            ("CHAR-EQUAL", 1, u8::MAX), ("CHAR-NOT-EQUAL", 1, u8::MAX),
+            ("CHAR-LESSP", 1, u8::MAX), ("CHAR-NOT-LESSP", 1, u8::MAX),
+            ("CHAR-GREATERP", 1, u8::MAX), ("CHAR-NOT-GREATERP", 1, u8::MAX),
+            ("ERROR", 1, u8::MAX), ("WARN", 1, u8::MAX), ("SIGNAL", 1, u8::MAX),
+            ("FUNCALL", 1, u8::MAX), ("MAKE-LIST", 1, u8::MAX), ("MAKE-ARRAY", 1, u8::MAX),
+            ("CONCATENATE", 1, u8::MAX),
+            ("MAP-INTO", 2, u8::MAX), ("REDUCE", 2, u8::MAX), ("COUNT", 2, u8::MAX),
+            ("COUNT-IF", 2, u8::MAX), ("COUNT-IF-NOT", 2, u8::MAX), ("FIND", 2, u8::MAX),
+            ("FIND-IF", 2, u8::MAX), ("FIND-IF-NOT", 2, u8::MAX), ("POSITION", 2, u8::MAX),
+            ("POSITION-IF", 2, u8::MAX), ("POSITION-IF-NOT", 2, u8::MAX),
+            ("REMOVE", 2, u8::MAX), ("REMOVE-IF", 2, u8::MAX), ("REMOVE-IF-NOT", 2, u8::MAX),
+            ("DELETE", 2, u8::MAX), ("DELETE-IF", 2, u8::MAX), ("DELETE-IF-NOT", 2, u8::MAX),
+            ("REMOVE-DUPLICATES", 1, u8::MAX), ("DELETE-DUPLICATES", 1, u8::MAX),
+            ("SORT", 2, u8::MAX), ("STABLE-SORT", 2, u8::MAX), ("SEARCH", 2, u8::MAX),
+            ("MISMATCH", 2, u8::MAX), ("REPLACE", 2, u8::MAX), ("FILL", 2, u8::MAX),
+            ("EVERY", 2, u8::MAX), ("SOME", 2, u8::MAX), ("NOTEVERY", 2, u8::MAX),
+            ("NOTANY", 2, u8::MAX),
+            ("SUBSTITUTE", 3, u8::MAX), ("NSUBSTITUTE", 3, u8::MAX),
+            ("SUBSTITUTE-IF", 3, u8::MAX), ("NSUBSTITUTE-IF", 3, u8::MAX),
+            ("SUBSTITUTE-IF-NOT", 3, u8::MAX), ("NSUBSTITUTE-IF-NOT", 3, u8::MAX),
+            ("MAP", 3, u8::MAX), ("MERGE", 4, u8::MAX),
+        ];
+        for &(name, min_a, max_a) in ARITIES {
+            if let Some(sym) = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, name)
+                && let Some((1, idx)) = self.heap.symbols.get(sym).function.as_function()
+                && let Some(slot) = self.builtin_arities.get_mut(idx as usize)
+            {
+                *slot = (min_a, max_a);
+            }
+        }
     }
 
     fn sequence_elements(&mut self, seq: Value) -> Result<Vec<Value>, ControlSignal> {
@@ -23307,8 +23439,15 @@ impl Vm {
         });
 
         // CLOS & `defstruct` Primitives (`RUCL::%MAKE-INSTANCE`, `SLOT-VALUE`, `RUCL-INSTANCE-OF-P`, `RUCL-SLOT-REF`)
-        self.def_builtin_in_pkg("RUCL", "%BUILTIN-MACRO-STUB", |_, args| {
-            Ok(args.first().copied().unwrap_or(Value::NIL))
+        self.def_builtin_in_pkg("RUCL", "%BUILTIN-MACRO-STUB", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "Macro expander function requires 2 arguments (form env)",
+                    Value::NIL,
+                ));
+            }
+            Ok(args[0])
         });
         {
             let sym = self.heap.symbols.intern("RUCL::%BUILTIN-MACRO-STUB");
@@ -25031,7 +25170,11 @@ impl Vm {
             vm.eval_seq_search_common::<false, true, true>(args, true)
         });
         self.def_builtin("FINISH-OUTPUT", |vm, args| {
-            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            let s = args.first().copied().unwrap_or(Value::NIL);
+            if !s.is_nil() && s != Value::T && !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected stream designator in FINISH-OUTPUT", s));
+            }
+            let target = vm.resolve_stream_target(s, true);
             if target.as_instance().is_some() {
                 if vm.is_fd_stream(target) {
                     let _ = vm.fd_stream_flush(target)?;
@@ -25042,7 +25185,11 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("FORCE-OUTPUT", |vm, args| {
-            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            let s = args.first().copied().unwrap_or(Value::NIL);
+            if !s.is_nil() && s != Value::T && !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected stream designator in FORCE-OUTPUT", s));
+            }
+            let target = vm.resolve_stream_target(s, true);
             if target.as_instance().is_some() {
                 if vm.is_fd_stream(target) {
                     let _ = vm.fd_stream_flush(target)?;
@@ -25053,7 +25200,11 @@ impl Vm {
             Ok(Value::NIL)
         });
         self.def_builtin("CLEAR-OUTPUT", |vm, args| {
-            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), true);
+            let s = args.first().copied().unwrap_or(Value::NIL);
+            if !s.is_nil() && s != Value::T && !vm.is_stream_value(s) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected stream designator in CLEAR-OUTPUT", s));
+            }
+            let target = vm.resolve_stream_target(s, true);
             if target.as_instance().is_some() && vm.is_gray_stream(target) {
                 vm.gray_clear_output(target)?;
             }
