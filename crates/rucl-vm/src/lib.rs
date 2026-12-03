@@ -12871,6 +12871,13 @@ impl Vm {
         if let Some(ty_raw) = spec.as_symbol_raw() {
             let ty_sym = SymbolId(ty_raw);
             let ty_name = self.heap.symbols.name(ty_sym);
+            if ty_name == "VALUES" {
+                return Err(self.make_error(
+                    "ERROR",
+                    "VALUES is not a valid type specifier in TYPEP",
+                    spec,
+                ));
+            }
             return Ok(match ty_name {
                 "T" => true,
                 "NIL" => false,
@@ -12999,6 +13006,11 @@ impl Vm {
         let head_name = self.heap.symbols.name(SymbolId(head_raw)).to_string();
         let args = &parts[1..];
         match head_name.as_str() {
+            "VALUES" | "FUNCTION" => Err(self.make_error(
+                "ERROR",
+                &format!("{head_name} type specifier is not valid in TYPEP"),
+                spec,
+            )),
             "OR" => {
                 for &sub in args {
                     if self.check_typep(val, sub)? {
@@ -14308,8 +14320,20 @@ impl Vm {
             }
         }
 
-        if self.values_equal(t1, t2) {
+        let is_eql_or_member = self
+            .type_spec_head_name(t1)
+            .is_some_and(|h| matches!(h, "EQL" | "MEMBER"));
+        if !is_eql_or_member && self.values_equal(t1, t2) {
             return Ok((true, true));
+        }
+        if t1
+            .as_symbol_raw()
+            .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "NULL")
+            && self
+                .type_spec_head_name(t2)
+                .is_some_and(|h| matches!(h, "EQL" | "MEMBER"))
+        {
+            return Ok((self.check_typep(Value::NIL, t2)?, true));
         }
         if t1.is_nil() {
             return Ok((true, true));
@@ -14329,9 +14353,9 @@ impl Vm {
         if let Some(in1) = self.unwrap_not_type(t1) {
             let or_sym = self.heap.symbols.intern_cl("OR");
             let rhs_or = self.heap.list(&[or_sym, in1, t2]);
-            let (s, v) = self.check_subtypep_depth(Value::T, rhs_or, depth + 1)?;
-            if s || v {
-                return Ok((s, v));
+            let (s, _v) = self.check_subtypep_depth(Value::T, rhs_or, depth + 1)?;
+            if s {
+                return Ok((true, true));
             }
         }
 
@@ -27443,6 +27467,9 @@ impl Vm {
             }
             let val = args[0];
             let raw_spec = args[1];
+            if vm.check_typep(val, raw_spec).unwrap_or(false) {
+                return Ok(val);
+            }
             let expanded = vm.expand_type_spec(raw_spec)?;
             let (head_name, spec_args): (String, Vec<Value>) =
                 if let Some(sr) = expanded.as_symbol_raw() {
