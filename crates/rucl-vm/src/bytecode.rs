@@ -4444,6 +4444,9 @@ impl Vm {
             }
             Tag::Symbol => {
                 let sym = SymbolId(form.as_symbol_raw().unwrap());
+                if let Some(sm) = macro_env.lookup_symbol_macro(sym) {
+                    return self.compile_expr(sm, chunk, scope, macro_env);
+                }
                 if sym.0 == 0 {
                     chunk.emit(Op::Nil);
                     scope.stack_depth += 1;

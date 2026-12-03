@@ -348,6 +348,43 @@ impl<'a> LoopExpander<'a> {
         let _ = self.parse_optional_type_spec_val();
     }
 
+    fn default_init_for_type(&mut self, pat: Value, ts: Value) -> Value {
+        if pat.is_nil() {
+            return Value::NIL;
+        }
+        if let Some(cid) = pat.as_cons() {
+            let car_pat = self.vm.heap.conses.car(cid);
+            let cdr_pat = self.vm.heap.conses.cdr(cid);
+            let (car_ts, cdr_ts) = if let Some(tcid) = ts.as_cons() {
+                (
+                    self.vm.heap.conses.car(tcid),
+                    self.vm.heap.conses.cdr(tcid),
+                )
+            } else {
+                (ts, ts)
+            };
+            let car_v = self.default_init_for_type(car_pat, car_ts);
+            let cdr_v = self.default_init_for_type(cdr_pat, cdr_ts);
+            return self.vm.heap.cons(car_v, cdr_v);
+        }
+        if self.vm.check_typep(Value::NIL, ts).unwrap_or(false) {
+            return Value::NIL;
+        }
+        let z_int = Value::from_fixnum(0);
+        if self.vm.check_typep(z_int, ts).unwrap_or(false) {
+            return z_int;
+        }
+        let z_f32 = Value::from_f32(0.0);
+        if self.vm.check_typep(z_f32, ts).unwrap_or(false) {
+            return z_f32;
+        }
+        let z_f64 = self.vm.heap.alloc_f64(0.0);
+        if self.vm.check_typep(z_f64, ts).unwrap_or(false) {
+            return z_f64;
+        }
+        Value::NIL
+    }
+
     fn parse_with_clause(&mut self) -> Result<(), ControlSignal> {
         let mut pairs = Vec::new();
         loop {
@@ -358,17 +395,12 @@ impl<'a> LoopExpander<'a> {
                 self.pos += 1;
                 self.next_token("WITH = initializer")?
             } else if let Some(ts) = type_spec {
-                let z_int = Value::from_fixnum(0);
-                let z_f32 = Value::from_f32(0.0);
-                let z_f64 = self.vm.heap.alloc_f64(0.0);
-                if self.vm.check_typep(z_int, ts).unwrap_or(false) {
-                    z_int
-                } else if self.vm.check_typep(z_f32, ts).unwrap_or(false) {
-                    z_f32
-                } else if self.vm.check_typep(z_f64, ts).unwrap_or(false) {
-                    z_f64
+                let d = self.default_init_for_type(pat, ts);
+                if d.is_cons() {
+                    let q = self.cl_sym("QUOTE");
+                    self.vm.heap.list(&[q, d])
                 } else {
-                    Value::NIL
+                    d
                 }
             } else {
                 Value::NIL
@@ -456,6 +488,11 @@ impl<'a> LoopExpander<'a> {
                 };
                 let tail_var = self.vm.gensym_val("TAIL");
                 self.wrappers.push(Wrap::SeqBind(tail_var, list_expr));
+                let by_var = by_fn.map(|fn_expr| {
+                    let bv = self.vm.gensym_val("BY");
+                    self.wrappers.push(Wrap::SeqBind(bv, fn_expr));
+                    bv
+                });
 
                 let unless_sym = self.cl_sym("UNLESS");
                 let consp_sym = self.cl_sym("CONSP");
@@ -484,9 +521,9 @@ impl<'a> LoopExpander<'a> {
                 };
 
                 let setq_sym = self.cl_sym("SETQ");
-                let next_tail = if let Some(fn_expr) = by_fn {
+                let next_tail = if let Some(bv) = by_var {
                     let funcall_sym = self.cl_sym("FUNCALL");
-                    self.vm.heap.list(&[funcall_sym, fn_expr, tail_var])
+                    self.vm.heap.list(&[funcall_sym, bv, tail_var])
                 } else {
                     let cdr_sym = self.cl_sym("CDR");
                     self.vm.heap.list(&[cdr_sym, tail_var])
@@ -651,6 +688,7 @@ impl<'a> LoopExpander<'a> {
                             spec,
                         ));
                     }
+                    self.record_bound_pattern(items[1])?;
                     self.bind_pattern_vars_to_nil(items[1]);
                     using_pat = Some(items[1]);
                 }
@@ -717,52 +755,76 @@ impl<'a> LoopExpander<'a> {
     }
 
     fn parse_numeric_for(&mut self, pattern: Value) -> Result<ForSub, ControlSignal> {
-        let mut start_expr = Value::from_fixnum(0);
-        let mut end_expr: Option<(Value, bool)> = None; // (expr, inclusive)
-        let mut step_expr = Value::from_fixnum(1);
+        let cur_var = self.vm.gensym_val("CUR");
+        let step_var = self.vm.gensym_val("STEP");
+        let mut saw_start = false;
+        let mut saw_step = false;
+        let mut end_info: Option<(Value, bool)> = None; // (limit_var, inclusive)
         let mut descending = false;
 
         while let Some(kw) = self.kw_at(self.pos).map(str::to_string) {
             match kw.as_str() {
                 "FROM" | "UPFROM" => {
                     self.pos += 1;
-                    start_expr = self.next_token("FOR FROM")?;
+                    let expr = self.next_token("FOR FROM")?;
+                    self.wrappers.push(Wrap::SeqBind(cur_var, expr));
+                    saw_start = true;
                 }
                 "DOWNFROM" => {
                     self.pos += 1;
-                    start_expr = self.next_token("FOR DOWNFROM")?;
+                    let expr = self.next_token("FOR DOWNFROM")?;
+                    self.wrappers.push(Wrap::SeqBind(cur_var, expr));
+                    saw_start = true;
                     descending = true;
                 }
                 "TO" | "UPTO" => {
                     self.pos += 1;
-                    end_expr = Some((self.next_token("FOR TO")?, true));
+                    let expr = self.next_token("FOR TO")?;
+                    let limit_var = self.vm.gensym_val("LIM");
+                    self.wrappers.push(Wrap::SeqBind(limit_var, expr));
+                    end_info = Some((limit_var, true));
                 }
                 "BELOW" => {
                     self.pos += 1;
-                    end_expr = Some((self.next_token("FOR BELOW")?, false));
+                    let expr = self.next_token("FOR BELOW")?;
+                    let limit_var = self.vm.gensym_val("LIM");
+                    self.wrappers.push(Wrap::SeqBind(limit_var, expr));
+                    end_info = Some((limit_var, false));
                 }
                 "DOWNTO" => {
                     self.pos += 1;
-                    end_expr = Some((self.next_token("FOR DOWNTO")?, true));
+                    let expr = self.next_token("FOR DOWNTO")?;
+                    let limit_var = self.vm.gensym_val("LIM");
+                    self.wrappers.push(Wrap::SeqBind(limit_var, expr));
+                    end_info = Some((limit_var, true));
                     descending = true;
                 }
                 "ABOVE" => {
                     self.pos += 1;
-                    end_expr = Some((self.next_token("FOR ABOVE")?, false));
+                    let expr = self.next_token("FOR ABOVE")?;
+                    let limit_var = self.vm.gensym_val("LIM");
+                    self.wrappers.push(Wrap::SeqBind(limit_var, expr));
+                    end_info = Some((limit_var, false));
                     descending = true;
                 }
                 "BY" => {
                     self.pos += 1;
-                    step_expr = self.next_token("FOR BY")?;
+                    let expr = self.next_token("FOR BY")?;
+                    self.wrappers.push(Wrap::SeqBind(step_var, expr));
+                    saw_step = true;
                 }
                 _ => break,
             }
         }
 
-        let cur_var = self.vm.gensym_val("CUR");
-        let step_var = self.vm.gensym_val("STEP");
-        self.wrappers.push(Wrap::SeqBind(cur_var, start_expr));
-        self.wrappers.push(Wrap::SeqBind(step_var, step_expr));
+        if !saw_start {
+            self.wrappers
+                .push(Wrap::SeqBind(cur_var, Value::from_fixnum(0)));
+        }
+        if !saw_step {
+            self.wrappers
+                .push(Wrap::SeqBind(step_var, Value::from_fixnum(1)));
+        }
 
         let mut check_exprs = Vec::new();
         let unless_sym = self.cl_sym("UNLESS");
@@ -773,9 +835,7 @@ impl<'a> LoopExpander<'a> {
         self.first_flag_used = true;
         check_exprs.push(self.vm.heap.list(&[unless_sym, self.first_flag, set_cur]));
 
-        if let Some((limit_expr, inclusive)) = end_expr {
-            let limit_var = self.vm.gensym_val("LIM");
-            self.wrappers.push(Wrap::SeqBind(limit_var, limit_expr));
+        if let Some((limit_var, inclusive)) = end_info {
             let cmp_op = match (descending, inclusive) {
                 (false, true) => ">",
                 (false, false) => ">=",
@@ -845,6 +905,7 @@ impl<'a> LoopExpander<'a> {
                         kw_tok,
                     ));
                 }
+                self.saw_boolean_ret = true;
                 let expr = self.next_token("THEREIS")?;
                 let it_var = self.vm.gensym_val("IT");
                 self.wrappers.push(Wrap::SeqBind(it_var, Value::NIL));
@@ -1279,8 +1340,32 @@ impl<'a> LoopExpander<'a> {
             let binding = self.single_binding(pat, init);
             return self.vm.heap.list(&[let_sym, binding, inner]);
         }
-        let db_sym = self.cl_sym("DESTRUCTURING-BIND");
-        self.vm.heap.list(&[db_sym, pat, init, inner])
+        let mut syms = Vec::new();
+        self.collect_pattern_syms(pat, &mut syms);
+        let let_sym = self.cl_sym("LET");
+        let bindings: Vec<Value> = syms
+            .into_iter()
+            .map(|s| self.vm.heap.list(&[s, Value::NIL]))
+            .collect();
+        let blist = self.vm.heap.list(&bindings);
+        let assign = self.emit_destructure_assign(pat, init);
+        self.vm.heap.list(&[let_sym, blist, assign, inner])
+    }
+
+    fn collect_pattern_syms(&self, pat: Value, out: &mut Vec<Value>) {
+        if pat.is_nil() {
+            return;
+        }
+        if pat.is_symbol() {
+            if !out.contains(&pat) {
+                out.push(pat);
+            }
+            return;
+        }
+        if let Some(cid) = pat.as_cons() {
+            self.collect_pattern_syms(self.vm.heap.conses.car(cid), out);
+            self.collect_pattern_syms(self.vm.heap.conses.cdr(cid), out);
+        }
     }
 
     fn find_symbol_named(vm: &Vm, roots: &[Value], target: &str) -> Option<Value> {
