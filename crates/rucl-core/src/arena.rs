@@ -1713,6 +1713,9 @@ impl Heap {
                 return Self::mix64(norm.to_bits() ^ 0xA5A5_5A5A);
             }
             if let Some((re, im)) = self.get_complex(key) {
+                if self.get_real_f64(im) == Some(0.0) {
+                    return self.hash_key_slow(test, re, depth + 1);
+                }
                 let h1 = self.hash_key_slow(test, re, depth + 1);
                 let h2 = self.hash_key_slow(test, im, depth + 1);
                 return Self::mix64(h1 ^ h2.rotate_left(17));
@@ -1856,6 +1859,37 @@ impl Heap {
         self.keys_match_slow(test, a, b, 0)
     }
 
+    fn f64_eq_rational(f: f64, num: &BigInt, den: &BigInt) -> bool {
+        if !f.is_finite() {
+            return false;
+        }
+        if f == 0.0 {
+            return num.is_zero();
+        }
+        let bits = f.to_bits();
+        let neg = (bits >> 63) != 0;
+        if neg != num.is_negative() {
+            return false;
+        }
+        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+        let mant = bits & ((1_u64 << 52) - 1);
+        let (sig, exp) = if exp_bits == 0 {
+            (mant, -1074_i32)
+        } else {
+            (mant | (1_u64 << 52), exp_bits - 1075)
+        };
+        let mut m_big = BigInt::from_u64(sig);
+        if neg {
+            m_big = m_big.neg();
+        }
+        if exp >= 0 {
+            den.is_one() && *num == m_big.shl_bits(exp as u32)
+        } else {
+            let shift = (-exp) as u32;
+            num.shl_bits(shift) == m_big.mul(den)
+        }
+    }
+
     fn keys_match_slow(&self, test: HashTest, a: Value, b: Value, depth: usize) -> bool {
         if a == b {
             return true;
@@ -1905,20 +1939,27 @@ impl Heap {
                     return ca.eq_ignore_ascii_case(&cb) || ca.to_lowercase().eq(cb.to_lowercase());
                 }
                 if let (Some(fa), Some(fb)) = (self.get_real_f64(a), self.get_real_f64(b)) {
-                    if let (Some(ia), Some(ib)) = (self.get_bigint(a), self.get_bigint(b)) {
-                        return ia == ib;
-                    }
-                    if let (Some(ra), Some(rb)) =
-                        (self.get_rational_big(a), self.get_rational_big(b))
-                    {
-                        return ra == rb;
-                    }
-                    return fa == fb;
+                    let ra = self.get_rational_big(a);
+                    let rb = self.get_rational_big(b);
+                    return match (ra, rb) {
+                        (Some((na, da)), Some((nb, db))) => na == nb && da == db,
+                        (Some((na, da)), None) => Self::f64_eq_rational(fb, &na, &da),
+                        (None, Some((nb, db))) => Self::f64_eq_rational(fa, &nb, &db),
+                        (None, None) => fa == fb,
+                    };
                 }
                 if let (Some((ra, ia)), Some((rb, ib))) = (self.get_complex(a), self.get_complex(b))
                 {
                     return self.keys_match_slow(test, ra, rb, depth + 1)
                         && self.keys_match_slow(test, ia, ib, depth + 1);
+                }
+                if let Some((ra, ia)) = self.get_complex(a) {
+                    return self.get_real_f64(ia) == Some(0.0)
+                        && self.keys_match_slow(test, ra, b, depth + 1);
+                }
+                if let Some((rb, ib)) = self.get_complex(b) {
+                    return self.get_real_f64(ib) == Some(0.0)
+                        && self.keys_match_slow(test, a, rb, depth + 1);
                 }
                 if let Some(eq) = self.with_str(a, |sa| {
                     self.with_str(b, |sb| sa.eq_ignore_ascii_case(sb))
