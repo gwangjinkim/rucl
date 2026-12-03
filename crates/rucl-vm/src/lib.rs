@@ -283,6 +283,29 @@ impl LambdaList {
             && !self.allow_other_keys
             && self.aux.is_empty()
     }
+
+    /// True when `sym` is bound as a parameter or `&whole`/`&env`/`&aux` variable of this lambda list.
+    pub fn binds_symbol(&self, sym: SymbolId) -> bool {
+        fn pat_binds(pat: &ParamPattern, sym: SymbolId) -> bool {
+            match pat {
+                ParamPattern::Symbol(s) => *s == sym,
+                ParamPattern::Destructure(ll) => ll.binds_symbol(sym),
+            }
+        }
+        self.whole == Some(sym)
+            || self.environment == Some(sym)
+            || self.required.iter().any(|p| pat_binds(p, sym))
+            || self
+                .optional
+                .iter()
+                .any(|o| pat_binds(&o.pattern, sym) || o.supplied_p == Some(sym))
+            || self.rest.as_ref().is_some_and(|p| pat_binds(p, sym))
+            || self
+                .keys
+                .iter()
+                .any(|k| pat_binds(&k.pattern, sym) || k.supplied_p == Some(sym))
+            || self.aux.iter().any(|(s, _)| *s == sym)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5943,6 +5966,47 @@ impl Vm {
         specials
     }
 
+    pub(crate) fn collect_declared_inline_decls(&self, forms: &[Value]) -> Vec<(SymbolId, bool)> {
+        let mut decls = Vec::new();
+        let mut idx = 0;
+        if forms.len() > 1 && self.heap.get_str(forms[0]).is_some() {
+            idx = 1;
+        }
+        while let Some(&f) = forms.get(idx) {
+            let Some(cid) = f.as_cons() else {
+                break;
+            };
+            let Some(s) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(s)) != "DECLARE" {
+                break;
+            }
+            if let Ok(specs) = self.heap.list_to_vec(self.heap.conses.cdr(cid)) {
+                for spec in specs {
+                    if let Ok(parts) = self.heap.list_to_vec(spec)
+                        && let Some(head_s) = parts.first().and_then(|v| v.as_symbol_raw())
+                    {
+                        let flag = match self.heap.symbols.name(SymbolId(head_s)) {
+                            "INLINE" => Some(true),
+                            "NOTINLINE" => Some(false),
+                            _ => None,
+                        };
+                        if let Some(is_inline) = flag {
+                            for &fn_val in &parts[1..] {
+                                if let Some(sym_raw) = fn_val.as_symbol_raw() {
+                                    decls.push((SymbolId(sym_raw), is_inline));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        decls
+    }
+
     fn restore_dynamic_vars(&mut self, dynamic_restores: Vec<(SymbolId, Value)>) {
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
             self.heap.symbols.get_mut(sym).value = old_val;
@@ -7634,7 +7698,7 @@ impl Vm {
     }
 
     fn restart_visible(&mut self, r: &ActiveRestart, cond: Option<Value>) -> bool {
-        if let Some(c) = cond
+        if let Some(c) = cond.filter(|v| !v.is_nil())
             && !r.associated_conditions.is_empty()
             && !r
                 .associated_conditions
@@ -17310,7 +17374,9 @@ impl Vm {
                     let mut dynamic_restores = Vec::new();
                     let saved_specials_len = call_env.local_specials.len();
                     for sym in &closure_specials {
-                        call_env.push_local_special(*sym, usize::MAX);
+                        if self.closures[c_idx].params.binds_symbol(*sym) {
+                            call_env.push_local_special(*sym, usize::MAX);
+                        }
                     }
                     if nullary {
                         if !args.is_empty() {
@@ -17352,7 +17418,9 @@ impl Vm {
                     let mut dynamic_restores = Vec::new();
                     let saved_specials_len = call_env.local_specials.len();
                     for sym in &closure_specials {
-                        call_env.push_local_special(*sym, usize::MAX);
+                        if self.closures[c_idx].params.binds_symbol(*sym) {
+                            call_env.push_local_special(*sym, usize::MAX);
+                        }
                     }
                     if nullary {
                         if !cur_args.is_empty() {
@@ -21717,10 +21785,18 @@ impl Vm {
                 return Err(vm.make_error("PROGRAM-ERROR", "SIMPLE-STRING-P requires 1 argument", Value::NIL));
             }
             let v = args[0];
+            let not_displaced = v.as_vector().is_none_or(|(_, idx)| {
+                vm.heap
+                    .vector_meta
+                    .get(&idx)
+                    .is_none_or(|m| m.displaced_to.is_none())
+            });
             Ok(
                 if vm.is_real_str(v)
+                    && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1)
                     && vm.heap.vector_fill_pointer(v).is_none()
                     && !vm.heap.vector_adjustable(v)
+                    && not_displaced
                 {
                     Value::T
                 } else {
@@ -24483,17 +24559,7 @@ impl Vm {
                 ));
             }
             let form = args[0];
-            let is_const = if form.is_nil()
-                || form == Value::T
-                || form.is_fixnum()
-                || form.as_f32().is_some()
-                || form.as_heap_number().is_some()
-                || form.as_char().is_some()
-                || form.as_short_str_bytes().is_some()
-                || form.as_vector().is_some()
-            {
-                true
-            } else if let Some(s_raw) = form.as_symbol_raw() {
+            let is_const = if let Some(s_raw) = form.as_symbol_raw() {
                 let sym = SymbolId(s_raw);
                 let entry = vm.heap.symbols.get(sym);
                 entry.package == vm.heap.symbols.keyword_pkg || entry.is_constant
@@ -24504,7 +24570,7 @@ impl Vm {
                     .as_symbol_raw()
                     .is_some_and(|s| vm.heap.symbols.name(SymbolId(s)) == "QUOTE")
             } else {
-                false
+                true
             };
             Ok(if is_const { Value::T } else { Value::NIL })
         });
@@ -27773,7 +27839,7 @@ impl Vm {
                     }
                     Ok(vm.heap.alloc_bit_vector(bits, None, false))
                 }
-                Some("VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" | "SEQUENCE") => {
+                Some("VECTOR" | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY") => {
                     // Check for `(vector character ...)` / `(simple-array character ...)`
                     let elem_is_char = if let Some(cid) = rtype.as_cons()
                         && let Some(cdr_cid) = vm.heap.conses.cdr(cid).as_cons()

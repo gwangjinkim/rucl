@@ -8045,6 +8045,10 @@ impl Vm {
                 if pair.len() != 2 {
                     break;
                 }
+                let kw = vm.designator_str(pair[0]);
+                if !matches!(kw.as_str(), "START1" | "END1" | "START2" | "END2") {
+                    continue;
+                }
                 let val_u = if pair[1].is_nil() {
                     None
                 } else {
@@ -8062,7 +8066,7 @@ impl Vm {
                             })?,
                     )
                 };
-                match vm.designator_str(pair[0]).as_str() {
+                match kw.as_str() {
                     "START1" if st1.is_none() => {
                         st1 = Some(val_u.unwrap_or(0).min(len1));
                     }
@@ -9293,7 +9297,20 @@ impl Vm {
                 Value::NIL,
             ));
         }
+        self.validate_keyword_args(&args[4..], &["KEY"])?;
         let result_type = args[0];
+        let rt_ok = if let Some(sr) = result_type.as_symbol_raw() {
+            !matches!(self.heap.symbols.name(SymbolId(sr)), "SEQUENCE" | "FIXNUM" | "INTEGER" | "SYMBOL" | "NUMBER" | "T" | "ATOM")
+        } else {
+            true
+        };
+        if !rt_ok {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "MERGE result-type is not a valid concrete sequence type",
+                result_type,
+            ));
+        }
         let elems1 = self.sequence_elements(args[1])?;
         let elems2 = self.sequence_elements(args[2])?;
         let pred = self.resolve_callable(args[3])?;
