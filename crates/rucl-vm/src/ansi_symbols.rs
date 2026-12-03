@@ -5223,6 +5223,15 @@ impl Vm {
                     arg,
                 ));
             };
+            if !vm.heap.symbols.package_used_by_list(pid).is_empty() {
+                vm.signal_continuable_package_error(
+                    &format!(
+                        "Package {} is used by other packages",
+                        vm.heap.symbols.package_name(pid)
+                    ),
+                    arg,
+                )?;
+            }
             let deleted = vm.heap.symbols.delete_package(pid);
             Ok(if deleted { Value::T } else { Value::NIL })
         });
@@ -5386,6 +5395,19 @@ impl Vm {
             let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
             let sym_ids = vm.collect_symbol_ids(syms_arg)?;
             for sym_id in sym_ids {
+                let s_name = vm.heap.symbols.name(sym_id).to_string();
+                if !vm
+                    .heap
+                    .symbols
+                    .find_symbol_with_status(pkg_id, &s_name)
+                    .is_some_and(|(found, _)| found == sym_id)
+                {
+                    vm.signal_continuable_package_error(
+                        &format!("Symbol {s_name} is not accessible in package"),
+                        Value::from_symbol_raw(sym_id.0),
+                    )?;
+                    vm.heap.symbols.import_in(pkg_id, sym_id);
+                }
                 vm.heap.symbols.export(pkg_id, sym_id);
             }
             Ok(Value::T)
@@ -5395,6 +5417,16 @@ impl Vm {
             let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
             let sym_ids = vm.collect_symbol_ids(syms_arg)?;
             for sym_id in sym_ids {
+                let s_name = vm.heap.symbols.name(sym_id).to_string();
+                if let Some((existing, _)) = vm.heap.symbols.find_symbol_with_status(pkg_id, &s_name)
+                    && existing != sym_id
+                {
+                    return Err(vm.make_error(
+                        "PACKAGE-ERROR",
+                        &format!("Symbol {s_name} conflicts with existing symbol in package"),
+                        Value::from_symbol_raw(sym_id.0),
+                    ));
+                }
                 vm.heap.symbols.import_in(pkg_id, sym_id);
             }
             Ok(Value::T)
@@ -5459,6 +5491,19 @@ impl Vm {
             let pkg_id = vm.resolve_opt_package(args.get(1), syms_arg)?;
             let sym_ids = vm.collect_symbol_ids(syms_arg)?;
             for sym_id in sym_ids {
+                let s_name = vm.heap.symbols.name(sym_id).to_string();
+                if !vm
+                    .heap
+                    .symbols
+                    .find_symbol_with_status(pkg_id, &s_name)
+                    .is_some_and(|(found, _)| found == sym_id)
+                {
+                    return Err(vm.make_error(
+                        "PACKAGE-ERROR",
+                        &format!("Symbol {s_name} is not accessible in package in UNEXPORT"),
+                        Value::from_symbol_raw(sym_id.0),
+                    ));
+                }
                 vm.heap.symbols.unexport(pkg_id, sym_id);
             }
             Ok(Value::T)
@@ -7591,17 +7636,19 @@ impl Vm {
             (defmacro with-hash-table-iterator ((name hash-table) &body body)
               (let ((entries (gensym "HT-ENTRIES"))
                     (ht (gensym "HT"))
-                    (pair (gensym "PAIR")))
+                    (pair (gensym "PAIR"))
+                    (fn-var (gensym "HT-ITER")))
                 `(let* ((,ht ,hash-table)
                         (,entries nil))
                    (maphash (lambda (ht-k ht-v) (push (cons ht-k ht-v) ,entries)) ,ht)
                    (setq ,entries (nreverse ,entries))
-                   (flet ((,name ()
+                   (flet ((,fn-var ()
                             (if (null ,entries)
                                 nil
                                 (let ((,pair (pop ,entries)))
                                   (values t (car ,pair) (cdr ,pair))))))
-                     ,@body))))
+                     (macrolet ((,name () (list ',fn-var)))
+                       ,@body)))))
 
             (defmacro with-package-iterator ((name package-list &rest symbol-types) &body body)
               (when (null symbol-types)
