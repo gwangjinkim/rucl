@@ -4968,6 +4968,17 @@ impl Vm {
             }
             let arg = args[0];
             let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NAME",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
                     &format!("Package {} not found", vm.heap.prin1(arg)),
@@ -4988,11 +4999,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             if vm.heap.symbols.is_package_deleted(pid) {
@@ -5010,11 +5033,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             if vm.heap.symbols.is_package_deleted(pid) {
@@ -5032,11 +5067,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             if vm.heap.symbols.is_package_deleted(pid) {
@@ -5054,11 +5101,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             if vm.heap.symbols.is_package_deleted(pid) {
@@ -5111,11 +5170,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             let deleted = vm.heap.symbols.delete_package(pid);
@@ -5129,11 +5200,23 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(pid) = vm.resolve_package_id(args[0]) else {
+            let arg = args[0];
+            let Some(pid) = vm.resolve_package_id(arg) else {
+                let is_pkg_designator = arg.as_vector().is_some_and(|(sub, _)| sub == 8)
+                    || arg.as_symbol_raw().is_some()
+                    || arg.as_char().is_some()
+                    || vm.heap.get_str(arg).is_some();
+                if !is_pkg_designator {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "Expected a package designator in PACKAGE-NICKNAMES",
+                        arg,
+                    ));
+                }
                 return Err(vm.make_error(
                     "PACKAGE-ERROR",
-                    &format!("Package {} not found", vm.heap.prin1(args[0])),
-                    args[0],
+                    &format!("Package {} not found", vm.heap.prin1(arg)),
+                    arg,
                 ));
             };
             let new_name = vm.string_designator_exact(args[1])?;
@@ -5164,11 +5247,7 @@ impl Vm {
             vm.validate_keyword_args(&args[1..], &["NICKNAMES", "USE"])?;
             let name = vm.string_designator_exact(args[0])?;
             if vm.heap.symbols.find_package(&name).is_some() {
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
-                    &format!("Package {name} already exists"),
-                    args[0],
-                ));
+                vm.signal_continuable_package_error(&format!("Package {name} already exists"), args[0])?;
             }
             let mut saw_nicks = false;
             let mut nicknames = Vec::new();
@@ -5185,13 +5264,13 @@ impl Vm {
                         for it in items {
                             let nick = vm.string_designator_exact(it)?;
                             if vm.heap.symbols.find_package(&nick).is_some() {
-                                return Err(vm.make_error(
-                                    "PACKAGE-ERROR",
+                                vm.signal_continuable_package_error(
                                     &format!("Package nickname {nick} already exists"),
                                     it,
-                                ));
+                                )?;
+                            } else {
+                                nicknames.push(nick);
                             }
-                            nicknames.push(nick);
                         }
                     }
                     "USE" if !saw_use => {
@@ -5208,22 +5287,6 @@ impl Vm {
                         }
                     }
                     _ => {}
-                }
-            }
-            if vm.heap.symbols.find_package(&name).is_some() {
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
-                    &format!("Package {name} already exists"),
-                    args[0],
-                ));
-            }
-            for nick in &nicknames {
-                if vm.heap.symbols.find_package(nick).is_some() {
-                    return Err(vm.make_error(
-                        "PACKAGE-ERROR",
-                        &format!("Package nickname {nick} already exists"),
-                        args[0],
-                    ));
                 }
             }
             let default_uses = [vm.heap.symbols.cl_pkg];
@@ -5547,13 +5610,31 @@ impl Vm {
             if args.len() < 2 || args.len() > 3 {
                 return Err(vm.make_error("PROGRAM-ERROR", "GETF requires 2 or 3 arguments", Value::NIL));
             }
-            let items = vm.heap.list_to_vec(args[0]).unwrap_or_default();
             let indicator = args[1];
             let default_val = args.get(2).copied().unwrap_or(Value::NIL);
-            for pair in items.chunks(2) {
-                if pair.len() == 2 && pair[0] == indicator {
-                    return Ok(pair[1]);
+            let mut cur = args[0];
+            while !cur.is_nil() {
+                let Some(c1) = cur.as_cons() else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "GETF plist must be a proper list",
+                        args[0],
+                    ));
+                };
+                let key = vm.heap.conses.car(c1);
+                let tail1 = vm.heap.conses.cdr(c1);
+                let Some(c2) = tail1.as_cons() else {
+                    return Err(vm.make_error(
+                        "TYPE-ERROR",
+                        "GETF plist must have an even number of elements",
+                        args[0],
+                    ));
+                };
+                let val = vm.heap.conses.car(c2);
+                if key == indicator {
+                    return Ok(val);
                 }
+                cur = vm.heap.conses.cdr(c2);
             }
             Ok(default_val)
         });
@@ -6972,13 +7053,13 @@ impl Vm {
             let len = len_val.as_fixnum().filter(|&n| n >= 0).ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "MAKE-LIST length must be a non-negative integer", len_val)
             })? as usize;
-            if (args.len() - 1) % 2 != 0 {
-                return Err(vm.make_error("PROGRAM-ERROR", "Odd number of keyword arguments to MAKE-LIST", Value::NIL));
-            }
+            vm.validate_keyword_args(&args[1..], &["INITIAL-ELEMENT"])?;
             let mut init_elem = Value::NIL;
+            let mut seen_init = false;
             for pair in args[1..].as_chunks::<2>().0 {
-                if vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
+                if !seen_init && vm.designator_str(pair[0]) == "INITIAL-ELEMENT" {
                     init_elem = pair[1];
+                    seen_init = true;
                 }
             }
             Ok(vm.heap.list(&vec![init_elem; len]))
@@ -7131,15 +7212,24 @@ impl Vm {
             (defun tenth (x) (cadr (cddddr (cddddr x))))
 
             (defun nthcdr (n list)
+              (unless (and (integerp n) (>= n 0))
+                (error 'type-error :datum n :expected-type '(integer 0)))
               (let ((cur list))
                 (dotimes (i n cur)
                   (setq cur (cdr cur)))))
 
+            (defun %cons-length (list)
+              (let ((c 0) (cur list))
+                (loop while (consp cur) do (incf c) (setq cur (cdr cur)))
+                c))
+
             (defun butlast (list &optional (n 1))
-              (let ((len (length list))
+              (unless (and (integerp n) (>= n 0))
+                (error 'type-error :datum n :expected-type '(integer 0)))
+              (let ((len (%cons-length list))
                     (acc nil)
                     (cur list))
-                (dotimes (i (- len n) (reverse acc))
+                (dotimes (i (- len n) (nreverse acc))
                   (push (car cur) acc)
                   (setq cur (cdr cur)))))
 
@@ -7154,9 +7244,11 @@ impl Vm {
                        (tree-equal (cdr a) (cdr b) :test test :test-not test-not))
                   (if (or (consp a) (consp b))
                       nil
-                      (if test-not
-                          (not (funcall test-not a b))
-                          (funcall test a b)))))
+                      (if (if test-not
+                              (not (funcall test-not a b))
+                              (funcall test a b))
+                          t
+                          nil))))
 
             (defun subst (new old tree &key (test #'eql) test-not key)
               (labels ((hit-p (node)
@@ -7189,6 +7281,8 @@ impl Vm {
                 (walk tree)))
 
             (defun adjoin (item list &rest keys)
+              (do ((c list (cdr c)))
+                  ((atom c) (when c (error 'type-error :datum list :expected-type 'list))))
               (let* ((k-tail (member :key keys))
                      (probe (if (and k-tail (cadr k-tail))
                                 (funcall (cadr k-tail) item)
@@ -7315,7 +7409,9 @@ impl Vm {
               (do ((cur list (cdr cur))
                    (acc nil))
                   ((or (atom cur) (eql cur object))
-                   (nreverse acc))
+                   (if (eql cur object)
+                       (nreverse acc)
+                       (nreconc acc cur)))
                 (push (car cur) acc)))
 
             (defun tailp (object list)
@@ -7370,16 +7466,34 @@ impl Vm {
                            (rplacd prev (cddr cur))
                            (return (values plist t)))))))
 
-            (defmacro remf (place indicator)
-              (let ((new-plist (gensym "PLIST"))
-                    (found (gensym "FOUND")))
-                `(multiple-value-bind (,new-plist ,found)
-                     (%remf-plist ,place ,indicator)
-                   (when ,found (setf ,place ,new-plist))
-                   ,found)))
+            (defmacro remf (place indicator &environment env)
+              (multiple-value-bind (dummies vals newvals setter getter)
+                  (get-setf-expansion place env)
+                (let ((ind-var (gensym "IND"))
+                      (new-plist (gensym "PLIST"))
+                      (found (gensym "FOUND")))
+                  `(let* (,@(mapcar #'list dummies vals)
+                          (,ind-var ,indicator))
+                     (multiple-value-bind (,new-plist ,found)
+                         (%remf-plist ,getter ,ind-var)
+                       (when ,found
+                         (let ((,(car newvals) ,new-plist))
+                           ,setter))
+                       ,found)))))
 
             ;; NUNION/NINTERSECTION/NSET-DIFFERENCE are native Rust builtins.
-            (defun nbutlast (list &optional (n 1)) (butlast list n))
+            (defun nbutlast (list &optional (n 1))
+              (unless (and (integerp n) (>= n 0))
+                (error 'type-error :datum n :expected-type '(integer 0)))
+              (let* ((len (%cons-length list))
+                     (keep (- len n)))
+                (if (<= keep 0)
+                    nil
+                    (let ((cur list))
+                      (dotimes (i (1- keep))
+                        (setq cur (cdr cur)))
+                      (rplacd cur nil)
+                      list))))
 
             (defun replace (seq1 seq2 &key (start1 0) end1 (start2 0) end2)
               (let* ((e1 (or end1 (length seq1)))
@@ -7431,8 +7545,14 @@ impl Vm {
                    (setf ,place (cdr ,place))
                    ,head)))
 
-            (defmacro pushnew (item place &rest keys)
-              `(setf ,place (adjoin ,item ,place ,@keys)))
+            (defmacro pushnew (item place &rest keys &environment env)
+              (multiple-value-bind (dummies vals newvals setter getter)
+                  (get-setf-expansion place env)
+                (let ((item-var (gensym "ITEM")))
+                  `(let* ((,item-var ,item)
+                          ,@(mapcar #'list dummies vals))
+                     (let ((,(car newvals) (adjoin ,item-var ,getter ,@keys)))
+                       ,setter)))))
 
             (defmacro with-hash-table-iterator ((name hash-table) &body body)
               (let ((entries (gensym "HT-ENTRIES"))
