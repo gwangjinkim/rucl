@@ -8682,9 +8682,21 @@ impl Vm {
         self.struct_predicates.remove(&sym);
     }
 
+    #[inline]
+    pub(crate) fn is_non_seq_object(&self, v: Value) -> bool {
+        self.is_stream_value(v)
+            || self.is_readtable_val(v)
+            || self.is_internal_rucl_struct(v)
+            || self.heap.hash_table_id(v).is_some()
+            || self.heap.vector_dimensions(v).is_some_and(|d| d.len() != 1)
+    }
+
     pub(crate) fn nreverse_value(&mut self, seq: Value) -> Result<Value, ControlSignal> {
         if seq.is_nil() {
             return Ok(Value::NIL);
+        }
+        if self.is_non_seq_object(seq) {
+            return Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq));
         }
         if seq.is_cons() {
             let mut prev = Value::NIL;
@@ -8713,6 +8725,23 @@ impl Vm {
                 .with_str(seq, |s| s.chars().rev().collect::<String>())
         {
             return Ok(self.heap.alloc_owned_str(rev));
+        }
+        if let Some((_, v_idx)) = seq.as_vector()
+            && self
+                .heap
+                .vector_meta
+                .get(&v_idx)
+                .is_some_and(|m| m.displaced_to.is_some())
+        {
+            let active = self.heap.vector_active_len(seq).unwrap_or(0);
+            for i in 0..(active / 2) {
+                let j = active - 1 - i;
+                let a = self.read_array_elem(seq, Value::from_fixnum(i as i64), seq)?;
+                let b = self.read_array_elem(seq, Value::from_fixnum(j as i64), seq)?;
+                self.write_array_elem(seq, i, b, seq)?;
+                self.write_array_elem(seq, j, a, seq)?;
+            }
+            return Ok(seq);
         }
         if let Some(v) = self.heap.reverse_vector_in_place(seq) {
             return Ok(v);
@@ -8769,6 +8798,49 @@ impl Vm {
         head
     }
 
+    pub(crate) fn validate_seq_result_len(
+        &self,
+        result_type: Value,
+        actual_len: usize,
+    ) -> Result<(), ControlSignal> {
+        if let Ok(parts) = self.heap.list_to_vec(result_type)
+            && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
+        {
+            let hname = self.heap.symbols.name(SymbolId(h));
+            let expected_len: Option<usize> = match hname {
+                "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING"
+                | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" | "SIMPLE-VECTOR" => {
+                    parts.get(1).and_then(|v| v.as_fixnum()).map(|n| n as usize)
+                }
+                "VECTOR" => parts.get(2).and_then(|v| v.as_fixnum()).map(|n| n as usize),
+                "ARRAY" | "SIMPLE-ARRAY" => parts.get(2).and_then(|v| {
+                    if let Some(n) = v.as_fixnum() {
+                        if n == 1 { None } else { Some(usize::MAX) }
+                    } else if let Ok(dims) = self.heap.list_to_vec(*v) {
+                        if dims.len() != 1 {
+                            Some(usize::MAX)
+                        } else {
+                            dims[0].as_fixnum().map(|n| n as usize)
+                        }
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(elen) = expected_len
+                && elen != actual_len
+            {
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "Sequence length does not match result-type length",
+                    result_type,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn subseq_value(
         &mut self,
         seq: Value,
@@ -8789,6 +8861,29 @@ impl Vm {
             let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
             Ok(self.heap.list(&items[start.min(items.len())..end]))
         } else {
+            if let Some((_, v_idx)) = seq.as_vector()
+                && self
+                    .heap
+                    .vector_meta
+                    .get(&v_idx)
+                    .is_none_or(|m| m.displaced_to.is_none())
+            {
+                let active = self.heap.vector_active_len(seq).unwrap_or(0);
+                let s = start.min(active);
+                let e = end_opt.unwrap_or(active).min(active).max(s);
+                match self.heap.vectors.get(v_idx as usize) {
+                    Some(SpecializedVector::F64(v)) => {
+                        let slice = v[s.min(v.len())..e.min(v.len())].to_vec();
+                        return Ok(self.heap.alloc_f64_vector(slice));
+                    }
+                    Some(SpecializedVector::I32(v)) => {
+                        let slice = v[s.min(v.len())..e.min(v.len())].to_vec();
+                        let new_idx = self.heap.vectors.alloc(SpecializedVector::I32(slice));
+                        return Ok(Value::from_vector(4, new_idx));
+                    }
+                    _ => {}
+                }
+            }
             let items = self.sequence_elements(seq)?;
             let end = end_opt.unwrap_or(items.len()).min(items.len()).max(start);
             Ok(self
@@ -11188,7 +11283,9 @@ impl Vm {
                 ));
             }
             Ok(Value::from_fixnum(count))
-        } else if let Some(len) = self.heap.vector_active_len(v) {
+        } else if !self.is_non_seq_object(v)
+            && let Some(len) = self.heap.vector_active_len(v)
+        {
             Ok(Value::from_fixnum(len as i64))
         } else {
             Err(self.make_error("TYPE-ERROR", "Not a sequence", v))
@@ -13359,7 +13456,11 @@ impl Vm {
                 "ATOM" => !val.is_cons(),
                 "CONS" => val.is_cons(),
                 "LIST" => val.is_list(),
-                "SEQUENCE" => val.is_list() || self.is_vector_or_str(val),
+                "SEQUENCE" => {
+                    val.is_list()
+                        || (self.is_vector_or_str(val)
+                            && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1))
+                }
                 "INTEGER" | "SIGNED-BYTE" => self.heap.is_integer(val),
                 "FIXNUM" => val.is_fixnum(),
                 "BIGNUM" => self.heap.is_integer(val) && !val.is_fixnum(),
@@ -21577,10 +21678,7 @@ impl Vm {
                 .list_to_vec(seq)
                 .map_err(|m| self.make_error("TYPE-ERROR", &m, seq));
         }
-        if self.is_stream_value(seq)
-            || self.is_internal_rucl_struct(seq)
-            || self.heap.hash_table_id(seq).is_some()
-        {
+        if self.is_non_seq_object(seq) {
             return Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq));
         }
         if let Some((_, v_idx)) = seq.as_vector()
@@ -21685,6 +21783,9 @@ impl Vm {
     }
 
     fn eval_seq_fast_len(&self, seq: Value) -> Option<usize> {
+        if self.is_non_seq_object(seq) {
+            return None;
+        }
         let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
             self.heap
                 .vector_meta
@@ -23086,26 +23187,7 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ABS requires 1 argument", Value::NIL));
             }
-            if let Some((re, im)) = vm.heap.get_complex(args[0]) {
-                let is_double =
-                    vm.heap.get_double_f64(re).is_some() || vm.heap.get_double_f64(im).is_some();
-                let r = vm.num_to_f64(re)?.hypot(vm.num_to_f64(im)?);
-                return Ok(vm.alloc_float_prec(r, is_double));
-            }
-            if let Some(n) = vm.heap.get_bigint(args[0]) {
-                return Ok(vm.heap.alloc_bigint(n.abs()));
-            }
-            if let Some((num, den)) = vm.heap.get_ratio_big(args[0]) {
-                return vm
-                    .heap
-                    .alloc_ratio_big(num.abs(), den)
-                    .map_err(|m| vm.make_error("ARITHMETIC-ERROR", &m, args[0]));
-            }
-            if let Some(f) = args[0].as_f32() {
-                return Ok(Value::from_f32(f.abs()));
-            }
-            let f = vm.num_to_f64(args[0])?;
-            Ok(vm.heap.alloc_f64(f.abs()))
+            vm.eval_abs(args[0])
         });
 
         self.def_builtin("MIN", |vm, args| {
@@ -25677,42 +25759,7 @@ impl Vm {
                     init_elem = Some(pair[1]);
                 }
             }
-            // Validate explicit length in compound sequence type specifiers like (STRING 5), (VECTOR T 3)
-            if let Ok(parts) = vm.heap.list_to_vec(result_type)
-                && let Some(h) = parts.first().and_then(|v| v.as_symbol_raw())
-            {
-                let hname = vm.heap.symbols.name(SymbolId(h));
-                let expected_len: Option<usize> = match hname {
-                    "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING"
-                    | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" | "SIMPLE-VECTOR" => {
-                        parts.get(1).and_then(|v| v.as_fixnum()).map(|n| n as usize)
-                    }
-                    "VECTOR" => parts.get(2).and_then(|v| v.as_fixnum()).map(|n| n as usize),
-                    "ARRAY" | "SIMPLE-ARRAY" => parts.get(2).and_then(|v| {
-                        if let Some(n) = v.as_fixnum() {
-                            if n == 1 { None } else { Some(usize::MAX) }
-                        } else if let Ok(dims) = vm.heap.list_to_vec(*v) {
-                            if dims.len() != 1 {
-                                Some(usize::MAX)
-                            } else {
-                                dims[0].as_fixnum().map(|n| n as usize)
-                            }
-                        } else {
-                            None
-                        }
-                    }),
-                    _ => None,
-                };
-                if let Some(elen) = expected_len
-                    && elen != size
-                {
-                    return Err(vm.make_error(
-                        "TYPE-ERROR",
-                        "MAKE-SEQUENCE size does not match result-type length",
-                        result_type,
-                    ));
-                }
-            }
+            vm.validate_seq_result_len(result_type, size)?;
             let (base_ty, elem_ty) = vm.parse_seq_type_spec(result_type);
             match base_ty.as_str() {
                 "NULL" => {
@@ -25771,6 +25818,13 @@ impl Vm {
                     if elem_ty.as_deref() == Some("BIT") {
                         let b = u8::from(init_elem.and_then(Value::as_fixnum).unwrap_or(0) != 0);
                         return Ok(vm.heap.alloc_bit_vector(vec![b; size], None, false));
+                    }
+                    if matches!(elem_ty.as_deref(), Some("DOUBLE-FLOAT" | "LONG-FLOAT")) {
+                        let f = match init_elem {
+                            Some(v) => vm.num_to_f64(v)?,
+                            None => 0.0,
+                        };
+                        return Ok(vm.heap.alloc_f64_vector(vec![f; size]));
                     }
                     let elems = vec![init_elem.unwrap_or(Value::NIL); size];
                     Ok(vm.heap.alloc_vector(elems))
@@ -27512,7 +27566,36 @@ impl Vm {
             if result_type.is_nil() {
                 return Ok(Value::NIL);
             }
-            let (base_ty, elem_ty) = vm.parse_seq_type_spec(result_type);
+            let resolved_type = if let Ok(parts) = vm.heap.list_to_vec(result_type)
+                && parts
+                    .first()
+                    .and_then(|v| v.as_symbol_raw())
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "OR")
+            {
+                let matching: Vec<Value> = parts[1..]
+                    .iter()
+                    .copied()
+                    .filter(|&sub| vm.validate_seq_result_len(sub, out.len()).is_ok())
+                    .collect();
+                if matching.len() > 1 {
+                    let first_spec = vm.parse_seq_type_spec(matching[0]);
+                    if matching[1..]
+                        .iter()
+                        .any(|&m| vm.parse_seq_type_spec(m) != first_spec)
+                    {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Ambiguous OR sequence result-type in MAP",
+                            result_type,
+                        ));
+                    }
+                }
+                matching.first().copied().unwrap_or(result_type)
+            } else {
+                result_type
+            };
+            let (base_ty, elem_ty) = vm.parse_seq_type_spec(resolved_type);
+            vm.validate_seq_result_len(resolved_type, out.len())?;
             match base_ty.as_str() {
                 "LIST" | "CONS" | "NULL" => Ok(vm.heap.list(&out)),
                 "STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING" => {
@@ -28798,6 +28881,13 @@ impl Vm {
             } else {
                 None
             };
+            let total_len: usize = seqs
+                .iter()
+                .map(|&s| vm.sequence_elements(s).map(|v| v.len()))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .sum();
+            vm.validate_seq_result_len(rtype, total_len)?;
             match head_name.as_deref() {
                 Some("STRING" | "SIMPLE-STRING" | "BASE-STRING" | "SIMPLE-BASE-STRING") => {
                     concat_str_values(vm, seqs)

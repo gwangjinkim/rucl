@@ -9651,6 +9651,9 @@ impl Vm {
             self.clear_stale_mv();
             return Ok(res);
         }
+        if self.is_non_seq_object(res) {
+            return Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", res));
+        }
         let has_fp = self.heap.vector_fill_pointer(res).is_some();
         let cap = if has_fp {
             self.heap.vector_total_size(res).unwrap_or(0)

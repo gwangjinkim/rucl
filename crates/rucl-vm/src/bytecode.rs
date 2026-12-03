@@ -8384,7 +8384,7 @@ impl Vm {
         }
     }
 
-    fn eval_abs(&mut self, x: Value) -> Result<Value, ControlSignal> {
+    pub(crate) fn eval_abs(&mut self, x: Value) -> Result<Value, ControlSignal> {
         if let Some(n) = x.as_fixnum() {
             let abs = i128::from(n).abs();
             if abs <= i128::from(Value::MOST_POSITIVE_FIXNUM) {
@@ -8400,6 +8400,12 @@ impl Vm {
                 .heap
                 .alloc_ratio_big(num.abs(), den)
                 .map_err(|m| self.make_error("ARITHMETIC-ERROR", &m, x));
+        }
+        if let Some((re, im)) = self.heap.get_complex(x) {
+            let is_double =
+                self.heap.get_double_f64(re).is_some() || self.heap.get_double_f64(im).is_some();
+            let r = self.num_to_f64(re)?.hypot(self.num_to_f64(im)?);
+            return Ok(self.alloc_float_prec(r, is_double));
         }
         if let Some(f) = x.as_f32() {
             return Ok(Value::from_f32(f.abs()));
