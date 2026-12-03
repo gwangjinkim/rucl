@@ -928,7 +928,14 @@ impl<'a> Reader<'a> {
                     }
                     if first_ch.is_ascii() {
                         while let Some(c) = self.peek() {
-                            if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' {
+                            if c.is_ascii_alphanumeric()
+                                || c == b'-'
+                                || c == b'_'
+                                || matches!(
+                                    self.syntax.classify(c as char),
+                                    CharSyntax::Constituent | CharSyntax::NonTerminatingMacro
+                                )
+                            {
                                 self.bump();
                             } else {
                                 break;
