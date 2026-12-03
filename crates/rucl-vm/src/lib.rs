@@ -11543,6 +11543,33 @@ impl Vm {
         }
 
         let op_name = self.heap.symbols.name(op_sym).to_string();
+        if matches!(op_name.as_str(), "LDB" | "MASK-FIELD") && p_items.len() == 3 {
+            let (mut dummies, mut vals, sub_stores, sub_writer, sub_reader) =
+                self.get_setf_expansion_parts(p_items[2], env)?;
+            let bs_var = self.gensym_val("BS");
+            dummies.insert(0, bs_var);
+            vals.insert(0, p_items[1]);
+            let store_var = self.gensym_val("NEW");
+            let mutator_sym = self.heap.symbols.intern_cl(if op_name == "LDB" {
+                "DPB"
+            } else {
+                "DEPOSIT-FIELD"
+            });
+            let mut_expr = self.heap.list(&[mutator_sym, store_var, bs_var, sub_reader]);
+            let let_sym = self.heap.symbols.intern_cl("LET");
+            let progn_sym = self.heap.symbols.intern_cl("PROGN");
+            let sub_store = sub_stores
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.gensym_val("S"));
+            let bind = self.heap.list(&[sub_store, mut_expr]);
+            let binds = self.heap.list(&[bind]);
+            let set_sub = self.heap.list(&[let_sym, binds, sub_writer]);
+            let writer = self.heap.list(&[progn_sym, set_sub, store_var]);
+            let getter_sym = self.heap.symbols.intern_cl(&op_name);
+            let reader = self.heap.list(&[getter_sym, bs_var, sub_reader]);
+            return Ok((dummies, vals, vec![store_var], writer, reader));
+        }
         if op_name == "VALUES" {
             let mut all_dummies = Vec::new();
             let mut all_vals = Vec::new();
@@ -12019,6 +12046,22 @@ impl Vm {
                 self.multiple_values.clear();
                 Ok(new_val)
             }
+            "LDB" | "MASK-FIELD" => {
+                if p_items.len() != 3 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("{op} requires 2 arguments"),
+                        place,
+                    ));
+                }
+                let mut stored_val = Value::NIL;
+                self.eval_setf_expansion_write(place, env, |vm, sub_env, _reader| {
+                    let new_val = vm.eval(val_expr, sub_env)?;
+                    stored_val = new_val;
+                    Ok(vec![new_val])
+                })?;
+                Ok(stored_val)
+            }
             "GETF" => {
                 let plist_place = p_items[1];
                 let mut stored_val = Value::NIL;
@@ -12440,23 +12483,23 @@ impl Vm {
             && env.lookup_symbol_macro(SymbolId(sym_raw)).is_none()
         {
             let sym = SymbolId(sym_raw);
-            let cur = self.eval(place, env)?;
             let delta = if let Some(de) = delta_expr {
                 self.eval(de, env)?
             } else {
                 Value::from_fixnum(1)
             };
+            let cur = self.eval(place, env)?;
             let next = self.add_or_sub_numbers(cur, delta, sign, env)?;
             self.set_symbol_var(sym, next, env)?;
             return Ok(next);
         }
         self.eval_setf_expansion_write(place, env, |vm, sub_env, reader| {
-            let cur = vm.eval(reader, sub_env)?;
             let delta = if let Some(de) = delta_expr {
                 vm.eval(de, sub_env)?
             } else {
                 Value::from_fixnum(1)
             };
+            let cur = vm.eval(reader, sub_env)?;
             let next = vm.add_or_sub_numbers(cur, delta, sign, sub_env)?;
             Ok(vec![next])
         })
@@ -13388,11 +13431,15 @@ impl Vm {
         if !self.heap.is_str(val) {
             return false;
         }
-        if let Some((1, idx)) = val.as_vector()
-            && (self.string_stream_modes.contains_key(&idx)
-                || self.file_streams.contains_key(&idx))
-        {
-            return false;
+        if let Some((1, idx)) = val.as_vector() {
+            if self.string_stream_modes.contains_key(&idx)
+                || self.file_streams.contains_key(&idx)
+            {
+                return false;
+            }
+            if self.heap.vector_dimensions(val).is_some_and(|d| d.len() != 1) {
+                return false;
+            }
         }
         true
     }
@@ -22976,11 +23023,7 @@ impl Vm {
             if b_cx || p_cx || (br < 0.0 && pi == 0.0 && pr.fract() != 0.0) {
                 if br == 0.0 && bi == 0.0 {
                     if pr > 0.0 {
-                        return Ok(if b_cx || p_cx {
-                            vm.alloc_complex_prec(0.0, 0.0, is_double)
-                        } else {
-                            vm.alloc_float_prec(0.0, is_double)
-                        });
+                        return vm.num_mul(base, power);
                     }
                     if pr == 0.0 && pi == 0.0 {
                         return Ok(if b_cx || p_cx {

@@ -6701,7 +6701,39 @@ impl Vm {
             let denom = cr * cr + ci * ci;
             Ok(vm.alloc_complex_prec((sr * cr + si * ci) / denom, (si * cr - sr * ci) / denom, is_double))
         });
-        self.def_builtin("ASINH", |vm, args| vm.eval_unary_float_math(args, "ASINH", f64::asinh));
+        self.def_builtin("ASINH", |vm, args| {
+            if args.len() != 1 {
+                return Err(vm.make_error("PROGRAM-ERROR", "ASINH requires 1 argument", Value::NIL));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(re.asinh(), is_double));
+            }
+            if re == 0.0 && im == 0.0 {
+                return Ok(vm.alloc_complex_prec(0.0, 0.0, is_double));
+            }
+            // asinh(z) = -i * asin(i * z); use sign symmetry on real part for numerical stability
+            let sign = if re < 0.0 { -1.0 } else { 1.0 };
+            let ar = re * sign;
+            let ai = im * sign;
+            let sq_r = ar * ar - ai * ai + 1.0;
+            let sq_i = 2.0 * ar * ai;
+            let rad = sq_r.hypot(sq_i);
+            let sr = if sq_r >= 0.0 {
+                f64::midpoint(rad, sq_r).sqrt()
+            } else {
+                let si_tmp = f64::midpoint(rad, -sq_r).sqrt();
+                if si_tmp == 0.0 { 0.0 } else { sq_i.abs() / (2.0 * si_tmp) }
+            };
+            let si = if sq_r >= 0.0 {
+                if sr == 0.0 { 0.0 } else { sq_i / (2.0 * sr) }
+            } else {
+                f64::midpoint(rad, -sq_r).sqrt().copysign(sq_i)
+            };
+            let wr = ar + sr;
+            let wi = ai + si;
+            Ok(vm.alloc_complex_prec(sign * wr.hypot(wi).ln(), sign * wi.atan2(wr), is_double))
+        });
         self.def_builtin("ACOSH", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ACOSH requires 1 argument", Value::NIL));
@@ -6751,20 +6783,23 @@ impl Vm {
             if args.is_empty() || args.len() > 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ATAN requires 1 or 2 arguments", Value::NIL));
             }
-            let y = vm.num_to_f64(args[0])?;
-            let is_double = vm.heap.get_double_f64(args[0]).is_some()
-                || args.get(1).is_some_and(|&x| vm.heap.get_double_f64(x).is_some());
-            let res = if let Some(&xv) = args.get(1) {
-                let x = vm.num_to_f64(xv)?;
-                y.atan2(x)
-            } else {
-                y.atan()
-            };
-            Ok(if is_double {
-                vm.heap.alloc_f64(res)
-            } else {
-                Value::from_f32(res as f32)
-            })
+            if args.len() == 2 {
+                let y = vm.num_to_f64(args[0])?;
+                let x = vm.num_to_f64(args[1])?;
+                let is_double = vm.heap.get_double_f64(args[0]).is_some()
+                    || vm.heap.get_double_f64(args[1]).is_some();
+                return Ok(vm.alloc_float_prec(y.atan2(x), is_double));
+            }
+            let (re, im, is_cx, is_double) = vm.complex_parts_f64(args[0])?;
+            if !is_cx {
+                return Ok(vm.alloc_float_prec(re.atan(), is_double));
+            }
+            // atan(z) = (i/2) * (log(1 - i*z) - log(1 + i*z))
+            let (a_r, a_i) = (1.0 + im, -re); // 1 - i*(re + i*im) = (1 + im) - i*re
+            let (b_r, b_i) = (1.0 - im, re);  // 1 + i*(re + i*im) = (1 - im) + i*re
+            let out_re = 0.5 * (b_i.atan2(b_r) - a_i.atan2(a_r));
+            let out_im = 0.5 * (a_r.hypot(a_i).ln() - b_r.hypot(b_i).ln());
+            Ok(vm.alloc_complex_prec(out_re, out_im, is_double))
         });
         self.def_builtin("SIGNUM", |vm, args| {
             if args.len() != 1 {
@@ -9689,6 +9724,7 @@ impl Vm {
         Ok(res)
     }
 
+    #[allow(dead_code)]
     fn eval_unary_float_math(
         &mut self,
         args: &[Value],

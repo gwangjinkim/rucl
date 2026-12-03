@@ -3465,7 +3465,11 @@ impl Vm {
                 cur = p_items[2];
                 continue;
             }
-            if self.setf_expanders.contains_key(&op_sym) || op_name == "GETF" {
+            if self.setf_expanders.contains_key(&op_sym)
+                || op_name == "GETF"
+                || op_name == "LDB"
+                || op_name == "MASK-FIELD"
+            {
                 return Ok(PlacePlan::SetfExpander(cur));
             }
             match op_name.as_str() {
@@ -3936,16 +3940,21 @@ impl Vm {
                     self.emit_store_var(target_sym, chunk, scope)?;
                 }
                 RmwOp::Add(delta_opt) => {
-                    self.emit_load_var(target_sym, chunk, scope)?;
                     self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
+                    self.emit_load_var(target_sym, chunk, scope)?;
                     chunk.emit(Op::Add2);
                     scope.stack_depth -= 1;
                     self.emit_store_var(target_sym, chunk, scope)?;
                 }
                 RmwOp::Sub(delta_opt) => {
-                    self.emit_load_var(target_sym, chunk, scope)?;
+                    let delta_slot = scope.stack_depth;
                     self.emit_delta_or_one(delta_opt, chunk, scope, macro_env)?;
+                    self.emit_load_var(target_sym, chunk, scope)?;
+                    chunk.emit(Op::GetLocal(delta_slot));
+                    scope.stack_depth += 1;
                     chunk.emit(Op::Sub2);
+                    scope.stack_depth -= 1;
+                    chunk.emit(Op::PopSetLocal(delta_slot));
                     scope.stack_depth -= 1;
                     self.emit_store_var(target_sym, chunk, scope)?;
                 }
@@ -9171,7 +9180,7 @@ impl Vm {
                 let eq = if args[0] == args[1] && args[0].as_fixnum().is_some() {
                     true
                 } else {
-                    self.num_partial_cmp(args[0], args[1])? == Some(std::cmp::Ordering::Equal)
+                    self.numbers_equal_checked(args[0], args[1])?
                 };
                 Ok(if eq { Value::T } else { Value::NIL })
             }
@@ -10694,8 +10703,7 @@ impl Vm {
                     let eq = if a == b && a.as_fixnum().is_some() {
                         true
                     } else {
-                        self.num_partial_cmp(a, b)
-                            .is_ok_and(|ord| ord == Some(std::cmp::Ordering::Equal))
+                        self.numbers_equal_checked(a, b)?
                     };
                     stack.push(if eq { Value::T } else { Value::NIL });
                 }

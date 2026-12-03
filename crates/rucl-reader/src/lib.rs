@@ -1605,6 +1605,7 @@ impl<'a> Reader<'a> {
                     || up.contains('F')
                     || up.contains('S')
                     || up.contains('E')
+                    || up.contains('L')
                 {
                     if is_double {
                         if let Ok(f) = normalized.parse::<f64>()
