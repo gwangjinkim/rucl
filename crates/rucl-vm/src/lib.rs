@@ -1752,25 +1752,6 @@ impl Vm {
                 let _ = self.collect_major_gc_with_extra(&mut [&mut raw_form]);
             }
         }
-        let cons_spans = &mut self.source_table.cons_spans;
-        raw_form = self
-            .heap
-            .conses
-            .promote_subtree_to_old_with(raw_form, &mut |n_idx, old_idx| {
-                let n_cid = rucl_core::ConsId {
-                    index: n_idx,
-                    is_nursery: true,
-                };
-                if let Some(sp) = cons_spans.remove(&n_cid) {
-                    cons_spans.insert(
-                        rucl_core::ConsId {
-                            index: old_idx,
-                            is_nursery: false,
-                        },
-                        sp,
-                    );
-                }
-            });
         let saved_root_vals = self.tier0_root_vals.len();
         self.tier0_root_vals.push(raw_form);
         let res = match self.eval_toplevel_inner(raw_form) {
@@ -1854,10 +1835,13 @@ impl Vm {
         {
             let mut cur = self.heap.symbols.get(feat_sym).value;
             let mut feats = Vec::new();
+            let mut feat_syms = Vec::new();
             while let Some(cid) = cur.as_cons() {
                 let item = self.heap.conses.car(cid);
                 if let Some(s) = item.as_symbol_raw() {
-                    let name = self.heap.symbols.name(SymbolId(s));
+                    let sym_id = SymbolId(s);
+                    feat_syms.push(sym_id);
+                    let name = self.heap.symbols.name(sym_id);
                     let clean = name.strip_prefix(':').unwrap_or(name);
                     feats.push(clean.to_string());
                 }
@@ -1866,6 +1850,7 @@ impl Vm {
             if !feats.is_empty() {
                 reader.features = feats;
             }
+            reader.feature_syms = feat_syms;
         }
         reader.read_base = self
             .cl_special_value("*READ-BASE*")
@@ -1902,6 +1887,32 @@ impl Vm {
                 _ => rucl_reader::ReadtableCase::Upcase,
             });
         reader.syntax = self.readtable_syntax_for(rt_val);
+        let mut macros_alist = rt_val
+            .as_vector()
+            .and_then(|(k, idx)| {
+                if k == 0
+                    && let Some(SpecializedVector::General(elems)) =
+                        self.heap.vectors.get(idx as usize)
+                {
+                    elems.get(3).copied()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Value::NIL);
+        while let Some(cid) = macros_alist.as_cons() {
+            let entry = self.heap.conses.car(cid);
+            if let Some(ecid) = entry.as_cons()
+                && let Some(ch) = self.heap.conses.car(ecid).as_char()
+                && let Some(vcid) = self.heap.conses.cdr(ecid).as_cons()
+            {
+                let non_term = !self.heap.conses.cdr(vcid).is_nil();
+                reader
+                    .syntax
+                    .set_macro_char(ch, non_term, rucl_reader::MacroKind::None);
+            }
+            macros_alist = self.heap.conses.cdr(cid);
+        }
     }
 
     fn readtable_syntax_for(&self, rt_val: Value) -> rucl_reader::ReadtableSyntax {
@@ -2096,6 +2107,214 @@ impl Vm {
                         let msg = format!("{sig:?}");
                         self.signal = Some(sig);
                         Err(msg)
+                    }
+                }
+            }
+            fn call_custom_macro(
+                &mut self,
+                ch: char,
+                rest: &str,
+            ) -> Option<Result<(Option<Value>, usize), String>> {
+                let rt_val = self.vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL);
+                let (0, rt_idx) = rt_val.as_vector()? else {
+                    return None;
+                };
+                let (macros_alist, disp_alist) = match self.vm.heap.vectors.get(rt_idx as usize) {
+                    Some(SpecializedVector::General(elems)) => (
+                        elems.get(3).copied().unwrap_or(Value::NIL),
+                        elems.get(4).copied().unwrap_or(Value::NIL),
+                    ),
+                    _ => return None,
+                };
+                let mut macro_fn = None;
+                let mut cur = macros_alist;
+                while let Some(cid) = cur.as_cons() {
+                    let entry = self.vm.heap.conses.car(cid);
+                    if let Some(ecid) = entry.as_cons()
+                        && self.vm.heap.conses.car(ecid).as_char() == Some(ch)
+                        && let Some(vcid) = self.vm.heap.conses.cdr(ecid).as_cons()
+                    {
+                        macro_fn = Some(self.vm.heap.conses.car(vcid));
+                        break;
+                    }
+                    cur = self.vm.heap.conses.cdr(cid);
+                }
+                let fn_val = macro_fn?;
+                if fn_val.is_nil() {
+                    return None;
+                }
+                let is_disp = self
+                    .vm
+                    .heap
+                    .symbols
+                    .find_package("RUCL")
+                    .and_then(|p| self.vm.heap.symbols.find_in(p, "%DISPATCH-MACRO-READER"))
+                    .is_some_and(|s| self.vm.heap.symbols.get(s).function == fn_val);
+                let (call_fn, call_args, slice_str, prefix_bytes) = if is_disp {
+                    let mut used = 0usize;
+                    let mut infix_num: Option<i64> = None;
+                    for c in rest.chars() {
+                        if let Some(d) = c.to_digit(10) {
+                            infix_num = Some(infix_num.unwrap_or(0) * 10 + i64::from(d));
+                            used += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(subch) = rest[used..].chars().next() else {
+                        let sig = self.vm.make_error(
+                            "END-OF-FILE",
+                            "Unexpected EOF in dispatch macro",
+                            Value::from_char(ch),
+                        );
+                        self.signal = Some(sig);
+                        return Some(Err("Unexpected EOF in dispatch macro".to_string()));
+                    };
+                    used += subch.len_utf8();
+                    let sub_upper = subch.to_ascii_uppercase();
+                    let mut found_sub = None;
+                    let mut dcur = disp_alist;
+                    while let Some(cid) = dcur.as_cons() {
+                        let entry = self.vm.heap.conses.car(cid);
+                        if let Some(ecid) = entry.as_cons()
+                            && let Some(kcid) = self.vm.heap.conses.car(ecid).as_cons()
+                            && self.vm.heap.conses.car(kcid).as_char() == Some(ch)
+                            && self
+                                .vm
+                                .heap
+                                .conses
+                                .cdr(kcid)
+                                .as_char()
+                                .is_some_and(|c| c.to_ascii_uppercase() == sub_upper)
+                        {
+                            found_sub = Some(self.vm.heap.conses.cdr(ecid));
+                            break;
+                        }
+                        dcur = self.vm.heap.conses.cdr(cid);
+                    }
+                    let Some(sub_fn) = found_sub.filter(|v| !v.is_nil()) else {
+                        let sig = self.vm.make_error(
+                            "READER-ERROR",
+                            &format!("No dispatch macro defined for {ch}{subch}"),
+                            Value::from_char(subch),
+                        );
+                        self.signal = Some(sig);
+                        return Some(Err(format!("No dispatch macro defined for {ch}{subch}")));
+                    };
+                    let infix_val = infix_num.map_or(Value::NIL, Value::from_fixnum);
+                    (
+                        sub_fn,
+                        vec![Value::NIL, Value::from_char(subch), infix_val],
+                        &rest[used..],
+                        used,
+                    )
+                } else {
+                    (fn_val, vec![Value::NIL, Value::from_char(ch)], rest, 0usize)
+                };
+                let s_idx = self.vm.heap.vectors.len() as u32;
+                self.vm
+                    .heap
+                    .vectors
+                    .push(SpecializedVector::String(slice_str.to_string()));
+                self.vm.string_stream_modes.insert(s_idx, 1);
+                let stream_val = Value::from_vector(1, s_idx);
+                let mut args = call_args;
+                args[0] = stream_val;
+                let mut env = LexicalEnv::new();
+                let res = self.vm.apply_function(call_fn, &args, &mut env);
+                let rem_len = match self.vm.heap.vectors.get(s_idx as usize) {
+                    Some(SpecializedVector::String(rem)) => rem.len(),
+                    _ => slice_str.len(),
+                };
+                self.vm.string_stream_modes.remove(&s_idx);
+                let consumed = prefix_bytes + slice_str.len().saturating_sub(rem_len);
+                match res {
+                    Ok(v) => {
+                        let opt_v = if self.vm.multiple_values_zero {
+                            self.vm.multiple_values_zero = false;
+                            None
+                        } else {
+                            Some(v)
+                        };
+                        Some(Ok((opt_v, consumed)))
+                    }
+                    Err(sig) => {
+                        let msg = format!("{sig:?}");
+                        self.signal = Some(sig);
+                        Some(Err(msg))
+                    }
+                }
+            }
+            fn call_custom_dispatch(
+                &mut self,
+                disp_ch: char,
+                subch: char,
+                infix: Option<usize>,
+                rest: &str,
+            ) -> Option<Result<(Option<Value>, usize), String>> {
+                let rt_val = self.vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL);
+                let (0, rt_idx) = rt_val.as_vector()? else {
+                    return None;
+                };
+                let disp_alist = match self.vm.heap.vectors.get(rt_idx as usize) {
+                    Some(SpecializedVector::General(elems)) => {
+                        elems.get(4).copied().unwrap_or(Value::NIL)
+                    }
+                    _ => return None,
+                };
+                let sub_upper = subch.to_ascii_uppercase();
+                let mut found_sub = None;
+                let mut dcur = disp_alist;
+                while let Some(cid) = dcur.as_cons() {
+                    let entry = self.vm.heap.conses.car(cid);
+                    if let Some(ecid) = entry.as_cons()
+                        && let Some(kcid) = self.vm.heap.conses.car(ecid).as_cons()
+                        && self.vm.heap.conses.car(kcid).as_char() == Some(disp_ch)
+                        && self
+                            .vm
+                            .heap
+                            .conses
+                            .cdr(kcid)
+                            .as_char()
+                            .is_some_and(|c| c.to_ascii_uppercase() == sub_upper)
+                    {
+                        found_sub = Some(self.vm.heap.conses.cdr(ecid));
+                        break;
+                    }
+                    dcur = self.vm.heap.conses.cdr(cid);
+                }
+                let sub_fn = found_sub.filter(|v| !v.is_nil())?;
+                let infix_val = infix.map_or(Value::NIL, |n| Value::from_fixnum(n as i64));
+                let s_idx = self.vm.heap.vectors.len() as u32;
+                self.vm
+                    .heap
+                    .vectors
+                    .push(SpecializedVector::String(rest.to_string()));
+                self.vm.string_stream_modes.insert(s_idx, 1);
+                let stream_val = Value::from_vector(1, s_idx);
+                let args = [stream_val, Value::from_char(subch), infix_val];
+                let mut env = LexicalEnv::new();
+                let res = self.vm.apply_function(sub_fn, &args, &mut env);
+                let rem_len = match self.vm.heap.vectors.get(s_idx as usize) {
+                    Some(SpecializedVector::String(rem)) => rem.len(),
+                    _ => rest.len(),
+                };
+                self.vm.string_stream_modes.remove(&s_idx);
+                let consumed = rest.len().saturating_sub(rem_len);
+                match res {
+                    Ok(v) => {
+                        let opt_v = if self.vm.multiple_values_zero {
+                            self.vm.multiple_values_zero = false;
+                            None
+                        } else {
+                            Some(v)
+                        };
+                        Some(Ok((opt_v, consumed)))
+                    }
+                    Err(sig) => {
+                        let msg = format!("{sig:?}");
+                        self.signal = Some(sig);
+                        Some(Err(msg))
                     }
                 }
             }
@@ -4082,6 +4301,7 @@ impl Vm {
         Err(self.make_error("TYPE-ERROR", "Expected an input STREAM", stream_arg))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn sync_active_readtable_macros(&mut self) -> bool {
         self.reader_macros.clear();
         self.dispatch_reader_macros.clear();
@@ -4145,19 +4365,13 @@ impl Vm {
     ) -> Result<Option<(Value, usize)>, ControlSignal> {
         let cur_pkg = self.current_package_id();
         self.heap.symbols.current_pkg = cur_pkg;
-        let has_rt_macros = self.sync_active_readtable_macros();
-        let processed: std::borrow::Cow<'_, str> = if !has_rt_macros {
-            std::borrow::Cow::Borrowed(src)
-        } else {
-            std::borrow::Cow::Owned(self.preprocess_reader_macros(src)?)
-        };
-        let mut reader = self.make_reader(&processed);
+        let mut reader = self.make_reader(src);
         let Some(val) = self.read_next_with_vm(&mut reader)? else {
             return Ok(None);
         };
         let mut pos = reader.position();
         if !preserve_whitespace
-            && let Some(ch) = processed[pos..].chars().next()
+            && let Some(ch) = src[pos..].chars().next()
             && reader.syntax.classify(ch) == rucl_reader::CharSyntax::Whitespace
         {
             pos += ch.len_utf8();
@@ -4727,11 +4941,12 @@ impl Vm {
         }
         let saved_root_vals = self.tier0_root_vals.len();
         if form.as_cons().is_some_and(|c| c.is_nursery) {
+            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
             let cons_spans = &mut self.source_table.cons_spans;
-            form = self
-                .heap
-                .conses
-                .promote_subtree_to_old_with(form, &mut |n_idx, old_idx| {
+            form = self.heap.conses.promote_ast_to_old_with(
+                form,
+                quote_sym,
+                &mut |n_idx, old_idx| {
                     let n_cid = rucl_core::ConsId {
                         index: n_idx,
                         is_nursery: true,
@@ -4745,7 +4960,8 @@ impl Vm {
                             sp,
                         );
                     }
-                });
+                },
+            );
             self.tier0_root_vals.push(form);
         }
         let stepped = if self.debug_flags != 0 && self.step_state.active {
@@ -23905,7 +24121,16 @@ impl Vm {
             let slice = &raw_s[byte_start..byte_end];
             match vm.read_one_from_str(slice, preserve_ws)? {
                 Some((val, byte_pos)) => {
-                    let consumed_chars = slice[..byte_pos.min(slice.len())].chars().count();
+                    let used = byte_pos.min(slice.len());
+                    let consumed_chars = slice[..used].chars().count();
+                    if let Some((1, s_idx)) = args[0].as_vector()
+                        && vm.string_stream_modes.contains_key(&s_idx)
+                        && let Some(SpecializedVector::String(buf)) =
+                            vm.heap.vectors.get_mut(s_idx as usize)
+                    {
+                        let drain_end = (byte_start + used).min(buf.len());
+                        buf.drain(..drain_end);
+                    }
                     let next_idx = Value::from_fixnum((start + consumed_chars) as i64);
                     vm.multiple_values = vec![val, next_idx];
                     Ok(val)
@@ -24295,6 +24520,7 @@ impl Vm {
             vm.multiple_values = vec![Value::NIL, Value::NIL];
             Ok(Value::NIL)
         });
+        self.def_builtin_in_pkg("RUCL", "%DISPATCH-MACRO-READER", |_vm, _args| Ok(Value::NIL));
         self.def_builtin("MAKE-DISPATCH-MACRO-CHARACTER", |vm, args| {
             if args.is_empty() || args.len() > 3 {
                 return Err(vm.make_error(
@@ -24316,13 +24542,13 @@ impl Vm {
                 }
                 _ => vm.cl_special_value("*READTABLE*").unwrap_or(Value::NIL),
             };
-            let disp_fn = vm
-                .heap
-                .symbols
-                .find_in(vm.heap.symbols.cl_pkg, "IDENTITY")
-                .map(|s| vm.heap.symbols.get(s).function)
-                .filter(|&v| v != Value::UNBOUND)
-                .unwrap_or(Value::T);
+            let disp_fn = if let Some(p) = vm.heap.symbols.find_package("RUCL")
+                && let Some(s) = vm.heap.symbols.find_in(p, "%DISPATCH-MACRO-READER")
+            {
+                vm.heap.symbols.get(s).function
+            } else {
+                Value::T
+            };
             if let Some((0, idx)) = rt.as_vector() {
                 let entry_val = vm.heap.cons(
                     disp_fn,

@@ -5567,7 +5567,7 @@ impl Vm {
         });
         self.def_builtin("STRING", |vm, args| {
             let x = args.first().copied().unwrap_or(Value::NIL);
-            if vm.heap.get_str(x).is_some() {
+            if vm.is_real_str(x) && vm.heap.vector_dimensions(x).is_none_or(|d| d.len() == 1) {
                 return Ok(x);
             }
             if let Some(sym_raw) = x.as_symbol_raw() {
