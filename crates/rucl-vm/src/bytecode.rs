@@ -1374,6 +1374,23 @@ impl<'a> CaptureScan<'a> {
                             }
                             return;
                         }
+                        "MULTIPLE-VALUE-SETQ" => {
+                            if let Some(&vars_form) = items.get(1)
+                                && let Ok(vars) = self.heap.list_to_vec(vars_form)
+                            {
+                                for v in vars {
+                                    if let Some(sr) = v.as_symbol_raw()
+                                        && in_closure
+                                    {
+                                        self.record_var(SymbolId(sr));
+                                    }
+                                }
+                            }
+                            for &x in items.get(2..).unwrap_or(&[]) {
+                                self.scan(x, in_closure);
+                            }
+                            return;
+                        }
                         "THE" | "BLOCK" | "RETURN-FROM" => {
                             for &x in items.get(2..).unwrap_or(&[]) {
                                 self.scan(x, in_closure);

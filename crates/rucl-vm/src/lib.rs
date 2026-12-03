@@ -521,6 +521,8 @@ pub struct ActiveHandler {
     /// stops searching outer `HANDLER-BIND` frames and unwinds directly to the matching
     /// `HANDLER-CASE` / `IGNORE-ERRORS` form (ANSI CL §9.1.4).
     pub is_handler_case: bool,
+    /// Stack index where this `HANDLER-BIND` / `HANDLER-CASE` group starts.
+    pub group_start: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -5265,6 +5267,7 @@ impl Vm {
                     type_spec: err_sym,
                     func: Value::NIL,
                     is_handler_case: true,
+                    group_start: saved_hs,
                 });
                 let body_res = self.eval_body(&args, env);
                 self.active_handler_case_types.truncate(saved_hc);
@@ -7701,10 +7704,11 @@ impl Vm {
                     // stop before searching any outer HANDLER-BIND handlers.
                     return Err(ControlSignal::Condition(rep.clone()));
                 }
-                // Temporarily hide this handler and any deeper frames while executing it so
+                // Temporarily hide this handler group and any deeper frames while executing it so
                 // re-signaling a condition from inside the handler propagates outward instead
-                // of re-entering the same handler indefinitely.
-                let hidden = self.handler_stack.split_off(idx);
+                // of re-entering the same handler or its siblings.
+                let split_at = handler.group_start.min(idx);
+                let hidden = self.handler_stack.split_off(split_at);
                 let mut tmp_env = LexicalEnv::new();
                 let call_res = self.apply_function(handler.func, &[cond_val], &mut tmp_env);
                 self.handler_stack.extend(hidden);
@@ -7906,6 +7910,7 @@ impl Vm {
                         type_spec: parts[0],
                         func: Value::NIL,
                         is_handler_case: true,
+                        group_start: saved_hs,
                     });
                 }
             }
@@ -7949,15 +7954,24 @@ impl Vm {
                         continue;
                     }
                     if self.condition_matches_type(&rep, parts[0])? {
-                        let mut handler_env = env.clone();
                         let var_list = self.heap.list_to_vec(parts[1]).unwrap_or_default();
-                        if let Some(first_var) = var_list.first()
-                            && let Some(vs) = first_var.as_symbol_raw()
+                        if let Some(&first_var) = var_list.first()
+                            && first_var.as_symbol_raw().is_some()
                         {
                             let bound_val = self.condition_value_for_report(&rep);
-                            handler_env.bind_var(SymbolId(vs), bound_val);
+                            let let_sym = self.heap.symbols.intern_cl("LET");
+                            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
+                            let quoted_val = self.heap.list(&[quote_sym, bound_val]);
+                            let binding = self.heap.list(&[first_var, quoted_val]);
+                            let bindings = self.heap.list(&[binding]);
+                            let mut let_items = Vec::with_capacity(parts.len());
+                            let_items.push(let_sym);
+                            let_items.push(bindings);
+                            let_items.extend_from_slice(&parts[2..]);
+                            let let_form = self.heap.list(&let_items);
+                            return self.eval(let_form, env);
                         }
-                        return self.eval_body(&parts[2..], &mut handler_env);
+                        return self.eval_body(&parts[2..], env);
                     }
                 }
                 Err(ControlSignal::Condition(rep))
@@ -8006,6 +8020,7 @@ impl Vm {
                 type_spec: parts[0],
                 func: fn_val,
                 is_handler_case: false,
+                group_start: saved_len,
             });
         }
         // Push in reverse order so `.rev()` searches clauses left-to-right within one `handler-bind`.
@@ -9990,6 +10005,7 @@ impl Vm {
         }
 
         let mut seen_cls_opts: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut report_spec: Option<Value> = None;
         for opt in &parts[3..] {
             let Ok(opt_items) = self.heap.list_to_vec(*opt) else {
                 return Err(self.make_error(
@@ -10072,6 +10088,15 @@ impl Vm {
                         }
                     }
                 }
+            } else if opt_key == "REPORT" {
+                if opt_items.len() != 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        ":REPORT requires a string, function name, or lambda expression",
+                        *opt,
+                    ));
+                }
+                report_spec = Some(opt_items[1]);
             }
         }
 
@@ -10104,6 +10129,72 @@ impl Vm {
         } else {
             self.init_class_object(class_id, "STANDARD-CLASS")
         };
+        if let Some(rep_arg) = report_spec {
+            let po_sym = SymbolId(
+                self.heap
+                    .symbols
+                    .intern_cl("PRINT-OBJECT")
+                    .as_symbol_raw()
+                    .unwrap(),
+            );
+            let c_sym = SymbolId(
+                self.heap
+                    .symbols
+                    .make_uninterned("C")
+                    .as_symbol_raw()
+                    .unwrap(),
+            );
+            let s_sym = SymbolId(
+                self.heap
+                    .symbols
+                    .make_uninterned("STREAM")
+                    .as_symbol_raw()
+                    .unwrap(),
+            );
+            let pe_sym = self.heap.symbols.intern_cl("*PRINT-ESCAPE*");
+            let if_sym = self.heap.symbols.intern_cl("IF");
+            let cnm_sym = self.heap.symbols.intern_cl("CALL-NEXT-METHOD");
+            let progn_sym = self.heap.symbols.intern_cl("PROGN");
+            let c_val = Value::from_symbol_raw(c_sym.0);
+            let s_val = Value::from_symbol_raw(s_sym.0);
+            let write_call = if self.heap.get_str(rep_arg).is_some() {
+                let ws_sym = self.heap.symbols.intern_cl("WRITE-STRING");
+                self.heap.list(&[ws_sym, rep_arg, s_val])
+            } else {
+                let fc_sym = self.heap.symbols.intern_cl("FUNCALL");
+                let fn_sym = self.heap.symbols.intern_cl("FUNCTION");
+                let fn_form = self.heap.list(&[fn_sym, rep_arg]);
+                self.heap.list(&[fc_sym, fn_form, c_val, s_val])
+            };
+            let cnm_form = self.heap.list(&[cnm_sym]);
+            let report_body = self.heap.list(&[progn_sym, write_call, c_val]);
+            let body_form = self.heap.list(&[if_sym, pe_sym, cnm_form, report_body]);
+            let r_idx = self.closures.len() as u32;
+            self.closures.push(Closure {
+                name: None,
+                params: Rc::new(LambdaList {
+                    required: vec![ParamPattern::Symbol(c_sym), ParamPattern::Symbol(s_sym)],
+                    ..LambdaList::default()
+                }),
+                body: Rc::new(vec![body_form]),
+                env: env.clone(),
+                docstring: None,
+                call_count: 0,
+                compiled_bc: None,
+                upval_cells: Vec::new(),
+            });
+            let gf_idx = self.ensure_generic_function(po_sym);
+            self.add_or_replace_method(
+                gf_idx,
+                MethodEntry {
+                    qualifier: MethodQualifier::Primary,
+                    custom_qualifier: None,
+                    specializers: vec![Some(class_id), None],
+                    eql_specializers: vec![None, None],
+                    closure: Value::from_function(0, r_idx),
+                },
+            );
+        }
         for gf in &mut self.generics {
             gf.dispatch_cache.clear();
             gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
@@ -16250,7 +16341,7 @@ impl Vm {
         {
             return Some(rucl_core::PackageId(raw_id as u32));
         }
-        if let Some(s) = self.heap.get_str(designator) {
+        if let Some(s) = self.real_str_to_string(designator) {
             return self.heap.symbols.find_package(&s);
         }
         if let Some(sym_raw) = designator.as_symbol_raw() {
@@ -16307,10 +16398,36 @@ impl Vm {
         }
     }
 
-    pub(crate) fn string_designator_exact(&self, val: Value) -> Result<String, ControlSignal> {
-        if self.is_real_str(val)
-            && let Some(s) = self.heap.get_str(val)
+    pub(crate) fn real_str_to_string(&self, val: Value) -> Option<String> {
+        if !self.is_real_str(val) {
+            return None;
+        }
+        if let Some((_, v_idx)) = val.as_vector()
+            && self
+                .heap
+                .vector_meta
+                .get(&v_idx)
+                .is_some_and(|m| m.displaced_to.is_some())
         {
+            let active = self.heap.vector_active_len(val).unwrap_or(0);
+            let mut out = String::with_capacity(active);
+            for i in 0..active {
+                let (target_arr, target_idx) = self.heap.resolve_displaced(val, i);
+                if let Ok(ch) = self.heap.get_char_at(target_arr, target_idx) {
+                    out.push(ch);
+                }
+            }
+            return Some(out);
+        }
+        let s = self.heap.get_str(val)?;
+        if let Some(fp) = self.heap.vector_fill_pointer(val) {
+            return Some(s.chars().take(fp).collect());
+        }
+        Some(s)
+    }
+
+    pub(crate) fn string_designator_exact(&self, val: Value) -> Result<String, ControlSignal> {
+        if let Some(s) = self.real_str_to_string(val) {
             return Ok(s);
         }
         if let Some(sym_raw) = val.as_symbol_raw() {
@@ -21250,6 +21367,20 @@ impl Vm {
         {
             return Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq));
         }
+        if let Some((_, v_idx)) = seq.as_vector()
+            && self
+                .heap
+                .vector_meta
+                .get(&v_idx)
+                .is_some_and(|m| m.displaced_to.is_some())
+        {
+            let active = self.heap.vector_active_len(seq).unwrap_or(0);
+            let mut out = Vec::with_capacity(active);
+            for i in 0..active {
+                out.push(self.read_array_elem(seq, Value::from_fixnum(i as i64), seq)?);
+            }
+            return Ok(out);
+        }
         if let Some(s) = self.heap.get_str(seq) {
             let active = self
                 .heap
@@ -25111,8 +25242,11 @@ impl Vm {
             }
             if let Some(s) = ty.as_symbol_raw() {
                 match vm.heap.symbols.name(SymbolId(s)) {
-                    "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => {
+                    "CHARACTER" => {
                         return Ok(vm.heap.symbols.intern_cl("CHARACTER"));
+                    }
+                    "BASE-CHAR" | "STANDARD-CHAR" => {
+                        return Ok(vm.heap.symbols.intern_cl("BASE-CHAR"));
                     }
                     "BIT" => return Ok(vm.heap.symbols.intern_cl("BIT")),
                     "DOUBLE-FLOAT" | "LONG-FLOAT" => {
@@ -25197,6 +25331,7 @@ impl Vm {
                     .as_symbol_raw()
                     .unwrap_or(0),
             );
+            let cond_cid = vm.class_by_name.get(&cond_base_sym).copied();
             let cid = if let Some(sr) = type_val.as_symbol_raw() {
                 let sym = SymbolId(sr);
                 vm.class_by_name.get(&sym).copied().ok_or_else(|| {
@@ -25208,6 +25343,68 @@ impl Vm {
                 })?
             } else if let Some(pos) = vm.classes.iter().position(|m| m.class_object == type_val) {
                 rucl_core::ClassId(pos as u32)
+            } else if let Ok(parts) = vm.heap.list_to_vec(type_val)
+                && let Some(hr) = parts.first().and_then(|v| v.as_symbol_raw())
+            {
+                let hname = vm.heap.symbols.name(SymbolId(hr));
+                if hname == "OR" {
+                    let mut found = None;
+                    for &sub in &parts[1..] {
+                        if let Some(sr) = sub.as_symbol_raw()
+                            && let Some(&c) = vm.class_by_name.get(&SymbolId(sr))
+                            && cond_cid.is_none_or(|cc| vm.classes[c.0 as usize].cpl.contains(&cc))
+                        {
+                            found = Some(c);
+                            break;
+                        }
+                    }
+                    found.ok_or_else(|| {
+                        vm.make_type_error_with_expected(
+                            type_val,
+                            Value::from_symbol_raw(cond_base_sym.0),
+                            "No instantiable condition type in OR specifier",
+                        )
+                    })?
+                } else if hname == "AND" {
+                    let mut req_cids = Vec::new();
+                    for &sub in &parts[1..] {
+                        if let Some(sr) = sub.as_symbol_raw()
+                            && let Some(&c) = vm.class_by_name.get(&SymbolId(sr))
+                        {
+                            req_cids.push(c);
+                        }
+                    }
+                    let exact = vm
+                        .classes
+                        .iter()
+                        .filter(|m| {
+                            cond_cid.is_none_or(|cc| m.cpl.contains(&cc))
+                                && req_cids.iter().all(|req| m.cpl.contains(req))
+                        })
+                        .min_by_key(|m| m.cpl.len())
+                        .map(|m| m.id);
+                    exact
+                        .or_else(|| {
+                            req_cids
+                                .iter()
+                                .copied()
+                                .filter(|&c| cond_cid.is_none_or(|cc| vm.classes[c.0 as usize].cpl.contains(&cc)))
+                                .max_by_key(|&c| vm.classes[c.0 as usize].cpl.len())
+                        })
+                        .ok_or_else(|| {
+                            vm.make_type_error_with_expected(
+                                type_val,
+                                Value::from_symbol_raw(cond_base_sym.0),
+                                "No instantiable condition type in AND specifier",
+                            )
+                        })?
+                } else {
+                    return Err(vm.make_type_error_with_expected(
+                        type_val,
+                        Value::from_symbol_raw(cond_base_sym.0),
+                        "Expected condition type symbol or class",
+                    ));
+                }
             } else {
                 return Err(vm.make_type_error_with_expected(
                     type_val,
@@ -25215,7 +25412,6 @@ impl Vm {
                     "Expected condition type symbol or class",
                 ));
             };
-            let cond_cid = vm.class_by_name.get(&cond_base_sym).copied();
             let meta = vm.classes[cid.0 as usize].clone();
             if let Some(cond_cid) = cond_cid
                 && !meta.cpl.contains(&cond_cid)

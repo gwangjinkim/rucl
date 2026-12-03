@@ -5038,11 +5038,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if vm.heap.symbols.is_package_deleted(pid) {
                 return Ok(Value::NIL);
@@ -5071,11 +5071,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if vm.heap.symbols.is_package_deleted(pid) {
                 return Ok(Value::NIL);
@@ -5105,11 +5105,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if vm.heap.symbols.is_package_deleted(pid) {
                 return Ok(Value::NIL);
@@ -5139,11 +5139,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if vm.heap.symbols.is_package_deleted(pid) {
                 return Ok(Value::NIL);
@@ -5173,11 +5173,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if vm.heap.symbols.is_package_deleted(pid) {
                 return Ok(Value::NIL);
@@ -5242,11 +5242,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             if !vm.heap.symbols.package_used_by_list(pid).is_empty() {
                 vm.signal_continuable_package_error(
@@ -5281,11 +5281,11 @@ impl Vm {
                         arg,
                     ));
                 }
-                return Err(vm.make_error(
-                    "PACKAGE-ERROR",
+                vm.signal_continuable_package_error(
                     &format!("Package {} not found", vm.heap.prin1(arg)),
                     arg,
-                ));
+                )?;
+                return Ok(Value::NIL);
             };
             let new_name = vm.string_designator_exact(args[1])?;
             let mut nicks = Vec::new();
@@ -5433,6 +5433,22 @@ impl Vm {
                     )?;
                     vm.heap.symbols.import_in(pkg_id, sym_id);
                 }
+                for used_by in vm.heap.symbols.package_used_by_list(pkg_id) {
+                    if let Some((existing, _)) =
+                        vm.heap.symbols.find_symbol_with_status(used_by, &s_name)
+                        && existing != sym_id
+                        && !vm
+                            .heap
+                            .symbols
+                            .package_shadowing_symbols(used_by)
+                            .contains(&existing)
+                    {
+                        vm.signal_continuable_package_error(
+                            &format!("Exporting {s_name} causes name conflict in using package"),
+                            Value::from_symbol_raw(sym_id.0),
+                        )?;
+                    }
+                }
                 vm.heap.symbols.export(pkg_id, sym_id);
             }
             Ok(Value::T)
@@ -5446,11 +5462,10 @@ impl Vm {
                 if let Some((existing, _)) = vm.heap.symbols.find_symbol_with_status(pkg_id, &s_name)
                     && existing != sym_id
                 {
-                    return Err(vm.make_error(
-                        "PACKAGE-ERROR",
+                    vm.signal_continuable_package_error(
                         &format!("Symbol {s_name} conflicts with existing symbol in package"),
                         Value::from_symbol_raw(sym_id.0),
-                    ));
+                    )?;
                 }
                 vm.heap.symbols.import_in(pkg_id, sym_id);
             }
@@ -5501,7 +5516,24 @@ impl Vm {
                 vm.make_error("TYPE-ERROR", "UNINTERN requires a SYMBOL", sym_arg)
             })?;
             let pkg_id = vm.resolve_opt_package(args.get(1), sym_arg)?;
-            let removed = vm.heap.symbols.unintern(pkg_id, SymbolId(sym_raw));
+            let sym_id = SymbolId(sym_raw);
+            let s_name = vm.heap.symbols.name(sym_id).to_string();
+            let mut inherited: Vec<SymbolId> = Vec::new();
+            for &used in vm.heap.symbols.package_use_list(pkg_id) {
+                if let Some((found, status)) = vm.heap.symbols.find_symbol_with_status(used, &s_name)
+                    && status == rucl_core::SymbolStatus::External
+                    && !inherited.contains(&found)
+                {
+                    inherited.push(found);
+                }
+            }
+            if inherited.len() > 1 {
+                vm.signal_continuable_package_error(
+                    &format!("Uninterning {s_name} causes name conflict among used packages"),
+                    sym_arg,
+                )?;
+            }
+            let removed = vm.heap.symbols.unintern(pkg_id, sym_id);
             Ok(if removed { Value::T } else { Value::NIL })
         });
         self.def_builtin("UNEXPORT", |vm, args| {
