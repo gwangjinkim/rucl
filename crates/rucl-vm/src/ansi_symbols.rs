@@ -3472,6 +3472,31 @@ impl Vm {
             })
         };
         self.def_builtin_in_pkg("RUCL", "%DOCUMENTATION", documentation_fn);
+        self.def_builtin_in_pkg("RUCL", "%SET-DOCUMENTATION", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "(SETF DOCUMENTATION) requires 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let new_val = args[0];
+            let obj = args[1];
+            let doc_ty = args[2];
+            let doc_opt = if new_val.is_nil() {
+                None
+            } else if let Some(s) = vm.heap.get_str(new_val) {
+                Some(s)
+            } else {
+                return Err(vm.make_error(
+                    "TYPE-ERROR",
+                    "(SETF DOCUMENTATION) value must be a STRING or NIL",
+                    new_val,
+                ));
+            };
+            vm.set_documentation(obj, doc_ty, doc_opt);
+            Ok(new_val)
+        });
         self.def_builtin_in_pkg("RUCL", "%FORMAT-TO-STREAM", |vm, args| {
             if args.len() != 3 {
                 return Err(vm.make_error(
@@ -7303,6 +7328,8 @@ impl Vm {
                 c))
 
             (defun butlast (list &optional (n 1))
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
               (unless (and (integerp n) (>= n 0))
                 (error 'type-error :datum n :expected-type '(integer 0)))
               (let ((len (%cons-length list))
@@ -7323,11 +7350,11 @@ impl Vm {
                        (tree-equal (cdr a) (cdr b) :test test :test-not test-not))
                   (if (or (consp a) (consp b))
                       nil
-                      (if (if test-not
-                              (not (funcall test-not a b))
-                              (funcall test a b))
-                          t
-                          nil))))
+                      (values (if (if test-not
+                                      (not (funcall test-not a b))
+                                      (funcall test a b))
+                                  t
+                                  nil)))))
 
             (defun subst (new old tree &key (test #'eql) test-not key)
               (labels ((hit-p (node)
@@ -7361,7 +7388,7 @@ impl Vm {
 
             (defun adjoin (item list &rest keys)
               (do ((c list (cdr c)))
-                  ((atom c) (when c (error 'type-error :datum list :expected-type 'list))))
+                  ((atom c) (when c (error 'type-error :datum c :expected-type 'list))))
               (let* ((k-tail (member :key keys))
                      (probe (if (and k-tail (cadr k-tail))
                                 (funcall (cadr k-tail) item)
@@ -7562,6 +7589,8 @@ impl Vm {
 
             ;; NUNION/NINTERSECTION/NSET-DIFFERENCE are native Rust builtins.
             (defun nbutlast (list &optional (n 1))
+              (unless (listp list)
+                (error 'type-error :datum list :expected-type 'list))
               (unless (and (integerp n) (>= n 0))
                 (error 'type-error :datum n :expected-type '(integer 0)))
               (let* ((len (%cons-length list))
@@ -7896,6 +7925,9 @@ impl Vm {
             (defgeneric documentation (x doc-type))
             (defmethod documentation ((x t) (doc-type t))
               (rucl::%documentation x doc-type))
+            (defgeneric (setf documentation) (new-value x doc-type))
+            (defmethod (setf documentation) (new-value (x t) (doc-type t))
+              (rucl::%set-documentation new-value x doc-type))
 
             (defgeneric make-instance (class &rest initargs))
             (defmethod make-instance ((class symbol) &rest initargs)

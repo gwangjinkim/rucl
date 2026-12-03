@@ -8762,7 +8762,7 @@ impl Vm {
                     ));
                 };
                 let mut env = LexicalEnv::new();
-                self.apply_function(fn_val, args, &mut env)
+                self.apply_setf_traced(sym, fn_val, args, &mut env)
             }
             host_op::MAKE_CLOSURE => {
                 let caller_bc = (op_arg >> 32) as usize;
@@ -12177,7 +12177,7 @@ impl Vm {
                     };
                     let call_args: Vec<Value> = stack.drain(start..).collect();
                     let mut env = LexicalEnv::new();
-                    let res = bc_stash_call!(self.apply_function(fn_val, &call_args, &mut env));
+                    let res = bc_stash_call!(self.apply_setf_traced(sym, fn_val, &call_args, &mut env));
                     stack.push(res);
                 }
                 Op::CollectMV => {

@@ -415,7 +415,11 @@ impl Vm {
                 }
             }
         }
-        for cfg in self.traced_functions.values() {
+        for cfg in self
+            .traced_functions
+            .values()
+            .chain(self.traced_setf_functions.values())
+        {
             if let Some(v) = cfg.condition {
                 root_vals.push(v);
             }
@@ -778,7 +782,11 @@ impl Vm {
                     }
                 }
             }
-            for cfg in self.traced_functions.values_mut() {
+            for cfg in self
+                .traced_functions
+                .values_mut()
+                .chain(self.traced_setf_functions.values_mut())
+            {
                 if let Some(ref mut v) = cfg.condition {
                     *v = root_vals[cursor];
                     cursor += 1;
@@ -1018,7 +1026,11 @@ impl Vm {
                 }
             }
         }
-        for cfg in self.traced_functions.values() {
+        for cfg in self
+            .traced_functions
+            .values()
+            .chain(self.traced_setf_functions.values())
+        {
             if let Some(v) = cfg.condition {
                 roots.push(v);
             }

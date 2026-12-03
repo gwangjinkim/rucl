@@ -1087,6 +1087,8 @@ pub struct Vm {
     pub(crate) debug_unwinding: bool,
     /// Traced functions (`TRACE` / `UNTRACE`).
     pub traced_functions: HashMap<SymbolId, TraceConfig>,
+    /// Traced `(SETF sym)` functions (`TRACE` / `UNTRACE`).
+    pub traced_setf_functions: HashMap<SymbolId, TraceConfig>,
     /// Recorded call/return events for `RUCL-DEBUG:TRACE-HISTORY`.
     pub trace_history: Vec<TraceEvent>,
     pub(crate) trace_depth: usize,
@@ -1288,6 +1290,7 @@ impl Vm {
             active_handler_case_types: Vec::new(),
             debug_unwinding: false,
             traced_functions: HashMap::new(),
+            traced_setf_functions: HashMap::new(),
             trace_history: Vec::new(),
             trace_depth: 0,
             next_trace_id: 1,
@@ -8878,13 +8881,20 @@ impl Vm {
                     .heap
                     .symbols
                     .intern_in(self.heap.symbols.keyword_pkg, &sname);
+                let param_sym = SymbolId(
+                    self.heap
+                        .symbols
+                        .make_uninterned(&sname)
+                        .as_symbol_raw()
+                        .unwrap(),
+                );
                 keys.push(KeyParam {
                     keyword: kw,
-                    pattern: ParamPattern::Symbol(slot_sym),
+                    pattern: ParamPattern::Symbol(param_sym),
                     default: slot_init,
                     supplied_p: None,
                 });
-                arg_syms.push(Value::from_symbol_raw(slot_sym.0));
+                arg_syms.push(Value::from_symbol_raw(param_sym.0));
             }
             (
                 LambdaList {
@@ -9076,6 +9086,26 @@ impl Vm {
 
         // Handle typed (`(:TYPE LIST)` / `(:TYPE VECTOR)`) DEFSTRUCTs directly via list/vector ops!
         if let Some((is_list, elem_type)) = seq_type {
+            if !is_named && saw_predicate_opt && predicate.is_some() {
+                return Err(self.make_error(
+                    "SIMPLE-ERROR",
+                    "DEFSTRUCT: unnamed typed structure cannot have a :PREDICATE",
+                    form,
+                ));
+            }
+            if is_named && !is_list {
+                if let Some(et) = elem_type {
+                    let sym_ty = self.heap.symbols.intern_cl("SYMBOL");
+                    let (sub, _) = self.check_subtypep(sym_ty, et)?;
+                    if !sub {
+                        return Err(self.make_error(
+                            "SIMPLE-ERROR",
+                            "DEFSTRUCT: :NAMED vector structure element-type cannot hold symbols",
+                            et,
+                        ));
+                    }
+                }
+            }
             if !is_named && !saw_predicate_opt {
                 predicate = None;
             }
@@ -9172,13 +9202,20 @@ impl Vm {
                             .heap
                             .symbols
                             .intern_in(self.heap.symbols.keyword_pkg, &sname);
+                        let param_sym = SymbolId(
+                            self.heap
+                                .symbols
+                                .make_uninterned(&sname)
+                                .as_symbol_raw()
+                                .unwrap(),
+                        );
                         keys.push(KeyParam {
                             keyword: kw,
-                            pattern: ParamPattern::Symbol(slot_sym),
+                            pattern: ParamPattern::Symbol(param_sym),
                             default: slot_init,
                             supplied_p: None,
                         });
-                        arg_syms.push(Value::from_symbol_raw(slot_sym.0));
+                        arg_syms.push(Value::from_symbol_raw(param_sym.0));
                     }
                     (
                         LambdaList {
@@ -11722,6 +11759,12 @@ impl Vm {
                 let obj = self.eval(p_items[1], env)?;
                 let doc_ty = self.eval(p_items[2], env)?;
                 let new_val = self.eval(val_expr, env)?;
+                if let Some(setf_fn) = env
+                    .lookup_setf_func(op_sym)
+                    .or_else(|| self.setf_functions.get(&op_sym).copied())
+                {
+                    return self.apply_setf_traced(op_sym, setf_fn, &[new_val, obj, doc_ty], env);
+                }
                 let doc_opt = if new_val.is_nil() {
                     None
                 } else if let Some(s) = self.heap.get_str(new_val) {
@@ -11919,7 +11962,7 @@ impl Vm {
                     }
                     let new_val = self.eval(val_expr, env)?;
                     sub_vals[0] = new_val;
-                    self.apply_function(setf_fn, &sub_vals, env)
+                    self.apply_setf_traced(op_sym, setf_fn, &sub_vals, env)
                 } else if let Some(&slot_sym) = self.accessor_slots.get(&op_sym) {
                     if p_items.len() != 2 {
                         return Err(self.make_error(
@@ -16344,7 +16387,10 @@ impl Vm {
             "TYPE" | "STRUCTURE" => obj.as_symbol_raw().map(|s| (3, s)),
             "SETF" => obj.as_symbol_raw().map(|s| (4, s)),
             "COMPILER-MACRO" => obj.as_symbol_raw().map(|s| (5, s)),
-            "T" => self.resolve_package_id(obj).map(|p| (6, p.0)),
+            "T" => self
+                .resolve_package_id(obj)
+                .map(|p| (6, p.0))
+                .or_else(|| obj.as_instance().map(|(_cid, id)| (8, id))),
             _ => None,
         }
     }
@@ -22185,11 +22231,15 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "STRINGP requires 1 argument", Value::NIL));
             }
-            Ok(if vm.is_real_str(args[0]) {
-                Value::T
-            } else {
-                Value::NIL
-            })
+            Ok(
+                if vm.is_real_str(args[0])
+                    && vm.heap.vector_dimensions(args[0]).is_none_or(|d| d.len() == 1)
+                {
+                    Value::T
+                } else {
+                    Value::NIL
+                },
+            )
         });
         self.def_builtin("SIMPLE-STRING-P", |vm, args| {
             if args.len() != 1 {
@@ -24489,10 +24539,28 @@ impl Vm {
             } else {
                 return Err(vm.make_error("TYPE-ERROR", "Expected function designator", target));
             };
-            let bc_idx_opt = match fn_val.as_function() {
-                Some((2, bc_idx)) => Some(bc_idx),
-                Some((0, c_idx)) => vm.compile_closure_idx(c_idx as usize).ok().flatten(),
-                _ => None,
+            let (bc_idx_opt, restore_state) = match fn_val.as_function() {
+                Some((2, bc_idx)) => (Some(bc_idx), None),
+                Some((0, c_idx)) => {
+                    let was_none = vm.closures[c_idx as usize].compiled_bc.is_none();
+                    let prev_sym_fn = if was_none {
+                        vm.closures[c_idx as usize]
+                            .name
+                            .map(|s| (s, vm.heap.symbols.get(s).function))
+                    } else {
+                        None
+                    };
+                    let bc = vm.compile_closure_idx(c_idx as usize).ok().flatten();
+                    (
+                        bc,
+                        if was_none {
+                            Some((c_idx as usize, prev_sym_fn))
+                        } else {
+                            None
+                        },
+                    )
+                }
+                _ => (None, None),
             };
             let asm = if let Some(bc_idx) = bc_idx_opt {
                 let chunk = vm.bytecode_chunks[bc_idx as usize].clone();
@@ -24500,6 +24568,12 @@ impl Vm {
             } else {
                 "; Native Builtin / Generic / Interpreted Function\n".to_string()
             };
+            if let Some((ci, prev_sym_fn)) = restore_state {
+                vm.closures[ci].compiled_bc = None;
+                if let Some((s, prev_fn)) = prev_sym_fn {
+                    vm.heap.symbols.get_mut(s).function = prev_fn;
+                }
+            }
             vm.write_str_to_stream(None, &asm);
             Ok(Value::NIL)
         });

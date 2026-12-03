@@ -203,7 +203,7 @@ impl Vm {
         if self.debugger_frontend.is_some() {
             flags |= DEBUG_FLAG_HOOK;
         }
-        if !self.traced_functions.is_empty() {
+        if !self.traced_functions.is_empty() || !self.traced_setf_functions.is_empty() {
             flags |= DEBUG_FLAG_TRACE;
         }
         if self.step_state.active {
@@ -815,79 +815,70 @@ impl Vm {
         Ok(last)
     }
 
-    pub(crate) fn debug_call_enter(
+    fn trace_enter_cfg(
         &mut self,
-        fn_sym: Option<SymbolId>,
+        fname: String,
+        cfg: &TraceConfig,
         args: &[Value],
     ) -> Result<(Option<usize>, Option<Instant>), ControlSignal> {
-        if let Some(sym) = fn_sym {
-            if self.debug_flags & DEBUG_FLAG_BREAKPOINTS != 0 {
-                self.check_breakpoint(sym, args)?;
-            }
-            if self.debug_flags & DEBUG_FLAG_TRACE != 0
-                && let Some(cfg) = self.traced_functions.get(&sym).cloned()
-            {
-                let mut should_trace = true;
-                if let Some(cond_fn) = cfg.condition {
-                    let mut tmp = LexicalEnv::new();
-                    should_trace = self
-                        .apply_function(cond_fn, args, &mut tmp)
-                        .is_ok_and(Value::is_truthy);
-                }
-                if should_trace {
-                    let depth = self.trace_depth;
-                    self.trace_depth += 1;
-                    let fname = self.symbol_display_name(sym);
-                    let indent = "  ".repeat(depth);
-                    let arg_strs: Vec<String> = args.iter().map(|&a| self.heap.prin1(a)).collect();
-                    let line = format!("{indent}{depth}: ({fname} {})\n", arg_strs.join(" "));
-                    let trace_out = self
-                        .heap
-                        .symbols
-                        .find_in(self.heap.symbols.cl_pkg, "*TRACE-OUTPUT*")
-                        .map(|s| self.heap.symbols.get(s).value);
-                    self.write_str_to_stream(trace_out, &line);
+        let mut should_trace = true;
+        if let Some(cond_fn) = cfg.condition {
+            let mut tmp = LexicalEnv::new();
+            should_trace = self
+                .apply_function(cond_fn, args, &mut tmp)
+                .is_ok_and(Value::is_truthy);
+        }
+        if !should_trace {
+            return Ok((None, None));
+        }
+        let depth = self.trace_depth;
+        self.trace_depth += 1;
+        let indent = "  ".repeat(depth);
+        let arg_strs: Vec<String> = args.iter().map(|&a| self.heap.prin1(a)).collect();
+        let line = format!("{indent}{depth}: ({fname} {})\n", arg_strs.join(" "));
+        let trace_out = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "*TRACE-OUTPUT*")
+            .map(|s| self.heap.symbols.get(s).value);
+        self.write_str_to_stream(trace_out, &line);
 
-                    let id = self.next_trace_id;
-                    self.next_trace_id += 1;
-                    let idx = self.trace_history.len();
-                    self.trace_history.push(TraceEvent {
-                        id,
-                        depth,
-                        fn_name: fname.clone(),
-                        args: args.to_vec(),
-                        values: None,
-                        duration_ns: 0,
-                        error: None,
-                    });
-                    if let Some(brk_fn) = cfg.break_cond {
-                        let mut tmp = LexicalEnv::new();
-                        if self
-                            .apply_function(brk_fn, args, &mut tmp)
-                            .is_ok_and(Value::is_truthy)
-                        {
-                            let rep = ConditionReport {
-                                condition_type: "SIMPLE-CONDITION".to_string(),
-                                message: format!("Trace breakpoint in {fname}"),
-                                form: fname,
-                                restarts: self.active_restarts.clone(),
-                                instance: Value::UNBOUND,
-                                handlers_invoked: true,
-                                datum_raw: Value::UNBOUND.0,
-                            };
-                            let _ = self.invoke_debugger(rep, true)?;
-                        }
-                    }
-                    return Ok((Some(idx), Some(Instant::now())));
-                }
+        let id = self.next_trace_id;
+        self.next_trace_id += 1;
+        let idx = self.trace_history.len();
+        self.trace_history.push(TraceEvent {
+            id,
+            depth,
+            fn_name: fname.clone(),
+            args: args.to_vec(),
+            values: None,
+            duration_ns: 0,
+            error: None,
+        });
+        if let Some(brk_fn) = cfg.break_cond {
+            let mut tmp = LexicalEnv::new();
+            if self
+                .apply_function(brk_fn, args, &mut tmp)
+                .is_ok_and(Value::is_truthy)
+            {
+                let rep = ConditionReport {
+                    condition_type: "SIMPLE-CONDITION".to_string(),
+                    message: format!("Trace breakpoint in {fname}"),
+                    form: fname,
+                    restarts: self.active_restarts.clone(),
+                    instance: Value::UNBOUND,
+                    handlers_invoked: true,
+                    datum_raw: Value::UNBOUND.0,
+                };
+                let _ = self.invoke_debugger(rep, true)?;
             }
         }
-        Ok((None, None))
+        Ok((Some(idx), Some(Instant::now())))
     }
 
-    pub(crate) fn debug_call_exit(
+    fn trace_exit_name(
         &mut self,
-        fn_sym: Option<SymbolId>,
+        fname: &str,
         entry: (Option<usize>, Option<Instant>),
         res: &Result<Value, ControlSignal>,
     ) {
@@ -897,10 +888,6 @@ impl Vm {
         let elapsed = t0.elapsed().as_nanos() as u64;
         self.trace_depth = self.trace_depth.saturating_sub(1);
         let depth = self.trace_depth;
-        let fname = fn_sym.map_or_else(
-            || "#<FN>".to_string(),
-            |s| self.symbol_display_name(s),
-        );
         let indent = "  ".repeat(depth);
         let line = match res {
             Ok(v) => {
@@ -931,6 +918,60 @@ impl Vm {
             .find_in(self.heap.symbols.cl_pkg, "*TRACE-OUTPUT*")
             .map(|s| self.heap.symbols.get(s).value);
         self.write_str_to_stream(trace_out, &line);
+    }
+
+    pub(crate) fn apply_setf_traced(
+        &mut self,
+        sym: SymbolId,
+        fn_val: Value,
+        args: &[Value],
+        env: &mut LexicalEnv,
+    ) -> Result<Value, ControlSignal> {
+        if self.debug_flags & DEBUG_FLAG_TRACE != 0
+            && let Some(cfg) = self.traced_setf_functions.get(&sym).cloned()
+        {
+            let fname = format!("(SETF {})", self.symbol_display_name(sym));
+            let entry = self.trace_enter_cfg(fname.clone(), &cfg, args)?;
+            let res = self.apply_function(fn_val, args, env);
+            self.trace_exit_name(&fname, entry, &res);
+            return res;
+        }
+        self.apply_function(fn_val, args, env)
+    }
+
+    pub(crate) fn debug_call_enter(
+        &mut self,
+        fn_sym: Option<SymbolId>,
+        args: &[Value],
+    ) -> Result<(Option<usize>, Option<Instant>), ControlSignal> {
+        if let Some(sym) = fn_sym {
+            if self.debug_flags & DEBUG_FLAG_BREAKPOINTS != 0 {
+                self.check_breakpoint(sym, args)?;
+            }
+            if self.debug_flags & DEBUG_FLAG_TRACE != 0
+                && let Some(cfg) = self.traced_functions.get(&sym).cloned()
+            {
+                let fname = self.symbol_display_name(sym);
+                return self.trace_enter_cfg(fname, &cfg, args);
+            }
+        }
+        Ok((None, None))
+    }
+
+    pub(crate) fn debug_call_exit(
+        &mut self,
+        fn_sym: Option<SymbolId>,
+        entry: (Option<usize>, Option<Instant>),
+        res: &Result<Value, ControlSignal>,
+    ) {
+        if entry.0.is_none() {
+            return;
+        }
+        let fname = fn_sym.map_or_else(
+            || "#<FN>".to_string(),
+            |s| self.symbol_display_name(s),
+        );
+        self.trace_exit_name(&fname, entry, res);
     }
 
     fn check_breakpoint(&mut self, sym: SymbolId, args: &[Value]) -> Result<(), ControlSignal> {
@@ -1070,34 +1111,41 @@ impl Vm {
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
         if specs.is_empty() {
-            let traced: Vec<Value> = self
+            let setf_sym = self.heap.symbols.intern_cl("SETF");
+            let mut traced: Vec<Value> = self
                 .traced_functions
                 .keys()
                 .map(|s| Value::from_symbol_raw(s.0))
                 .collect();
+            for s in self.traced_setf_functions.keys() {
+                traced.push(self.heap.list(&[setf_sym, Value::from_symbol_raw(s.0)]));
+            }
             return Ok(self.heap.list(&traced));
         }
+        let setf_sym = self.heap.symbols.intern_cl("SETF");
         let mut added = Vec::new();
         for sp in specs {
-            if let Some(sr) = sp.as_symbol_raw() {
-                let sym = SymbolId(sr);
-                self.traced_functions.insert(
-                    sym,
-                    TraceConfig {
-                        condition: None,
-                        break_cond: None,
-                    },
-                );
-                added.push(Value::from_symbol_raw(sym.0));
+            if let Some((is_setf, sym)) = self.parse_fn_specifier(sp) {
+                let cfg = TraceConfig {
+                    condition: None,
+                    break_cond: None,
+                };
+                if is_setf {
+                    self.traced_setf_functions.insert(sym, cfg);
+                    added.push(self.heap.list(&[setf_sym, Value::from_symbol_raw(sym.0)]));
+                } else {
+                    self.traced_functions.insert(sym, cfg);
+                    added.push(Value::from_symbol_raw(sym.0));
+                }
             } else if sp.is_cons() {
                 let parts = self
                     .heap
                     .list_to_vec(sp)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, sp))?;
-                let Some(sr) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+                let Some((is_setf, sym)) = parts.first().and_then(|&v| self.parse_fn_specifier(v))
+                else {
                     return Err(self.make_error("TYPE-ERROR", "TRACE expects function name", sp));
                 };
-                let sym = SymbolId(sr);
                 let mut condition = None;
                 let mut break_cond = None;
                 let mut i = 1;
@@ -1117,14 +1165,17 @@ impl Vm {
                     }
                     i += 2;
                 }
-                self.traced_functions.insert(
-                    sym,
-                    TraceConfig {
-                        condition,
-                        break_cond,
-                    },
-                );
-                added.push(Value::from_symbol_raw(sym.0));
+                let cfg = TraceConfig {
+                    condition,
+                    break_cond,
+                };
+                if is_setf {
+                    self.traced_setf_functions.insert(sym, cfg);
+                    added.push(self.heap.list(&[setf_sym, Value::from_symbol_raw(sym.0)]));
+                } else {
+                    self.traced_functions.insert(sym, cfg);
+                    added.push(Value::from_symbol_raw(sym.0));
+                }
             }
         }
         self.recompute_debug_flags();
@@ -1140,20 +1191,28 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let setf_sym = self.heap.symbols.intern_cl("SETF");
         let removed = if specs.is_empty() {
-            let keys: Vec<Value> = self
+            let mut keys: Vec<Value> = self
                 .traced_functions
                 .keys()
                 .map(|s| Value::from_symbol_raw(s.0))
                 .collect();
+            for s in self.traced_setf_functions.keys() {
+                keys.push(self.heap.list(&[setf_sym, Value::from_symbol_raw(s.0)]));
+            }
             self.traced_functions.clear();
+            self.traced_setf_functions.clear();
             keys
         } else {
             let mut keys = Vec::new();
             for sp in specs {
-                if let Some(sr) = sp.as_symbol_raw() {
-                    let sym = SymbolId(sr);
-                    if self.traced_functions.remove(&sym).is_some() {
+                if let Some((is_setf, sym)) = self.parse_fn_specifier(sp) {
+                    if is_setf {
+                        if self.traced_setf_functions.remove(&sym).is_some() {
+                            keys.push(self.heap.list(&[setf_sym, Value::from_symbol_raw(sym.0)]));
+                        }
+                    } else if self.traced_functions.remove(&sym).is_some() {
                         keys.push(Value::from_symbol_raw(sym.0));
                     }
                 }

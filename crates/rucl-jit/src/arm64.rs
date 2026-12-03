@@ -9161,16 +9161,8 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_imm12(15, 7)); // TAG_HEAP_NUM (bignum vs ratio/float)
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
                 asm.emit(enc::tst_imm7(r)); // Fixnum tag == 0
-                if let Some((_, br_cond, br_target, skip)) =
-                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
-                {
-                    asm.clear_mv_if_needed();
-                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
-                    skip_remaining = skip;
-                } else {
-                    asm.emit_select_bool(d - 1, Cond::Eq);
-                    asm.clear_mv_if_needed();
-                }
+                asm.emit_select_bool(d - 1, Cond::Eq);
+                asm.clear_mv_if_needed();
             }
             JitOp::Abs => {
                 let r = asm.load_slot(d - 1, 9);
