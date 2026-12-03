@@ -24048,6 +24048,7 @@ impl Vm {
                 Some(_) => None,
                 None => vm.cl_special_value("*READTABLE*"),
             };
+            let mut is_dispatch = disp == '#';
             if let Some(rt_val) = rt
                 && let Some((0, idx)) = rt_val.as_vector()
                 && let Some(SpecializedVector::General(elems)) =
@@ -24059,12 +24060,21 @@ impl Vm {
                     if let Some(ecid) = entry.as_cons()
                         && let Some(kcid) = vm.heap.conses.car(ecid).as_cons()
                         && vm.heap.conses.car(kcid).as_char() == Some(disp)
-                        && vm.heap.conses.cdr(kcid).as_char() == Some(sub)
                     {
-                        return Ok(vm.heap.conses.cdr(ecid));
+                        is_dispatch = true;
+                        if vm.heap.conses.cdr(kcid).as_char() == Some(sub) {
+                            return Ok(vm.heap.conses.cdr(ecid));
+                        }
                     }
                     cur = vm.heap.conses.cdr(cid);
                 }
+            }
+            if !is_dispatch {
+                return Err(vm.make_error(
+                    "ERROR",
+                    &format!("{disp:?} is not a dispatching macro character"),
+                    args[0],
+                ));
             }
             Ok(Value::NIL)
         });
