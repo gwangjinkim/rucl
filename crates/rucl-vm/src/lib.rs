@@ -5680,6 +5680,13 @@ impl Vm {
                 let quoted_slot = self.heap.list(&[quote_sym, s_val]);
                 let expansion = self.heap.list(&[sv_sym, quoted_inst, quoted_slot]);
                 sub_env.bind_symbol_macro(SymbolId(s_raw), expansion);
+            } else if let Ok(pair) = self.heap.list_to_vec(s_val)
+                && pair.len() == 2
+                && let Some(var_raw) = pair[0].as_symbol_raw()
+            {
+                let quoted_slot = self.heap.list(&[quote_sym, pair[1]]);
+                let expansion = self.heap.list(&[sv_sym, quoted_inst, quoted_slot]);
+                sub_env.bind_symbol_macro(SymbolId(var_raw), expansion);
             }
         }
         self.eval_body(&args[2..], &mut sub_env)
@@ -10530,7 +10537,10 @@ impl Vm {
             .function;
         let slot_val = Value::from_symbol_raw(slot_sym.0);
         let mut env = LexicalEnv::new();
-        self.apply_function(su_fn, &[class_obj, inst, slot_val], &mut env)
+        let val = self.apply_function(su_fn, &[class_obj, inst, slot_val], &mut env)?;
+        self.multiple_values.clear();
+        self.multiple_values_zero = false;
+        Ok(val)
     }
 
     fn write_instance_slot(
@@ -18033,11 +18043,11 @@ impl Vm {
             if most_specific_last {
                 op_primaries.reverse();
             }
-            if op_primaries.is_empty() && around.is_empty() {
+            if op_primaries.is_empty() {
                 return Err(self.make_error(
                     "ERROR",
                     &format!(
-                        "No applicable method for generic function {}",
+                        "No applicable primary method for generic function {}",
                         self.heap.symbols.name(gf_name)
                     ),
                     func,
