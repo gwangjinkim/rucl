@@ -93,10 +93,12 @@ impl LexicalEnv {
     }
 
     pub fn bind_var(&mut self, sym: SymbolId, val: Value) {
+        self.symbol_macros.retain(|(s, _)| *s != sym);
         self.vars.push((sym, Rc::new(RefCell::new(val))));
     }
 
     pub fn bind_var_rc(&mut self, sym: SymbolId, cell: Rc<RefCell<Value>>) {
+        self.symbol_macros.retain(|(s, _)| *s != sym);
         self.vars.push((sym, cell));
     }
 
@@ -142,6 +144,7 @@ impl LexicalEnv {
     }
 
     pub fn bind_symbol_macro(&mut self, sym: SymbolId, expansion: Value) {
+        self.vars.retain(|(s, _)| *s != sym);
         self.symbol_macros.push((sym, expansion));
     }
 
