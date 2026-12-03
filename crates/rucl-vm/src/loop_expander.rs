@@ -97,6 +97,7 @@ pub(crate) struct LoopExpander<'a> {
     list_accs: HashMap<String, ListAcc>,
     num_accs: HashMap<String, Value>,
     saw_boolean_ret: bool,
+    bound_vars: std::collections::HashSet<SymbolId>,
 }
 
 impl<'a> LoopExpander<'a> {
@@ -140,8 +141,36 @@ impl<'a> LoopExpander<'a> {
             list_accs: HashMap::new(),
             num_accs: HashMap::new(),
             saw_boolean_ret: false,
+            bound_vars: std::collections::HashSet::new(),
         };
         exp.run()
+    }
+
+    fn record_bound_pattern(&mut self, pat: Value) -> Result<(), ControlSignal> {
+        if pat.is_nil() {
+            return Ok(());
+        }
+        if let Some(sr) = pat.as_symbol_raw() {
+            let sym = SymbolId(sr);
+            if !self.bound_vars.insert(sym) {
+                return Err(self.vm.make_error(
+                    "PROGRAM-ERROR",
+                    &format!(
+                        "Duplicate LOOP variable binding: {}",
+                        self.vm.heap.symbols.name(sym)
+                    ),
+                    pat,
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(cid) = pat.as_cons() {
+            let car = self.vm.heap.conses.car(cid);
+            let cdr = self.vm.heap.conses.cdr(cid);
+            self.record_bound_pattern(car)?;
+            self.record_bound_pattern(cdr)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -249,21 +278,21 @@ impl<'a> LoopExpander<'a> {
         self.build_expanded()
     }
 
-    fn skip_optional_type_spec(&mut self) {
+    fn parse_optional_type_spec_val(&mut self) -> Option<Value> {
         if self.pos >= self.tokens.len() {
-            return;
+            return None;
         }
         if self.is_kw_at(self.pos, "OF-TYPE") {
             if self.pos + 1 < self.tokens.len() {
+                let ts = self.tokens[self.pos + 1];
                 self.pos += 2;
-            } else {
-                self.pos += 1;
+                return Some(ts);
             }
-            return;
+            self.pos += 1;
+            return None;
         }
         let Some(name) = self.kw_at(self.pos) else {
             if self.tokens[self.pos].is_cons() && !self.is_kw_at(self.pos + 1, "=") {
-                // In e.g. `(with x (unsigned-byte 8) = 0)` the type-spec precedes `=`.
                 if matches!(
                     self.kw_at(self.pos + 1),
                     Some(
@@ -283,10 +312,12 @@ impl<'a> LoopExpander<'a> {
                             | "AND"
                     )
                 ) {
+                    let ts = self.tokens[self.pos];
                     self.pos += 1;
+                    return Some(ts);
                 }
             }
-            return;
+            return None;
         };
         if !matches!(
             name,
@@ -306,18 +337,39 @@ impl<'a> LoopExpander<'a> {
                 | "AND"
         ) && !LOOP_STOP_KEYWORDS.contains(&name)
         {
+            let ts = self.tokens[self.pos];
             self.pos += 1;
+            return Some(ts);
         }
+        None
+    }
+
+    fn skip_optional_type_spec(&mut self) {
+        let _ = self.parse_optional_type_spec_val();
     }
 
     fn parse_with_clause(&mut self) -> Result<(), ControlSignal> {
         let mut pairs = Vec::new();
         loop {
             let pat = self.next_token("WITH variable")?;
-            self.skip_optional_type_spec();
+            self.record_bound_pattern(pat)?;
+            let type_spec = self.parse_optional_type_spec_val();
             let init = if self.is_kw_at(self.pos, "=") {
                 self.pos += 1;
                 self.next_token("WITH = initializer")?
+            } else if let Some(ts) = type_spec {
+                let z_int = Value::from_fixnum(0);
+                let z_f32 = Value::from_f32(0.0);
+                let z_f64 = self.vm.heap.alloc_f64(0.0);
+                if self.vm.check_typep(z_int, ts).unwrap_or(false) {
+                    z_int
+                } else if self.vm.check_typep(z_f32, ts).unwrap_or(false) {
+                    z_f32
+                } else if self.vm.check_typep(z_f64, ts).unwrap_or(false) {
+                    z_f64
+                } else {
+                    Value::NIL
+                }
             } else {
                 Value::NIL
             };
@@ -388,6 +440,7 @@ impl<'a> LoopExpander<'a> {
 
     fn parse_single_for(&mut self) -> Result<ForSub, ControlSignal> {
         let pattern = self.next_token("FOR variable")?;
+        self.record_bound_pattern(pattern)?;
         self.skip_optional_type_spec();
 
         let prep = self.kw_at(self.pos).map(str::to_string).unwrap_or_default();
@@ -767,6 +820,13 @@ impl<'a> LoopExpander<'a> {
                 Ok(self.vm.heap.list(&[when_sym, cond, go_end]))
             }
             "ALWAYS" | "NEVER" => {
+                if self.list_accs.contains_key("DEFAULT") || self.num_accs.contains_key("DEFAULT") {
+                    return Err(self.vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Incompatible LOOP accumulation clauses",
+                        kw_tok,
+                    ));
+                }
                 let cond = self.next_token(&kw)?;
                 if !self.saw_boolean_ret && self.default_ret.is_none() {
                     self.saw_boolean_ret = true;
@@ -778,6 +838,13 @@ impl<'a> LoopExpander<'a> {
                 Ok(self.vm.heap.list(&[branch_sym, cond, ret_nil]))
             }
             "THEREIS" => {
+                if self.list_accs.contains_key("DEFAULT") || self.num_accs.contains_key("DEFAULT") {
+                    return Err(self.vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Incompatible LOOP accumulation clauses",
+                        kw_tok,
+                    ));
+                }
                 let expr = self.next_token("THEREIS")?;
                 let it_var = self.vm.gensym_val("IT");
                 self.wrappers.push(Wrap::SeqBind(it_var, Value::NIL));
@@ -827,26 +894,15 @@ impl<'a> LoopExpander<'a> {
                 if self.is_kw_at(self.pos, "END") {
                     self.pos += 1;
                 }
-                let it_sym_opt = Self::find_symbol_named(
-                    self.vm,
-                    if kw == "UNLESS" {
-                        &else_forms
-                    } else {
-                        &then_forms
-                    },
-                    "IT",
-                );
-                let progn_sym = self.cl_sym("PROGN");
-                let mut then_list = vec![progn_sym];
-                then_list.extend(then_forms);
-                let then_progn = self.vm.heap.list(&then_list);
-                let mut else_list = vec![progn_sym];
-                else_list.extend(else_forms);
-                let else_progn = if else_list.len() > 1 {
-                    self.vm.heap.list(&else_list)
+                let it_target = if kw == "UNLESS" {
+                    else_forms.first().copied()
                 } else {
-                    Value::NIL
+                    then_forms.first().copied()
                 };
+                let it_sym_opt = it_target.and_then(|f| {
+                    Self::find_symbol_named(self.vm, &[f], "IT")
+                });
+                let progn_sym = self.cl_sym("PROGN");
                 let if_sym = self.cl_sym("IF");
                 if let Some(it_sym) = it_sym_opt {
                     let tmp_sym = self.vm.gensym_val("LOOP-IT");
@@ -857,22 +913,52 @@ impl<'a> LoopExpander<'a> {
                     let sm_binds = self.vm.heap.list(&[sm_pair]);
                     let bind_pair = self.vm.heap.list(&[tmp_sym, cond]);
                     let let_binds = self.vm.heap.list(&[bind_pair]);
+                    let wrap_first = |vm: &mut Vm, forms: &[Value]| -> Value {
+                        if forms.is_empty() {
+                            return Value::NIL;
+                        }
+                        let wrapped0 = vm.heap.list(&[sm_sym, sm_binds, forms[0]]);
+                        let mut list = Vec::with_capacity(1 + forms.len());
+                        list.push(progn_sym);
+                        list.push(wrapped0);
+                        list.extend_from_slice(&forms[1..]);
+                        vm.heap.list(&list)
+                    };
+                    let make_plain = |vm: &mut Vm, forms: &[Value]| -> Value {
+                        if forms.is_empty() {
+                            return Value::NIL;
+                        }
+                        let mut list = Vec::with_capacity(1 + forms.len());
+                        list.push(progn_sym);
+                        list.extend_from_slice(forms);
+                        vm.heap.list(&list)
+                    };
                     let (test_expr, t_branch, e_branch) = if kw == "UNLESS" {
                         (
                             self.vm.heap.list(&[not_sym, tmp_sym]),
-                            then_progn,
-                            self.vm.heap.list(&[sm_sym, sm_binds, else_progn]),
+                            make_plain(self.vm, &then_forms),
+                            wrap_first(self.vm, &else_forms),
                         )
                     } else {
                         (
                             tmp_sym,
-                            self.vm.heap.list(&[sm_sym, sm_binds, then_progn]),
-                            else_progn,
+                            wrap_first(self.vm, &then_forms),
+                            make_plain(self.vm, &else_forms),
                         )
                     };
                     let if_form = self.vm.heap.list(&[if_sym, test_expr, t_branch, e_branch]);
                     Ok(self.vm.heap.list(&[let_sym, let_binds, if_form]))
                 } else {
+                    let mut then_list = vec![progn_sym];
+                    then_list.extend(then_forms);
+                    let then_progn = self.vm.heap.list(&then_list);
+                    let mut else_list = vec![progn_sym];
+                    else_list.extend(else_forms);
+                    let else_progn = if else_list.len() > 1 {
+                        self.vm.heap.list(&else_list)
+                    } else {
+                        Value::NIL
+                    };
                     let cond_form = if kw == "UNLESS" {
                         let not_sym = self.cl_sym("NOT");
                         self.vm.heap.list(&[not_sym, cond])
@@ -921,9 +1007,26 @@ impl<'a> LoopExpander<'a> {
             Some((name, val)) => (format!("USER:{name}"), val, true),
             None => ("DEFAULT".to_string(), self.vm.gensym_val("ACC"), false),
         };
+        if !explicit_into && (self.saw_boolean_ret || self.num_accs.contains_key("DEFAULT")) {
+            return Err(self.vm.make_error(
+                "PROGRAM-ERROR",
+                "Incompatible LOOP accumulation clauses",
+                self.form,
+            ));
+        }
         let (head_var, tail_var, explicit_into) = if let Some(existing) = self.list_accs.get(&key) {
             (existing.head_var, existing.tail_var, existing.explicit_into)
         } else {
+            if explicit_into {
+                if self.num_accs.contains_key(&key) {
+                    return Err(self.vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Incompatible LOOP INTO accumulation clauses",
+                        head_var,
+                    ));
+                }
+                self.record_bound_pattern(head_var)?;
+            }
             let tail_var = self.vm.gensym_val("TAIL");
             if explicit_into {
                 self.wrappers.push(Wrap::SeqBind(head_var, Value::NIL));
@@ -1037,9 +1140,26 @@ impl<'a> LoopExpander<'a> {
             Some((name, val)) => (format!("USER:{name}"), val, true),
             None => ("DEFAULT".to_string(), self.vm.gensym_val("NACC"), false),
         };
+        if !explicit_into && (self.saw_boolean_ret || self.list_accs.contains_key("DEFAULT")) {
+            return Err(self.vm.make_error(
+                "PROGRAM-ERROR",
+                "Incompatible LOOP accumulation clauses",
+                self.form,
+            ));
+        }
         let acc_var = if let Some(&existing) = self.num_accs.get(&key) {
             existing
         } else {
+            if explicit_into {
+                if self.list_accs.contains_key(&key) {
+                    return Err(self.vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Incompatible LOOP INTO accumulation clauses",
+                        acc_var,
+                    ));
+                }
+                self.record_bound_pattern(acc_var)?;
+            }
             let init_val = match kind {
                 NumAccKind::Sum | NumAccKind::Count => {
                     if let Some(ts) = type_spec {

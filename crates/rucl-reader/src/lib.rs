@@ -1331,6 +1331,16 @@ impl<'a> Reader<'a> {
                         in_bars = true;
                     }
                     CharSyntax::Constituent | CharSyntax::NonTerminatingMacro => {
+                        if !self.read_suppress
+                            && syn == CharSyntax::Constituent
+                            && matches!(ch, '\x08' | '\t' | '\n' | '\x0c' | '\r' | ' ' | '\x7f')
+                        {
+                            return Err(ReadError {
+                                message: format!("Invalid constituent character {:?} in token", ch),
+                                span: self.current_span(start, s_line, s_col),
+                                agent_hint: None,
+                            });
+                        }
                         self.bump_char();
                         if ch == ':' {
                             let colon_idx = chars.len();
@@ -1613,7 +1623,7 @@ fn collect_array_dims_and_elems(
     } else if let Some(s) = heap.get_str(val) {
         s.chars().map(Value::from_char).collect()
     } else if let Some((_, v_idx)) = val.as_vector() {
-        match &heap.vectors[v_idx as usize] {
+        let mut vec_items = match &heap.vectors[v_idx as usize] {
             rucl_core::SpecializedVector::General(v) => v.clone(),
             rucl_core::SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
             rucl_core::SpecializedVector::F64(v) => {
@@ -1625,7 +1635,13 @@ fn collect_array_dims_and_elems(
             rucl_core::SpecializedVector::U8(v) => {
                 v.iter().map(|&n| Value::from_fixnum(i64::from(n))).collect()
             }
+        };
+        if let Some(active_len) = heap.vector_active_len(val)
+            && active_len < vec_items.len()
+        {
+            vec_items.truncate(active_len);
         }
+        vec_items
     } else {
         return Err("Expected sequence in #A array literal".to_string());
     };
@@ -1637,6 +1653,12 @@ fn collect_array_dims_and_elems(
             dims[depth],
             items.len()
         ));
+    }
+    if items.is_empty() {
+        while dims.len() < rank {
+            dims.push(0);
+        }
+        return Ok(());
     }
     for item in items {
         collect_array_dims_and_elems(heap, item, rank, depth + 1, dims, elems)?;
