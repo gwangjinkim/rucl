@@ -22163,8 +22163,13 @@ impl Vm {
             }
             if let Some((r, _)) = vm.heap.get_complex(args[0]) {
                 Ok(r)
-            } else {
+            } else if args[0].is_fixnum()
+                || args[0].as_f32().is_some()
+                || args[0].as_heap_number().is_some()
+            {
                 Ok(args[0])
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "REALPART expects a NUMBER", args[0]))
             }
         });
 
@@ -22178,8 +22183,10 @@ impl Vm {
                 Ok(vm.heap.alloc_f64(0.0))
             } else if args[0].as_f32().is_some() {
                 Ok(Value::from_f32(0.0))
-            } else {
+            } else if args[0].is_fixnum() || args[0].as_heap_number().is_some() {
                 Ok(Value::from_fixnum(0))
+            } else {
+                Err(vm.make_error("TYPE-ERROR", "IMAGPART expects a NUMBER", args[0]))
             }
         });
 
@@ -26957,14 +26964,11 @@ impl Vm {
             if let Some(n) = v.as_fixnum() {
                 return Ok(if n == 0 { Value::T } else { Value::NIL });
             }
-            Ok(
-                if vm.num_partial_cmp(v, Value::from_fixnum(0))? == Some(std::cmp::Ordering::Equal)
-                {
-                    Value::T
-                } else {
-                    Value::NIL
-                },
-            )
+            Ok(if vm.numbers_equal_checked(v, Value::from_fixnum(0))? {
+                Value::T
+            } else {
+                Value::NIL
+            })
         });
         self.def_builtin("PLUSP", |vm, args| {
             if args.len() != 1 {
@@ -28310,7 +28314,16 @@ pub(crate) fn real_div_rem<const MODE: u8>(
     } else {
         Value::from_f32(rf as f32)
     };
-    Ok((vm.heap.alloc_int(qf as i128), rv))
+    let qv = if qf.is_finite() && qf.abs() >= 9e18 {
+        if let Some((qn, _)) = Vm::f64_to_exact_rational(qf) {
+            vm.heap.alloc_bigint(qn)
+        } else {
+            vm.heap.alloc_int(qf as i128)
+        }
+    } else {
+        vm.heap.alloc_int(qf as i128)
+    };
+    Ok((qv, rv))
 }
 
 /// Single-pass string concatenation across `ShortStr`, heap strings, and character sequences.

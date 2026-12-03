@@ -11872,8 +11872,12 @@ impl Vm {
                             stack.push(self.heap.alloc_bigint(res));
                         }
                     } else {
-                        let n = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
-                        let shift = self.heap.get_int(vb).unwrap_or(0);
+                        let n = self.heap.get_bigint(va).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "ASH expects INTEGER", va)
+                        })?;
+                        let shift = self.heap.get_int(vb).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "ASH shift expects INTEGER", vb)
+                        })?;
                         let res = if shift >= 0 {
                             let bits = u32::try_from(shift).map_err(|_| {
                                 self.make_error("ARITHMETIC-ERROR", "ASH shift count too large", vb)
@@ -11893,8 +11897,12 @@ impl Vm {
                     if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
                         stack.push(Value::from_fixnum(a & b));
                     } else {
-                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
-                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        let a = self.heap.get_bigint(va).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGAND expects INTEGER", va)
+                        })?;
+                        let b = self.heap.get_bigint(vb).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGAND expects INTEGER", vb)
+                        })?;
                         stack.push(self.heap.alloc_bigint(a.bitand(&b)));
                     }
                 }
@@ -11905,8 +11913,12 @@ impl Vm {
                     if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
                         stack.push(Value::from_fixnum(a | b));
                     } else {
-                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
-                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        let a = self.heap.get_bigint(va).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGIOR expects INTEGER", va)
+                        })?;
+                        let b = self.heap.get_bigint(vb).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGIOR expects INTEGER", vb)
+                        })?;
                         stack.push(self.heap.alloc_bigint(a.bitor(&b)));
                     }
                 }
@@ -11917,8 +11929,12 @@ impl Vm {
                     if let (Some(a), Some(b)) = (va.as_fixnum(), vb.as_fixnum()) {
                         stack.push(Value::from_fixnum(a ^ b));
                     } else {
-                        let a = self.heap.get_bigint(va).unwrap_or(BigInt::ZERO);
-                        let b = self.heap.get_bigint(vb).unwrap_or(BigInt::ZERO);
+                        let a = self.heap.get_bigint(va).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGXOR expects INTEGER", va)
+                        })?;
+                        let b = self.heap.get_bigint(vb).ok_or_else(|| {
+                            self.make_error("TYPE-ERROR", "LOGXOR expects INTEGER", vb)
+                        })?;
                         stack.push(self.heap.alloc_bigint(a.bitxor(&b)));
                     }
                 }
