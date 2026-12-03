@@ -2472,7 +2472,7 @@ fn ansi_p26_jit_widened() {
                       (if (plusp k) 2 0)
                       (if (minusp (- k)) 3 0))))
                (defun p26-jit-div-shift (a b s)
-                 (list (/ a b) (ash a s) (mod a b)))
+                 (list (/ a b) (if (integerp a) (ash a s) 0) (mod a b)))
                (defun p26-jit-caller (x)
                  (+ (p26-jit-opt x) (p26-jit-opt x 4)))
                (let ((tier0-df (p26-jit-dfloat 37.7749d0 -90.0d0 90.0d0)))

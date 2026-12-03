@@ -2418,9 +2418,24 @@ impl Heap {
     /// Per ANSI CL, a complex number with an exact rational imaginary part of `0`
     /// canonicalizes to its real part!
     pub fn alloc_complex(&mut self, real: Value, imag: Value) -> Value {
-        if self.get_int(imag) == Some(0) {
-            return real;
-        }
+        let r_is_d = self.get_double_f64(real).is_some();
+        let i_is_d = self.get_double_f64(imag).is_some();
+        let r_is_f = real.as_f32().is_some();
+        let i_is_f = imag.as_f32().is_some();
+        let (real, imag) = if r_is_d || i_is_d {
+            let rf = self.get_f64(real).unwrap_or(0.0);
+            let imf = self.get_f64(imag).unwrap_or(0.0);
+            (self.alloc_f64(rf), self.alloc_f64(imf))
+        } else if r_is_f || i_is_f {
+            let rf = self.get_f64(real).unwrap_or(0.0) as f32;
+            let imf = self.get_f64(imag).unwrap_or(0.0) as f32;
+            (Value::from_f32(rf), Value::from_f32(imf))
+        } else {
+            if self.get_int(imag) == Some(0) {
+                return real;
+            }
+            (real, imag)
+        };
         let idx = if let Some(free_idx) = self.complex_free.pop() {
             self.complexes[free_idx as usize] = (real, imag);
             free_idx
