@@ -7915,8 +7915,8 @@ impl Vm {
 
             (defgeneric slot-unbound (class instance slot-name))
             (defmethod slot-unbound ((class t) instance slot-name)
-              (declare (ignore class instance))
-              (error 'unbound-slot :name slot-name))
+              (declare (ignore class))
+              (error 'unbound-slot :name slot-name :instance instance))
 
             (defgeneric no-applicable-method (generic-function &rest function-arguments))
             (defmethod no-applicable-method ((generic-function t) &rest function-arguments)
