@@ -545,6 +545,9 @@ struct CompilerScope {
     /// Declared variable types from `(declare (type ...))` in innermost-last order.
     #[allow(clippy::box_collection)]
     var_types: Option<Box<Vec<(SymbolId, StaticType)>>>,
+    /// Declared `(inline ...)` / `(notinline ...)` in innermost-last order.
+    #[allow(clippy::box_collection)]
+    inline_decls: Option<Box<Vec<(SymbolId, bool)>>>,
     /// When `false` (top-level expression thunk compilation), `DEFUN` bails out cleanly to Tier-0.
     allow_defun: bool,
     /// Collected RLE `(pc, SourceSpan)` entries for `DebugInfo`.
@@ -649,6 +652,7 @@ impl CompilerScope {
             blocks: Vec::new(),
             var_shadows: Vec::new(),
             var_types: None,
+            inline_decls: None,
             allow_defun: true,
             debug_pc_spans: Vec::new(),
             debug_locals: Vec::new(),
@@ -667,6 +671,20 @@ impl CompilerScope {
         self.parent
             .as_ref()
             .and_then(|parent| parent.lookup_var_type(sym))
+    }
+
+    fn is_notinline(&self, sym: SymbolId) -> bool {
+        let mut cur = Some(self);
+        while let Some(s) = cur {
+            if let Some(decls) = s.inline_decls.as_ref()
+                && let Some(&(_, is_inline)) =
+                    decls.iter().rev().find(|&&(fn_sym, _)| fn_sym == sym)
+            {
+                return !is_inline;
+            }
+            cur = s.parent.as_deref();
+        }
+        false
     }
 
     fn bind_local_at(&mut self, sym: SymbolId, slot: u16, boxed: bool, start_pc: u32) {
@@ -2764,8 +2782,12 @@ impl Vm {
         fn_scope: &mut CompilerScope,
     ) -> Result<(), ControlSignal> {
         let body_specials = self.collect_declared_specials(body);
-        for &sp in &body_specials {
-            fn_scope.mark_special(sp);
+        let body_inline_decls = self.collect_declared_inline_decls(body);
+        if !body_inline_decls.is_empty() {
+            fn_scope
+                .inline_decls
+                .get_or_insert_with(Box::default)
+                .extend(body_inline_decls);
         }
         let (local_safety, local_speed) = self.body_optimize_qualities(body);
         fn_chunk.safety_zero = local_safety.map_or(self.global_optimize.safety == 0, |s| s == 0);
@@ -2940,6 +2962,9 @@ impl Vm {
                 }
                 fn_scope.bind_local_at(aux_sym, slot, boxed, fn_chunk.code.len() as u32);
             }
+        }
+        for &sp in &body_specials {
+            fn_scope.mark_special(sp);
         }
 
         let fn_block_start = fn_chunk.code.len() as u32;
@@ -3224,6 +3249,8 @@ impl Vm {
             if scope.resolve_local_fn(h_sym).is_some()
                 || scope.self_fn_sym == Some(h_sym)
                 || scope.has_outer_local_fn(h_sym)
+                || scope.is_notinline(h_sym)
+                || self.inline_hints.get(&h_sym) == Some(&false)
             {
                 break;
             }
@@ -4349,7 +4376,10 @@ impl Vm {
                 break;
             };
             let h_sym = SymbolId(h_raw);
-            if scope.resolve_local_fn(h_sym).is_some() {
+            if scope.resolve_local_fn(h_sym).is_some()
+                || scope.is_notinline(h_sym)
+                || self.inline_hints.get(&h_sym) == Some(&false)
+            {
                 break;
             }
             let Some(&cm_fn) = self.compiler_macros.get(&(false, h_sym)) else {
@@ -8196,6 +8226,7 @@ impl Vm {
     ) -> Result<(), ControlSignal> {
         let saved_sp = scope.var_shadows.len();
         let saved_ty = scope.var_types.as_ref().map_or(0, |v| v.len());
+        let saved_il = scope.inline_decls.as_ref().map_or(0, |v| v.len());
         let body_specials = self.collect_declared_specials(forms);
         for sp in body_specials {
             scope.mark_special(sp);
@@ -8206,6 +8237,13 @@ impl Vm {
                 .var_types
                 .get_or_insert_with(Box::default)
                 .extend(body_types);
+        }
+        let body_inline_decls = self.collect_declared_inline_decls(forms);
+        if !body_inline_decls.is_empty() {
+            scope
+                .inline_decls
+                .get_or_insert_with(Box::default)
+                .extend(body_inline_decls);
         }
         let mut active = Vec::with_capacity(forms.len());
         for &f in forms {
@@ -8220,6 +8258,9 @@ impl Vm {
             if let Some(vt) = scope.var_types.as_mut() {
                 vt.truncate(saved_ty);
             }
+            if let Some(il) = scope.inline_decls.as_mut() {
+                il.truncate(saved_il);
+            }
             return Ok(());
         }
         for (i, &f) in active.iter().enumerate() {
@@ -8232,6 +8273,9 @@ impl Vm {
         scope.var_shadows.truncate(saved_sp);
         if let Some(vt) = scope.var_types.as_mut() {
             vt.truncate(saved_ty);
+        }
+        if let Some(il) = scope.inline_decls.as_mut() {
+            il.truncate(saved_il);
         }
         Ok(())
     }
