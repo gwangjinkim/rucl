@@ -5104,6 +5104,11 @@ impl Vm {
                 entry.value = val;
                 entry.is_constant = true;
                 entry.is_special = true;
+                if let Some(&doc_val) = parts.get(2)
+                    && let Some(doc_str) = self.heap.get_str(doc_val)
+                {
+                    self.docstrings.insert((1, sym.0), doc_str);
+                }
                 Ok(parts[0])
             }
             Some(SpecialOp::Flet) => self.eval_flet_or_labels(tail, env, false, form),
@@ -5580,22 +5585,15 @@ impl Vm {
             .heap
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
-        let primary = self.eval(args[1], env)?;
-        let vals = if !self.multiple_values.is_empty() {
-            std::mem::take(&mut self.multiple_values)
-        } else if self.multiple_values_zero {
-            self.multiple_values_zero = false;
-            Vec::new()
-        } else {
-            vec![primary]
-        };
-        let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-        for (i, &v_place) in vars.iter().enumerate() {
-            let val = vals.get(i).copied().unwrap_or(Value::NIL);
-            let quoted = self.heap.list(&[quote_sym, val]);
-            let setf_tail = self.heap.list(&[v_place, quoted]);
-            let _ = self.eval_setf(setf_tail, env, form)?;
-        }
+        let values_sym = self.heap.symbols.intern_cl("VALUES");
+        let mut place_items = Vec::with_capacity(1 + vars.len());
+        place_items.push(values_sym);
+        place_items.extend_from_slice(&vars);
+        let values_place = self.heap.list(&place_items);
+        let setf_tail = self.heap.list(&[values_place, args[1]]);
+        let primary = self.eval_setf(setf_tail, env, form)?;
+        self.multiple_values.clear();
+        self.multiple_values_zero = false;
         Ok(primary)
     }
 
@@ -6997,6 +6995,11 @@ impl Vm {
                 self.record_var_write(name, old_val, val)?;
             }
         }
+        if let Some(&doc_val) = parts.get(2)
+            && let Some(doc_str) = self.heap.get_str(doc_val)
+        {
+            self.docstrings.insert((1, sym.0), doc_str);
+        }
         Ok(parts[0])
     }
 
@@ -7180,19 +7183,21 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        let mut tag_positions = HashMap::new();
+        let mut tag_entries: Vec<(Value, usize)> = Vec::new();
         for (idx, &item) in items.iter().enumerate() {
-            if item.is_symbol() || item.is_fixnum() {
-                tag_positions.insert(item, idx);
+            if item.is_symbol() || self.heap.is_integer(item) {
+                tag_entries.push((item, idx));
             }
         }
         let saved_go_len = self.active_go_tags.len();
-        for &k in tag_positions.keys() {
+        for &(k, _) in &tag_entries {
             self.active_go_tags.push(k);
         }
         let mut pc = 0;
         let res = loop {
             if pc >= items.len() {
+                self.multiple_values.clear();
+                self.multiple_values_zero = false;
                 break Ok(Value::NIL);
             }
             let item = items[pc];
@@ -7200,7 +7205,9 @@ impl Vm {
                 match self.eval(item, env) {
                     Ok(_) => pc += 1,
                     Err(ControlSignal::Go { tag }) => {
-                        if let Some(&target_pc) = tag_positions.get(&tag) {
+                        if let Some(&(_, target_pc)) =
+                            tag_entries.iter().find(|&&(k, _)| self.values_eql(k, tag))
+                        {
                             pc = target_pc + 1;
                         } else {
                             break Err(ControlSignal::Go { tag });
@@ -7458,18 +7465,14 @@ impl Vm {
             if let Some(s_raw) = s_val.as_symbol_raw() {
                 let sym = SymbolId(s_raw);
                 let prev_val = self.heap.symbols.get(sym).value;
-                let prev_spec = self.heap.symbols.get(sym).is_special;
-                saved.push((sym, prev_val, prev_spec));
-                let entry = self.heap.symbols.get_mut(sym);
-                entry.is_special = true;
-                entry.value = vals.get(i).copied().unwrap_or(Value::UNBOUND);
+                saved.push((sym, prev_val));
+                self.heap.symbols.get_mut(sym).value =
+                    vals.get(i).copied().unwrap_or(Value::UNBOUND);
             }
         }
         let res = self.eval_body(&args[2..], env);
-        for (sym, prev_val, prev_spec) in saved.into_iter().rev() {
-            let entry = self.heap.symbols.get_mut(sym);
-            entry.value = prev_val;
-            entry.is_special = prev_spec;
+        for (sym, prev_val) in saved.into_iter().rev() {
+            self.heap.symbols.get_mut(sym).value = prev_val;
         }
         res
     }
@@ -8119,14 +8122,13 @@ impl Vm {
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
         let saved_active_len = self.active_restarts.len();
         let saved_stack_len = self.restart_stack.len();
+        let mut prepared = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let parts = self
                 .heap
                 .list_to_vec(binding)
                 .map_err(|m| self.make_error("PROGRAM-ERROR", &m, binding))?;
             if parts.len() < 2 {
-                self.active_restarts.truncate(saved_active_len);
-                self.restart_stack.truncate(saved_stack_len);
                 return Err(self.make_error(
                     "PROGRAM-ERROR",
                     "RESTART-BIND clause requires (name fn)",
@@ -8138,27 +8140,43 @@ impl Vm {
                 || "NIL".to_string(),
                 |s| self.heap.symbols.name(s).to_string(),
             );
-            let func = match self.eval(parts[1], env) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.active_restarts.truncate(saved_active_len);
-                    self.restart_stack.truncate(saved_stack_len);
-                    return Err(e);
-                }
-            };
+            let func = self.eval(parts[1], env)?;
             let mut test_fn: Option<Value> = None;
+            let mut report_fn: Option<Value> = None;
+            let mut interactive_fn: Option<Value> = None;
             let mut idx = 2_usize;
             while idx + 1 < parts.len() {
-                if let Some(kr) = parts[idx].as_symbol_raw()
-                    && self.heap.symbols.name(SymbolId(kr)) == "TEST-FUNCTION"
-                {
-                    test_fn = self.eval(parts[idx + 1], env).ok();
+                if let Some(kr) = parts[idx].as_symbol_raw() {
+                    match self.heap.symbols.name(SymbolId(kr)) {
+                        "TEST-FUNCTION" if test_fn.is_none() => {
+                            test_fn = Some(self.eval(parts[idx + 1], env)?);
+                        }
+                        "REPORT-FUNCTION" if report_fn.is_none() => {
+                            report_fn = Some(self.eval(parts[idx + 1], env)?);
+                        }
+                        "INTERACTIVE-FUNCTION" if interactive_fn.is_none() => {
+                            interactive_fn = Some(self.eval(parts[idx + 1], env)?);
+                        }
+                        _ => {}
+                    }
                 }
                 idx += 2;
             }
+            let desc = if let Some(rfn) = report_fn {
+                let s = self.heap.alloc_str("");
+                let _ = self.apply_function(rfn, &[s], env);
+                self.heap
+                    .get_str(s)
+                    .unwrap_or_else(|| format!("Invoke restart {rname}"))
+            } else {
+                format!("Invoke restart {rname}")
+            };
+            prepared.push((sym_opt, rname, desc, func, test_fn, interactive_fn));
+        }
+        // Push in reverse order so earlier clauses shadow later clauses in restart_stack.
+        for (sym_opt, rname, desc, func, test_fn, interactive_fn) in prepared.into_iter().rev() {
             let id = self.next_restart_id;
             self.next_restart_id += 1;
-            let desc = format!("Invoke restart {rname}");
             self.active_restarts.push(RestartOption {
                 name: rname,
                 description: desc.clone(),
@@ -8170,7 +8188,7 @@ impl Vm {
                 unwinds: false,
                 func,
                 test_fn,
-                interactive_fn: None,
+                interactive_fn,
                 associated_conditions: Vec::new(),
             });
         }

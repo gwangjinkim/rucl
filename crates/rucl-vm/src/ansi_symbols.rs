@@ -2106,7 +2106,41 @@ impl Vm {
                 vm.heap.symbols.get(base_sym).function
             };
             if f == Value::UNBOUND {
-                Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", spec))
+                if !is_setf
+                    && vm.heap.symbols.get(base_sym).package == vm.heap.symbols.cl_pkg
+                    && matches!(
+                        vm.heap.symbols.name(base_sym),
+                        "BLOCK"
+                            | "CATCH"
+                            | "EVAL-WHEN"
+                            | "FLET"
+                            | "FUNCTION"
+                            | "GO"
+                            | "IF"
+                            | "LABELS"
+                            | "LET"
+                            | "LET*"
+                            | "LOAD-TIME-VALUE"
+                            | "LOCALLY"
+                            | "MACROLET"
+                            | "MULTIPLE-VALUE-CALL"
+                            | "MULTIPLE-VALUE-PROG1"
+                            | "PROGN"
+                            | "PROGV"
+                            | "QUOTE"
+                            | "RETURN-FROM"
+                            | "SETQ"
+                            | "SYMBOL-MACROLET"
+                            | "TAGBODY"
+                            | "THE"
+                            | "THROW"
+                            | "UNWIND-PROTECT"
+                    )
+                {
+                    Ok(vm.builtin_macro_stub)
+                } else {
+                    Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", spec))
+                }
             } else {
                 Ok(f)
             }
