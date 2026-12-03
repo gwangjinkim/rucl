@@ -62,7 +62,7 @@ fn major_gc_reclaims_dead_old_objects_across_all_arenas() {
                 (dead-inst (make-instance 'dead-node :x i)))
             (setf (gethash 'k dead-ht) dead-list)
             (list dead-vec dead-str dead-flt dead-big dead-rat dead-cpx dead-ht dead-inst)))
-        (dotimes (i 1500)
+        (dotimes (i 2500)
           (alloc-garbage i))
         ;; Promote everything first so garbage sits in old generation
         (sb-ext:gc)

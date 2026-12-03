@@ -8473,6 +8473,80 @@ impl Vm {
         let ext = ext_val
             .and_then(rucl_core::Value::as_fixnum)
             .map_or(1usize, |n| n.max(1) as usize);
+        if let Some((_, v_idx)) = arr.as_vector()
+            && !self.is_readtable_val(arr)
+            && self
+                .heap
+                .vector_meta
+                .get(&v_idx)
+                .is_some_and(|m| m.displaced_to.is_some())
+        {
+            let Some(fp) = self.heap.vector_fill_pointer(arr) else {
+                return Err(self.make_error("TYPE-ERROR", "Vector does not have a fill pointer", arr));
+            };
+            let cap = self.heap.vector_total_size(arr).unwrap_or(0);
+            if fp < cap {
+                self.write_array_elem(arr, fp, elt, arr)?;
+                if let Some(meta) = self.heap.vector_meta.get_mut(&v_idx) {
+                    meta.fill_pointer = Some(fp + 1);
+                }
+                return Ok(Value::from_fixnum(fp as i64));
+            }
+            // Materialize displaced elements into a fresh non-displaced buffer and extend.
+            let mut snap = Vec::with_capacity(fp);
+            for i in 0..fp {
+                let iv = Value::from_fixnum(i as i64);
+                snap.push(self.read_array_elem(arr, iv, iv).unwrap_or(Value::NIL));
+            }
+            let grow = ext.max(cap.max(4));
+            let new_cap = (cap + grow).max(fp + 1);
+            if let Some(meta) = self.heap.vector_meta.get_mut(&v_idx) {
+                meta.displaced_to = None;
+                meta.total_size = new_cap;
+                meta.fill_pointer = Some(fp + 1);
+                if let Some(chars) = &mut meta.string_chars {
+                    chars.clear();
+                    for v in &snap {
+                        chars.push(v.as_char().unwrap_or('\0'));
+                    }
+                    chars.resize(new_cap, '\0');
+                }
+            }
+            match &self.heap.vectors[v_idx as usize] {
+                SpecializedVector::General(_) => {
+                    let mut vec = snap;
+                    vec.resize(new_cap, Value::NIL);
+                    self.heap.vectors[v_idx as usize] = SpecializedVector::General(vec);
+                }
+                SpecializedVector::F64(_) => {
+                    let mut vec: Vec<f64> = snap
+                        .iter()
+                        .map(|v| self.heap.get_f64(*v).unwrap_or(0.0))
+                        .collect();
+                    vec.resize(new_cap, 0.0);
+                    self.heap.vectors[v_idx as usize] = SpecializedVector::F64(vec);
+                }
+                SpecializedVector::I32(_) => {
+                    let mut vec: Vec<i32> = snap
+                        .iter()
+                        .map(|v| self.heap.get_int(*v).unwrap_or(0) as i32)
+                        .collect();
+                    vec.resize(new_cap, 0);
+                    self.heap.vectors[v_idx as usize] = SpecializedVector::I32(vec);
+                }
+                SpecializedVector::U8(_) => {
+                    let mut vec: Vec<u8> = snap
+                        .iter()
+                        .map(|v| self.heap.get_int(*v).unwrap_or(0) as u8)
+                        .collect();
+                    vec.resize(new_cap, 0);
+                    self.heap.vectors[v_idx as usize] = SpecializedVector::U8(vec);
+                }
+                SpecializedVector::String(_) => {}
+            }
+            self.write_array_elem(arr, fp, elt, arr)?;
+            return Ok(Value::from_fixnum(fp as i64));
+        }
         match self.heap.vector_push(elt, arr, Some(ext)) {
             Ok(Some(idx)) => Ok(Value::from_fixnum(idx as i64)),
             Ok(None) => Ok(Value::NIL),
@@ -16529,17 +16603,41 @@ impl Vm {
             }
         };
         let saved_vars_len = env.vars.len();
+        let saved_specials_len = env.local_specials.len();
+        let body_forms = self
+            .heap
+            .list_to_vec(body)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let mut decl_end = 0usize;
+        while decl_end < body_forms.len() {
+            if let Some(cid) = body_forms[decl_end].as_cons()
+                && let Some(sr) = self.heap.conses.car(cid).as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "DECLARE"
+            {
+                decl_end += 1;
+            } else {
+                break;
+            }
+        }
+        let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
+        let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
+
         let cell = Rc::new(RefCell::new(Value::NIL));
         env.vars.push((var_sym, Rc::clone(&cell)));
+        for sp in body_specials {
+            env.push_local_special(sp, env.vars.len());
+        }
         for sym_id in syms {
             *cell.borrow_mut() = Value::from_symbol_raw(sym_id.0);
-            match self.eval_progn(body, env) {
+            match self.eval_tagbody(tagbody_tail, env, form) {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                    env.local_specials.truncate(saved_specials_len);
                     env.vars.truncate(saved_vars_len);
                     return Ok(value);
                 }
                 Err(other) => {
+                    env.local_specials.truncate(saved_specials_len);
                     env.vars.truncate(saved_vars_len);
                     return Err(other);
                 }
@@ -16547,10 +16645,15 @@ impl Vm {
         }
         *cell.borrow_mut() = Value::NIL;
         let res = if let Some(rf) = result_form {
-            self.eval(rf, env)
+            match self.eval(rf, env) {
+                Ok(v) => Ok(v),
+                Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => Ok(value),
+                Err(e) => Err(e),
+            }
         } else {
             Ok(Value::NIL)
         };
+        env.local_specials.truncate(saved_specials_len);
         env.vars.truncate(saved_vars_len);
         res
     }
@@ -16672,6 +16775,42 @@ impl Vm {
             }
         }
 
+        // ANSI CLHS DEFPACKAGE: shadow, shadowing-import-from, import-from, and intern must be
+        // pairwise disjoint; export and intern must also be disjoint.
+        {
+            let mut seen_groups: std::collections::HashMap<&str, u8> =
+                std::collections::HashMap::new();
+            for name in &shadows {
+                if seen_groups.insert(name.as_str(), 1).is_some_and(|g| g != 1) {
+                    return Err(self.make_error("PROGRAM-ERROR", "Duplicate symbol in DEFPACKAGE options", form));
+                }
+            }
+            for (_, syms) in &shadowing_imports {
+                for name in syms {
+                    if seen_groups.insert(name.as_str(), 2).is_some_and(|g| g != 2) {
+                        return Err(self.make_error("PROGRAM-ERROR", "Duplicate symbol in DEFPACKAGE options", form));
+                    }
+                }
+            }
+            for (_, syms) in &imports {
+                for name in syms {
+                    if seen_groups.insert(name.as_str(), 3).is_some_and(|g| g != 3) {
+                        return Err(self.make_error("PROGRAM-ERROR", "Duplicate symbol in DEFPACKAGE options", form));
+                    }
+                }
+            }
+            for name in &interns {
+                if seen_groups.insert(name.as_str(), 4).is_some_and(|g| g != 4) {
+                    return Err(self.make_error("PROGRAM-ERROR", "Duplicate symbol in DEFPACKAGE options", form));
+                }
+            }
+            for name in &exports {
+                if interns.contains(name) {
+                    return Err(self.make_error("PROGRAM-ERROR", "Symbol in both :EXPORT and :INTERN in DEFPACKAGE", form));
+                }
+            }
+        }
+
         let pkg_id = self.heap.symbols.make_package(&pkg_name, &[], &[cl_pkg]);
         if let Some(doc_str) = doc_str_opt {
             self.docstrings.insert((6, pkg_id.0), doc_str);
@@ -16715,6 +16854,66 @@ impl Vm {
         Ok(self.package_value(pkg_id))
     }
 
+    pub(crate) fn signal_continuable_package_error(
+        &mut self,
+        msg: &str,
+        datum: Value,
+    ) -> Result<(), ControlSignal> {
+        let cont_sym = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.cl_pkg, "CONTINUE");
+        let id = self.next_restart_id;
+        self.next_restart_id += 1;
+        let saved_active = self.active_restarts.len();
+        let saved_stack = self.restart_stack.len();
+        let desc = "Continue execution".to_string();
+        self.active_restarts.push(RestartOption {
+            name: "CONTINUE".to_string(),
+            description: desc.clone(),
+        });
+        self.restart_stack.push(ActiveRestart {
+            id,
+            name: Some(cont_sym),
+            report: desc,
+            unwinds: true,
+            func: Value::NIL,
+            test_fn: None,
+            interactive_fn: None,
+            associated_conditions: Vec::new(),
+        });
+        let pkg_err_sym = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.cl_pkg, "PACKAGE-ERROR");
+        let pkg_kw = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.keyword_pkg, "PACKAGE");
+        let fmt_kw = self
+            .heap
+            .symbols
+            .intern_in(self.heap.symbols.keyword_pkg, "FORMAT-CONTROL");
+        let msg_val = self.heap.alloc_str(msg);
+        let res = self.dispatch_error_datum(
+            &[
+                Value::from_symbol_raw(pkg_err_sym.0),
+                Value::from_symbol_raw(pkg_kw.0),
+                datum,
+                Value::from_symbol_raw(fmt_kw.0),
+                msg_val,
+            ],
+            Value::NIL,
+        );
+        self.active_restarts.truncate(saved_active);
+        self.restart_stack.truncate(saved_stack);
+        match res {
+            Err(ControlSignal::InvokeRestart { restart_id, .. }) if restart_id == id => Ok(()),
+            Err(e) => Err(e),
+            Ok(()) => Ok(()),
+        }
+    }
+
     fn apply_import_from(
         &mut self,
         dst_pkg: rucl_core::PackageId,
@@ -16731,14 +16930,15 @@ impl Vm {
             )
         })?;
         for s_name in sym_names {
-            let sym_id = self
-                .heap
-                .symbols
-                .find_symbol_with_status(src_pkg, s_name)
-                .map_or_else(
-                    || self.heap.symbols.intern_in(src_pkg, s_name),
-                    |(id, _)| id,
-                );
+            let sym_id = if let Some((id, _)) =
+                self.heap.symbols.find_symbol_with_status(src_pkg, s_name)
+            {
+                id
+            } else {
+                let msg = format!("Symbol {s_name} not found in package {src_name}");
+                self.signal_continuable_package_error(&msg, form)?;
+                self.heap.symbols.intern_in(src_pkg, s_name)
+            };
             if shadowing {
                 self.heap.symbols.shadowing_import_in(dst_pkg, sym_id);
             } else {
@@ -24377,7 +24577,7 @@ impl Vm {
                     (0, None)
                 };
             let mut init_elem: Option<Value> = None;
-            let mut init_contents: Option<Vec<Value>> = None;
+            let mut init_contents_raw: Option<Value> = None;
             let mut fill_pointer: Option<usize> = None;
             let mut displaced_to_seen = false;
             let mut displaced_to: Option<Value> = None;
@@ -24387,8 +24587,8 @@ impl Vm {
                 if pair.len() == 2 {
                     match vm.designator_str(pair[0]).as_str() {
                         "INITIAL-ELEMENT" if init_elem.is_none() => init_elem = Some(pair[1]),
-                        "INITIAL-CONTENTS" if init_contents.is_none() => {
-                            init_contents = Some(vm.sequence_elements(pair[1])?);
+                        "INITIAL-CONTENTS" if init_contents_raw.is_none() => {
+                            init_contents_raw = Some(pair[1]);
                         }
                         "FILL-POINTER" if fill_pointer.is_none() => {
                             if pair[1] == Value::T {
@@ -24421,7 +24621,7 @@ impl Vm {
                     }
                 }
             }
-            if displaced_to.is_some() && (init_elem.is_some() || init_contents.is_some()) {
+            if displaced_to.is_some() && (init_elem.is_some() || init_contents_raw.is_some()) {
                 return Err(vm.make_error(
                     "ERROR",
                     ":DISPLACED-TO cannot be combined with :INITIAL-ELEMENT or :INITIAL-CONTENTS",
@@ -24434,6 +24634,71 @@ impl Vm {
                     ":DISPLACED-INDEX-OFFSET requires non-NIL :DISPLACED-TO",
                     arr,
                 ));
+            }
+            let full_new_dims: Vec<usize> = dims_opt.clone().unwrap_or_else(|| vec![new_len]);
+            let mut init_contents: Option<Vec<Value>> = if let Some(raw) = init_contents_raw {
+                let mut flat = Vec::with_capacity(new_len);
+                vm.flatten_initial_contents(&full_new_dims, raw, &mut flat)?;
+                Some(flat)
+            } else {
+                None
+            };
+            // Multi-dimensional adjust-array without :INITIAL-CONTENTS preserves coordinates (i_0, ..., i_k).
+            let old_dims_opt = vm.heap.vector_dimensions(arr).map(<[usize]>::to_vec);
+            if displaced_to.is_none()
+                && init_contents.is_none()
+                && let Some(old_dims) = old_dims_opt
+                && old_dims.len() == full_new_dims.len()
+                && old_dims.len() > 1
+            {
+                let default_fill = if let Some((sub, v_idx)) = arr.as_vector() {
+                    if sub == 5 {
+                        Value::from_fixnum(0)
+                    } else {
+                        match vm.heap.vectors.get(v_idx as usize) {
+                            Some(SpecializedVector::String(_)) => Value::from_char('\0'),
+                            Some(SpecializedVector::F64(_)) => Value::from_f32(0.0),
+                            Some(SpecializedVector::I32(_) | SpecializedVector::U8(_)) => {
+                                Value::from_fixnum(0)
+                            }
+                            _ => Value::NIL,
+                        }
+                    }
+                } else {
+                    Value::NIL
+                };
+                let fill = init_elem.unwrap_or(default_fill);
+                let rank = full_new_dims.len();
+                let mut old_strides = vec![1usize; rank];
+                for k in (0..rank.saturating_sub(1)).rev() {
+                    old_strides[k] = old_strides[k + 1] * old_dims[k + 1];
+                }
+                let mut new_strides = vec![1usize; rank];
+                for k in (0..rank.saturating_sub(1)).rev() {
+                    new_strides[k] = new_strides[k + 1] * full_new_dims[k + 1];
+                }
+                let mut snap = Vec::with_capacity(new_len);
+                for flat_idx in 0..new_len {
+                    let mut rem = flat_idx;
+                    let mut in_bounds = true;
+                    let mut old_flat = 0usize;
+                    for k in 0..rank {
+                        let coord = rem / new_strides[k];
+                        rem %= new_strides[k];
+                        if coord >= old_dims[k] {
+                            in_bounds = false;
+                            break;
+                        }
+                        old_flat += coord * old_strides[k];
+                    }
+                    if in_bounds {
+                        let iv = Value::from_fixnum(old_flat as i64);
+                        snap.push(vm.read_array_elem(arr, iv, iv).unwrap_or(fill));
+                    } else {
+                        snap.push(fill);
+                    }
+                }
+                init_contents = Some(snap);
             }
             // If `arr` was previously displaced and is now being adjusted into a non-displaced array
             // without explicit :INITIAL-CONTENTS, materialize its current displaced contents first!
@@ -24504,6 +24769,9 @@ impl Vm {
                 ));
             }
             let arr = args[0];
+            if vm.is_readtable_val(arr) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", arr));
+            }
             if arr.as_short_str_bytes().is_some() {
                 return Ok(vm.heap.symbols.intern_cl("CHARACTER"));
             }
@@ -24536,6 +24804,9 @@ impl Vm {
                 ));
             }
             let ty = args[0];
+            if ty.is_nil() {
+                return Ok(Value::NIL);
+            }
             if let Some(s) = ty.as_symbol_raw() {
                 match vm.heap.symbols.name(SymbolId(s)) {
                     "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => {
@@ -25114,10 +25385,9 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let _ = vm
-                .heap
-                .vector_total_size(args[0])
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]))?;
+            if vm.is_readtable_val(args[0]) || vm.heap.vector_total_size(args[0]).is_none() {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
+            }
             let (target, offset) = if let Some((_, v_idx)) = args[0].as_vector()
                 && let Some((t, off)) = vm
                     .heap
@@ -25147,7 +25417,7 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-HAS-FILL-POINTER-P requires 1 argument", Value::NIL));
             }
-            if vm.heap.vector_total_size(args[0]).is_none() {
+            if vm.is_readtable_val(args[0]) || vm.heap.vector_total_size(args[0]).is_none() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
             }
             Ok(if vm.heap.vector_fill_pointer(args[0]).is_some() {
@@ -25160,7 +25430,7 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ADJUSTABLE-ARRAY-P requires 1 argument", Value::NIL));
             }
-            if vm.heap.vector_total_size(args[0]).is_none() {
+            if vm.is_readtable_val(args[0]) || vm.heap.vector_total_size(args[0]).is_none() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
             }
             Ok(if vm.heap.vector_adjustable(args[0]) {
@@ -25172,6 +25442,9 @@ impl Vm {
         self.def_builtin("ARRAY-TOTAL-SIZE", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-TOTAL-SIZE requires 1 argument", Value::NIL));
+            }
+            if vm.is_readtable_val(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
             }
             vm.heap
                 .vector_total_size(args[0])
@@ -25202,6 +25475,9 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-DIMENSIONS requires 1 argument", Value::NIL));
             }
+            if vm.is_readtable_val(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
+            }
             if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
                 let vals: Vec<Value> = dims.iter().map(|&d| Value::from_fixnum(d as i64)).collect();
                 return Ok(vm.heap.list(&vals));
@@ -25215,6 +25491,9 @@ impl Vm {
         self.def_builtin("ARRAY-RANK", |vm, args| {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "ARRAY-RANK requires 1 argument", Value::NIL));
+            }
+            if vm.is_readtable_val(args[0]) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", args[0]));
             }
             if let Some(dims) = vm.heap.vector_dimensions(args[0]) {
                 return Ok(Value::from_fixnum(dims.len() as i64));
