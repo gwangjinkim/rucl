@@ -2755,7 +2755,8 @@ impl Vm {
             }
             return self.check_readable_value(cur, visited, depth + 1);
         }
-        if let Some((0, v_idx)) = val.as_vector()
+        if let Some((sub, v_idx)) = val.as_vector()
+            && matches!(sub, 0 | 2 | 3 | 4)
             && self.heap.hash_table_id(val).is_none()
             && !self.is_readtable_val(val)
             && self.stream_compound_kind(val).is_none()
@@ -3720,10 +3721,7 @@ impl Vm {
                 }
             }
             if !cur.is_nil() {
-                if ctx.length.is_some_and(|max| steps >= max) {
-                    if !first {
-                        out.push(' ');
-                    }
+                if first && ctx.length.is_some_and(|max| max == 0) {
                     out.push_str("...");
                 } else {
                     out.push_str(" . ");
@@ -3751,7 +3749,8 @@ impl Vm {
             self.heap.prin1_into(val, out);
             return;
         }
-        if let Some((0, v_idx)) = val.as_vector()
+        if let Some((sub, v_idx)) = val.as_vector()
+            && matches!(sub, 0 | 2 | 3 | 4)
             && self.heap.hash_table_id(val).is_none()
             && !self.is_readtable_val(val)
             && self.stream_compound_kind(val).is_none()
@@ -20048,7 +20047,7 @@ impl Vm {
                         let overflowchar = param_char(3);
                         let padchar = param_char(4).unwrap_or(' ');
                         let val_opt = self.heap.get_real_f64(v);
-                        let rendered = if let Some(raw) = val_opt {
+                        let mut rendered = if let Some(raw) = val_opt {
                             let scaled = raw * 10f64.powi(k as i32);
                             let mut s = String::new();
                             if at_mod && scaled >= 0.0 {
@@ -20056,6 +20055,9 @@ impl Vm {
                             }
                             if let Some(prec) = d {
                                 let _ = write!(s, "{scaled:.prec$}");
+                                if prec == 0 && !s.contains('.') {
+                                    s.push('.');
+                                }
                             } else if let Some(f32_v) = v.as_f32() {
                                 let scaled32 = if k == 0 {
                                     f32_v
@@ -20076,6 +20078,17 @@ impl Vm {
                         } else {
                             self.heap.princ(v)
                         };
+                        if let Some(width) = w
+                            && rendered.chars().count() > width
+                        {
+                            if let Some(stripped) = rendered.strip_prefix("0.") {
+                                rendered = format!(".{stripped}");
+                            } else if let Some(stripped) = rendered.strip_prefix("-0.") {
+                                rendered = format!("-.{stripped}");
+                            } else if let Some(stripped) = rendered.strip_prefix("+0.") {
+                                rendered = format!("+.{stripped}");
+                            }
+                        }
                         if let (Some(width), Some(ov)) = (w, overflowchar)
                             && rendered.chars().count() > width
                         {
