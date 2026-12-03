@@ -426,6 +426,26 @@ impl ConsArena {
         root: Value,
         on_map: &mut impl FnMut(u32, u32),
     ) -> Value {
+        self.promote_subtree_inner(root, None, on_map)
+    }
+
+    /// Promote an AST form to old space while preserving `(QUOTE datum)` identity
+    /// so quoted nursery conses remain `EQ` to external references.
+    pub fn promote_ast_to_old_with(
+        &mut self,
+        root: Value,
+        quote_sym: Value,
+        on_map: &mut impl FnMut(u32, u32),
+    ) -> Value {
+        self.promote_subtree_inner(root, Some(quote_sym), on_map)
+    }
+
+    fn promote_subtree_inner(
+        &mut self,
+        root: Value,
+        quote_sym: Option<Value>,
+        on_map: &mut impl FnMut(u32, u32),
+    ) -> Value {
         if !root.as_cons().is_some_and(|c| c.is_nursery) {
             return root;
         }
@@ -474,6 +494,31 @@ impl ConsArena {
         );
         while let Some(old_idx) = worklist.pop() {
             let cell = self.old[old_idx as usize];
+            if quote_sym.is_some_and(|q| q == cell.car)
+                && let Some(cdr_id) = cell.cdr.as_cons()
+                && cdr_id.is_nursery
+            {
+                let mut dummy_worklist = Vec::new();
+                let new_cdr = alloc_old_copy(
+                    cdr_id.index,
+                    &mut map,
+                    &mut self.old,
+                    &mut self.old_free,
+                    &self.nursery,
+                    &mut dummy_worklist,
+                    on_map,
+                );
+                self.old[old_idx as usize].cdr = new_cdr;
+                if let Some(new_cdr_id) = new_cdr.as_cons() {
+                    let wrapped = self.old[new_cdr_id.index as usize];
+                    if wrapped.car.as_cons().is_some_and(|c| c.is_nursery)
+                        || wrapped.cdr.as_cons().is_some_and(|c| c.is_nursery)
+                    {
+                        self.remembered_set.push(new_cdr_id.index);
+                    }
+                }
+                continue;
+            }
             if let Some(car_id) = cell.car.as_cons()
                 && car_id.is_nursery
             {

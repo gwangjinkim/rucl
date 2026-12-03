@@ -208,6 +208,26 @@ pub trait ReadEvalContext {
     }
     /// Record the source byte span of a newly read cons form (for diagnostics, debug info, and xref).
     fn record_form_span(&mut self, _form: Value, _span: Span) {}
+    /// Invoke a user-defined reader macro character on `rest` (`src[pos_after_ch..]`),
+    /// returning `Some(Ok((opt_val, bytes_consumed)))` if a custom macro handled `ch`.
+    fn call_custom_macro(
+        &mut self,
+        _ch: char,
+        _rest: &str,
+    ) -> Option<Result<(Option<Value>, usize), String>> {
+        None
+    }
+    /// Invoke a user-defined dispatch sub-character macro (e.g. `#$`),
+    /// returning `Some(Ok((opt_val, bytes_consumed)))` if registered.
+    fn call_custom_dispatch(
+        &mut self,
+        _disp_ch: char,
+        _sub_ch: char,
+        _infix: Option<usize>,
+        _rest: &str,
+    ) -> Option<Result<(Option<Value>, usize), String>> {
+        None
+    }
 }
 
 impl ReadEvalContext for Heap {
@@ -231,6 +251,8 @@ pub struct Reader<'a> {
     col: u32,
     /// Active `*features*` keywords for `#+` and `#-` reader conditionals.
     pub features: Vec<String>,
+    /// Active `*features*` symbols (exact `SymbolId`s) for `#+` and `#-` when synced from VM.
+    pub feature_syms: Vec<rucl_core::SymbolId>,
     /// Active `*read-base*` radix (`2..=36`, default `10`).
     pub read_base: u32,
     /// Active `READTABLE-CASE` mode (default `ReadtableCase::Upcase`).
@@ -267,6 +289,7 @@ impl<'a> Reader<'a> {
                 "BORDEAUX-THREADS".to_string(),
                 "THREAD-SUPPORT".to_string(),
             ],
+            feature_syms: Vec::new(),
             read_base: 10,
             readtable_case: ReadtableCase::Upcase,
             read_suppress: false,
@@ -482,6 +505,25 @@ impl<'a> Reader<'a> {
                 span: self.current_span(start, s_line, s_col),
                 agent_hint: None,
             });
+        }
+        if matches!(
+            syn,
+            CharSyntax::TerminatingMacro | CharSyntax::NonTerminatingMacro
+        ) {
+            let after_ch = self.pos + ch.len_utf8();
+            if let Some(res) = ctx.call_custom_macro(ch, &self.src[after_ch..]) {
+                return match res {
+                    Ok((opt_val, consumed)) => {
+                        self.pos = (after_ch + consumed).min(self.src.len());
+                        Ok(opt_val)
+                    }
+                    Err(msg) => Err(ReadError {
+                        message: msg,
+                        span: self.current_span(start, s_line, s_col),
+                        agent_hint: None,
+                    }),
+                };
+            }
         }
 
         match self.syntax.behavior(ch) {
@@ -843,7 +885,14 @@ impl<'a> Reader<'a> {
                     let _ = self.read_form_ctx(ctx)?;
                     return Ok(Some(Value::NIL));
                 }
-                let feat_expr = self.read_form_ctx(ctx)?;
+                let feat_expr = {
+                    let prev_pkg = ctx.heap().symbols.current_pkg;
+                    let kw_pkg = ctx.heap().symbols.keyword_pkg;
+                    ctx.heap_mut().symbols.current_pkg = kw_pkg;
+                    let res = self.read_form_ctx(ctx);
+                    ctx.heap_mut().symbols.current_pkg = prev_pkg;
+                    res?
+                };
                 let matched = self.eval_feature_expr(feat_expr, ctx.heap());
                 let include = if d == b'+' { matched } else { !matched };
                 let prev_suppress = self.read_suppress;
@@ -1220,7 +1269,27 @@ impl<'a> Reader<'a> {
                 self.read_radix_int(radix, start, s_line, s_col, ctx.heap_mut())
                     .map(Some)
             }
+            b'<' | b')' | b' ' | b'\t' | b'\n' | b'\r' => Err(ReadError {
+                message: format!("Invalid dispatch macro '#{}'", d as char),
+                span: self.current_span(start, s_line, s_col),
+                agent_hint: None,
+            }),
             other => {
+                if let Some(res) =
+                    ctx.call_custom_dispatch('#', other as char, infix, &self.src[self.pos..])
+                {
+                    return match res {
+                        Ok((opt_val, consumed)) => {
+                            self.pos = (self.pos + consumed).min(self.src.len());
+                            Ok(opt_val)
+                        }
+                        Err(msg) => Err(ReadError {
+                            message: msg,
+                            span: self.current_span(start, s_line, s_col),
+                            agent_hint: None,
+                        }),
+                    };
+                }
                 if self.read_suppress {
                     let _ = self.read_symbol_token()?;
                     return Ok(Some(Value::NIL));
@@ -1236,6 +1305,9 @@ impl<'a> Reader<'a> {
 
     fn eval_feature_expr(&self, expr: Value, heap: &Heap) -> bool {
         if let Some(sym_raw) = expr.as_symbol_raw() {
+            if !self.feature_syms.is_empty() {
+                return self.feature_syms.contains(&rucl_core::SymbolId(sym_raw));
+            }
             let name = heap.symbols.name(rucl_core::SymbolId(sym_raw));
             let clean = name.strip_prefix(':').unwrap_or(name);
             return self.features.iter().any(|f| f.eq_ignore_ascii_case(clean));
