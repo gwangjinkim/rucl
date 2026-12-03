@@ -13163,6 +13163,17 @@ impl Vm {
             }
             "EQL" => Ok(args.first().is_some_and(|&x| self.values_eql(val, x))),
             "MEMBER" => Ok(args.iter().any(|&x| self.values_eql(val, x))),
+            "COMPLEX" => {
+                let Some((r, i)) = self.heap.get_complex(val) else {
+                    return Ok(false);
+                };
+                if let Some(&part_t) = args.first()
+                    && !self.is_wildcard_type(part_t)
+                {
+                    return Ok(self.check_typep(r, part_t)? && self.check_typep(i, part_t)?);
+                }
+                Ok(true)
+            }
             "SATISFIES" => {
                 let Some(pred_raw) = args.first().and_then(|v| v.as_symbol_raw()) else {
                     return Err(self.make_error(
@@ -24986,7 +24997,7 @@ impl Vm {
                 ));
             }
             let arr = args[0];
-            if vm.is_readtable_val(arr) {
+            if vm.is_readtable_val(arr) || vm.heap.vector_total_size(arr).is_none() {
                 return Err(vm.make_error("TYPE-ERROR", "Expected an ARRAY", arr));
             }
             if arr.as_short_str_bytes().is_some() {
