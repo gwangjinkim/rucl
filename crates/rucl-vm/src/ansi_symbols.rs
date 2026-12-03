@@ -2018,12 +2018,71 @@ impl Vm {
             if args.len() != 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "SXHASH requires 1 argument", Value::NIL));
             }
-            let s = vm.heap.prin1(args[0]);
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in s.bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+            fn sxhash_val(vm: &Vm, v: Value, depth: usize) -> u64 {
+                if depth > 8 {
+                    return 0x9E37_79B9_7F4A_7C15;
+                }
+                let mix = |x: u64| -> u64 {
+                    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^ (z >> 31)
+                };
+                if let Some(sr) = v.as_symbol_raw() {
+                    let name = vm.heap.symbols.name(SymbolId(sr));
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in name.bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    return mix(h ^ 0x517B_0001);
+                }
+                if let Some(ch) = v.as_char() {
+                    return mix(u64::from(ch as u32) ^ 0xC4A7_0002);
+                }
+                if let Some(f) = vm.heap.get_real_f64(v) {
+                    let norm = if f == 0.0 { 0.0 } else { f };
+                    return mix(norm.to_bits() ^ 0x4E50_0003);
+                }
+                if let Some((re, im)) = vm.heap.get_complex(v) {
+                    return mix(sxhash_val(vm, re, depth + 1) ^ sxhash_val(vm, im, depth + 1).rotate_left(19));
+                }
+                if let Some(s) = vm.heap.get_str(v) {
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in s.bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    return mix(h ^ 0x5721_0004);
+                }
+                if let Some(cid) = v.as_cons() {
+                    let h1 = sxhash_val(vm, vm.heap.conses.car(cid), depth + 1);
+                    let h2 = sxhash_val(vm, vm.heap.conses.cdr(cid), depth + 1);
+                    return mix(h1 ^ h2.rotate_left(23) ^ 0xC0C5_0005);
+                }
+                if let Some((5, idx)) = v.as_vector()
+                    && let Some(rucl_core::SpecializedVector::U8(bits)) = vm.heap.vectors.get(idx as usize)
+                {
+                    let len = vm.heap.vector_active_len(v).unwrap_or(bits.len());
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for &b in bits.iter().take(len) {
+                        h ^= u64::from(b & 1);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    return mix(h ^ (len as u64));
+                }
+                if v.as_vector().is_some() {
+                    let dims = vm.heap.vector_dimensions(v);
+                    let len = vm.heap.vector_total_size(v).unwrap_or(0) as u64;
+                    let rank = dims.map_or(1, <[usize]>::len) as u64;
+                    return mix(len ^ (rank << 32) ^ 0xA22A_0006);
+                }
+                if let Some((cid, _)) = vm.instance_class_and_idx(v) {
+                    return mix(u64::from(cid.0) ^ 0x1B57_0007);
+                }
+                mix(v.0)
             }
+            let h = sxhash_val(vm, args[0], 0);
             Ok(Value::from_fixnum((h & 0x0FFF_FFFF_FFFF_FFFF) as i64))
         });
         self.def_builtin("FDEFINITION", |vm, args| {
@@ -2762,7 +2821,10 @@ impl Vm {
             let canon = std::fs::canonicalize(&resolved).map_err(|e| {
                 vm.make_error("FILE-ERROR", &e.to_string(), args[0])
             })?;
-            let cs = canon.to_string_lossy().into_owned();
+            let mut cs = canon.to_string_lossy().into_owned();
+            if canon.is_dir() && !cs.ends_with('/') {
+                cs.push('/');
+            }
             Ok(vm.parse_pathname_str(&cs))
         });
         self.def_builtin("FILE-WRITE-DATE", |vm, args| {
@@ -4711,7 +4773,7 @@ impl Vm {
             if !home.ends_with('/') {
                 home.push('/');
             }
-            Ok(vm.heap.alloc_str(&home))
+            Ok(vm.parse_pathname_str(&home))
         });
         self.def_builtin("ROOM", |vm, args| {
             if args.len() > 1 {

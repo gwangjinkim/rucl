@@ -23972,7 +23972,14 @@ impl Vm {
                         vm.make_error("UNDEFINED-FUNCTION", "SETF function is undefined", target)
                     })?,
                 }
-            } else if target.is_cons() {
+            } else if let Some(cid) = target.as_cons()
+                && vm
+                    .heap
+                    .conses
+                    .car(cid)
+                    .as_symbol_raw()
+                    .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "LAMBDA")
+            {
                 let mut env = LexicalEnv::new();
                 vm.eval(target, &mut env)?
             } else {
