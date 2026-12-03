@@ -2591,24 +2591,76 @@ impl Vm {
             .filter(|&v| v != Value::UNBOUND)
     }
 
-    pub(crate) fn parse_write_kwargs(&self, args: &[Value]) -> WriteKwargs {
+    pub(crate) fn parse_write_kwargs(&self, args: &[Value]) -> Result<WriteKwargs, ControlSignal> {
+        self.validate_keyword_args(
+            args,
+            &[
+                "ARRAY",
+                "BASE",
+                "CASE",
+                "CIRCLE",
+                "ESCAPE",
+                "GENSYM",
+                "LENGTH",
+                "LEVEL",
+                "LINES",
+                "MISER-WIDTH",
+                "PPRINT-DISPATCH",
+                "PRETTY",
+                "RADIX",
+                "READABLY",
+                "RIGHT-MARGIN",
+                "STREAM",
+            ],
+        )?;
         let mut kw = WriteKwargs::default();
+        let mut seen_stream = false;
+        let mut seen_escape = false;
+        let mut seen_readably = false;
+        let mut seen_base = false;
+        let mut seen_radix = false;
+        let mut seen_case = false;
+        let mut seen_gensym = false;
+        let mut seen_level = false;
+        let mut seen_length = false;
+        let mut seen_circle = false;
+        let mut seen_array = false;
         for pair in args.as_chunks::<2>().0 {
             match self.designator_str(pair[0]).as_str() {
-                "STREAM" => kw.stream = Some(pair[1]),
-                "ESCAPE" => kw.escape = Some(!pair[1].is_nil()),
-                "READABLY" => kw.readably = Some(!pair[1].is_nil()),
-                "BASE" => {
+                "STREAM" if !seen_stream => {
+                    seen_stream = true;
+                    kw.stream = Some(pair[1]);
+                }
+                "ESCAPE" if !seen_escape => {
+                    seen_escape = true;
+                    kw.escape = Some(!pair[1].is_nil());
+                }
+                "READABLY" if !seen_readably => {
+                    seen_readably = true;
+                    kw.readably = Some(!pair[1].is_nil());
+                }
+                "BASE" if !seen_base => {
+                    seen_base = true;
                     if let Some(b) = pair[1].as_fixnum()
                         && (2..=36).contains(&b)
                     {
                         kw.base = Some(b as u32);
                     }
                 }
-                "RADIX" => kw.radix = Some(!pair[1].is_nil()),
-                "CASE" => kw.case = Some(self.designator_str(pair[1])),
-                "GENSYM" => kw.gensym = Some(!pair[1].is_nil()),
-                "LEVEL" => {
+                "RADIX" if !seen_radix => {
+                    seen_radix = true;
+                    kw.radix = Some(!pair[1].is_nil());
+                }
+                "CASE" if !seen_case => {
+                    seen_case = true;
+                    kw.case = Some(self.designator_str(pair[1]));
+                }
+                "GENSYM" if !seen_gensym => {
+                    seen_gensym = true;
+                    kw.gensym = Some(!pair[1].is_nil());
+                }
+                "LEVEL" if !seen_level => {
+                    seen_level = true;
                     if pair[1].is_nil() {
                         kw.level = PrintLimitOverride::Unlimited;
                     } else if let Some(n) = self.heap.get_int(pair[1]) {
@@ -2616,7 +2668,8 @@ impl Vm {
                         kw.level = PrintLimitOverride::Bounded(clamped);
                     }
                 }
-                "LENGTH" => {
+                "LENGTH" if !seen_length => {
+                    seen_length = true;
                     if pair[1].is_nil() {
                         kw.length = PrintLimitOverride::Unlimited;
                     } else if let Some(n) = self.heap.get_int(pair[1]) {
@@ -2624,12 +2677,18 @@ impl Vm {
                         kw.length = PrintLimitOverride::Bounded(clamped);
                     }
                 }
-                "CIRCLE" => kw.circle = Some(!pair[1].is_nil()),
-                "ARRAY" => kw.array = Some(!pair[1].is_nil()),
+                "CIRCLE" if !seen_circle => {
+                    seen_circle = true;
+                    kw.circle = Some(!pair[1].is_nil());
+                }
+                "ARRAY" if !seen_array => {
+                    seen_array = true;
+                    kw.array = Some(!pair[1].is_nil());
+                }
                 _ => {}
             }
         }
-        kw
+        Ok(kw)
     }
 
     pub(crate) fn format_condition_str(&self, val: Value) -> Option<String> {
@@ -19188,9 +19247,23 @@ impl Vm {
     }
 
     fn format_apply_case(s: &str, colon_mod: bool, at_mod: bool) -> String {
+        let char_down = |ch: char| -> char {
+            let mut it = ch.to_lowercase();
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => ch,
+            }
+        };
+        let char_up = |ch: char| -> char {
+            let mut it = ch.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(c), None) => c,
+                _ => ch,
+            }
+        };
         match (colon_mod, at_mod) {
-            (false, false) => s.to_lowercase(),
-            (true, true) => s.to_uppercase(),
+            (false, false) => s.chars().map(char_down).collect(),
+            (true, true) => s.chars().map(char_up).collect(),
             (true, false) => {
                 let mut res = String::with_capacity(s.len());
                 let mut in_word = false;
@@ -20645,19 +20718,54 @@ impl Vm {
                     {
                         let raw_body = &fmt_str[pos..pos + end_tilde];
                         pos += after_end;
-                        let dyn_body = if raw_body.is_empty() {
-                            if let Some(&cv) = args.get(arg_idx) {
-                                arg_idx += 1;
-                                self.heap.get_str(cv)
+                        let mut dyn_str: Option<String> = None;
+                        let mut dyn_fn: Option<Value> = None;
+                        if raw_body.is_empty()
+                            && let Some(&cv) = args.get(arg_idx)
+                        {
+                            arg_idx += 1;
+                            if let Some(s) = self.heap.get_str(cv) {
+                                dyn_str = Some(s);
                             } else {
-                                None
+                                dyn_fn = Some(cv);
                             }
-                        } else {
-                            None
-                        };
-                        let body = dyn_body.as_deref().unwrap_or(raw_body);
+                        }
+                        let body = dyn_str.as_deref().unwrap_or(raw_body);
                         let max_iters = param_int(0).map(|n| n.max(0) as usize);
                         let allow_run = |iter: usize| max_iters.is_none_or(|m| iter < m);
+                        let run_iter = |vm: &mut Vm,
+                                        sub_args: &[Value],
+                                        rem_outer: Option<usize>|
+                         -> Result<(String, usize, crate::FormatEscape), ControlSignal> {
+                            if let Some(fn_val) = dyn_fn {
+                                let s_idx = vm.heap.vectors.len() as u32;
+                                vm.heap
+                                    .vectors
+                                    .push(SpecializedVector::String(String::new()));
+                                vm.string_stream_modes.insert(s_idx, 2);
+                                let stream_val = Value::from_vector(1, s_idx);
+                                let mut call_args = Vec::with_capacity(1 + sub_args.len());
+                                call_args.push(stream_val);
+                                call_args.extend_from_slice(sub_args);
+                                let mut tmp_env = LexicalEnv::new();
+                                let tail_val =
+                                    vm.apply_function(fn_val, &call_args, &mut tmp_env)?;
+                                vm.string_stream_modes.remove(&s_idx);
+                                let rem_len =
+                                    vm.heap.list_to_vec(tail_val).map_or(0, |v| v.len());
+                                let consumed = sub_args.len().saturating_sub(rem_len);
+                                let chunk = if let Some(SpecializedVector::String(s)) =
+                                    vm.heap.vectors.get(s_idx as usize)
+                                {
+                                    s.clone()
+                                } else {
+                                    String::new()
+                                };
+                                Ok((chunk, consumed, crate::FormatEscape::None))
+                            } else {
+                                vm.format_control_inner(body, sub_args, rem_outer)
+                            }
+                        };
                         match (colon_mod, at_mod) {
                             (false, true) => {
                                 let mut iter = 0usize;
@@ -20666,7 +20774,7 @@ impl Vm {
                                     forced = false;
                                     let rem_len = args.len().saturating_sub(arg_idx);
                                     let (chunk, consumed, esc) =
-                                        self.format_control_inner(body, &args[arg_idx..], None)?;
+                                        run_iter(self, &args[arg_idx..], None)?;
                                     out.push_str(&chunk);
                                     arg_idx += consumed;
                                     iter += 1;
@@ -20689,11 +20797,8 @@ impl Vm {
                                     let mut forced = end_colon && items.is_empty();
                                     while allow_run(iter) && (sub_idx < items.len() || forced) {
                                         forced = false;
-                                        let (chunk, consumed, esc) = self.format_control_inner(
-                                            body,
-                                            &items[sub_idx..],
-                                            None,
-                                        )?;
+                                        let (chunk, consumed, esc) =
+                                            run_iter(self, &items[sub_idx..], None)?;
                                         out.push_str(&chunk);
                                         sub_idx += consumed;
                                         iter += 1;
@@ -20710,8 +20815,7 @@ impl Vm {
                                         self.make_error("TYPE-ERROR", "Expected a LIST in ~:{", list_arg)
                                     })?;
                                     if sublists.is_empty() && end_colon && allow_run(0) {
-                                        let (chunk, _, _) =
-                                            self.format_control_inner(body, &[], Some(0))?;
+                                        let (chunk, _, _) = run_iter(self, &[], Some(0))?;
                                         out.push_str(&chunk);
                                     } else {
                                         for (iter, &sub_val) in sublists.iter().enumerate() {
@@ -20722,11 +20826,8 @@ impl Vm {
                                                 self.make_error("TYPE-ERROR", "Expected a LIST in ~:{", sub_val)
                                             })?;
                                             let rem_outer = sublists.len().saturating_sub(iter + 1);
-                                            let (chunk, _, esc) = self.format_control_inner(
-                                                body,
-                                                &sub_items,
-                                                Some(rem_outer),
-                                            )?;
+                                            let (chunk, _, esc) =
+                                                run_iter(self, &sub_items, Some(rem_outer))?;
                                             out.push_str(&chunk);
                                             if esc == crate::FormatEscape::UpColon {
                                                 break;
@@ -20737,8 +20838,7 @@ impl Vm {
                             }
                             (true, true) => {
                                 if arg_idx >= args.len() && end_colon && allow_run(0) {
-                                    let (chunk, _, _) =
-                                        self.format_control_inner(body, &[], Some(0))?;
+                                    let (chunk, _, _) = run_iter(self, &[], Some(0))?;
                                     out.push_str(&chunk);
                                 } else {
                                     let mut iter = 0usize;
@@ -20749,11 +20849,8 @@ impl Vm {
                                             self.make_error("TYPE-ERROR", "Expected a LIST in ~:@{", sub_val)
                                         })?;
                                         let rem_outer = args.len().saturating_sub(arg_idx);
-                                        let (chunk, _, esc) = self.format_control_inner(
-                                            body,
-                                            &sub_items,
-                                            Some(rem_outer),
-                                        )?;
+                                        let (chunk, _, esc) =
+                                            run_iter(self, &sub_items, Some(rem_outer))?;
                                         out.push_str(&chunk);
                                         iter += 1;
                                         if esc == crate::FormatEscape::UpColon {
@@ -23479,7 +23576,7 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let kw = vm.parse_write_kwargs(&args[1..]);
+            let kw = vm.parse_write_kwargs(&args[1..])?;
             let s = vm.format_with_print_vars_checked_mut(
                 args[0],
                 kw.escape,

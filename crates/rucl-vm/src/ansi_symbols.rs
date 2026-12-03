@@ -3523,7 +3523,7 @@ impl Vm {
                 ));
             }
             let obj = args[0];
-            let kw = vm.parse_write_kwargs(&args[1..]);
+            let kw = vm.parse_write_kwargs(&args[1..])?;
             let s = vm.format_with_print_vars_checked_mut(
                 obj,
                 kw.escape,
