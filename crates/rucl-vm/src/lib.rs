@@ -3983,6 +3983,16 @@ impl Vm {
             out.push(')');
             return;
         }
+        if !ctx.escape
+            && let Some((cid, inst_idx)) = self.instance_class_and_idx(val)
+            && cid == self.restart_class_id
+            && let Some(rep_s) = self.heap.instances[inst_idx as usize]
+                .get(2)
+                .and_then(|v| self.heap.get_str(*v))
+        {
+            out.push_str(&rep_s);
+            return;
+        }
         if !ctx.escape && let Some(msg) = self.format_condition_str(val) {
             out.push_str(&msg);
             return;
@@ -8059,6 +8069,24 @@ impl Vm {
                         "REPORT" => {
                             if let Some(s) = self.heap.get_str(kval) {
                                 report_desc = s;
+                            } else {
+                                let fn_sym = self.heap.symbols.intern_cl("FUNCTION");
+                                let fn_form = self.heap.list(&[fn_sym, kval]);
+                                if let Ok(rfn) = self.eval(fn_form, env) {
+                                    let s_idx = self.heap.vectors.len() as u32;
+                                    self.heap
+                                        .vectors
+                                        .push(SpecializedVector::String(String::new()));
+                                    self.string_stream_modes.insert(s_idx, 2);
+                                    let s_val = Value::from_vector(1, s_idx);
+                                    let _ = self.apply_function(rfn, &[s_val], env);
+                                    self.string_stream_modes.remove(&s_idx);
+                                    if let Some(SpecializedVector::String(out_s)) =
+                                        self.heap.vectors.get(s_idx as usize)
+                                    {
+                                        report_desc.clone_from(out_s);
+                                    }
+                                }
                             }
                             body_idx += 2;
                         }
@@ -8228,11 +8256,21 @@ impl Vm {
                 idx += 2;
             }
             let desc = if let Some(rfn) = report_fn {
-                let s = self.heap.alloc_str("");
-                let _ = self.apply_function(rfn, &[s], env);
+                let s_idx = self.heap.vectors.len() as u32;
                 self.heap
-                    .get_str(s)
-                    .unwrap_or_else(|| format!("Invoke restart {rname}"))
+                    .vectors
+                    .push(SpecializedVector::String(String::new()));
+                self.string_stream_modes.insert(s_idx, 2);
+                let s_val = Value::from_vector(1, s_idx);
+                let _ = self.apply_function(rfn, &[s_val], env);
+                self.string_stream_modes.remove(&s_idx);
+                if let Some(SpecializedVector::String(out_s)) =
+                    self.heap.vectors.get(s_idx as usize)
+                {
+                    out_s.clone()
+                } else {
+                    format!("Invoke restart {rname}")
+                }
             } else {
                 format!("Invoke restart {rname}")
             };
