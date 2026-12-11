@@ -649,16 +649,18 @@ fn ansi_compile_file_forces_compile_mode_and_restores_evaluator_mode() {
                (princ "(defun cf-square (n) (* n n))" out))
              (setf sb-ext:*evaluator-mode* :interpret)
              (let* ((out-path (compile-file "{path_str}"))
+                    (defined-before-load (if (fboundp 'cf-square) t nil))
+                    (_ (load out-path))
                     (tier-after (sb-ext:function-tier #'cf-square))
                     (comp-after (compiled-function-p #'cf-square))
                     (mode-after sb-ext:*evaluator-mode*)
                     (res (cf-square 9)))
-               (list (pathnamep out-path) tier-after comp-after mode-after res)))"#
+               (list (pathnamep out-path) defined-before-load tier-after comp-after mode-after res)))"#
     );
 
     let val = vm.eval_str(&code).unwrap();
     let _ = std::fs::remove_file(&tmp_path);
-    assert_eq!(vm.heap.prin1(val), "(T 1 T :INTERPRET 81)");
+    assert_eq!(vm.heap.prin1(val), "(T NIL 1 T :INTERPRET 81)");
 }
 
 // ============================================================================

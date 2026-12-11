@@ -257,7 +257,14 @@ fn compile_file_constant_folds_and_eliminates_dead_branch() {
         "Expected dead branch call to be eliminated so warnings-p = NIL"
     );
     assert_eq!(mvs[2], rucl_core::Value::NIL);
-    assert_eq!(vm.eval_str("(const-fold 10)").unwrap().as_fixnum(), Some(22));
+    assert_eq!(
+        vm.eval_str(&format!(
+            "(progn (load (compile-file \"{lisp_str}\")) (const-fold 10))"
+        ))
+        .unwrap()
+        .as_fixnum(),
+        Some(22)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -374,7 +381,14 @@ fn compile_file_accepts_valid_type_declarations() {
     let mvs = vm.heap.list_to_vec(res).unwrap();
     assert_eq!(mvs[1], rucl_core::Value::NIL, "Expected warnings-p = NIL");
     assert_eq!(mvs[2], rucl_core::Value::NIL, "Expected failure-p = NIL");
-    assert_eq!(vm.eval_str("(good-typed 41)").unwrap().as_fixnum(), Some(42));
+    assert_eq!(
+        vm.eval_str(&format!(
+            "(progn (load (compile-file \"{lisp_str}\")) (good-typed 41))"
+        ))
+        .unwrap()
+        .as_fixnum(),
+        Some(42)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

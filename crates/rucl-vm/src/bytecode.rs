@@ -5091,12 +5091,15 @@ impl Vm {
                         let saved_shadows_len = scope.var_shadows.len();
                         let saved_depth = scope.stack_depth;
                         let saved_dyn = scope.dyn_depth;
+                        let saved_sm = (!macro_env.symbol_macros.is_empty())
+                            .then(|| macro_env.symbol_macros.clone());
 
                         if is_star {
                             for (i, &(var_sym, init_expr)) in parsed.iter().enumerate() {
                                 let is_sp = self.heap.symbols.get(var_sym).is_special
                                     || body_specials.contains(&var_sym);
                                 self.compile_expr(init_expr, chunk, scope, macro_env)?;
+                                macro_env.remove_symbol_macro(var_sym);
                                 if is_sp {
                                     chunk.emit(Op::BindDynamic(var_sym));
                                     scope.stack_depth -= 1;
@@ -5148,18 +5151,23 @@ impl Vm {
                                             chunk.emit(Op::BoxLocal(slot));
                                         }
                                         scope.bind_local_at(sym, slot, boxed, chunk.code.len() as u32);
+                                        macro_env.remove_symbol_macro(sym);
                                     }
                                     LetSlot::Dyn(sym, tmp_slot) => {
                                         chunk.emit(Op::GetLocal(tmp_slot));
                                         chunk.emit(Op::BindDynamic(sym));
                                         scope.dyn_depth += 1;
                                         scope.mark_special(sym);
+                                        macro_env.remove_symbol_macro(sym);
                                     }
                                 }
                             }
                         }
 
                         self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
+                        if let Some(sm) = saved_sm {
+                            macro_env.symbol_macros = sm;
+                        }
                         Self::emit_unwind_dynamic(scope.dyn_depth, saved_dyn, chunk);
                         scope.dyn_depth = saved_dyn;
                         scope.var_shadows.truncate(saved_shadows_len);
@@ -14174,16 +14182,16 @@ impl crate::Vm {
                         && let base = d - u16::from(argc)
                         && let Some(slot_src) =
                             self.try_resolve_static_key_slots(callee_bc, argc, base, &c_states[pc])
-                    {
-                        merge_callees(&mut callees, &[(sym, fn_val)]);
-                        let _ = self.compile_and_merge_jit_callee(
+                        && self.compile_and_merge_jit_callee(
                             callee_bc,
                             visiting,
                             &mut callees,
                             &mut gfs,
                             &mut uses_cons,
                             &mut uses_floats,
-                        );
+                        )
+                    {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
                         for src in slot_src {
                             match src {
                                 Some(s) => out_ops.push(JitOp::GetLocal(s)),

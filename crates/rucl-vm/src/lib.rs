@@ -157,6 +157,10 @@ impl LexicalEnv {
         None
     }
 
+    pub fn remove_symbol_macro(&mut self, sym: SymbolId) {
+        self.symbol_macros.retain(|(s, _)| *s != sym);
+    }
+
     pub fn bind_local_macro(&mut self, sym: SymbolId, macro_fn: Value) {
         self.local_macros.push((sym, macro_fn));
     }
@@ -888,6 +892,12 @@ pub(crate) struct WriteKwargs {
 
 pub(crate) type SetfExpansion = (Vec<Value>, Vec<Value>, Vec<Value>, Value, Value);
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CompileFileStatus {
+    pub warnings: bool,
+    pub failure: bool,
+}
+
 /// The RUCL Virtual Machine & Compiler Environment.
 #[derive(Clone)]
 pub struct Vm {
@@ -942,6 +952,8 @@ pub struct Vm {
     /// Multiple return values buffer (`(values a b c)`).
     pub multiple_values: Vec<Value>,
     pub multiple_values_zero: bool,
+    pub(crate) compile_file_status: CompileFileStatus,
+    pub(crate) nil_elem_arrays: std::collections::HashSet<u32>,
     pub(crate) method_objects: HashMap<u64, Value>,
     pub(crate) typed_structs: HashMap<SymbolId, TypedStructMeta>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
@@ -964,6 +976,7 @@ pub struct Vm {
     pub(crate) compile_warnings: Vec<String>,
     pub(crate) compilation_unit_depth: u32,
     pub(crate) deferred_undef_syms: Vec<SymbolId>,
+    pub(crate) compilation_unit_defined_fns: std::collections::HashSet<SymbolId>,
     pub(crate) base_pkg_count: usize,
     pub(crate) base_sym_count: usize,
     pub(crate) base_bc_count: usize,
@@ -1196,6 +1209,8 @@ impl Vm {
             dispatch_reader_macros: HashMap::new(),
             multiple_values: Vec::new(),
             multiple_values_zero: false,
+            compile_file_status: CompileFileStatus::default(),
+            nil_elem_arrays: std::collections::HashSet::new(),
             method_objects: HashMap::new(),
             typed_structs: HashMap::new(),
             active_restarts: vec![
@@ -1223,6 +1238,7 @@ impl Vm {
             compile_warnings: Vec::new(),
             compilation_unit_depth: 0,
             deferred_undef_syms: Vec::new(),
+            compilation_unit_defined_fns: std::collections::HashSet::new(),
             base_pkg_count: 0,
             base_sym_count: 0,
             base_bc_count: 0,
@@ -6466,6 +6482,7 @@ impl Vm {
         let body_specials = self.collect_declared_specials(&args[1..]);
         let saved_vars_len = env.vars.len();
         let saved_specials_len = env.local_specials.len();
+        let saved_sm = (!env.symbol_macros.is_empty()).then(|| env.symbol_macros.clone());
         let mut dynamic_restores: Vec<(SymbolId, Value)> = Vec::new();
 
         if sequential {
@@ -6475,6 +6492,9 @@ impl Vm {
                     Err(e) => {
                         env.vars.truncate(saved_vars_len);
                         env.local_specials.truncate(saved_specials_len);
+                        if let Some(sm) = saved_sm {
+                            env.symbol_macros = sm;
+                        }
                         self.restore_dynamic_vars(dynamic_restores);
                         return Err(e);
                     }
@@ -6484,6 +6504,9 @@ impl Vm {
                     Err(e) => {
                         env.vars.truncate(saved_vars_len);
                         env.local_specials.truncate(saved_specials_len);
+                        if let Some(sm) = saved_sm {
+                            env.symbol_macros = sm;
+                        }
                         self.restore_dynamic_vars(dynamic_restores);
                         return Err(e);
                     }
@@ -6494,6 +6517,7 @@ impl Vm {
                     let old_val = self.heap.symbols.get(sym).value;
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
+                    env.remove_symbol_macro(sym);
                     if body_specials.contains(&sym) {
                         env.push_local_special(sym, env.vars.len());
                     }
@@ -6532,6 +6556,7 @@ impl Vm {
                     let old_val = self.heap.symbols.get(sym).value;
                     dynamic_restores.push((sym, old_val));
                     self.heap.symbols.get_mut(sym).value = val;
+                    env.remove_symbol_macro(sym);
                 } else {
                     env.bind_var(sym, val);
                 }
@@ -6569,6 +6594,9 @@ impl Vm {
         self.tier0_root_cells.truncate(saved_t0_roots);
         env.vars.truncate(saved_vars_len);
         env.local_specials.truncate(saved_specials_len);
+        if let Some(sm) = saved_sm {
+            env.symbol_macros = sm;
+        }
         self.restore_dynamic_vars(dynamic_restores);
         result
     }
@@ -7617,12 +7645,14 @@ impl Vm {
             return protected_res;
         }
         let saved_mv = self.multiple_values.clone();
+        let saved_mv_zero = self.multiple_values_zero;
         let saved_unwinding = self.debug_unwinding;
         self.debug_unwinding = false;
         // Always run cleanup forms even if `protected_res` triggered `return-from`, `go`, `throw`, or `error`!
         let _ = self.eval_body(&args[1..], env)?;
         self.debug_unwinding = saved_unwinding;
         self.multiple_values = saved_mv;
+        self.multiple_values_zero = saved_mv_zero;
         protected_res
     }
 
@@ -13539,15 +13569,31 @@ impl Vm {
                     .as_symbol_raw()
                     .is_some_and(|s| self.heap.symbols.is_keyword(SymbolId(s))),
                 "BOOLEAN" => val.is_nil() || val == Value::T,
-                "STRING" | "BASE-STRING" => {
+                "STRING" => {
                     self.is_real_str(val)
                         && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
                 }
-                "SIMPLE-STRING" | "SIMPLE-BASE-STRING" => {
+                "BASE-STRING" => {
+                    self.is_real_str(val)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                        && !val
+                            .as_vector()
+                            .is_some_and(|(_, idx)| self.nil_elem_arrays.contains(&idx))
+                }
+                "SIMPLE-STRING" => {
                     self.is_real_str(val)
                         && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
                         && self.heap.vector_fill_pointer(val).is_none()
                         && !self.heap.vector_adjustable(val)
+                }
+                "SIMPLE-BASE-STRING" => {
+                    self.is_real_str(val)
+                        && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+                        && self.heap.vector_fill_pointer(val).is_none()
+                        && !self.heap.vector_adjustable(val)
+                        && !val
+                            .as_vector()
+                            .is_some_and(|(_, idx)| self.nil_elem_arrays.contains(&idx))
                 }
                 "BIT-VECTOR" => {
                     val.as_vector().is_some_and(|(sub, _)| sub == 5)
@@ -18863,7 +18909,12 @@ impl Vm {
             })
         };
         if !key_slice.len().is_multiple_of(2) {
-            return Err(make_err("Odd number of keyword arguments".to_string()));
+            let ks: Vec<String> = key_slice.iter().map(|v| heap.prin1(*v)).collect();
+            return Err(make_err(format!(
+                "Odd number of keyword arguments to {} (keys={})",
+                heap.prin1(site),
+                ks.join(" ")
+            )));
         }
         let first_aok = Self::lookup_keyword_pair(key_slice, aok_val);
         if allow_other_keys || first_aok.is_some_and(Value::is_truthy) {
@@ -23684,6 +23735,11 @@ impl Vm {
                         args.first().copied().unwrap_or(Value::NIL),
                     ));
                 }
+                let style_sym = vm.heap.symbols.intern_cl("STYLE-WARNING");
+                vm.compile_file_status.warnings = true;
+                if !vm.condition_matches_type(rep, style_sym).unwrap_or(false) {
+                    vm.compile_file_status.failure = true;
+                }
             }
             let msg = match &sig {
                 ControlSignal::Condition(rep) => rep.message.clone(),
@@ -24635,18 +24691,44 @@ impl Vm {
                 } else {
                     Value::NIL
                 };
-                let std_fn = vm
-                    .heap
-                    .symbols
-                    .find_in(vm.heap.symbols.cl_pkg, "IDENTITY")
-                    .map(|s| vm.heap.symbols.get(s).function)
-                    .filter(|&v| v != Value::UNBOUND)
-                    .unwrap_or(Value::T);
+                let std_fn = if ch == '\'' {
+                    vm.heap
+                        .symbols
+                        .find_package("RUCL")
+                        .and_then(|p| vm.heap.symbols.find_in(p, "%STD-QUOTE-READER"))
+                        .map(|s| vm.heap.symbols.get(s).function)
+                        .filter(|&v| v != Value::UNBOUND)
+                        .unwrap_or(Value::T)
+                } else {
+                    vm.heap
+                        .symbols
+                        .find_in(vm.heap.symbols.cl_pkg, "IDENTITY")
+                        .map(|s| vm.heap.symbols.get(s).function)
+                        .filter(|&v| v != Value::UNBOUND)
+                        .unwrap_or(Value::T)
+                };
                 vm.multiple_values = vec![std_fn, nt];
                 return Ok(std_fn);
             }
             vm.multiple_values = vec![Value::NIL, Value::NIL];
             Ok(Value::NIL)
+        });
+        self.def_builtin_in_pkg("RUCL", "%STD-QUOTE-READER", |vm, args| {
+            let stream = args.first().copied().unwrap_or(Value::NIL);
+            let read_sym = vm.heap.symbols.intern_cl("READ");
+            let read_fn = vm
+                .heap
+                .symbols
+                .get(SymbolId(read_sym.as_symbol_raw().unwrap_or(0)))
+                .function;
+            let mut env = LexicalEnv::new();
+            let obj = vm.apply_function(
+                read_fn,
+                &[stream, Value::T, Value::NIL, Value::T],
+                &mut env,
+            )?;
+            let quote_sym = vm.heap.symbols.intern_cl("QUOTE");
+            Ok(vm.heap.list(&[quote_sym, obj]))
         });
         self.def_builtin_in_pkg("RUCL", "%DISPATCH-MACRO-READER", |_vm, _args| Ok(Value::NIL));
         self.def_builtin("MAKE-DISPATCH-MACRO-CHARACTER", |vm, args| {
@@ -25117,7 +25199,9 @@ impl Vm {
                     "INITIAL-CONTENTS" if init_contents.is_none() => init_contents = Some(pair[1]),
                     "ELEMENT-TYPE" if !saw_elem_type => {
                         saw_elem_type = true;
-                        if let Some(s) = pair[1].as_symbol_raw() {
+                        if pair[1].is_nil() {
+                            elem_type = Some("NIL".to_string());
+                        } else if let Some(s) = pair[1].as_symbol_raw() {
                             let ty = vm.heap.symbols.name(SymbolId(s)).to_string();
                             is_bit_elem = ty == "BIT";
                             elem_type = Some(ty);
@@ -25245,6 +25329,11 @@ impl Vm {
                 let res = vm
                     .heap
                     .alloc_managed_char_array(chars, fill_pointer, adjustable);
+                if elem_type.as_deref() == Some("NIL")
+                    && let Some((_, v_idx)) = res.as_vector()
+                {
+                    vm.nil_elem_arrays.insert(v_idx);
+                }
                 if let Some(target) = displaced_to {
                     vm.heap
                         .set_vector_displacement(res, target, displaced_offset);
@@ -25567,7 +25656,13 @@ impl Vm {
                     return Ok(vm.heap.symbols.intern_cl("BIT"));
                 }
                 return Ok(match vm.heap.vectors.get(v_idx as usize) {
-                    Some(SpecializedVector::String(_)) => vm.heap.symbols.intern_cl("CHARACTER"),
+                    Some(SpecializedVector::String(_)) => {
+                        if vm.nil_elem_arrays.contains(&v_idx) {
+                            Value::NIL
+                        } else {
+                            vm.heap.symbols.intern_cl("CHARACTER")
+                        }
+                    }
                     Some(SpecializedVector::U8(_)) => {
                         let ub = vm.heap.symbols.intern_cl("UNSIGNED-BYTE");
                         vm.heap.list(&[ub, Value::from_fixnum(8)])
@@ -25945,6 +26040,9 @@ impl Vm {
                 if verbose {
                     vm.write_str_to_stream(None, "; Loading stream\n");
                 }
+                let saved_pkg_id = vm.current_package_id();
+                let rt_sym = vm.heap.symbols.find_in(vm.heap.symbols.cl_pkg, "*READTABLE*");
+                let saved_rt = rt_sym.map(|s| vm.heap.symbols.get(s).value);
                 let sentinel = vm.heap.symbols.make_uninterned("EOF");
                 let read_sym = vm.heap.symbols.intern_cl("READ");
                 let read_fn = vm
@@ -25953,21 +26051,33 @@ impl Vm {
                     .get(SymbolId(read_sym.as_symbol_raw().unwrap_or(0)))
                     .function;
                 let mut env = LexicalEnv::new();
-                loop {
-                    let form = vm.apply_function(
-                        read_fn,
-                        &[args[0], Value::NIL, sentinel],
-                        &mut env,
-                    )?;
-                    if form == sentinel {
-                        break;
+                let stream_res: Result<(), ControlSignal> = (|| {
+                    loop {
+                        let form = vm.apply_function(
+                            read_fn,
+                            &[args[0], Value::NIL, sentinel],
+                            &mut env,
+                        )?;
+                        if form == sentinel {
+                            break;
+                        }
+                        let val = vm.eval_toplevel(form)?;
+                        if print {
+                            let s = format!("{}\n", vm.heap.prin1(val));
+                            vm.write_str_to_stream(None, &s);
+                        }
                     }
-                    let val = vm.eval_toplevel(form)?;
-                    if print {
-                        let s = format!("{}\n", vm.heap.prin1(val));
-                        vm.write_str_to_stream(None, &s);
-                    }
+                    Ok(())
+                })();
+                vm.heap.symbols.current_pkg = saved_pkg_id;
+                let restored_pkg_val = vm.package_value(saved_pkg_id);
+                if let Some(sp_sym) = vm.star_package_sym {
+                    vm.heap.symbols.get_mut(sp_sym).value = restored_pkg_val;
                 }
+                if let (Some(s), Some(v)) = (rt_sym, saved_rt) {
+                    vm.heap.symbols.get_mut(s).value = v;
+                }
+                stream_res?;
                 return Ok(Value::T);
             }
             let p = vm.resolve_pathspec_str(args[0])?;
@@ -26079,6 +26189,7 @@ impl Vm {
             if vm.compilation_unit_depth == 0 {
                 vm.compile_warnings.clear();
                 vm.deferred_undef_syms.clear();
+                vm.compilation_unit_defined_fns.clear();
             }
             vm.compilation_unit_depth += 1;
             Ok(Value::NIL)
@@ -26089,8 +26200,11 @@ impl Vm {
             }
             if vm.compilation_unit_depth == 0 {
                 let deferred = std::mem::take(&mut vm.deferred_undef_syms);
+                let unit_defined = std::mem::take(&mut vm.compilation_unit_defined_fns);
                 for sym in deferred {
-                    if vm.heap.symbols.get(sym).function != Value::UNBOUND {
+                    if vm.heap.symbols.get(sym).function != Value::UNBOUND
+                        || unit_defined.contains(&sym)
+                    {
                         let msg = format!("Undefined function {}", vm.heap.symbols.name(sym));
                         vm.compile_warnings.retain(|w| w != &msg);
                     }

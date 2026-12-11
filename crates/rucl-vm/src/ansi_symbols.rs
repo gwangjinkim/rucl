@@ -8403,15 +8403,17 @@ impl Vm {
             if !CI && OP == CMP_EQ && args.len() == 2 {
                 return string_eq_values(vm, args[0], args[1]);
             }
-            if let Some(ascii_lens) = vm
-                .heap
-                .with_str(args[0], |a| {
-                    vm.heap.with_str(args[1], |b| {
-                        (a.is_ascii() && b.is_ascii()).then_some((a.len(), b.len()))
+            if is_fast_str(vm, args[0])
+                && is_fast_str(vm, args[1])
+                && let Some(ascii_lens) = vm
+                    .heap
+                    .with_str(args[0], |a| {
+                        vm.heap.with_str(args[1], |b| {
+                            (a.is_ascii() && b.is_ascii()).then_some((a.len(), b.len()))
+                        })
                     })
-                })
-                .flatten()
-                .flatten()
+                    .flatten()
+                    .flatten()
             {
                 let (st1, en1, st2, en2) = parse_str_cmp_bounds(
                     vm,
@@ -8492,18 +8494,33 @@ impl Vm {
 
 /// Compare two 2-arg Common Lisp string designators with `STRING=` semantics.
 #[inline]
+fn is_fast_str(vm: &Vm, v: Value) -> bool {
+    v.as_short_str_bytes().is_some()
+        || v.as_vector().is_some_and(|(sub, idx)| {
+            sub == 1
+                && !vm.string_stream_modes.contains_key(&idx)
+                && !vm.file_streams.contains_key(&idx)
+                && vm.heap.vector_meta.get(&idx).is_none_or(|m| {
+                    m.displaced_to.is_none()
+                        && m.dimensions.as_ref().is_none_or(|d| d.len() == 1)
+                })
+        })
+}
+
 pub(crate) fn string_eq_values(
     vm: &mut Vm,
     a: Value,
     b: Value,
 ) -> Result<Value, crate::ControlSignal> {
-    if a == b && vm.heap.is_str(a) {
+    if a == b && is_fast_str(vm, a) {
         return Ok(Value::T);
     }
-    if let Some(eq) = vm
-        .heap
-        .with_str(a, |sa| vm.heap.with_str(b, |sb| sa == sb))
-        .flatten()
+    if is_fast_str(vm, a)
+        && is_fast_str(vm, b)
+        && let Some(eq) = vm
+            .heap
+            .with_str(a, |sa| vm.heap.with_str(b, |sb| sa == sb))
+            .flatten()
     {
         return Ok(if eq { Value::T } else { Value::NIL });
     }
