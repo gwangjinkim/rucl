@@ -4272,7 +4272,7 @@ deftest_ansi!(
          (list (b3-r a2) shared-seen gf-setf-p after-reinit changed-ok
                mv-setf disjoint-ok coerce-res cond-ok probe-ok wild-ok
                puo-str puo-err big-gs rt-invert)))",
-    "(:SECOND-ONLY :UPDATED-SHARED T 77 (T :FIRST :FRESH) ((10) (30) ((:X 1)) 1) (NIL NIL NIL NIL T READTABLE (T T) (T T)) (\"ab\" T (1 0 1 1) 7 T :TY-ERR :MAC-ERR) (:BAD INTEGER \"bad ~S\" + (1 2) (DATUM T)) T :WILD-ERR \"#<FIXNUM val>\" 123 \"B100000000000000000001\" \"foo FOO Foo\")"
+    "(:SECOND-ONLY :UPDATED-SHARED T 77 (T :FIRST :FRESH) ((10) (30) ((:X 1)) 1) (NIL NIL NIL NIL T READTABLE (T T) (T T)) (\"ab\" T (1 0 1 1) 7 T :TY-ERR :MAC-ERR) (:BAD INTEGER \"bad ~S\" + (1 2) (DATUM T)) T :WILD-ERR \"#<(INTEGER 0 123) val>\" 123 \"B100000000000000000001\" \"foo FOO Foo\")"
 );
 
 deftest_ansi!(

@@ -13188,7 +13188,7 @@ impl Vm {
     fn eval_deftype(
         &mut self,
         tail: Value,
-        _env: &mut LexicalEnv,
+        env: &mut LexicalEnv,
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let parts = self
@@ -13213,7 +13213,7 @@ impl Vm {
         let closure_val = self.make_closure_with_opts(
             Some(name_sym),
             lambda_tail,
-            &LexicalEnv::new(),
+            env,
             true,
             quote_star,
         )?;
@@ -14478,6 +14478,51 @@ impl Vm {
                 }
                 Ok(Some(out))
             }
+            "AND" => {
+                if parts.len() < 2 {
+                    return Ok(None);
+                }
+                let Some(mut acc) = self.parse_array_type_union(parts[1], depth + 1)? else {
+                    return Ok(None);
+                };
+                for &sub in &parts[2..] {
+                    let Some(rhs) = self.parse_array_type_union(sub, depth + 1)? else {
+                        return Ok(None);
+                    };
+                    let mut next = Vec::new();
+                    for (s1, e1, d1) in &acc {
+                        for (s2, e2, d2) in &rhs {
+                            if e1 != e2 {
+                                continue;
+                            }
+                            let dims_merged = match (d1, d2) {
+                                (None, d) | (d, None) => Some(d.clone()),
+                                (Some(da), Some(db)) if da.len() == db.len() => {
+                                    let mut merged = Vec::with_capacity(da.len());
+                                    let mut ok = true;
+                                    for (x, y) in da.iter().zip(db.iter()) {
+                                        match (x, y) {
+                                            (None, z) | (z, None) => merged.push(*z),
+                                            (Some(a), Some(b)) if a == b => merged.push(Some(*a)),
+                                            _ => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok { Some(Some(merged)) } else { None }
+                                }
+                                _ => None,
+                            };
+                            if let Some(dm) = dims_merged {
+                                next.push((*s1 || *s2, *e1, dm));
+                            }
+                        }
+                    }
+                    acc = next;
+                }
+                Ok(Some(acc))
+            }
             _ => Ok(None),
         }
     }
@@ -14975,6 +15020,21 @@ impl Vm {
         }
         let mut t1 = self.expand_type_spec(raw_t1)?;
         let mut t2 = self.expand_type_spec(raw_t2)?;
+        let expand_ext_char = |vm: &mut Self, v: Value| -> Value {
+            if v.as_symbol_raw()
+                .is_some_and(|sr| vm.heap.symbols.name(SymbolId(sr)) == "EXTENDED-CHAR")
+            {
+                let and_sym = vm.heap.symbols.intern_cl("AND");
+                let ch_sym = vm.heap.symbols.intern_cl("CHARACTER");
+                let bc_sym = vm.heap.symbols.intern_cl("BASE-CHAR");
+                let not_bc = vm.make_not1(bc_sym);
+                vm.heap.list(&[and_sym, ch_sym, not_bc])
+            } else {
+                v
+            }
+        };
+        t1 = expand_ext_char(self, t1);
+        t2 = expand_ext_char(self, t2);
 
         let c1_obj = if t1.as_symbol_raw().is_none() {
             self.resolve_class_id(t1)
@@ -15008,14 +15068,17 @@ impl Vm {
         if !is_eql_or_member && self.values_equal(t1, t2) {
             return Ok((true, true));
         }
-        if t1
-            .as_symbol_raw()
-            .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "NULL")
+        if let Some(elems) = self.finite_type_elements(t1)
             && self
                 .type_spec_head_name(t2)
                 .is_some_and(|h| matches!(h, "EQL" | "MEMBER"))
         {
-            return Ok((self.check_typep(Value::NIL, t2)?, true));
+            for m in elems {
+                if !self.check_typep(m, t2)? {
+                    return Ok((false, true));
+                }
+            }
+            return Ok((true, true));
         }
         if t1.is_nil() {
             return Ok((true, true));
@@ -15082,7 +15145,10 @@ impl Vm {
             for (a, b) in r1 {
                 let (s, v) = self.cons_rect_covered_by(a, b, &r2, depth + 1)?;
                 if !s {
-                    return Ok((false, v));
+                    let certain = v
+                        && !self.type_contains_satisfies(t1, 0)
+                        && !self.type_contains_satisfies(t2, 0);
+                    return Ok((false, certain));
                 }
             }
             return Ok((true, true));
@@ -15103,14 +15169,33 @@ impl Vm {
         {
             return Ok((true, true));
         }
-        if let (Some(u1), Some(u2)) = (
-            self.parse_array_type_union(t1, 0)?,
-            self.parse_array_type_union(t2, 0)?,
-        ) {
-            let ok = u1
-                .iter()
-                .all(|c1| u2.iter().any(|c2| Self::array_clause_is_subset(c1, c2)));
-            return Ok((ok, true));
+        if let Some(u1) = self.parse_array_type_union(t1, 0)? {
+            if t2
+                .as_symbol_raw()
+                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "SEQUENCE")
+                && u1
+                    .iter()
+                    .all(|(_, _, dims)| dims.as_ref().is_some_and(|d| d.len() == 1))
+            {
+                return Ok((true, true));
+            }
+            if let Some(u2) = self.parse_array_type_union(t2, 0)? {
+                let ok = u1
+                    .iter()
+                    .all(|c1| u2.iter().any(|c2| Self::array_clause_is_subset(c1, c2)));
+                return Ok((ok, true));
+            }
+        }
+
+        if let Some(in1) = self.unwrap_not_type(t1)
+            && let Some(demorg1) = self.demorgan_not(in1)
+        {
+            return self.check_subtypep_depth(demorg1, t2, depth + 1);
+        }
+        if let Some(in2) = self.unwrap_not_type(t2)
+            && let Some(demorg2) = self.demorgan_not(in2)
+        {
+            return self.check_subtypep_depth(t1, demorg2, depth + 1);
         }
 
         // Compound OR/AND/MEMBER/EQL decomposition
@@ -15219,6 +15304,92 @@ impl Vm {
                     for &sub in branches {
                         if self.check_subtypep_depth(sub, t2, depth + 1)?.0 {
                             return Ok((true, true));
+                        }
+                    }
+                    // Finite-set intersection: if any branch is a finite set (MEMBER/EQL/NULL/BOOLEAN),
+                    // filter its elements against all other branches and check against t2.
+                    for (idx, &sub) in branches.iter().enumerate() {
+                        if let Some(elems) = self.finite_type_elements(sub) {
+                            let mut all_ok = true;
+                            for m in elems {
+                                let mut in_all = true;
+                                for (j, &other) in branches.iter().enumerate() {
+                                    if j != idx && !self.check_typep(m, other)? {
+                                        in_all = false;
+                                        break;
+                                    }
+                                }
+                                if in_all && !self.check_typep(m, t2)? {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            return Ok((all_ok, true));
+                        }
+                    }
+                    // DNF distribution over a small OR branch on the LHS.
+                    for (idx, &sub) in branches.iter().enumerate() {
+                        if let Ok(or_parts) = self.heap.list_to_vec(sub)
+                            && or_parts.first().and_then(|v| v.as_symbol_raw()).is_some_and(|sr| {
+                                self.heap.symbols.name(SymbolId(sr)) == "OR"
+                            })
+                            && or_parts.len() <= 9
+                        {
+                            let and_sym = self.heap.symbols.intern_cl("AND");
+                            let mut all_sub = true;
+                            let mut all_valid = true;
+                            for &disj in &or_parts[1..] {
+                                let mut new_branches = vec![and_sym];
+                                for (j, &b) in branches.iter().enumerate() {
+                                    new_branches.push(if j == idx { disj } else { b });
+                                }
+                                let conj = self.heap.list(&new_branches);
+                                let (s, v) = self.check_subtypep_depth(conj, t2, depth + 1)?;
+                                if !s {
+                                    all_sub = false;
+                                    if !v {
+                                        all_valid = false;
+                                    }
+                                    break;
+                                }
+                            }
+                            if all_sub {
+                                return Ok((true, true));
+                            }
+                            if !all_valid {
+                                return Ok((false, false));
+                            }
+                        }
+                    }
+                    // Class intersection: two classes with no common subclass are disjoint;
+                    // a unique maximal common subclass replaces both.
+                    let class_branches: Vec<(usize, rucl_core::ClassId)> = branches
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &b)| self.resolve_class_id(b).map(|cid| (i, cid)))
+                        .collect();
+                    if class_branches.len() >= 2 {
+                        let (i1, c1) = class_branches[0];
+                        let (i2, c2) = class_branches[1];
+                        let common = self.maximal_common_subclasses(c1, c2);
+                        if common.is_empty() {
+                            return Ok((true, true));
+                        }
+                        if common.len() == 1 {
+                            let c_sym = Value::from_symbol_raw(self.classes[common[0].0 as usize].name.0);
+                            let and_sym = self.heap.symbols.intern_cl("AND");
+                            let mut new_branches = vec![and_sym, c_sym];
+                            for (j, &b) in branches.iter().enumerate() {
+                                if j != i1 && j != i2 {
+                                    new_branches.push(b);
+                                }
+                            }
+                            let conj = if new_branches.len() == 2 {
+                                new_branches[1]
+                            } else {
+                                self.heap.list(&new_branches)
+                            };
+                            return self.check_subtypep_depth(conj, t2, depth + 1);
                         }
                     }
                     let mut pos_terms = Vec::new();
@@ -15419,13 +15590,45 @@ impl Vm {
                 }
                 "SIMPLE-ARRAY" => matches!(k2, "ARRAY" | "ATOM"),
                 "COMPILED-FUNCTION" => matches!(k2, "FUNCTION" | "ATOM"),
+                "FUNCTION" if t2_is_unbounded && matches!(k2, "FUNCTION" | "ATOM") => true,
                 _ => false,
             };
             if is_known_sub {
                 return Ok((true, true));
             }
-            let decidable_non_sat_not =
-                k2 != "SATISFIES" && k1 != "SATISFIES" && k1 != "NOT" && k2 != "NOT";
+            let k1_is_fn = k1 == "FUNCTION";
+            let k2_is_fn = k2 == "FUNCTION";
+            let decidable_non_sat_not = k2 != "SATISFIES"
+                && k1 != "SATISFIES"
+                && k1 != "NOT"
+                && k2 != "NOT"
+                && !self.type_contains_satisfies(t1, 0)
+                && !self.type_contains_satisfies(t2, 0);
+            if k1_is_fn
+                && k2_is_fn
+                && let (Ok(p1), Ok(p2)) = (self.heap.list_to_vec(t1), self.heap.list_to_vec(t2))
+                && p1.len() >= 3
+                && p2.len() >= 3
+            {
+                let ret_ok = self.check_subtypep_depth(p1[2], p2[2], depth + 1)?.0;
+                let mut args_ok = self.is_wildcard_type(p2[1]);
+                if !args_ok
+                    && let (Ok(a1), Ok(a2)) =
+                        (self.heap.list_to_vec(p1[1]), self.heap.list_to_vec(p2[1]))
+                    && a1.len() == a2.len()
+                {
+                    args_ok = true;
+                    for (&x1, &x2) in a1.iter().zip(a2.iter()) {
+                        if !self.check_subtypep_depth(x2, x1, depth + 1)?.0 {
+                            args_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ret_ok && args_ok {
+                    return Ok((true, true));
+                }
+            }
             if let (Some(s1), Some(s2)) = (t1.as_symbol_raw(), t2.as_symbol_raw())
                 && let (Some(&c1), Some(&c2)) = (
                     self.class_by_name.get(&SymbolId(s1)),
@@ -15442,6 +15645,89 @@ impl Vm {
             }
         }
         Ok((false, false))
+    }
+
+    fn finite_type_elements(&self, t: Value) -> Option<Vec<Value>> {
+        if let Some(sr) = t.as_symbol_raw() {
+            return match self.heap.symbols.name(SymbolId(sr)) {
+                "NULL" => Some(vec![Value::NIL]),
+                "BOOLEAN" => Some(vec![Value::NIL, Value::T]),
+                _ => None,
+            };
+        }
+        let parts = self.heap.list_to_vec(t).ok()?;
+        let hr = parts.first().and_then(|v| v.as_symbol_raw())?;
+        match self.heap.symbols.name(SymbolId(hr)) {
+            "EQL" if parts.len() == 2 => Some(vec![parts[1]]),
+            "MEMBER" => Some(parts[1..].to_vec()),
+            _ => None,
+        }
+    }
+
+    fn demorgan_not(&mut self, inner: Value) -> Option<Value> {
+        let parts = self.heap.list_to_vec(inner).ok()?;
+        let hr = parts.first().and_then(|v| v.as_symbol_raw())?;
+        match self.heap.symbols.name(SymbolId(hr)) {
+            "NOT" if parts.len() == 2 => Some(parts[1]),
+            "AND" => {
+                let or_sym = self.heap.symbols.intern_cl("OR");
+                let mut out = vec![or_sym];
+                for &sub in &parts[1..] {
+                    out.push(self.make_not1(sub));
+                }
+                Some(self.heap.list(&out))
+            }
+            "OR" => {
+                let and_sym = self.heap.symbols.intern_cl("AND");
+                let mut out = vec![and_sym];
+                for &sub in &parts[1..] {
+                    out.push(self.make_not1(sub));
+                }
+                Some(self.heap.list(&out))
+            }
+            _ => None,
+        }
+    }
+
+    fn type_contains_satisfies(&self, t: Value, depth: usize) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        let Ok(parts) = self.heap.list_to_vec(t) else {
+            return false;
+        };
+        let Some(hr) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return false;
+        };
+        let name = self.heap.symbols.name(SymbolId(hr));
+        if name == "SATISFIES" {
+            return true;
+        }
+        if matches!(name, "AND" | "OR" | "NOT" | "CONS") {
+            return parts[1..]
+                .iter()
+                .any(|&sub| self.type_contains_satisfies(sub, depth + 1));
+        }
+        false
+    }
+
+    fn maximal_common_subclasses(
+        &self,
+        c1: rucl_core::ClassId,
+        c2: rucl_core::ClassId,
+    ) -> Vec<rucl_core::ClassId> {
+        let mut common = Vec::new();
+        for (idx, meta) in self.classes.iter().enumerate() {
+            if meta.cpl.contains(&c1) && meta.cpl.contains(&c2) {
+                common.push(rucl_core::ClassId(idx as u32));
+            }
+        }
+        let all = common.clone();
+        common.retain(|&c| {
+            !all.iter()
+                .any(|&other| other != c && self.classes[c.0 as usize].cpl.contains(&other))
+        });
+        common
     }
 
     fn eval_typecase(
@@ -15536,13 +15822,26 @@ impl Vm {
         let mut slot_class_owner: Vec<Option<rucl_core::ClassId>> = Vec::new();
         let mut slot_initfuncs = Vec::new();
         let mut read_only_slots = Vec::new();
-        for super_name in supers {
+        let super_cpls: Vec<Vec<rucl_core::ClassId>> = supers
+            .iter()
+            .filter_map(|super_name| {
+                let s_val = self.heap.symbols.intern_cl(super_name);
+                let s_sym = SymbolId(s_val.as_symbol_raw().unwrap());
+                self.class_by_name
+                    .get(&s_sym)
+                    .map(|&sup_id| self.classes[sup_id.0 as usize].cpl.clone())
+            })
+            .collect();
+        for (idx, super_name) in supers.iter().enumerate() {
             let s_val = self.heap.symbols.intern_cl(super_name);
             let s_sym = SymbolId(s_val.as_symbol_raw().unwrap());
             if let Some(&sup_id) = self.class_by_name.get(&s_sym) {
                 let sup_meta = self.classes[sup_id.0 as usize].clone();
                 for &anc in &sup_meta.cpl {
-                    if !cpl.contains(&anc) {
+                    let deferred = super_cpls[idx + 1..]
+                        .iter()
+                        .any(|later| later.contains(&anc));
+                    if !deferred && !cpl.contains(&anc) {
                         cpl.push(anc);
                     }
                 }
@@ -15662,10 +15961,6 @@ impl Vm {
                         "FILE-STREAM"
                     } else if sub == 1 && self.string_stream_modes.contains_key(&idx) {
                         "STRING-STREAM"
-                    } else if sub == 1 {
-                        "STRING"
-                    } else if sub == 5 {
-                        "BIT-VECTOR"
                     } else if sub == 9 || self.heap.hash_table_id(val).is_some() {
                         "HASH-TABLE"
                     } else if self
@@ -15674,6 +15969,10 @@ impl Vm {
                         .is_some_and(|d| d.len() != 1)
                     {
                         "ARRAY"
+                    } else if sub == 1 {
+                        "STRING"
+                    } else if sub == 5 {
+                        "BIT-VECTOR"
                     } else {
                         "VECTOR"
                     }
@@ -15957,11 +16256,6 @@ impl Vm {
         );
         self.restart_class_id = self.register_builtin_class_hierarchy("RESTART", &["T"]);
 
-        let cond_cid = self
-            .heap
-            .symbols
-            .find_in(self.heap.symbols.cl_pkg, "CONDITION")
-            .and_then(|s| self.class_by_name.get(&s).copied());
         let n_classes = self.classes.len();
         for idx in 0..n_classes {
             let cid = rucl_core::ClassId(idx as u32);
@@ -15981,10 +16275,7 @@ impl Vm {
                     | "STANDARD-CLASS"
                     | "STRUCTURE-CLASS"
                     | "BUILT-IN-CLASS"
-                    | "CONDITION"
-            ) || cond_cid
-                .is_some_and(|cc| self.classes[idx].cpl.contains(&cc))
-            {
+            ) {
                 "STANDARD-CLASS"
             } else {
                 "BUILT-IN-CLASS"
@@ -25691,11 +25982,8 @@ impl Vm {
             }
             if let Some(s) = ty.as_symbol_raw() {
                 match vm.heap.symbols.name(SymbolId(s)) {
-                    "CHARACTER" => {
+                    "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => {
                         return Ok(vm.heap.symbols.intern_cl("CHARACTER"));
-                    }
-                    "BASE-CHAR" | "STANDARD-CHAR" => {
-                        return Ok(vm.heap.symbols.intern_cl("BASE-CHAR"));
                     }
                     "BIT" => return Ok(vm.heap.symbols.intern_cl("BIT")),
                     "DOUBLE-FLOAT" | "LONG-FLOAT" => {

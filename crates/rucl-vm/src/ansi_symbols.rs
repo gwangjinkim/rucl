@@ -2946,8 +2946,29 @@ impl Vm {
             }
             let v = args[0];
             let name = match v.tag() {
-                Tag::Fixnum => "FIXNUM",
-                Tag::Char => "CHARACTER",
+                Tag::Fixnum => {
+                    let n = v.as_fixnum().unwrap_or(0);
+                    if n == 0 || n == 1 {
+                        "BIT"
+                    } else if n >= 2 {
+                        let int_sym = vm.heap.symbols.intern_cl("INTEGER");
+                        return Ok(vm.heap.list(&[
+                            int_sym,
+                            Value::from_fixnum(0),
+                            Value::from_fixnum(n),
+                        ]));
+                    } else {
+                        "FIXNUM"
+                    }
+                }
+                Tag::Char => {
+                    let ch = v.as_char().unwrap_or('\0');
+                    if ch.is_ascii() && (ch == '\n' || (' '..='~').contains(&ch)) {
+                        "STANDARD-CHAR"
+                    } else {
+                        "BASE-CHAR"
+                    }
+                }
                 Tag::SingleFloat => "SINGLE-FLOAT",
                 Tag::ShortStr => "SIMPLE-BASE-STRING",
                 Tag::Symbol => {
@@ -2955,6 +2976,11 @@ impl Vm {
                         "NULL"
                     } else if v == Value::T {
                         "BOOLEAN"
+                    } else if v
+                        .as_symbol_raw()
+                        .is_some_and(|sr| vm.heap.symbols.is_keyword(SymbolId(sr)))
+                    {
+                        "KEYWORD"
                     } else {
                         "SYMBOL"
                     }
@@ -2990,10 +3016,16 @@ impl Vm {
                                 && !vm.heap.vector_adjustable(v);
                             match &vm.heap.vectors[idx as usize] {
                                 SpecializedVector::String(_) => {
-                                    if is_simple {
-                                        "SIMPLE-STRING"
+                                    if vm.nil_elem_arrays.contains(&idx) {
+                                        if is_simple {
+                                            "SIMPLE-STRING"
+                                        } else {
+                                            "STRING"
+                                        }
+                                    } else if is_simple {
+                                        "SIMPLE-BASE-STRING"
                                     } else {
-                                        "STRING"
+                                        "BASE-STRING"
                                     }
                                 }
                                 SpecializedVector::General(_) => {
@@ -3010,14 +3042,40 @@ impl Vm {
                                         "BIT-VECTOR"
                                     }
                                 }
-                                SpecializedVector::F64(_)
-                                | SpecializedVector::I32(_)
-                                | SpecializedVector::U8(_) => {
-                                    if is_simple {
+                                SpecializedVector::F64(vec_f64) => {
+                                    let len = vec_f64.len() as i64;
+                                    let head = vm.heap.symbols.intern_cl(if is_simple {
                                         "SIMPLE-ARRAY"
                                     } else {
                                         "ARRAY"
-                                    }
+                                    });
+                                    let et = vm.heap.symbols.intern_cl("DOUBLE-FLOAT");
+                                    let dims = vm.heap.list(&[Value::from_fixnum(len)]);
+                                    return Ok(vm.heap.list(&[head, et, dims]));
+                                }
+                                SpecializedVector::I32(vec_i32) => {
+                                    let len = vec_i32.len() as i64;
+                                    let head = vm.heap.symbols.intern_cl(if is_simple {
+                                        "SIMPLE-ARRAY"
+                                    } else {
+                                        "ARRAY"
+                                    });
+                                    let et = vm.heap.symbols.intern_cl("SIGNED-BYTE");
+                                    let et32 = vm.heap.list(&[et, Value::from_fixnum(32)]);
+                                    let dims = vm.heap.list(&[Value::from_fixnum(len)]);
+                                    return Ok(vm.heap.list(&[head, et32, dims]));
+                                }
+                                SpecializedVector::U8(vec_u8) => {
+                                    let len = vec_u8.len() as i64;
+                                    let head = vm.heap.symbols.intern_cl(if is_simple {
+                                        "SIMPLE-ARRAY"
+                                    } else {
+                                        "ARRAY"
+                                    });
+                                    let et = vm.heap.symbols.intern_cl("UNSIGNED-BYTE");
+                                    let et8 = vm.heap.list(&[et, Value::from_fixnum(8)]);
+                                    let dims = vm.heap.list(&[Value::from_fixnum(len)]);
+                                    return Ok(vm.heap.list(&[head, et8, dims]));
                                 }
                             }
                         }
@@ -3028,6 +3086,8 @@ impl Vm {
                 Tag::Function => {
                     if matches!(v.as_function(), Some((3, _))) {
                         "STANDARD-GENERIC-FUNCTION"
+                    } else if matches!(v.as_function(), Some((1 | 2 | 4, _))) {
+                        "COMPILED-FUNCTION"
                     } else {
                         "FUNCTION"
                     }
@@ -3044,6 +3104,16 @@ impl Vm {
                 }
                 Tag::HeapNumber => {
                     if vm.heap.is_integer(v) {
+                        if vm.num_partial_cmp(v, Value::from_fixnum(0))?
+                            == Some(std::cmp::Ordering::Greater)
+                        {
+                            let mpf = vm
+                                .cl_special_value("MOST-POSITIVE-FIXNUM")
+                                .unwrap_or(Value::from_fixnum((1i64 << 60) - 1));
+                            let lo = vm.num_add(mpf, Value::from_fixnum(1))?;
+                            let int_sym = vm.heap.symbols.intern_cl("INTEGER");
+                            return Ok(vm.heap.list(&[int_sym, lo, v]));
+                        }
                         "BIGNUM"
                     } else if vm.heap.is_rational(v) {
                         "RATIO"
