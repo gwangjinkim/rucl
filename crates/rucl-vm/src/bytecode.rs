@@ -10604,12 +10604,14 @@ impl Vm {
                     self.bc_jump_to(target, pc_ref)?;
                 }
                 Op::JumpIfNil(target) => {
+                    self.clear_stale_mv();
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_nil() {
                         self.bc_jump_to(target, pc_ref)?;
                     }
                 }
                 Op::JumpIfTruthy(target) => {
+                    self.clear_stale_mv();
                     let cond = stack.pop().unwrap_or(Value::NIL);
                     if cond.is_truthy() {
                         self.bc_jump_to(target, pc_ref)?;

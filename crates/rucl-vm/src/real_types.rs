@@ -954,7 +954,7 @@ impl Vm {
         self.heap.list(&[and_sym, a, b])
     }
 
-    fn make_not1(&mut self, a: Value) -> Value {
+    pub(crate) fn make_not1(&mut self, a: Value) -> Value {
         if let Some(inner) = self.unwrap_not_type(a) {
             return inner;
         }
