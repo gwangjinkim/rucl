@@ -647,6 +647,7 @@ fn decode_lambda_list(
     }
     Ok(LambdaList {
         whole: ll.whole.map(get_sym).transpose()?,
+        whole_pattern: None,
         environment: ll.environment.map(get_sym).transpose()?,
         required,
         optional,

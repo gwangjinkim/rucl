@@ -55,11 +55,36 @@ pub struct LexicalEnv {
     symbol_macros: Vec<(SymbolId, Value)>,
     local_macros: Vec<(SymbolId, Value)>,
     local_specials: Vec<(SymbolId, usize)>,
+    blocks: Vec<(SymbolId, u64)>,
 }
 
 impl LexicalEnv {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn push_block(&mut self, sym: SymbolId, block_id: u64) {
+        self.blocks.push((sym, block_id));
+    }
+
+    pub fn pop_block(&mut self) {
+        self.blocks.pop();
+    }
+
+    pub fn blocks_len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn truncate_blocks(&mut self, len: usize) {
+        self.blocks.truncate(len);
+    }
+
+    pub fn lookup_block(&self, sym: SymbolId) -> Option<u64> {
+        self.blocks
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == sym)
+            .map(|&(_, id)| id)
     }
 
     pub fn push_local_special(&mut self, sym: SymbolId, vars_threshold: usize) {
@@ -266,6 +291,7 @@ pub struct KeyParam {
 #[derive(Clone, Debug, Default)]
 pub struct LambdaList {
     pub whole: Option<SymbolId>,
+    pub whole_pattern: Option<ParamPattern>,
     pub environment: Option<SymbolId>,
     pub required: Vec<ParamPattern>,
     pub optional: Vec<OptionalParam>,
@@ -281,6 +307,7 @@ impl LambdaList {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.whole.is_none()
+            && self.whole_pattern.is_none()
             && self.environment.is_none()
             && self.required.is_empty()
             && self.optional.is_empty()
@@ -300,6 +327,7 @@ impl LambdaList {
             }
         }
         self.whole == Some(sym)
+            || self.whole_pattern.as_ref().is_some_and(|p| pat_binds(p, sym))
             || self.environment == Some(sym)
             || self.required.iter().any(|p| pat_binds(p, sym))
             || self
@@ -495,6 +523,12 @@ pub enum NativeClosure {
 pub enum ControlSignal {
     /// `(return-from block-name val)`
     ReturnFrom { name: SymbolId, value: Value },
+    /// Lexical `(return-from block-name val)` carrying the unique block instance ID
+    ReturnFromLexical {
+        name: SymbolId,
+        block_id: u64,
+        value: Value,
+    },
     /// `(go tag)` inside `tagbody`
     Go { tag: Value },
     /// `(throw tag val)` inside `catch`
@@ -589,7 +623,9 @@ impl ConditionReport {
 impl std::fmt::Display for ControlSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ReturnFrom { .. } => write!(f, "Unhandled RETURN-FROM"),
+            Self::ReturnFrom { .. } | Self::ReturnFromLexical { .. } => {
+                write!(f, "Unhandled RETURN-FROM")
+            }
             Self::Go { .. } => write!(f, "Unhandled GO"),
             Self::Throw { .. } => write!(f, "Unhandled THROW"),
             Self::InvokeRestart { restart_id, .. } => {
@@ -784,7 +820,7 @@ pub(crate) fn classify_special_op(name: &str) -> Option<SpecialOp> {
         "CASE" => SpecialOp::Case { exhaustive: false },
         "ECASE" => SpecialOp::Case { exhaustive: true },
         "TYPECASE" => SpecialOp::Typecase { exhaustive: false },
-        "ETYPECASE" | "CTYPECASE" => SpecialOp::Typecase { exhaustive: true },
+        "ETYPECASE" => SpecialOp::Typecase { exhaustive: true },
         "DEFTYPE" => SpecialOp::Deftype,
         "DEFINE-SETF-EXPANDER" => SpecialOp::DefineSetfExpander,
         "DEFSETF" => SpecialOp::Defsetf,
@@ -1016,6 +1052,10 @@ pub struct Vm {
     active_catch_tags: Vec<Value>,
     /// Active `TAGBODY` tags on the dynamic stack so `GO` to a missing tag signals `CONTROL-ERROR`.
     active_go_tags: Vec<Value>,
+    /// Monotonic ID counter for lexical `BLOCK` frames in Tier-0 AST evaluation.
+    next_block_id: u64,
+    /// Active lexical `BLOCK` IDs on the dynamic stack.
+    active_lexical_blocks: Vec<u64>,
     /// Flat internal-entry address table (`chunk_idx -> internal_entry`) for JIT `CallExtern`.
     pub(crate) jit_entries: Vec<usize>,
     /// Packed `(min_arity | (max_arity << 16))` per chunk for native ARM64 `CallIndirect` guards (`0` = host fallback).
@@ -1285,6 +1325,8 @@ impl Vm {
             struct_predicates: HashMap::new(),
             active_catch_tags: Vec::new(),
             active_go_tags: Vec::new(),
+            next_block_id: 1,
+            active_lexical_blocks: Vec::new(),
             string_stream_modes: HashMap::new(),
             file_streams: HashMap::new(),
             file_stream_elem_types: HashMap::new(),
@@ -4874,24 +4916,35 @@ impl Vm {
                 let closure_name = self.closures[c_idx].name;
                 let params = Rc::clone(&self.closures[c_idx].params);
                 let closure_body = Rc::clone(&self.closures[c_idx].body);
+                let closure_specials = self.collect_declared_specials(&closure_body);
                 let mut call_env = self.closures[c_idx].env.clone();
                 let mut dynamic_restores = Vec::new();
+                let saved_specials_len = call_env.local_specials.len();
+                for sym in &closure_specials {
+                    if params.binds_symbol(*sym) {
+                        call_env.push_local_special(*sym, usize::MAX);
+                    }
+                }
                 let env_val = if params.environment.is_some() {
                     caller_env.to_value(&mut self.heap)
                 } else {
                     Value::NIL
                 };
-                self.bind_destructuring_value(
+                if let Err(e) = self.bind_destructuring_value(
                     &params,
                     arg_datum,
                     Some(whole_form),
                     &mut call_env,
                     &mut dynamic_restores,
                     whole_form,
-                )?;
+                ) {
+                    self.restore_dynamic_vars(dynamic_restores);
+                    return Err(e);
+                }
                 if let Some(e_sym) = params.environment {
                     self.bind_param(e_sym, env_val, &mut call_env, &mut dynamic_restores);
                 }
+                call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
                 self.exec_closure_body(closure_name, &closure_body, &mut call_env, dynamic_restores)
             }
             Some((4, idx)) => {
@@ -4931,7 +4984,12 @@ impl Vm {
         for (_, rc) in call_env.var_entries() {
             self.tier0_root_cells.push(Rc::clone(rc));
         }
+        let saved_blocks_len = call_env.blocks_len();
+        if let Some(fn_sym) = closure_name {
+            call_env.push_block(fn_sym, 0);
+        }
         let res = self.eval_body(closure_body, call_env);
+        call_env.truncate_blocks(saved_blocks_len);
         self.tier0_root_cells.truncate(saved_t0_roots);
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
             self.heap.symbols.get_mut(sym).value = old_val;
@@ -4946,7 +5004,7 @@ impl Vm {
     }
 
     /// Core evaluator supporting all 25 ANSI Common Lisp Special Operators + Macros + Function Calls.
-    pub fn eval(&mut self, mut form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
+    pub fn eval(&mut self, form: Value, env: &mut LexicalEnv) -> Result<Value, ControlSignal> {
         #[cfg(debug_assertions)]
         const MAX_EVAL_DEPTH: usize = 120;
         #[cfg(not(debug_assertions))]
@@ -4960,27 +5018,6 @@ impl Vm {
         }
         let saved_root_vals = self.tier0_root_vals.len();
         if form.as_cons().is_some_and(|c| c.is_nursery) {
-            let quote_sym = self.heap.symbols.intern_cl("QUOTE");
-            let cons_spans = &mut self.source_table.cons_spans;
-            form = self.heap.conses.promote_ast_to_old_with(
-                form,
-                quote_sym,
-                &mut |n_idx, old_idx| {
-                    let n_cid = rucl_core::ConsId {
-                        index: n_idx,
-                        is_nursery: true,
-                    };
-                    if let Some(sp) = cons_spans.remove(&n_cid) {
-                        cons_spans.insert(
-                            rucl_core::ConsId {
-                                index: old_idx,
-                                is_nursery: false,
-                            },
-                            sp,
-                        );
-                    }
-                },
-            );
             self.tier0_root_vals.push(form);
         }
         let stepped = if self.debug_flags != 0 && self.step_state.active {
@@ -5291,21 +5328,7 @@ impl Vm {
                 self.clear_stale_mv();
                 Ok(first)
             }
-            Some(SpecialOp::Return) => {
-                let args = self
-                    .heap
-                    .list_to_vec(tail)
-                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                let val = if let Some(&expr) = args.first() {
-                    self.eval(expr, env)?
-                } else {
-                    Value::NIL
-                };
-                Err(ControlSignal::ReturnFrom {
-                    name: SymbolId(0),
-                    value: val,
-                })
-            }
+            Some(SpecialOp::Return) => self.eval_return_special(tail, env, form),
             Some(SpecialOp::Dolist) => self.eval_dolist(tail, env, form),
             Some(SpecialOp::Dotimes) => self.eval_dotimes(tail, env, form),
             Some(SpecialOp::Progn) => self.eval_progn(tail, env),
@@ -5415,7 +5438,7 @@ impl Vm {
                 if let Some(&doc_val) = parts.get(2)
                     && let Some(doc_str) = self.heap.get_str(doc_val)
                 {
-                    self.docstrings.insert((1, sym.0), doc_str);
+                    self.docstrings.insert((0, sym.0), doc_str);
                 }
                 Ok(parts[0])
             }
@@ -5635,6 +5658,7 @@ impl Vm {
         let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
         let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
         let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         for &sp in &body_specials {
@@ -5738,6 +5762,7 @@ impl Vm {
         let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
         let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
         let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         for &sp in &body_specials {
@@ -5894,6 +5919,12 @@ impl Vm {
             .heap
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, args[0]))?;
+        if vars.is_empty() {
+            let primary = self.eval(args[1], env)?;
+            self.multiple_values.clear();
+            self.multiple_values_zero = false;
+            return Ok(primary);
+        }
         let values_sym = self.heap.symbols.intern_cl("VALUES");
         let mut place_items = Vec::with_capacity(1 + vars.len());
         place_items.push(values_sym);
@@ -6022,6 +6053,7 @@ impl Vm {
         let stream_val = Value::from_vector(1, stream_idx);
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         self.bind_var_respecting_special(
@@ -6094,6 +6126,7 @@ impl Vm {
         let stream_val = Value::from_vector(1, stream_idx);
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         self.bind_var_respecting_special(
@@ -6165,6 +6198,7 @@ impl Vm {
         };
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         self.bind_var_respecting_special(
@@ -6457,6 +6491,8 @@ impl Vm {
         if !cur.is_nil() {
             return Err(self.make_error("PROGRAM-ERROR", "Expected proper list in SETQ", form));
         }
+        self.multiple_values.clear();
+        self.multiple_values_zero = false;
         Ok(last)
     }
 
@@ -6579,7 +6615,38 @@ impl Vm {
         } else {
             None
         };
-        let mut result = self.eval_body(&args[1..], env);
+        let decl_sym = self.heap.symbols.intern_cl("DECLARE");
+        let mut body_start = 1usize;
+        while body_start < args.len() {
+            if let Some(cid) = args[body_start].as_cons()
+                && self.heap.conses.car(cid) == decl_sym
+            {
+                body_start += 1;
+            } else {
+                break;
+            }
+        }
+        let body_rv = self.tier0_root_vals.len();
+        self.tier0_root_vals.extend_from_slice(&args[body_start..]);
+        let body_end = self.tier0_root_vals.len();
+        let mut result = if body_rv == body_end {
+            self.multiple_values.clear();
+            self.multiple_values_zero = false;
+            Ok(Value::NIL)
+        } else {
+            Ok(Value::NIL)
+        };
+        for idx in body_rv..body_end {
+            let expr = self.tier0_root_vals[idx];
+            match self.eval(expr, env) {
+                Ok(v) => result = Ok(v),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.tier0_root_vals.truncate(body_rv);
         if self.debug_flags != 0
             && !self.debug_unwinding
             && let Err(ControlSignal::Condition(rep)) = result
@@ -6764,13 +6831,21 @@ impl Vm {
         destructuring: bool,
         omitted_default: Value,
     ) -> Result<ParamPattern, ControlSignal> {
-        if let Some(s) = pat_form.as_symbol_raw() {
+        if pat_form.is_nil() {
+            if destructuring {
+                Ok(ParamPattern::Destructure(Box::default()))
+            } else {
+                Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "NIL cannot be used as a lambda parameter",
+                    pat_form,
+                ))
+            }
+        } else if let Some(s) = pat_form.as_symbol_raw() {
             Ok(ParamPattern::Symbol(SymbolId(s)))
         } else if pat_form.is_cons() && destructuring {
             let sub_ll = self.parse_lambda_list_with_default(pat_form, true, omitted_default)?;
             Ok(ParamPattern::Destructure(Box::new(sub_ll)))
-        } else if pat_form.is_nil() && destructuring {
-            Ok(ParamPattern::Destructure(Box::default()))
         } else {
             Err(self.make_error("PROGRAM-ERROR", "Invalid parameter pattern", pat_form))
         }
@@ -6816,6 +6891,7 @@ impl Vm {
             return Ok(LambdaList::default());
         }
         let mut whole = None;
+        let mut whole_pattern: Option<ParamPattern> = None;
         let mut environment = None;
         let mut required = Vec::new();
         let mut optional = Vec::new();
@@ -6854,14 +6930,11 @@ impl Vm {
                         };
                         let w_val = self.heap.conses.car(ncid);
                         cur = self.heap.conses.cdr(ncid);
-                        let Some(w_raw) = w_val.as_symbol_raw() else {
-                            return Err(self.make_error(
-                                "PROGRAM-ERROR",
-                                "&WHOLE target must be a symbol",
-                                w_val,
-                            ));
-                        };
-                        whole = Some(SymbolId(w_raw));
+                        let w_pat = self.parse_param_pattern(w_val, true, omitted_default)?;
+                        match w_pat {
+                            ParamPattern::Symbol(w_sym) => whole = Some(w_sym),
+                            other @ ParamPattern::Destructure(_) => whole_pattern = Some(other),
+                        }
                         continue;
                     }
                     "&ENVIRONMENT" if destructuring => {
@@ -7113,6 +7186,7 @@ impl Vm {
 
         Ok(LambdaList {
             whole,
+            whole_pattern,
             environment,
             required,
             optional,
@@ -7326,7 +7400,7 @@ impl Vm {
         if let Some(&doc_val) = parts.get(2)
             && let Some(doc_str) = self.heap.get_str(doc_val)
         {
-            self.docstrings.insert((1, sym.0), doc_str);
+            self.docstrings.insert((0, sym.0), doc_str);
         }
         Ok(parts[0])
     }
@@ -7459,9 +7533,20 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "BLOCK name must be a symbol", form));
         };
         let block_name = SymbolId(sym_raw);
-        match self.eval_body(&args[1..], env) {
+        let block_id = self.next_block_id;
+        self.next_block_id += 1;
+        env.push_block(block_name, block_id);
+        self.active_lexical_blocks.push(block_id);
+        let res = self.eval_body(&args[1..], env);
+        self.active_lexical_blocks.pop();
+        env.pop_block();
+        match res {
             Ok(v) => Ok(v),
-            Err(ControlSignal::ReturnFrom { name, value }) if name == block_name => Ok(value),
+            Err(ControlSignal::ReturnFromLexical {
+                block_id: id,
+                value,
+                ..
+            }) if id == block_id => Ok(value),
             Err(other) => Err(other),
         }
     }
@@ -7490,13 +7575,30 @@ impl Vm {
                 form,
             ));
         };
+        let block_name = SymbolId(sym_raw);
         let value = if args.len() == 2 {
             self.eval(args[1], env)?
         } else {
             Value::NIL
         };
+        if let Some(block_id) = env.lookup_block(block_name)
+            && block_id != 0
+        {
+            if !self.active_lexical_blocks.contains(&block_id) {
+                return Err(self.make_error(
+                    "CONTROL-ERROR",
+                    "Attempt to RETURN-FROM an exited BLOCK",
+                    args[0],
+                ));
+            }
+            return Err(ControlSignal::ReturnFromLexical {
+                name: block_name,
+                block_id,
+                value,
+            });
+        }
         Err(ControlSignal::ReturnFrom {
-            name: SymbolId(sym_raw),
+            name: block_name,
             value,
         })
     }
@@ -7576,6 +7678,44 @@ impl Vm {
     }
 
     #[inline(never)]
+    fn eval_return_special(
+        &mut self,
+        tail: Value,
+        env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<Value, ControlSignal> {
+        let args = self
+            .heap
+            .list_to_vec(tail)
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+        let val = if let Some(&expr) = args.first() {
+            self.eval(expr, env)?
+        } else {
+            Value::NIL
+        };
+        if let Some(block_id) = env.lookup_block(SymbolId(0))
+            && block_id != 0
+        {
+            if !self.active_lexical_blocks.contains(&block_id) {
+                return Err(self.make_error(
+                    "CONTROL-ERROR",
+                    "Attempt to RETURN from an exited BLOCK NIL",
+                    form,
+                ));
+            }
+            return Err(ControlSignal::ReturnFromLexical {
+                name: SymbolId(0),
+                block_id,
+                value: val,
+            });
+        }
+        Err(ControlSignal::ReturnFrom {
+            name: SymbolId(0),
+            value: val,
+        })
+    }
+
+    #[inline(never)]
     fn eval_go(&mut self, tail: Value, form: Value) -> Result<Value, ControlSignal> {
         let args = self
             .heap
@@ -7584,7 +7724,7 @@ impl Vm {
         if args.len() != 1 {
             return Err(self.make_error("PROGRAM-ERROR", "GO requires 1 tag", form));
         }
-        if !self.active_go_tags.contains(&args[0]) {
+        if !self.active_go_tags.iter().any(|&t| self.values_eql(t, args[0])) {
             return Err(self.make_error(
                 "CONTROL-ERROR",
                 "Attempt to GO to a nonexistent tag",
@@ -7703,8 +7843,10 @@ impl Vm {
         }
         let first = self.eval(args[0], env)?;
         let saved_mv = self.multiple_values.clone();
+        let saved_mv_zero = self.multiple_values_zero;
         let _ = self.eval_body(&args[1..], env)?;
         self.multiple_values = saved_mv;
+        self.multiple_values_zero = saved_mv_zero;
         Ok(first)
     }
 
@@ -11721,18 +11863,98 @@ impl Vm {
             return Ok((dummies, vals, vec![store_var], writer, reader));
         }
 
-        if self.heap.symbols.get(op_sym).is_macro {
+        if op_name == "SUBSEQ" && (p_items.len() == 3 || p_items.len() == 4) {
+            let g_seq = self.gensym_val("SEQ");
+            let g_start = self.gensym_val("START");
+            let mut dummies = vec![g_seq, g_start];
+            let mut vals = vec![p_items[1], p_items[2]];
+            let mut subseq_args = vec![p_items[0], g_seq, g_start];
+            let replace_sym = self.heap.symbols.intern_cl("REPLACE");
+            let start1_kw = self.heap.symbols.intern(":START1");
+            let store_var = self.gensym_val("NEW");
+            let mut rep_args = vec![replace_sym, g_seq, store_var, start1_kw, g_start];
+            if let Some(&end_expr) = p_items.get(3) {
+                let g_end = self.gensym_val("END");
+                dummies.push(g_end);
+                vals.push(end_expr);
+                subseq_args.push(g_end);
+                let end1_kw = self.heap.symbols.intern(":END1");
+                rep_args.push(end1_kw);
+                rep_args.push(g_end);
+            }
+            let reader = self.heap.list(&subseq_args);
+            let rep_call = self.heap.list(&rep_args);
+            let progn_sym = self.heap.symbols.intern_cl("PROGN");
+            let writer = self.heap.list(&[progn_sym, rep_call, store_var]);
+            return Ok((dummies, vals, vec![store_var], writer, reader));
+        }
+
+        if op_name == "APPLY" && p_items.len() >= 3 {
+            let mut fn_name_sym: Option<SymbolId> = None;
+            if let Ok(fn_parts) = self.heap.list_to_vec(p_items[1])
+                && fn_parts.len() == 2
+                && fn_parts[0]
+                    .as_symbol_raw()
+                    .is_some_and(|s| matches!(self.heap.symbols.name(SymbolId(s)), "FUNCTION" | "QUOTE"))
+                && let Some(sr) = fn_parts[1].as_symbol_raw()
+            {
+                fn_name_sym = Some(SymbolId(sr));
+            }
+            if let Some(target_sym) = fn_name_sym {
+                let mut dummies = Vec::with_capacity(p_items.len() - 2);
+                let mut vals = Vec::with_capacity(p_items.len() - 2);
+                for &arg_expr in &p_items[2..] {
+                    dummies.push(self.gensym_val("ARG"));
+                    vals.push(arg_expr);
+                }
+                let store_var = self.gensym_val("NEW");
+                let apply_sym = p_items[0];
+                let fn_sym = self.heap.symbols.intern_cl("FUNCTION");
+                let setf_sym = self.heap.symbols.intern_cl("SETF");
+                let setf_fn_name = self.heap.list(&[setf_sym, Value::from_symbol_raw(target_sym.0)]);
+                let setf_fn_form = self.heap.list(&[fn_sym, setf_fn_name]);
+                let mut reader_args = vec![apply_sym, p_items[1]];
+                reader_args.extend_from_slice(&dummies);
+                let reader = self.heap.list(&reader_args);
+                let mut writer_args = vec![apply_sym, setf_fn_form, store_var];
+                writer_args.extend_from_slice(&dummies);
+                let writer = self.heap.list(&writer_args);
+                return Ok((dummies, vals, vec![store_var], writer, reader));
+            }
+        }
+
+        if self.heap.symbols.get(op_sym).is_macro || env.lookup_local_macro(op_sym).is_some() {
             let (expanded, did) = self.macroexpand_1_step(place, env)?;
             if did {
                 return self.get_setf_expansion_parts(expanded, env);
             }
         }
 
-        Err(self.make_error(
-            "PROGRAM-ERROR",
-            &format!("Unsupported SETF place: {op_name}"),
-            place,
-        ))
+        // Default ANSI CL SETF expansion for (fn arg1 ...):
+        // writer = (FUNCALL #'(SETF fn) new-val g1 ...)
+        let mut dummies = Vec::with_capacity(p_items.len().saturating_sub(1));
+        let mut vals = Vec::with_capacity(p_items.len().saturating_sub(1));
+        for &arg_expr in &p_items[1..] {
+            dummies.push(self.gensym_val("ARG"));
+            vals.push(arg_expr);
+        }
+        let store_var = self.gensym_val("NEW");
+        let mut reader_args = Vec::with_capacity(1 + dummies.len());
+        reader_args.push(p_items[0]);
+        reader_args.extend_from_slice(&dummies);
+        let reader = self.heap.list(&reader_args);
+        let funcall_sym = self.heap.symbols.intern_cl("FUNCALL");
+        let fn_sym = self.heap.symbols.intern_cl("FUNCTION");
+        let setf_sym = self.heap.symbols.intern_cl("SETF");
+        let setf_fn_name = self.heap.list(&[setf_sym, p_items[0]]);
+        let setf_fn_form = self.heap.list(&[fn_sym, setf_fn_name]);
+        let mut writer_args = Vec::with_capacity(3 + dummies.len());
+        writer_args.push(funcall_sym);
+        writer_args.push(setf_fn_form);
+        writer_args.push(store_var);
+        writer_args.extend_from_slice(&dummies);
+        let writer = self.heap.list(&writer_args);
+        Ok((dummies, vals, vec![store_var], writer, reader))
     }
 
     fn eval_setf_expansion_write<F>(
@@ -12075,6 +12297,22 @@ impl Vm {
                 self.heap.symbols.get_mut(sym).plist = new_plist;
                 self.multiple_values.clear();
                 Ok(new_val)
+            }
+            "APPLY" => {
+                if p_items.len() < 3 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "APPLY SETF place requires at least 2 arguments",
+                        place,
+                    ));
+                }
+                let mut stored_val = Value::NIL;
+                self.eval_setf_expansion_write(place, env, |vm, sub_env, _reader| {
+                    let new_val = vm.eval(val_expr, sub_env)?;
+                    stored_val = new_val;
+                    Ok(vec![new_val])
+                })?;
+                Ok(stored_val)
             }
             "LDB" | "MASK-FIELD" => {
                 if p_items.len() != 3 {
@@ -12455,7 +12693,9 @@ impl Vm {
                     let new_val = self.eval(val_expr, env)?;
                     self.write_instance_slot(inst, slot_sym, new_val, place)?;
                     Ok(new_val)
-                } else if self.heap.symbols.get(op_sym).is_macro {
+                } else if self.heap.symbols.get(op_sym).is_macro
+                    || env.lookup_local_macro(op_sym).is_some()
+                {
                     let (expanded, did) = self.macroexpand_1_step(place, env)?;
                     if did {
                         return self.eval_setf_pair(expanded, val_expr, env);
@@ -12492,6 +12732,19 @@ impl Vm {
         let mut last = Value::NIL;
         for pair in args.as_chunks::<2>().0 {
             last = self.eval_setf_pair(pair[0], pair[1], env)?;
+        }
+        if args.len() >= 2 {
+            let last_place = args[args.len() - 2];
+            let is_values_place = self
+                .heap
+                .list_to_vec(last_place)
+                .ok()
+                .and_then(|p| p.first().and_then(|v| v.as_symbol_raw()))
+                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "VALUES");
+            if !is_values_place {
+                self.multiple_values.clear();
+                self.multiple_values_zero = false;
+            }
         }
         Ok(last)
     }
@@ -15742,6 +15995,7 @@ impl Vm {
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
         let target = self.eval(args[0], env)?;
+        let mut expected_types = Vec::new();
         for &clause in &args[1..] {
             let parts = self
                 .heap
@@ -15750,6 +16004,7 @@ impl Vm {
             if parts.is_empty() {
                 continue;
             }
+            expected_types.push(parts[0]);
             let matched = if let Some(ty_raw) = parts[0].as_symbol_raw()
                 && matches!(self.heap.symbols.name(SymbolId(ty_raw)), "T" | "OTHERWISE")
             {
@@ -15762,10 +16017,14 @@ impl Vm {
             }
         }
         if exhaustive {
-            return Err(self.make_error(
-                "TYPE-ERROR",
-                &format!("{} fell through ETYPECASE", self.heap.prin1(target)),
+            let or_sym = self.heap.symbols.intern_cl("OR");
+            let mut or_vec = vec![or_sym];
+            or_vec.extend_from_slice(&expected_types);
+            let exp_ty = self.heap.list(&or_vec);
+            return Err(self.make_type_error_with_expected(
                 target,
+                exp_ty,
+                &format!("{} fell through ETYPECASE", self.heap.prin1(target)),
             ));
         }
         Ok(Value::NIL)
@@ -17630,6 +17889,8 @@ impl Vm {
         };
         let saved_vars_len = env.vars.len();
         let saved_specials_len = env.local_specials.len();
+        let saved_blocks_len = env.blocks_len();
+        env.push_block(SymbolId(0), 0);
         let body_forms = self
             .heap
             .list_to_vec(body)
@@ -17658,11 +17919,13 @@ impl Vm {
             match self.eval_tagbody(tagbody_tail, env, form) {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                    env.truncate_blocks(saved_blocks_len);
                     env.local_specials.truncate(saved_specials_len);
                     env.vars.truncate(saved_vars_len);
                     return Ok(value);
                 }
                 Err(other) => {
+                    env.truncate_blocks(saved_blocks_len);
                     env.local_specials.truncate(saved_specials_len);
                     env.vars.truncate(saved_vars_len);
                     return Err(other);
@@ -17679,6 +17942,7 @@ impl Vm {
         } else {
             Ok(Value::NIL)
         };
+        env.truncate_blocks(saved_blocks_len);
         env.local_specials.truncate(saved_specials_len);
         env.vars.truncate(saved_vars_len);
         res
@@ -18064,6 +18328,7 @@ impl Vm {
         }
 
         let mut loop_env = env.clone();
+        loop_env.push_block(SymbolId(0), 0);
         let mut dynamic_restores = Vec::new();
         let bound_syms: Vec<SymbolId> = specs.iter().map(|&(s, _, _)| s).collect();
         if is_star {
@@ -19289,6 +19554,15 @@ impl Vm {
                 call_env,
                 dynamic_restores,
             );
+        }
+        if let Some(w_pat) = params.whole_pattern.clone() {
+            self.bind_pattern(
+                &w_pat,
+                whole_override.unwrap_or(datum),
+                call_env,
+                dynamic_restores,
+                site,
+            )?;
         }
         if let Some(e_sym) = params.environment {
             self.bind_param(e_sym, Value::NIL, call_env, dynamic_restores);
@@ -26463,6 +26737,64 @@ impl Vm {
             let f_val = if failure_p { Value::T } else { Value::NIL };
             vm.multiple_values = vec![out_val, w_val, f_val];
             Ok(out_val)
+        });
+        self.def_builtin_in_pkg("RUCL", "%TYPECASE-ERROR", |vm, args| {
+            let datum = args.first().copied().unwrap_or(Value::NIL);
+            let exp_ty = args.get(1).copied().unwrap_or(Value::NIL);
+            Err(vm.make_type_error_with_expected(
+                datum,
+                exp_ty,
+                &format!("{} fell through ETYPECASE", vm.heap.prin1(datum)),
+            ))
+        });
+        self.def_builtin_in_pkg("RUCL", "%SET-AREF", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "(SETF AREF) requires new-val and array",
+                    Value::NIL,
+                ));
+            }
+            let new_val = args[0];
+            let arr = args[1];
+            let subs = &args[2..];
+            let rm_idx = if let Some(dims) = vm.heap.vector_dimensions(arr) {
+                if subs.len() != dims.len() {
+                    return Err(vm.make_error(
+                        "ERROR",
+                        "Wrong number of subscripts in (SETF AREF)",
+                        arr,
+                    ));
+                }
+                let mut idx = 0usize;
+                for (&s_val, &dim) in subs.iter().zip(dims.iter()) {
+                    let s = vm.heap.get_int(s_val).ok_or_else(|| {
+                        vm.make_error("TYPE-ERROR", "Array subscript must be integer", s_val)
+                    })?;
+                    if s < 0 || (s as usize) >= dim {
+                        return Err(vm.make_error("ERROR", "Array subscript out of bounds", s_val));
+                    }
+                    idx = idx * dim + (s as usize);
+                }
+                idx
+            } else {
+                if subs.len() != 1 {
+                    return Err(vm.make_error(
+                        "ERROR",
+                        "Expected 1 subscript for 1-D vector in (SETF AREF)",
+                        arr,
+                    ));
+                }
+                let s = vm.heap.get_int(subs[0]).ok_or_else(|| {
+                    vm.make_error("TYPE-ERROR", "Array subscript must be integer", subs[0])
+                })?;
+                if s < 0 {
+                    return Err(vm.make_error("ERROR", "Negative array subscript", subs[0]));
+                }
+                s as usize
+            };
+            vm.write_array_elem(arr, rm_idx, new_val, arr)?;
+            Ok(new_val)
         });
         self.def_builtin_in_pkg("RUCL", "LAST-COMPILE-WARNINGS", |vm, _args| {
             let items: Vec<Value> = vm
