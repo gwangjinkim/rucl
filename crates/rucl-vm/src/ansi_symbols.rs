@@ -3167,9 +3167,18 @@ impl Vm {
             let Some(sr) = args[0].as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "SYMBOL-FUNCTION expects SYMBOL", args[0]));
             };
-            let f = vm.heap.symbols.get(SymbolId(sr)).function;
+            let sym = SymbolId(sr);
+            let entry = vm.heap.symbols.get(sym);
+            let f = entry.function;
             if f == Value::UNBOUND {
-                Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", args[0]))
+                if vm.is_builtin_cl_macro(sym)
+                    || (entry.package == vm.heap.symbols.cl_pkg
+                        && is_ansi_special_operator_name(&entry.name))
+                {
+                    Ok(vm.builtin_macro_stub)
+                } else {
+                    Err(vm.make_error("UNDEFINED-FUNCTION", "Undefined function", args[0]))
+                }
             } else {
                 Ok(f)
             }
@@ -7891,6 +7900,43 @@ impl Vm {
                            (setf ,keyplace ,new-val)
                            (setq ,val ,new-val)
                            (go ,retry))))))))
+
+            (defmacro ctypecase (keyplace &rest clauses)
+              (let ((blk (gensym "CTYPECASE-BLK"))
+                    (retry (gensym "CTYPECASE-RETRY"))
+                    (val (gensym "CTYPECASE-VAL"))
+                    (new-val (gensym "CTYPECASE-NEW"))
+                    (all-types nil)
+                    (cond-clauses nil))
+                (dolist (clause clauses)
+                  (let ((ty (car clause))
+                        (body (cdr clause)))
+                    (push ty all-types)
+                    (push `((typep ,val ',ty) (return-from ,blk (progn ,@body))) cond-clauses)))
+                (setq all-types (nreverse all-types))
+                (setq cond-clauses (nreverse cond-clauses))
+                `(block ,blk
+                   (let ((,val ,keyplace))
+                     (tagbody
+                       ,retry
+                       (cond ,@cond-clauses)
+                       (restart-case
+                           (error 'type-error
+                                  :datum ,val
+                                  :expected-type '(or ,@all-types))
+                         (store-value (,new-val)
+                           :report (lambda (s)
+                                     (format s "Supply a new value for ~S" ',keyplace))
+                           (setf ,keyplace ,new-val)
+                           (setq ,val ,new-val)
+                           (go ,retry))))))))
+
+            (defun (setf aref) (new-val array &rest subscripts)
+              (apply #'rucl::%set-aref new-val array subscripts))
+            (defun (setf bit) (new-val bit-array &rest subscripts)
+              (apply #'rucl::%set-aref new-val bit-array subscripts))
+            (defun (setf sbit) (new-val bit-array &rest subscripts)
+              (apply #'rucl::%set-aref new-val bit-array subscripts))
 
             (defun rationalize (x) (rational x))
 

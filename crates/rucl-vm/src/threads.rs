@@ -466,6 +466,7 @@ impl Vm {
     ) -> LambdaList {
         LambdaList {
             whole: ll.whole.as_ref().map(|s| self.import_symbol_with_map(s, uninterned)),
+            whole_pattern: None,
             environment: ll
                 .environment
                 .as_ref()

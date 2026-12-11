@@ -1017,7 +1017,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CASE" => CompileOp::Case { exhaustive: false },
         "ECASE" => CompileOp::Case { exhaustive: true },
         "TYPECASE" => CompileOp::Typecase { exhaustive: false },
-        "ETYPECASE" | "CTYPECASE" => CompileOp::Typecase { exhaustive: true },
+        "ETYPECASE" => CompileOp::Typecase { exhaustive: true },
         "AND" => CompileOp::And,
         "OR" => CompileOp::Or,
         "PROG1" => CompileOp::Prog1,
@@ -3469,8 +3469,18 @@ impl Vm {
                 || op_name == "GETF"
                 || op_name == "LDB"
                 || op_name == "MASK-FIELD"
+                || op_name == "APPLY"
             {
                 return Ok(PlacePlan::SetfExpander(cur));
+            }
+            if macro_env.lookup_local_macro(op_sym).is_some()
+                || self.heap.symbols.get(op_sym).is_macro
+            {
+                let (expanded, did) = self.macroexpand_1_step(cur, macro_env)?;
+                if did {
+                    cur = expanded;
+                    continue;
+                }
             }
             match op_name.as_str() {
                 "CAR" | "FIRST" if p_items.len() == 2 => {
@@ -4914,6 +4924,7 @@ impl Vm {
                         let key_slot = saved_depth;
                         let mut end_jumps = Vec::new();
                         let mut matched_unconditional = false;
+                        let mut expected_types = Vec::new();
                         for &clause in &items[2..] {
                             let parts = self
                                 .heap
@@ -4923,6 +4934,7 @@ impl Vm {
                                 continue;
                             }
                             let ty_spec = parts[0];
+                            expected_types.push(ty_spec);
                             let is_otherwise = ty_spec.as_symbol_raw().is_some_and(|s| {
                                 matches!(self.heap.symbols.name(SymbolId(s)), "OTHERWISE" | "T")
                             });
@@ -4948,7 +4960,20 @@ impl Vm {
                         }
                         if !matched_unconditional {
                             if exhaustive {
-                                chunk.emit(Op::RaiseTypeError);
+                                let or_sym = self.heap.symbols.intern_cl("OR");
+                                let mut or_vec = vec![or_sym];
+                                or_vec.extend_from_slice(&expected_types);
+                                let exp_ty = self.heap.list(&or_vec);
+                                let ec = chunk.add_const(exp_ty);
+                                chunk.emit(Op::Const(ec));
+                                let err_sym = self.heap.symbols.intern_in(
+                                    self.heap.symbols.find_package("RUCL").unwrap(),
+                                    "%TYPECASE-ERROR",
+                                );
+                                chunk.emit(Op::CallGlobal {
+                                    sym: err_sym,
+                                    argc: 2,
+                                });
                             } else {
                                 chunk.emit(Op::Pop);
                                 chunk.emit(Op::Nil);
@@ -4985,6 +5010,16 @@ impl Vm {
                                     macro_env,
                                     form,
                                 )?;
+                            }
+                            let last_place = items[items.len() - 2];
+                            let is_values_place = self
+                                .heap
+                                .list_to_vec(last_place)
+                                .ok()
+                                .and_then(|p| p.first().and_then(|v| v.as_symbol_raw()))
+                                .is_some_and(|sr| self.heap.symbols.name(SymbolId(sr)) == "VALUES");
+                            if !is_values_place {
+                                chunk.emit(Op::ClearMV);
                             }
                         }
                     }
@@ -5595,6 +5630,8 @@ impl Vm {
                             scope.stack_depth += 1;
                             chunk.emit(Op::TrimLocals(saved_depth));
                             scope.stack_depth = saved_depth + 1;
+                        } else {
+                            chunk.emit(Op::ClearMV);
                         }
                     }
                     CompileOp::MultipleValueProg1 => {
@@ -5747,28 +5784,7 @@ impl Vm {
                         self.compile_with_input_from_string(&items, chunk, scope, macro_env, form)?;
                     }
                     CompileOp::Block => {
-                        let block_sym = SymbolId(items[1].as_symbol_raw().unwrap_or(0));
-                        let saved_depth = scope.stack_depth;
-                        let saved_dyn = scope.dyn_depth;
-                        let start_pc = chunk.code.len() as u32;
-                        scope
-                            .blocks
-                            .push((block_sym, Vec::new(), saved_depth, saved_dyn));
-                        self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
-                        let (_, exit_jumps, _, _) = scope.blocks.pop().unwrap();
-                        let end_pc = chunk.code.len() as u32;
-                        for jmp_idx in exit_jumps {
-                            chunk.code[jmp_idx] = Op::Jump(end_pc);
-                        }
-                        chunk.block_exits.push(BlockExit {
-                            sym: block_sym,
-                            start_pc,
-                            end_pc,
-                            exit_pc: end_pc,
-                            stack_depth: saved_depth,
-                            dyn_depth: saved_dyn,
-                        });
-                        scope.stack_depth = saved_depth + 1;
+                        self.compile_block(&items, chunk, scope, macro_env, form)?;
                     }
                     CompileOp::Return => {
                         let val_expr = items.get(1).copied();
@@ -5798,9 +5814,13 @@ impl Vm {
                         let saved_depth = scope.stack_depth;
                         let tag_val = items[1];
                         let cur_dyn = scope.dyn_depth;
-                        if let Some((_, target_pc_opt, pending, depth, target_dyn)) =
-                            scope.tagbody_tags.iter_mut().rev().find(|t| t.0 == tag_val)
+                        if let Some(pos) = scope
+                            .tagbody_tags
+                            .iter()
+                            .rposition(|t| self.values_eql(t.0, tag_val))
                         {
+                            let (_, target_pc_opt, pending, depth, target_dyn) =
+                                &mut scope.tagbody_tags[pos];
                             let d = *depth;
                             let tdyn = *target_dyn;
                             Self::emit_unwind_dynamic(cur_dyn, tdyn, chunk);
@@ -6940,6 +6960,51 @@ impl Vm {
         Ok(true)
     }
 
+    #[inline(never)]
+    fn compile_block(
+        &mut self,
+        items: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+        form: Value,
+    ) -> Result<(), ControlSignal> {
+        let block_sym = SymbolId(items[1].as_symbol_raw().unwrap_or(0));
+        if block_sym.0 != 0
+            && (scope.has_outer_block(block_sym)
+                || (scope.blocks.iter().any(|b| b.0 == block_sym)
+                    && !chunk.closure_protos.is_empty()))
+        {
+            return Err(self.make_error(
+                "COMPILE-BAILOUT",
+                "Shadowed lexical BLOCK uses AST block ID",
+                form,
+            ));
+        }
+        let saved_depth = scope.stack_depth;
+        let saved_dyn = scope.dyn_depth;
+        let start_pc = chunk.code.len() as u32;
+        scope
+            .blocks
+            .push((block_sym, Vec::new(), saved_depth, saved_dyn));
+        self.compile_sequence(&items[2..], chunk, scope, macro_env)?;
+        let (_, exit_jumps, _, _) = scope.blocks.pop().unwrap();
+        let end_pc = chunk.code.len() as u32;
+        for jmp_idx in exit_jumps {
+            chunk.code[jmp_idx] = Op::Jump(end_pc);
+        }
+        chunk.block_exits.push(BlockExit {
+            sym: block_sym,
+            start_pc,
+            end_pc,
+            exit_pc: end_pc,
+            stack_depth: saved_depth,
+            dyn_depth: saved_dyn,
+        });
+        scope.stack_depth = saved_depth + 1;
+        Ok(())
+    }
+
     fn compile_return_from_sym(
         &mut self,
         block_sym: SymbolId,
@@ -7798,7 +7863,7 @@ impl Vm {
         pattern: &LambdaList,
         src_sym: Value,
         bindings: &mut Vec<Value>,
-    ) {
+    ) -> Result<(), ControlSignal> {
         let car_sym = self.heap.symbols.intern_cl("CAR");
         let cdr_sym = self.heap.symbols.intern_cl("CDR");
         let if_sym = self.heap.symbols.intern_cl("IF");
@@ -7817,21 +7882,38 @@ impl Vm {
         let g_cur = self.gensym_val("DB-CUR");
         bindings.push(self.heap.list(&[g_cur, src_sym]));
 
-        let bind_pat =
-            |vm: &mut Self, p: &ParamPattern, val_expr: Value, b: &mut Vec<Value>| match p {
+        let bind_pat = |vm: &mut Self,
+                        p: &ParamPattern,
+                        val_expr: Value,
+                        b: &mut Vec<Value>|
+         -> Result<(), ControlSignal> {
+            match p {
                 ParamPattern::Symbol(s) => {
                     b.push(vm.heap.list(&[Value::from_symbol_raw(s.0), val_expr]));
                 }
                 ParamPattern::Destructure(sub) => {
+                    if sub.is_empty() {
+                        return Err(vm.make_error(
+                            "COMPILE-BAILOUT",
+                            "Empty destructuring pattern checks NIL at runtime",
+                            Value::NIL,
+                        ));
+                    }
                     let g_sub = vm.gensym_val("DB-SUB");
                     b.push(vm.heap.list(&[g_sub, val_expr]));
-                    vm.append_destructure_bindings(sub, g_sub, b);
+                    vm.append_destructure_bindings(sub, g_sub, b)?;
                 }
-            };
+            }
+            Ok(())
+        };
+
+        if let Some(whole_pat) = pattern.whole_pattern.clone() {
+            bind_pat(self, &whole_pat, src_sym, bindings)?;
+        }
 
         for req in &pattern.required {
             let head_expr = self.heap.list(&[car_sym, g_cur]);
-            bind_pat(self, req, head_expr, bindings);
+            bind_pat(self, req, head_expr, bindings)?;
             let tail_expr = self.heap.list(&[cdr_sym, g_cur]);
             let next_cur = self.gensym_val("DB-CUR");
             bindings.push(self.heap.list(&[next_cur, tail_expr]));
@@ -7849,7 +7931,7 @@ impl Vm {
             bindings.push(self.heap.list(&[g_sup, sup_expr]));
             let car_cur = self.heap.list(&[car_sym, g_cur]);
             let val_expr = self.heap.list(&[if_sym, g_sup, car_cur, opt.default]);
-            bind_pat(self, &opt.pattern, val_expr, bindings);
+            bind_pat(self, &opt.pattern, val_expr, bindings)?;
             if let Some(sp_sym) = opt.supplied_p {
                 bindings.push(self.heap.list(&[Value::from_symbol_raw(sp_sym.0), g_sup]));
             }
@@ -7859,7 +7941,7 @@ impl Vm {
         }
 
         if let Some(rest_pat) = &pattern.rest {
-            bind_pat(self, rest_pat, g_cur, bindings);
+            bind_pat(self, rest_pat, g_cur, bindings)?;
         }
 
         if !pattern.keys.is_empty() {
@@ -7875,7 +7957,7 @@ impl Vm {
                 let sup_expr = self.heap.list(&[not_sym, eq_miss]);
                 bindings.push(self.heap.list(&[g_sup, sup_expr]));
                 let val_expr = self.heap.list(&[if_sym, g_sup, g_got, kp.default]);
-                bind_pat(self, &kp.pattern, val_expr, bindings);
+                bind_pat(self, &kp.pattern, val_expr, bindings)?;
                 if let Some(sp_sym) = kp.supplied_p {
                     bindings.push(self.heap.list(&[Value::from_symbol_raw(sp_sym.0), g_sup]));
                 }
@@ -7888,6 +7970,7 @@ impl Vm {
                     .list(&[Value::from_symbol_raw(aux_sym.0), init_expr]),
             );
         }
+        Ok(())
     }
 
     fn compile_destructuring_bind(
@@ -7909,7 +7992,7 @@ impl Vm {
         let g_root = self.gensym_val("DB-ROOT");
         let let_star_sym = self.heap.symbols.intern_cl("LET*");
         let mut bindings = vec![self.heap.list(&[g_root, items[2]])];
-        self.append_destructure_bindings(&pattern, g_root, &mut bindings);
+        self.append_destructure_bindings(&pattern, g_root, &mut bindings)?;
         let bind_list = self.heap.list(&bindings);
         let mut parts = Vec::with_capacity(items.len());
         parts.push(let_star_sym);
@@ -8229,16 +8312,21 @@ impl Vm {
         let cur_depth = scope.stack_depth;
         let cur_dyn = scope.dyn_depth;
         for &item in stmts {
-            if item.is_symbol() || item.is_fixnum() {
+            if item.is_symbol() || self.heap.is_integer(item) {
                 scope
                     .tagbody_tags
                     .push((item, None, Vec::new(), cur_depth, cur_dyn));
             }
         }
         for &item in stmts {
-            if item.is_symbol() || item.is_fixnum() {
+            if item.is_symbol() || self.heap.is_integer(item) {
                 let label_pc = chunk.code.len() as u32;
-                if let Some(entry) = scope.tagbody_tags.iter_mut().rev().find(|t| t.0 == item) {
+                if let Some(entry) = scope
+                    .tagbody_tags
+                    .iter_mut()
+                    .rev()
+                    .find(|t| self.values_eql(t.0, item))
+                {
                     entry.1 = Some(label_pc);
                     for pending_jmp in entry.2.drain(..) {
                         chunk.code[pending_jmp] = Op::Jump(label_pc);
@@ -12324,7 +12412,10 @@ impl Vm {
                 }
                 Op::PushMV => {
                     let primary = stack.pop().unwrap_or(Value::NIL);
-                    let mv_list = if self.multiple_values.is_empty() {
+                    let mv_list = if self.multiple_values_zero {
+                        self.multiple_values_zero = false;
+                        Value::T
+                    } else if self.multiple_values.is_empty() {
                         Value::NIL
                     } else {
                         let mvs = std::mem::take(&mut self.multiple_values);
@@ -12336,10 +12427,15 @@ impl Vm {
                 Op::PopMV => {
                     let primary = stack.pop().unwrap_or(Value::NIL);
                     let mv_list = stack.pop().unwrap_or(Value::NIL);
-                    if mv_list.is_nil() {
+                    if mv_list == Value::T {
                         self.multiple_values.clear();
+                        self.multiple_values_zero = true;
+                    } else if mv_list.is_nil() {
+                        self.multiple_values.clear();
+                        self.multiple_values_zero = false;
                     } else {
                         self.multiple_values = self.heap.list_to_vec(mv_list).unwrap_or_default();
+                        self.multiple_values_zero = false;
                     }
                     stack.push(primary);
                 }
@@ -15101,7 +15197,57 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
         let code = chunk.code.clone();
         while i < len {
             let new_pc = out.len() as u32;
-            let action = if i + 5 <= len && no_mid_targets(&is_target, i, 5) {
+            let action = if i + 6 <= len && no_mid_targets(&is_target, i, 6) {
+                match &code[i..i + 6] {
+                    [
+                        Op::GetLocal(dst),
+                        Op::GetLocal(rhs),
+                        Op::Add2,
+                        Op::SetLocal(dst2),
+                        Op::ClearMV,
+                        Op::Pop,
+                    ] if dst == dst2 => Some(PeepholeAction::Emit(
+                        Op::AddAssignLocal {
+                            dst: *dst,
+                            rhs: *rhs,
+                        },
+                        6,
+                    )),
+                    [
+                        Op::GetLocal(dst),
+                        Op::Const(c),
+                        Op::Add2,
+                        Op::SetLocal(dst2),
+                        Op::ClearMV,
+                        Op::Pop,
+                    ] if dst == dst2 => Some(PeepholeAction::Emit(
+                        Op::AddConstAssignLocal {
+                            dst: *dst,
+                            const_idx: *c,
+                        },
+                        6,
+                    )),
+                    [
+                        Op::GetLocal(dst),
+                        Op::Const(c),
+                        Op::Sub2,
+                        Op::SetLocal(dst2),
+                        Op::ClearMV,
+                        Op::Pop,
+                    ] if dst == dst2 => Some(PeepholeAction::Emit(
+                        Op::SubConstAssignLocal {
+                            dst: *dst,
+                            const_idx: *c,
+                        },
+                        6,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                if i + 5 <= len && no_mid_targets(&is_target, i, 5) {
                 match &code[i..i + 5] {
                     [
                         Op::GetLocal(dst),
@@ -15147,6 +15293,7 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
             } else {
                 None
             }
+            })
             .or_else(|| {
                 if i + 4 <= len && no_mid_targets(&is_target, i, 4) {
                     match &code[i..i + 4] {
