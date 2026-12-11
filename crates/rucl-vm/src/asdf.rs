@@ -366,6 +366,12 @@ impl Vm {
         let saved_asdf_dir = self.asdf_current_dir.clone();
 
         let cl_pkg = self.heap.symbols.cl_pkg;
+        let rt_sym = self
+            .heap
+            .symbols
+            .find_symbol_with_status(cl_pkg, "*READTABLE*")
+            .map(|(s, _)| s);
+        let saved_rt = rt_sym.map(|s| self.heap.symbols.get(s).value);
         let load_path_sym = self
             .heap
             .symbols
@@ -379,7 +385,10 @@ impl Vm {
         let saved_load_path = load_path_sym.map(|s| self.heap.symbols.get(s).value);
         let saved_load_true = load_true_sym.map(|s| self.heap.symbols.get(s).value);
 
-        let path_val = self.parse_pathname_str(&path.display().to_string());
+        let raw_path_val = self.parse_pathname_str(&path.display().to_string());
+        let path_val = self
+            .merge_pathnames_val(raw_path_val, None, None)
+            .unwrap_or(raw_path_val);
         let true_val = self.parse_pathname_str(&abs_path.display().to_string());
         if let Some(s) = load_path_sym {
             self.heap.symbols.get_mut(s).value = path_val;
@@ -413,6 +422,9 @@ impl Vm {
             self.heap.symbols.get_mut(s).value = v;
         }
         if let (Some(s), Some(v)) = (load_true_sym, saved_load_true) {
+            self.heap.symbols.get_mut(s).value = v;
+        }
+        if let (Some(s), Some(v)) = (rt_sym, saved_rt) {
             self.heap.symbols.get_mut(s).value = v;
         }
         self.heap.symbols.current_pkg = saved_pkg_id;

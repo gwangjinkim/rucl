@@ -2455,6 +2455,8 @@ fn compile_fasl_form(
     interner: &mut SymInterner,
     records: &mut Vec<FaslRecord>,
     compiled_bcs: &mut Vec<u32>,
+    saved_fns: &mut Vec<(SymbolId, Value)>,
+    saved_setf_fns: &mut Vec<(SymbolId, Option<Value>)>,
 ) -> Result<(), ControlSignal> {
     if let Ok(items) = vm.heap.list_to_vec(form)
         && !items.is_empty()
@@ -2466,7 +2468,15 @@ fn compile_fasl_form(
             match head_name.as_str() {
                 "PROGN" => {
                     for &sub in &items[1..] {
-                        compile_fasl_form(vm, sub, interner, records, compiled_bcs)?;
+                        compile_fasl_form(
+                            vm,
+                            sub,
+                            interner,
+                            records,
+                            compiled_bcs,
+                            saved_fns,
+                            saved_setf_fns,
+                        )?;
                     }
                     return Ok(());
                 }
@@ -2493,7 +2503,15 @@ fn compile_fasl_form(
                     }
                     if load_time {
                         for &sub in &items[2..] {
-                            compile_fasl_form(vm, sub, interner, records, compiled_bcs)?;
+                            compile_fasl_form(
+                                vm,
+                                sub,
+                                interner,
+                                records,
+                                compiled_bcs,
+                                saved_fns,
+                                saved_setf_fns,
+                            )?;
                         }
                     }
                     return Ok(());
@@ -2510,10 +2528,26 @@ fn compile_fasl_form(
                 }
                 "DEFUN" => {
                     let tail = vm.heap.cdr(form).unwrap_or(Value::NIL);
+                    if let Ok(name_val) = vm.heap.car(tail) {
+                        if let Some(nr) = name_val.as_symbol_raw() {
+                            let sym = SymbolId(nr);
+                            if !saved_fns.iter().any(|(s, _)| *s == sym) {
+                                saved_fns.push((sym, vm.heap.symbols.get(sym).function));
+                            }
+                        } else if let Some(base_sym) = vm.parse_setf_fn_name(name_val)
+                            && !saved_setf_fns.iter().any(|(s, _)| *s == base_sym)
+                        {
+                            saved_setf_fns
+                                .push((base_sym, vm.setf_functions.get(&base_sym).copied()));
+                        }
+                    }
                     let mut macro_env = crate::LexicalEnv::new();
                     let res = vm.eval_defun(tail, &mut macro_env, form)?;
                     if let Some(fn_raw) = res.as_symbol_raw() {
                         let fn_sym = SymbolId(fn_raw);
+                        if vm.compilation_unit_depth > 0 {
+                            vm.compilation_unit_defined_fns.insert(fn_sym);
+                        }
                         let fn_val = vm.heap.symbols.get(fn_sym).function;
                         let bc_opt = match fn_val.as_function() {
                             Some((2, bc_idx)) => Some(bc_idx),
@@ -2608,11 +2642,28 @@ pub fn compile_file_to_fasl(
     let prev_mode = vm.evaluator_mode();
     vm.set_evaluator_mode(EvaluatorMode::Compile);
 
+    let cl_pkg = vm.heap.symbols.cl_pkg;
+    let cf_path_sym = vm.heap.symbols.find_in(cl_pkg, "*COMPILE-FILE-PATHNAME*");
+    let cf_true_sym = vm.heap.symbols.find_in(cl_pkg, "*COMPILE-FILE-TRUENAME*");
+    let saved_cf_path = cf_path_sym.map(|s| vm.heap.symbols.get(s).value);
+    let saved_cf_true = cf_true_sym.map(|s| vm.heap.symbols.get(s).value);
+    let abs_input = std::fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
+    let raw_cf_path = vm.parse_pathname_str(&input_path.display().to_string());
+    let cf_path_val = vm.merge_pathnames_val(raw_cf_path, None, None).unwrap_or(raw_cf_path);
+    let cf_true_val = vm.parse_pathname_str(&abs_input.display().to_string());
+    if let Some(s) = cf_path_sym {
+        vm.heap.symbols.get_mut(s).value = cf_path_val;
+    }
+    if let Some(s) = cf_true_sym {
+        vm.heap.symbols.get_mut(s).value = cf_true_val;
+    }
+
     let mut interner = SymInterner::new();
     let mut records = Vec::new();
     let mut compiled_bcs = Vec::new();
-    let mut warnings_p = false;
-    let mut failure_p = false;
+    let mut saved_fns: Vec<(SymbolId, Value)> = Vec::new();
+    let mut saved_setf_fns: Vec<(SymbolId, Option<Value>)> = Vec::new();
+    vm.compile_file_status = crate::CompileFileStatus::default();
 
     let compile_res: Result<(), ControlSignal> = (|| {
         let processed = vm.preprocess_reader_macros(&src)?;
@@ -2620,14 +2671,45 @@ pub fn compile_file_to_fasl(
             .add_source(input_path.display().to_string(), processed.clone());
         let mut reader = vm.make_reader(&processed);
         while let Some(form) = vm.read_next_with_vm(&mut reader)? {
-            compile_fasl_form(vm, form, &mut interner, &mut records, &mut compiled_bcs)?;
+            compile_fasl_form(
+                vm,
+                form,
+                &mut interner,
+                &mut records,
+                &mut compiled_bcs,
+                &mut saved_fns,
+                &mut saved_setf_fns,
+            )?;
         }
         Ok(())
     })();
 
+    let restore_fns = |vm: &mut Vm,
+                       saved_fns: Vec<(SymbolId, Value)>,
+                       saved_setf_fns: Vec<(SymbolId, Option<Value>)>| {
+        for (sym, fn_val) in saved_fns {
+            vm.heap.symbols.get_mut(sym).function = fn_val;
+        }
+        for (sym, fn_opt) in saved_setf_fns {
+            match fn_opt {
+                Some(v) => {
+                    vm.setf_functions.insert(sym, v);
+                }
+                None => {
+                    vm.setf_functions.remove(&sym);
+                }
+            }
+        }
+    };
+
     if let Err(sig) = compile_res {
-        failure_p = true;
-        warnings_p = true;
+        restore_fns(vm, saved_fns, saved_setf_fns);
+        if let (Some(s), Some(v)) = (cf_path_sym, saved_cf_path) {
+            vm.heap.symbols.get_mut(s).value = v;
+        }
+        if let (Some(s), Some(v)) = (cf_true_sym, saved_cf_true) {
+            vm.heap.symbols.get_mut(s).value = v;
+        }
         vm.heap.symbols.current_pkg = saved_pkg_id;
         if let Some(sp_sym) = vm.star_package_sym {
             let pkg_val = vm.package_value(saved_pkg_id);
@@ -2635,8 +2717,11 @@ pub fn compile_file_to_fasl(
         }
         vm.set_evaluator_mode(prev_mode);
         let _ = sig;
-        return Ok((out_path, warnings_p, failure_p));
+        return Ok((out_path, true, true));
     }
+
+    let mut warnings_p = vm.compile_file_status.warnings;
+    let mut failure_p = vm.compile_file_status.failure;
 
     // Upfront static checks: undefined global calls and arity mismatches across compiled chunks.
     if vm.compilation_unit_depth == 0 {
@@ -2666,6 +2751,13 @@ pub fn compile_file_to_fasl(
         }
     }
 
+    restore_fns(vm, saved_fns, saved_setf_fns);
+    if let (Some(s), Some(v)) = (cf_path_sym, saved_cf_path) {
+        vm.heap.symbols.get_mut(s).value = v;
+    }
+    if let (Some(s), Some(v)) = (cf_true_sym, saved_cf_true) {
+        vm.heap.symbols.get_mut(s).value = v;
+    }
     vm.heap.symbols.current_pkg = saved_pkg_id;
     if let Some(sp_sym) = vm.star_package_sym {
         let pkg_val = vm.package_value(saved_pkg_id);
