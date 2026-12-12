@@ -46,6 +46,14 @@ pub(crate) struct PprintBlockFrame {
     pub(crate) block: PprintBlock,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct PprintCircleState {
+    pub(crate) shared_counts: std::collections::HashMap<u64, u32>,
+    pub(crate) assigned_labels: std::collections::HashMap<u64, usize>,
+    pub(crate) next_label: usize,
+    pub(crate) depth: usize,
+}
+
 /// Checks whether `block` can be emitted on a single line starting at `col`
 /// without exceeding `right_margin` and without any mandatory/hard newlines.
 fn block_fits_on_line(block: &PprintBlock, col: usize, right_margin: usize) -> Option<usize> {
@@ -87,7 +95,13 @@ fn block_fits_on_line(block: &PprintBlock, col: usize, right_margin: usize) -> O
 
 /// Minimum single-line width of the upcoming section in `ops[idx..]` up to the next
 /// conditional/mandatory newline or end of `ops`, used for `:FILL` decisions.
-fn section_width(ops: &[PprintOp], idx: usize, cur_col: usize, section_start: usize) -> (usize, bool) {
+fn section_width(
+    ops: &[PprintOp],
+    idx: usize,
+    cur_col: usize,
+    section_start: usize,
+    suffix_len: usize,
+) -> (usize, bool) {
     let mut w = 0usize;
     for op in &ops[idx..] {
         match op {
@@ -110,14 +124,20 @@ fn section_width(ops: &[PprintOp], idx: usize, cur_col: usize, section_start: us
                 } else {
                     // Multi-line subblock: measure up to its first newline.
                     let sub_start = sub.prefix.chars().count() + sub.per_line_prefix.chars().count();
-                    let (sw, hit_nl) = section_width(&sub.ops, 0, cur_col + w + sub_start, cur_col + w);
+                    let (sw, hit_nl) = section_width(
+                        &sub.ops,
+                        0,
+                        cur_col + w + sub_start,
+                        cur_col + w,
+                        sub.suffix.chars().count(),
+                    );
                     w += sub_start + sw;
                     return (w, hit_nl);
                 }
             }
         }
     }
-    (w, false)
+    (w + suffix_len, false)
 }
 
 #[inline]
@@ -128,50 +148,53 @@ fn advance_tab_col(
     colnum: usize,
     colinc: usize,
 ) -> usize {
-    let inc = colinc.max(1);
     match kind {
         TabKind::Line => {
             if cur_col < colnum {
                 colnum
+            } else if colinc == 0 {
+                cur_col
             } else {
-                let rem = (cur_col - colnum) % inc;
-                if rem == 0 {
-                    cur_col
-                } else {
-                    cur_col + (inc - rem)
-                }
+                let rem = (cur_col - colnum) % colinc;
+                cur_col + (colinc - rem)
             }
         }
         TabKind::Section => {
             let rel = cur_col.saturating_sub(section_start);
             if rel < colnum {
                 section_start + colnum
+            } else if colinc == 0 {
+                cur_col
             } else {
-                let rem = (rel - colnum) % inc;
-                if rem == 0 {
-                    cur_col
-                } else {
-                    cur_col + (inc - rem)
-                }
+                let rem = (rel - colnum) % colinc;
+                cur_col + (colinc - rem)
             }
         }
         TabKind::LineRelative => {
             let target = cur_col + colnum;
-            let rem = target % inc;
-            if rem == 0 {
+            if colinc == 0 {
                 target
             } else {
-                target + (inc - rem)
+                let rem = target % colinc;
+                if rem == 0 {
+                    target
+                } else {
+                    target + (colinc - rem)
+                }
             }
         }
         TabKind::SectionRelative => {
             let target = cur_col + colnum;
             let rel = target.saturating_sub(section_start);
-            let rem = rel % inc;
-            if rem == 0 {
+            if colinc == 0 {
                 target
             } else {
-                target + (inc - rem)
+                let rem = rel % colinc;
+                if rem == 0 {
+                    target
+                } else {
+                    target + (colinc - rem)
+                }
             }
         }
     }
@@ -189,13 +212,13 @@ struct RenderState<'a> {
 }
 
 impl<'a> RenderState<'a> {
-    fn push_text(&mut self, s: &str, indent_col: usize) {
+    fn push_text(&mut self, s: &str, _indent_col: usize) {
         if self.truncated {
             return;
         }
         for ch in s.chars() {
             if ch == '\n' {
-                self.emit_newline(indent_col);
+                self.emit_newline(0);
                 if self.truncated {
                     return;
                 }
@@ -254,7 +277,8 @@ impl<'a> RenderState<'a> {
         let fits = block_fits_on_line(block, block_start_col, self.right_margin).is_some();
         let is_miser = self
             .miser_width
-            .is_some_and(|mw| self.right_margin.saturating_sub(block_start_col) <= mw);
+            .is_some_and(|mw| self.right_margin.saturating_sub(body_start_col) <= mw);
+        let mut line_at_section_start = self.cur_line;
 
         for (idx, op) in block.ops.iter().enumerate() {
             if self.truncated {
@@ -263,11 +287,13 @@ impl<'a> RenderState<'a> {
             match op {
                 PprintOp::Text(s) => self.push_text(s, block_indent),
                 PprintOp::Indent(rel, n) => {
-                    let base = match rel {
-                        IndentRel::Block => body_start_col as isize,
-                        IndentRel::Current => self.cur_col as isize,
-                    };
-                    block_indent = (base + *n).max(0) as usize;
+                    if !is_miser {
+                        let base = match rel {
+                            IndentRel::Block => body_start_col as isize,
+                            IndentRel::Current => self.cur_col as isize,
+                        };
+                        block_indent = (base + *n).max(0) as usize;
+                    }
                 }
                 PprintOp::Tab(kind, colnum, colinc) => {
                     let target = advance_tab_col(
@@ -286,6 +312,7 @@ impl<'a> RenderState<'a> {
                     }
                 }
                 PprintOp::Newline(kind) => {
+                    let broke_in_section = self.cur_line > line_at_section_start;
                     let do_break = match kind {
                         NewlineKind::Mandatory => true,
                         NewlineKind::Linear => !fits,
@@ -293,9 +320,16 @@ impl<'a> RenderState<'a> {
                         NewlineKind::Fill => {
                             if fits {
                                 false
+                            } else if is_miser || broke_in_section {
+                                true
                             } else {
-                                let (next_w, _) =
-                                    section_width(&block.ops, idx + 1, self.cur_col, body_start_col);
+                                let (next_w, _) = section_width(
+                                    &block.ops,
+                                    idx + 1,
+                                    self.cur_col,
+                                    body_start_col,
+                                    block.suffix.chars().count(),
+                                );
                                 self.cur_col + next_w > self.right_margin
                             }
                         }
@@ -303,6 +337,7 @@ impl<'a> RenderState<'a> {
                     if do_break {
                         self.emit_newline(block_indent);
                     }
+                    line_at_section_start = self.cur_line;
                 }
                 PprintOp::Block(sub) => {
                     self.render_block(sub);
