@@ -1102,10 +1102,15 @@ pub struct Vm {
     pub(crate) file_stream_elem_types: HashMap<u32, (bool, u32)>,
     /// File streams with unflushed in-memory writes (needed for `:DIRECTION :IO` `FILE-POSITION`).
     pub(crate) file_stream_dirty: std::collections::HashSet<u32>,
+    pub(crate) file_stream_overwrite: std::collections::HashSet<u32>,
     /// Original pathname designator passed to `OPEN` / `WITH-OPEN-FILE` (`stream_idx -> Pathname Value`).
     pub(crate) file_stream_pathnames: HashMap<u32, Value>,
     /// Explicitly closed compound/other stream values (`Value.0`).
     pub(crate) closed_streams: std::collections::HashSet<u64>,
+    /// Unread-char echo suppression counts keyed by echo-stream vector index.
+    pub(crate) unread_echo_suppress: HashMap<u32, usize>,
+    /// String output streams created with `:ELEMENT-TYPE NIL`.
+    pub(crate) nil_elem_string_streams: std::collections::HashSet<u32>,
     /// Runtime `CHANGE-CLASS` overrides mapping `instance_idx -> new ClassId`.
     pub(crate) changed_instance_classes: HashMap<u32, rucl_core::ClassId>,
     /// Source file & cons-span side-table + macro expansion provenance.
@@ -1331,8 +1336,11 @@ impl Vm {
             file_streams: HashMap::new(),
             file_stream_elem_types: HashMap::new(),
             file_stream_dirty: std::collections::HashSet::new(),
+            file_stream_overwrite: std::collections::HashSet::new(),
             file_stream_pathnames: HashMap::new(),
             closed_streams: std::collections::HashSet::new(),
+            unread_echo_suppress: HashMap::new(),
+            nil_elem_string_streams: std::collections::HashSet::new(),
             changed_instance_classes: HashMap::new(),
             source_table: SourceTable::default(),
             xref: XrefIndex::default(),
@@ -2558,7 +2566,27 @@ impl Vm {
                     (None, None)
                 };
             if let Some(out) = echo_out {
-                self.write_str_to_stream(Some(out), text);
+                let to_echo: &str = if let Some(cnt) = self.unread_echo_suppress.get_mut(&v_idx)
+                    && *cnt > 0
+                {
+                    let mut byte_off = 0usize;
+                    for ch in text.chars() {
+                        if *cnt == 0 {
+                            break;
+                        }
+                        *cnt -= 1;
+                        byte_off += ch.len_utf8();
+                    }
+                    if *cnt == 0 {
+                        self.unread_echo_suppress.remove(&v_idx);
+                    }
+                    &text[byte_off..]
+                } else {
+                    text
+                };
+                if !to_echo.is_empty() {
+                    self.write_str_to_stream(Some(out), to_echo);
+                }
             }
             match next_in {
                 Some(n) => cur = n,
@@ -2598,9 +2626,18 @@ impl Vm {
                     (None, None)
                 };
             if let Some(out) = echo_out {
-                let target = self.resolve_stream_target(out, true);
-                if let Some((1, idx)) = target.as_vector() {
-                    self.write_binary_int_to_stream(idx, byte_val)?;
+                if let Some(cnt) = self.unread_echo_suppress.get_mut(&v_idx)
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        self.unread_echo_suppress.remove(&v_idx);
+                    }
+                } else {
+                    let target = self.resolve_stream_target(out, true);
+                    if let Some((1, idx)) = target.as_vector() {
+                        self.write_binary_int_to_stream(idx, byte_val)?;
+                    }
                 }
             }
             match next_in {
@@ -4332,13 +4369,26 @@ impl Vm {
                         if let Some(&list_v) = items.get(2)
                             && let Ok(subs) = self.heap.list_to_vec(list_v)
                         {
-                            for sub in subs {
+                            for (k, &sub) in subs.iter().enumerate() {
                                 if let Some(idx) = self.resolve_input_stream_idx(sub)?
                                     && let SpecializedVector::String(buf) = &self.heap.vectors[idx]
                                     && !buf.is_empty()
                                 {
+                                    if k > 0 {
+                                        let rem_list = self.heap.list(&subs[k..]);
+                                        if let SpecializedVector::General(vec) =
+                                            &mut self.heap.vectors[v_idx as usize]
+                                        {
+                                            vec[2] = rem_list;
+                                        }
+                                    }
                                     return Ok(Some(idx));
                                 }
+                            }
+                            if let SpecializedVector::General(vec) =
+                                &mut self.heap.vectors[v_idx as usize]
+                            {
+                                vec[2] = Value::NIL;
                             }
                             return Ok(None);
                         }
@@ -6109,15 +6159,30 @@ impl Vm {
             ));
         }
         let stream_sym = SymbolId(spec[0].as_symbol_raw().unwrap_or(0));
-        let string_form = spec
-            .get(1)
-            .copied()
-            .filter(|v| !v.is_nil() && self.designator_str(*v) != "ELEMENT-TYPE");
+        let mut string_form: Option<Value> = None;
+        let mut elem_type_form: Option<Value> = None;
+        let mut rest_idx = 1usize;
+        if let Some(&second) = spec.get(1)
+            && self.designator_str(second) != "ELEMENT-TYPE"
+        {
+            if !second.is_nil() {
+                string_form = Some(second);
+            }
+            rest_idx = 2;
+        }
+        for pair in spec[rest_idx..].as_chunks::<2>().0 {
+            if self.designator_str(pair[0]) == "ELEMENT-TYPE" && elem_type_form.is_none() {
+                elem_type_form = Some(pair[1]);
+            }
+        }
         let target_str = if let Some(sf) = string_form {
             Some(self.eval(sf, env)?)
         } else {
             None
         };
+        if let Some(etf) = elem_type_form {
+            let _ = self.eval(etf, env)?;
+        }
         let stream_idx = self.heap.vectors.len() as u32;
         self.heap
             .vectors
@@ -24974,29 +25039,39 @@ impl Vm {
             let eof_error_p = !args.get(2).is_some_and(|v| v.is_nil());
             let eof_value = args.get(3).copied().unwrap_or(Value::NIL);
             let target = vm.resolve_stream_target(stream_val, false);
+            let err_stream = if stream_val.is_nil() || stream_val == Value::T {
+                target
+            } else {
+                stream_val
+            };
             if target.as_instance().is_some() {
                 if vm.is_gray_stream(target) {
                     return match vm.gray_peek_char(target, peek_type)? {
                         Some(ch) => Ok(Value::from_char(ch)),
                         None if eof_error_p => {
-                            Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+                            Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", err_stream))
                         }
                         None => Ok(eof_value),
                     };
                 }
                 if vm.is_fd_stream(target) {
+                    let rt_syntax = if peek_type == Value::T {
+                        Some(vm.make_reader("").syntax)
+                    } else {
+                        None
+                    };
                     loop {
                         let Some(ch) = vm.fd_stream_read_char(target)? else {
                             return if eof_error_p {
-                                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+                                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", err_stream))
                             } else {
                                 Ok(eof_value)
                             };
                         };
                         let matched = if peek_type.is_nil() {
                             true
-                        } else if peek_type == Value::T {
-                            !ch.is_whitespace()
+                        } else if let Some(ref syn) = rt_syntax {
+                            syn.classify(ch) != rucl_reader::CharSyntax::Whitespace
                         } else if let Some(tc) = peek_type.as_char() {
                             ch == tc
                         } else {
@@ -25009,32 +25084,67 @@ impl Vm {
                     }
                 }
             }
-            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
-                && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
-            {
-                if peek_type == Value::T {
-                    while let Some(ch) = buf.chars().next() {
-                        if ch.is_whitespace() {
-                            buf.drain(..ch.len_utf8());
-                        } else {
-                            break;
+            let rt_syntax = if peek_type == Value::T {
+                Some(vm.make_reader("").syntax)
+            } else {
+                None
+            };
+            let mut skipped = String::new();
+            while let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)? {
+                let found_ch = if let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx] {
+                    if let Some(ref syn) = rt_syntax {
+                        let mut drain_len = 0usize;
+                        let mut found = None;
+                        for ch in buf.chars() {
+                            if syn.classify(ch) == rucl_reader::CharSyntax::Whitespace {
+                                skipped.push(ch);
+                                drain_len += ch.len_utf8();
+                            } else {
+                                found = Some(ch);
+                                break;
+                            }
                         }
-                    }
-                } else if let Some(target) = peek_type.as_char() {
-                    while let Some(ch) = buf.chars().next() {
-                        if ch != target {
-                            buf.drain(..ch.len_utf8());
-                        } else {
-                            break;
+                        if drain_len > 0 {
+                            buf.drain(..drain_len);
                         }
+                        found
+                    } else if let Some(target_ch) = peek_type.as_char() {
+                        let mut drain_len = 0usize;
+                        let mut found = None;
+                        for ch in buf.chars() {
+                            if ch != target_ch {
+                                skipped.push(ch);
+                                drain_len += ch.len_utf8();
+                            } else {
+                                found = Some(ch);
+                                break;
+                            }
+                        }
+                        if drain_len > 0 {
+                            buf.drain(..drain_len);
+                        }
+                        found
+                    } else {
+                        buf.chars().next()
                     }
-                }
-                if let Some(ch) = buf.chars().next() {
+                } else {
+                    None
+                };
+                if let Some(ch) = found_ch {
+                    if !skipped.is_empty() {
+                        vm.echo_str_for_stream(stream_val, &skipped);
+                    }
                     return Ok(Value::from_char(ch));
                 }
+                if vm.stream_compound_kind(stream_val) != Some("CONCATENATED") {
+                    break;
+                }
+            }
+            if !skipped.is_empty() {
+                vm.echo_str_for_stream(stream_val, &skipped);
             }
             if eof_error_p {
-                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", stream_val))
+                Err(vm.make_error("END-OF-FILE", "End of file in PEEK-CHAR", err_stream))
             } else {
                 Ok(eof_value)
             }
@@ -25053,6 +25163,46 @@ impl Vm {
                 }
                 if vm.is_gray_stream(target) {
                     vm.gray_unread_char(target, ch)?;
+                    return Ok(Value::NIL);
+                }
+            }
+            let mut echo_cur = stream_val;
+            for _ in 0..8 {
+                let Some(kind) = vm.stream_compound_kind(echo_cur) else {
+                    break;
+                };
+                let Some((_, v_idx)) = echo_cur.as_vector() else {
+                    break;
+                };
+                if kind == "ECHO" {
+                    *vm.unread_echo_suppress.entry(v_idx).or_insert(0) += 1;
+                    break;
+                } else if kind == "SYNONYM"
+                    && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
+                    && let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw())
+                {
+                    echo_cur = vm.heap.symbols.get(SymbolId(sr)).value;
+                } else if kind == "TWO-WAY"
+                    && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
+                    && let Some(&in_s) = items.get(2)
+                {
+                    echo_cur = in_s;
+                } else {
+                    break;
+                }
+            }
+            if vm.stream_compound_kind(stream_val) == Some("CONCATENATED")
+                && let Some((_, v_idx)) = stream_val.as_vector()
+                && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
+                && let Some(&list_v) = items.get(2)
+                && let Some(cid) = list_v.as_cons()
+            {
+                let first_sub = vm.heap.conses.car(cid);
+                let target_first = vm.resolve_stream_target(first_sub, false);
+                if let Some((1, s_idx)) = target_first.as_vector()
+                    && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx as usize]
+                {
+                    buf.insert(0, ch);
                     return Ok(Value::NIL);
                 }
             }
@@ -25119,11 +25269,19 @@ impl Vm {
                 ));
             }
             vm.validate_keyword_args(args, &["ELEMENT-TYPE"])?;
+            let is_nil_et = args
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| vm.designator_str(pair[0]) == "ELEMENT-TYPE" && pair[1].is_nil());
             let idx = vm.heap.vectors.len() as u32;
             vm.heap
                 .vectors
                 .push(SpecializedVector::String(String::new()));
             vm.string_stream_modes.insert(idx, 2);
+            if is_nil_et {
+                vm.nil_elem_string_streams.insert(idx);
+            }
             Ok(Value::from_vector(1, idx))
         });
         self.def_builtin("GET-OUTPUT-STREAM-STRING", |vm, args| {
@@ -25151,6 +25309,12 @@ impl Vm {
                     ));
                 }
             };
+            if vm.nil_elem_string_streams.contains(&idx) {
+                let v_idx = vm.heap.vectors.len() as u32;
+                vm.heap.vectors.push(SpecializedVector::String(content));
+                vm.nil_elem_arrays.insert(v_idx);
+                return Ok(Value::from_vector(1, v_idx));
+            }
             Ok(vm.heap.alloc_str(&content))
         });
         self.def_builtin("SET-MACRO-CHARACTER", |vm, args| {
@@ -28873,6 +29037,10 @@ impl Vm {
                 } else if vm.is_gray_stream(target) {
                     vm.gray_finish_output(target)?;
                 }
+            } else if let Some((1, idx)) = target.as_vector()
+                && vm.file_streams.contains_key(&idx)
+            {
+                vm.flush_file_stream(idx);
             }
             Ok(Value::NIL)
         });
@@ -28888,6 +29056,10 @@ impl Vm {
                 } else if vm.is_gray_stream(target) {
                     vm.gray_force_output(target)?;
                 }
+            } else if let Some((1, idx)) = target.as_vector()
+                && vm.file_streams.contains_key(&idx)
+            {
+                vm.flush_file_stream(idx);
             }
             Ok(Value::NIL)
         });

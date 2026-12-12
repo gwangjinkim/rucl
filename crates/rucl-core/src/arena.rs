@@ -1359,25 +1359,33 @@ impl Heap {
                     as u8,
             ),
         };
-        match (&mut self.vectors[idx as usize], val) {
-            (SpecializedVector::General(vec), PushVal::General) => vec[fp] = item,
+        let (target_arr, target_fp) = self.resolve_displaced(arr, fp);
+        let target_idx = target_arr.as_vector().map_or(idx, |(_, i)| i);
+        match (&mut self.vectors[target_idx as usize], val) {
+            (SpecializedVector::General(vec), PushVal::General) => vec[target_fp] = item,
             (SpecializedVector::String(_), PushVal::Char(ch)) => {
-                if let Some(meta) = self.vector_meta.get_mut(&idx)
+                if let Some(meta) = self.vector_meta.get_mut(&target_idx)
                     && let Some(chars) = &mut meta.string_chars
                 {
-                    chars[fp] = ch;
+                    chars[target_fp] = ch;
+                } else if let SpecializedVector::String(s) = &mut self.vectors[target_idx as usize] {
+                    let mut chars: Vec<char> = s.chars().collect();
+                    if target_fp < chars.len() {
+                        chars[target_fp] = ch;
+                        *s = chars.into_iter().collect();
+                    }
                 }
             }
-            (SpecializedVector::F64(vec), PushVal::F64(f)) => vec[fp] = f,
-            (SpecializedVector::I32(vec), PushVal::I32(n)) => vec[fp] = n,
-            (SpecializedVector::U8(vec), PushVal::U8(n)) => vec[fp] = n,
+            (SpecializedVector::F64(vec), PushVal::F64(f)) => vec[target_fp] = f,
+            (SpecializedVector::I32(vec), PushVal::I32(n)) => vec[target_fp] = n,
+            (SpecializedVector::U8(vec), PushVal::U8(n)) => vec[target_fp] = n,
             _ => unreachable!(),
         }
         if let Some(meta) = self.vector_meta.get_mut(&idx) {
             meta.fill_pointer = Some(fp + 1);
         }
-        self.vectors.mark_dirty(idx);
-        self.sync_char_prefix(idx);
+        self.vectors.mark_dirty(target_idx);
+        self.sync_char_prefix(target_idx);
         Ok(Some(fp))
     }
 

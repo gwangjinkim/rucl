@@ -775,25 +775,27 @@ fn run_forward_masks(
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Div2 => {
+            JitOp::Div2
+            | JitOp::Ash
+            | JitOp::Mod2
+            | JitOp::Rem2
+            | JitOp::Truncate2
+            | JitOp::Floor2 => {
                 let b_lhs = TypeMasks::bit(d - 2);
                 st.clear_slot(d - 2);
                 st.non_nil |= b_lhs;
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::Ash
-            | JitOp::Logand2
-            | JitOp::Logior2
-            | JitOp::Logxor2
-            | JitOp::Mod2
-            | JitOp::Rem2
-            | JitOp::Truncate2
-            | JitOp::Floor2 => {
-                let b_res = TypeMasks::bit(d - 2);
+            JitOp::Logand2 | JitOp::Logior2 | JitOp::Logxor2 => {
+                let b_lhs = TypeMasks::bit(d - 2);
+                let b_rhs = TypeMasks::bit(d - 1);
+                let is_fix = (st.fixnum & b_lhs) != 0 && (st.fixnum & b_rhs) != 0;
                 st.clear_slot(d - 2);
-                st.fixnum |= b_res;
-                st.non_nil |= b_res;
+                if is_fix {
+                    st.fixnum |= b_lhs;
+                }
+                st.non_nil |= b_lhs;
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
