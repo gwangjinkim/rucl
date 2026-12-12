@@ -1007,6 +1007,10 @@ impl<'a> Reader<'a> {
                             "page" => '\x0c',
                             "rubout" => '\x7f',
                             "nul" | "null" => '\0',
+                            lower if lower.starts_with("u+") => u32::from_str_radix(&lower[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .unwrap_or(first_ch),
                             _ => first_ch,
                         }
                     };

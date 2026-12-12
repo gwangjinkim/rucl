@@ -1511,7 +1511,12 @@ impl Vm {
             let c = args[0].as_char().ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "CHAR-UPCASE expects a CHARACTER", args[0])
             })?;
-            Ok(Value::from_char(c.to_ascii_uppercase()))
+            let mut it = c.to_uppercase();
+            let up = match (it.next(), it.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            };
+            Ok(Value::from_char(up))
         });
         self.def_builtin("CHAR-DOWNCASE", |vm, args| {
             if args.len() != 1 {
@@ -1520,7 +1525,12 @@ impl Vm {
             let c = args[0].as_char().ok_or_else(|| {
                 vm.make_error("TYPE-ERROR", "CHAR-DOWNCASE expects a CHARACTER", args[0])
             })?;
-            Ok(Value::from_char(c.to_ascii_lowercase()))
+            let mut it = c.to_lowercase();
+            let down = match (it.next(), it.next()) {
+                (Some(d), None) => d,
+                _ => c,
+            };
+            Ok(Value::from_char(down))
         });
         self.def_builtin("UPPER-CASE-P", |vm, args| {
             if args.len() != 1 {
@@ -1622,17 +1632,18 @@ impl Vm {
                 vm.make_error("TYPE-ERROR", "CHAR-NAME expects a CHARACTER", args[0])
             })?;
             let name = match c {
-                ' ' => Some("Space"),
-                '\n' => Some("Newline"),
-                '\t' => Some("Tab"),
-                '\r' => Some("Return"),
-                '\x08' => Some("Backspace"),
-                '\x0C' => Some("Page"),
-                '\x7F' => Some("Rubout"),
-                '\0' => Some("Nul"),
+                ' ' => Some("Space".to_string()),
+                '\n' => Some("Newline".to_string()),
+                '\t' => Some("Tab".to_string()),
+                '\r' => Some("Return".to_string()),
+                '\x08' => Some("Backspace".to_string()),
+                '\x0C' => Some("Page".to_string()),
+                '\x7F' => Some("Rubout".to_string()),
+                '\0' => Some("Nul".to_string()),
+                c if c.is_control() => Some(format!("U+{:04X}", c as u32)),
                 _ => None,
             };
-            Ok(name.map_or(Value::NIL, |n| vm.heap.alloc_str(n)))
+            Ok(name.map_or(Value::NIL, |n| vm.heap.alloc_str(&n)))
         });
         self.def_builtin("NAME-CHAR", |vm, args| {
             if args.len() != 1 {
@@ -1648,6 +1659,9 @@ impl Vm {
                 "PAGE" => Some('\x0C'),
                 "RUBOUT" => Some('\x7F'),
                 "NUL" | "NULL" => Some('\0'),
+                up if up.starts_with("U+") => u32::from_str_radix(&up[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
                 _ => {
                     let mut it = s.chars();
                     match (it.next(), it.next()) {
@@ -3668,6 +3682,7 @@ impl Vm {
             let s = format!("\n{s}");
             vm.write_str_to_stream(args.get(1).copied(), &s);
             vm.multiple_values.clear();
+            vm.multiple_values_zero = true;
             Ok(Value::NIL)
         });
         self.def_builtin("%PPRINT-BEGIN-BLOCK", |vm, args| {
@@ -3694,7 +3709,64 @@ impl Vm {
             let prefix = check_str(pfx_val, ":PREFIX")?;
             let per_line_prefix = check_str(ppfx_val, ":PER-LINE-PREFIX")?;
             let suffix = check_str(sfx_val, ":SUFFIX")?;
+            let obj = args.get(4).copied().unwrap_or(Value::NIL);
             let target = vm.resolve_out_stream_target(Some(strm));
+            let readably = vm
+                .cl_special_value("*PRINT-READABLY*")
+                .is_some_and(|v| !v.is_nil());
+            let level_zero = !readably
+                && vm
+                    .cl_special_value("*PRINT-LEVEL*")
+                    .and_then(Value::as_fixnum)
+                    .is_some_and(|n| n <= 0);
+            if level_zero {
+                vm.write_str_to_stream(Some(target), "#");
+                return Ok(vm.heap.symbols.intern(":SKIP"));
+            }
+            let circle = vm
+                .cl_special_value("*PRINT-CIRCLE*")
+                .is_some_and(|v| !v.is_nil());
+            if circle && (obj.is_nil() || obj.as_cons().is_some()) {
+                let gensym = vm
+                    .cl_special_value("*PRINT-GENSYM*")
+                    .is_none_or(|v| !v.is_nil());
+                let top_len = if readably {
+                    None
+                } else {
+                    vm.cl_special_value("*PRINT-LENGTH*")
+                        .and_then(Value::as_fixnum)
+                        .filter(|&n| n >= 0)
+                        .map(|n| n as usize)
+                };
+                let mut pc = vm.pprint_circle.take().unwrap_or_else(|| {
+                    let mut counts = std::collections::HashMap::new();
+                    vm.collect_circle_counts_with_length(obj, gensym, &mut counts, top_len);
+                    crate::pprint::PprintCircleState {
+                        shared_counts: counts,
+                        assigned_labels: std::collections::HashMap::new(),
+                        next_label: 0,
+                        depth: 0,
+                    }
+                });
+                pc.depth += 1;
+                if obj.as_cons().is_some() {
+                    if let Some(&lbl) = pc.assigned_labels.get(&obj.0) {
+                        vm.write_str_to_stream(Some(target), &format!("#{lbl}#"));
+                        pc.depth = pc.depth.saturating_sub(1);
+                        if pc.depth > 0 {
+                            vm.pprint_circle = Some(pc);
+                        }
+                        return Ok(vm.heap.symbols.intern(":SKIP"));
+                    }
+                    if pc.shared_counts.get(&obj.0).copied().unwrap_or(0) > 1 {
+                        pc.next_label += 1;
+                        let lbl = pc.next_label;
+                        pc.assigned_labels.insert(obj.0, lbl);
+                        vm.write_str_to_stream(Some(target), &format!("#{lbl}="));
+                    }
+                }
+                vm.pprint_circle = Some(pc);
+            }
             let pp = vm
                 .cl_special_value("*PRINT-PRETTY*")
                 .is_some_and(|v| !v.is_nil());
@@ -3718,6 +3790,15 @@ impl Vm {
                 Ok(Value::NIL)
             }
         });
+        self.def_builtin("%PPRINT-CDR-SHARED-P", |vm, args| {
+            let cur = args.first().copied().unwrap_or(Value::NIL);
+            let shared = cur.as_cons().is_some()
+                && vm.pprint_circle.as_ref().is_some_and(|pc| {
+                    pc.assigned_labels.contains_key(&cur.0)
+                        || pc.shared_counts.get(&cur.0).copied().unwrap_or(0) > 1
+                });
+            Ok(if shared { Value::T } else { Value::NIL })
+        });
         self.def_builtin("%PPRINT-END-BLOCK", |vm, args| {
             let was_pretty = args.first().is_some_and(|v| !v.is_nil());
             let strm = args.get(1).copied().unwrap_or(Value::NIL);
@@ -3734,9 +3815,10 @@ impl Vm {
                     } else {
                         let (right_margin, miser_width, print_lines) =
                             vm.pprint_layout_params();
+                        let start_col = vm.stream_current_col(Value(frame.target_stream));
                         let rendered = crate::pprint::render_block(
                             &frame.block,
-                            0,
+                            start_col,
                             right_margin,
                             miser_width,
                             print_lines,
@@ -3748,6 +3830,12 @@ impl Vm {
                 && let Some(sfx) = vm.heap.get_str(sfx_val)
             {
                 vm.write_str_to_stream(Some(strm), &sfx);
+            }
+            if let Some(mut pc) = vm.pprint_circle.take() {
+                pc.depth = pc.depth.saturating_sub(1);
+                if pc.depth > 0 {
+                    vm.pprint_circle = Some(pc);
+                }
             }
             Ok(Value::NIL)
         });
@@ -3797,6 +3885,66 @@ impl Vm {
                 return Ok(Value::NIL);
             }
             let target = vm.resolve_out_stream_target(Some(strm));
+            let print_len = vm
+                .cl_special_value("*PRINT-LENGTH*")
+                .and_then(Value::as_fixnum)
+                .filter(|&n| n >= 0)
+                .map(|n| n as usize);
+            let readably = vm
+                .cl_special_value("*PRINT-READABLY*")
+                .is_some_and(|v| !v.is_nil());
+            let level_zero = !readably
+                && vm
+                    .cl_special_value("*PRINT-LEVEL*")
+                    .and_then(Value::as_fixnum)
+                    .is_some_and(|n| n <= 0);
+            if level_zero {
+                vm.write_str_to_stream(Some(target), "#");
+                return Ok(Value::NIL);
+            }
+            let circle = vm
+                .cl_special_value("*PRINT-CIRCLE*")
+                .is_some_and(|v| !v.is_nil());
+            let mut entered_circle = false;
+            if circle {
+                let gensym = vm
+                    .cl_special_value("*PRINT-GENSYM*")
+                    .is_none_or(|v| !v.is_nil());
+                let mut pc = vm.pprint_circle.take().unwrap_or_else(|| {
+                    let mut counts = std::collections::HashMap::new();
+                    vm.collect_circle_counts_with_length(
+                        obj,
+                        gensym,
+                        &mut counts,
+                        if readably { None } else { print_len },
+                    );
+                    crate::pprint::PprintCircleState {
+                        shared_counts: counts,
+                        assigned_labels: std::collections::HashMap::new(),
+                        next_label: 0,
+                        depth: 0,
+                    }
+                });
+                pc.depth += 1;
+                entered_circle = true;
+                if obj.as_cons().is_some() {
+                    if let Some(&lbl) = pc.assigned_labels.get(&obj.0) {
+                        vm.write_str_to_stream(Some(target), &format!("#{lbl}#"));
+                        pc.depth = pc.depth.saturating_sub(1);
+                        if pc.depth > 0 {
+                            vm.pprint_circle = Some(pc);
+                        }
+                        return Ok(Value::NIL);
+                    }
+                    if pc.shared_counts.get(&obj.0).copied().unwrap_or(0) > 1 {
+                        pc.next_label += 1;
+                        let lbl = pc.next_label;
+                        pc.assigned_labels.insert(obj.0, lbl);
+                        vm.write_str_to_stream(Some(target), &format!("#{lbl}="));
+                    }
+                }
+                vm.pprint_circle = Some(pc);
+            }
             let pp = vm
                 .cl_special_value("*PRINT-PRETTY*")
                 .is_some_and(|v| !v.is_nil());
@@ -3814,14 +3962,6 @@ impl Vm {
             } else if !prefix.is_empty() {
                 vm.write_str_to_stream(Some(target), prefix);
             }
-            let print_len = vm
-                .cl_special_value("*PRINT-LENGTH*")
-                .and_then(Value::as_fixnum)
-                .filter(|&n| n >= 0)
-                .map(|n| n as usize);
-            let readably = vm
-                .cl_special_value("*PRINT-READABLY*")
-                .is_some_and(|v| !v.is_nil());
             let mut cur = obj;
             let mut idx = 0usize;
             while let Some(cid) = cur.as_cons() {
@@ -3838,11 +3978,20 @@ impl Vm {
                     cur = Value::NIL;
                     break;
                 }
+                if idx > 0
+                    && vm.pprint_circle.as_ref().is_some_and(|pc| {
+                        pc.assigned_labels.contains_key(&cur.0)
+                            || pc.shared_counts.get(&cur.0).copied().unwrap_or(0) > 1
+                    })
+                {
+                    break;
+                }
                 if idx > 0 {
                     vm.write_str_to_stream(Some(target), " ");
                     if pp
                         && let Some(frame) = vm.pprint_stack.last_mut()
                     {
+                        frame.block.ops.push(crate::pprint::PprintOp::Newline(nl_kind));
                         if let Some(ts) = tab_sz {
                             frame.block.ops.push(crate::pprint::PprintOp::Tab(
                                 crate::pprint::TabKind::SectionRelative,
@@ -3850,7 +3999,6 @@ impl Vm {
                                 ts,
                             ));
                         }
-                        frame.block.ops.push(crate::pprint::PprintOp::Newline(nl_kind));
                     }
                 }
                 let item = vm.heap.conses.car(cid);
@@ -3902,9 +4050,10 @@ impl Vm {
                     } else {
                         let (right_margin, miser_width, print_lines) =
                             vm.pprint_layout_params();
+                        let start_col = vm.stream_current_col(Value(frame.target_stream));
                         let rendered = crate::pprint::render_block(
                             &frame.block,
-                            0,
+                            start_col,
                             right_margin,
                             miser_width,
                             print_lines,
@@ -3914,6 +4063,12 @@ impl Vm {
                 }
             } else if !suffix.is_empty() {
                 vm.write_str_to_stream(Some(target), suffix);
+            }
+            if entered_circle && let Some(mut pc) = vm.pprint_circle.take() {
+                pc.depth = pc.depth.saturating_sub(1);
+                if pc.depth > 0 {
+                    vm.pprint_circle = Some(pc);
+                }
             }
             Ok(Value::NIL)
         }
@@ -3966,8 +4121,6 @@ impl Vm {
                     && frame.target_stream == target.0
                 {
                     frame.block.ops.push(crate::pprint::PprintOp::Newline(kind));
-                } else if kind == crate::pprint::NewlineKind::Mandatory {
-                    vm.write_str_to_stream(Some(target), "\n");
                 }
             }
             Ok(Value::NIL)
@@ -8088,35 +8241,39 @@ impl Vm {
                           (,seen-var nil))
                      (if (not (listp ,list-var))
                          (progn (write ,list-var :stream ,strm-var) nil)
-                         (let ((,pp-act-var (%pprint-begin-block ,strm-var ,pfx-var ,ppfx-var ,sfx-var)))
-                           (unwind-protect
-                               (block ,blk
-                                 (macrolet
-                                     ((pprint-exit-if-list-exhausted ()
-                                        ,(list 'quote (list 'when (list 'null list-var) (list 'return-from blk nil))))
-                                      (pprint-pop ()
-                                        ,(list 'quote
-                                               (list 'cond
-                                                     (list (list 'and (list '> cnt-var 0) list-var (list 'not (list 'consp list-var)))
-                                                           (list 'write-string ". " strm-var)
-                                                           (list 'write list-var :stream strm-var)
-                                                           (list 'return-from blk nil))
-                                                     (list (list 'and (list 'not '*print-readably*) (list 'integerp '*print-length*) (list '>= cnt-var '*print-length*))
-                                                           (list 'write-string "..." strm-var)
-                                                           (list 'return-from blk nil))
-                                                     (list (list 'and (list '> cnt-var 0) (list 'consp list-var) (list 'member list-var seen-var :test '#'eq))
-                                                           (list 'write-string ". " strm-var)
-                                                           (list 'write list-var :stream strm-var)
-                                                           (list 'return-from blk nil))
-                                                     (list (list 'and (list 'null list-var) (list 'not init-nil-var))
-                                                           (list 'return-from blk nil))
-                                                     (list t
-                                                           (list 'incf cnt-var)
-                                                           (list 'when (list 'consp list-var) (list 'push list-var seen-var))
-                                                           (list 'prog1 (list 'car list-var)
-                                                                 (list 'setq list-var (list 'cdr list-var))))))))
-                                   ,@body))
-                             (%pprint-end-block ,pp-act-var ,strm-var ,sfx-var))
+                         (let ((,pp-act-var (%pprint-begin-block ,strm-var ,pfx-var ,ppfx-var ,sfx-var ,list-var)))
+                           (unless (eq ,pp-act-var :skip)
+                             (unwind-protect
+                                 (let ((*print-level* (if (integerp *print-level*)
+                                                          (max 0 (1- *print-level*))
+                                                          *print-level*)))
+                                   (block ,blk
+                                     (macrolet
+                                         ((pprint-exit-if-list-exhausted ()
+                                            ,(list 'quote (list 'when (list 'null list-var) (list 'return-from blk nil))))
+                                          (pprint-pop ()
+                                            ,(list 'quote
+                                                   (list 'cond
+                                                         (list (list 'and (list '> cnt-var 0) list-var (list 'not (list 'consp list-var)))
+                                                               (list 'write-string ". " strm-var)
+                                                               (list 'write list-var :stream strm-var)
+                                                               (list 'return-from blk nil))
+                                                         (list (list 'and (list 'not '*print-readably*) (list 'integerp '*print-length*) (list '>= cnt-var '*print-length*))
+                                                               (list 'write-string "..." strm-var)
+                                                               (list 'return-from blk nil))
+                                                         (list (list 'and (list '> cnt-var 0) (list 'consp list-var) (list 'or (list '%pprint-cdr-shared-p list-var) (list 'member list-var seen-var :test '#'eq)))
+                                                               (list 'write-string ". " strm-var)
+                                                               (list 'write list-var :stream strm-var)
+                                                               (list 'return-from blk nil))
+                                                         (list (list 'and (list 'null list-var) (list 'not init-nil-var))
+                                                               (list 'return-from blk nil))
+                                                         (list t
+                                                               (list 'incf cnt-var)
+                                                               (list 'when (list 'consp list-var) (list 'push list-var seen-var))
+                                                               (list 'prog1 (list 'car list-var)
+                                                                     (list 'setq list-var (list 'cdr list-var))))))))
+                                       ,@body)))
+                               (%pprint-end-block ,pp-act-var ,strm-var ,sfx-var)))
                            nil))))))
 
             (defmacro print-unreadable-object ((object stream &key type identity) &body body)
@@ -8137,11 +8294,10 @@ impl Vm {
                    (write-char #\< ,strm-var)
                    (when ,type-var
                      (princ (type-of ,obj-var) ,strm-var)
-                     ,@(when body
-                         `((write-char #\Space ,strm-var))))
+                     (write-char #\Space ,strm-var))
                    ,@body
                    (when ,id-var
-                     (when ,(if body t type-var)
+                     (when ,(if body t `(not ,type-var))
                        (write-char #\Space ,strm-var))
                      (write-char #\{ ,strm-var)
                      (princ (sxhash ,obj-var) ,strm-var)

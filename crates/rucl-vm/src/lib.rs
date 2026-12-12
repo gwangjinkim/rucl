@@ -897,6 +897,7 @@ type ArrayClause = (bool, &'static str, Option<Vec<Option<usize>>>);
 
 struct PrintContext<'a> {
     escape: bool,
+    readably: bool,
     base: u32,
     radix_mode: RadixMode,
     print_case: &'a str,
@@ -936,6 +937,7 @@ pub(crate) struct CompileFileStatus {
 
 /// The RUCL Virtual Machine & Compiler Environment.
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Vm {
     pub heap: Heap,
     pub closures: Vec<Closure>,
@@ -1196,8 +1198,14 @@ pub struct Vm {
     pub(crate) pprint_dispatch_active: Vec<u64>,
     /// Active `PPRINT-LOGICAL-BLOCK` / `~<...~:>` layout stack.
     pub(crate) pprint_stack: Vec<pprint::PprintBlockFrame>,
+    /// Shared circularity state across nested `PPRINT-LOGICAL-BLOCK` / `write` calls.
+    pub(crate) pprint_circle: Option<pprint::PprintCircleState>,
     /// Active `FORMAT` `~<...~:>` / `PPRINT-LOGICAL-BLOCK` op buffer stack.
     pub(crate) format_pprint_stack: Vec<Vec<pprint::PprintOp>>,
+    /// True while evaluating inside a `~<...~>` justification body (forbids pprint directives).
+    pub(crate) format_in_justify: bool,
+    /// True while evaluating inside a `~<...~:@>` logical block (inserts `:fill` newlines after spaces).
+    pub(crate) format_fill_spaces: bool,
     /// Cached `RESTART` CLOS instances keyed by `ActiveRestart::id` for `EQ` identity.
     pub(crate) restart_objects: HashMap<u64, Value>,
     /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
@@ -1386,7 +1394,10 @@ impl Vm {
             profiler: Rc::new(RefCell::new(ProfilerState::default())),
             pprint_dispatch_active: Vec::new(),
             pprint_stack: Vec::new(),
+            pprint_circle: None,
             format_pprint_stack: Vec::new(),
+            format_in_justify: false,
+            format_fill_spaces: false,
             restart_objects: HashMap::new(),
             ffi_meta: FfiRegistry::default(),
         };
@@ -2040,6 +2051,17 @@ impl Vm {
             ));
         };
         let struct_sym = SymbolId(sym_raw);
+        if self.heap.symbols.find_in(self.heap.symbols.cl_pkg, "RANDOM-STATE") == Some(struct_sym)
+            && let Some(&rs_cid) = self.class_by_name.get(&struct_sym)
+        {
+            let seed = items
+                .get(2)
+                .and_then(|v| v.as_fixnum())
+                .unwrap_or(0x1234_5678_9ABC_DEF0);
+            return Ok(self
+                .heap
+                .alloc_instance(rs_cid, vec![Value::from_fixnum(seed)]));
+        }
         let Some(cid) = self.class_by_name.get(&struct_sym).copied() else {
             return Err(self.make_error(
                 "READER-ERROR",
@@ -2733,6 +2755,16 @@ impl Vm {
         (right_margin, miser_width, print_lines)
     }
 
+    pub(crate) fn stream_current_col(&self, stream: Value) -> usize {
+        let target = self.resolve_out_stream_target(Some(stream));
+        if let Some((1, idx)) = target.as_vector()
+            && let Some(SpecializedVector::String(s)) = self.heap.vectors.get(idx as usize)
+        {
+            return s.rsplit('\n').next().map_or(0, |line| line.chars().count());
+        }
+        0
+    }
+
     pub(crate) fn resolve_out_stream_target(&self, stream_opt: Option<Value>) -> Value {
         let mut target = match stream_opt {
             None | Some(Value::NIL) => self
@@ -3077,8 +3109,18 @@ impl Vm {
             }
             return self.check_readable_value(cur, visited, depth + 1);
         }
+        if val.as_function().is_some()
+            || self.heap.hash_table_id(val).is_some()
+            || self.is_readtable_val(val)
+            || self.is_stream_value(val)
+        {
+            return Err(self.make_error(
+                "PRINT-NOT-READABLE",
+                "Object cannot be printed readably",
+                val,
+            ));
+        }
         if let Some((sub, v_idx)) = val.as_vector()
-            && matches!(sub, 0 | 2 | 3 | 4)
             && self.heap.hash_table_id(val).is_none()
             && !self.is_readtable_val(val)
             && self.stream_compound_kind(val).is_none()
@@ -3086,27 +3128,66 @@ impl Vm {
             if !visited.insert(val.0) {
                 return Ok(());
             }
-            if let SpecializedVector::General(elems) = &self.heap.vectors[v_idx as usize] {
-                let limit = if self.heap.vector_dimensions(val).is_some() {
-                    elems.len()
-                } else {
-                    self.heap.vector_active_len(val).unwrap_or(elems.len())
-                };
-                for &e in &elems[..limit.min(elems.len())] {
+            let dims_opt = self.heap.vector_dimensions(val);
+            if let Some(dims) = dims_opt {
+                let has_unreadable_zero = dims
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &d)| d == 0 && dims[i + 1..].iter().any(|&x| x > 0));
+                if has_unreadable_zero {
+                    return Err(self.make_error(
+                        "PRINT-NOT-READABLE",
+                        "Array with zero and non-zero dimensions cannot be printed readably",
+                        val,
+                    ));
+                }
+            }
+            let is_1d_str = sub == 1
+                && dims_opt.is_none_or(|d| d.len() == 1)
+                && !self.nil_elem_arrays.contains(&v_idx);
+            let is_1d_bit = sub == 5 && dims_opt.is_none_or(|d| d.len() == 1);
+            let is_specialized_non_t = !matches!(
+                self.heap.vectors.get(v_idx as usize),
+                Some(SpecializedVector::General(_))
+            ) || sub == 5
+                || self.nil_elem_arrays.contains(&v_idx);
+            if is_specialized_non_t && !is_1d_str && !is_1d_bit {
+                return Err(self.make_error(
+                    "PRINT-NOT-READABLE",
+                    "Specialized array cannot be printed readably",
+                    val,
+                ));
+            }
+            if let Some(elems) = self.vector_elements_for_print(val, v_idx, dims_opt.is_some()) {
+                for &e in &elems {
                     self.check_readable_value(e, visited, depth + 1)?;
                 }
             }
             return Ok(());
         }
-        if let Some(struct_cid) = self
-            .heap
-            .symbols
-            .find_in(self.heap.symbols.cl_pkg, "STRUCTURE-OBJECT")
-            .and_then(|s| self.class_by_name.get(&s).copied())
-            && let Some((cid, inst_idx)) = self.instance_class_and_idx(val)
-            && cid != struct_cid
-            && self.classes[cid.0 as usize].cpl.contains(&struct_cid)
-        {
+        if let Some((cid, inst_idx)) = self.instance_class_and_idx(val) {
+            if self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "RANDOM-STATE")
+                .and_then(|s| self.class_by_name.get(&s).copied())
+                == Some(cid)
+            {
+                return Ok(());
+            }
+            let is_struct = self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "STRUCTURE-OBJECT")
+                .and_then(|s| self.class_by_name.get(&s).copied())
+                .is_some_and(|scid| cid != scid && self.classes[cid.0 as usize].cpl.contains(&scid));
+            if !is_struct {
+                return Err(self.make_error(
+                    "PRINT-NOT-READABLE",
+                    "Object cannot be printed readably",
+                    val,
+                ));
+            }
             if !visited.insert(val.0) {
                 return Ok(());
             }
@@ -3256,8 +3337,19 @@ impl Vm {
                 return Ok(out);
             }
         }
-        self.format_with_print_vars_checked(
+        let readably = readably_override.unwrap_or_else(|| {
+            self.cl_special_value("*PRINT-READABLY*")
+                .is_some_and(|v| !v.is_nil())
+        });
+        if readably {
+            let mut visited = std::collections::HashSet::new();
+            self.check_readable_value(val, &mut visited, 0)?;
+        }
+        let mut out = String::new();
+        let mut ext_circle = self.pprint_circle.take();
+        self.format_into_with_print_vars_ext_circle(
             val,
+            &mut out,
             escape_override,
             readably_override,
             base_override,
@@ -3268,7 +3360,10 @@ impl Vm {
             length_override,
             circle_override,
             array_override,
-        )
+            ext_circle.as_mut(),
+        );
+        self.pprint_circle = ext_circle;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3340,6 +3435,40 @@ impl Vm {
         circle_override: Option<bool>,
         array_override: Option<bool>,
     ) {
+        self.format_into_with_print_vars_ext_circle(
+            val,
+            out,
+            escape_override,
+            readably_override,
+            base_override,
+            radix_override,
+            case_override,
+            gensym_override,
+            level_override,
+            length_override,
+            circle_override,
+            array_override,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn format_into_with_print_vars_ext_circle(
+        &self,
+        val: Value,
+        out: &mut String,
+        escape_override: Option<bool>,
+        readably_override: Option<bool>,
+        base_override: Option<u32>,
+        radix_override: Option<bool>,
+        case_override: Option<&str>,
+        gensym_override: Option<bool>,
+        level_override: PrintLimitOverride,
+        length_override: PrintLimitOverride,
+        circle_override: Option<bool>,
+        array_override: Option<bool>,
+        ext_circle: Option<&mut pprint::PprintCircleState>,
+    ) {
         let readably = readably_override.unwrap_or_else(|| {
             self.cl_special_value("*PRINT-READABLY*")
                 .is_some_and(|v| !v.is_nil())
@@ -3368,36 +3497,35 @@ impl Vm {
             },
             str::to_string,
         );
-        let gensym = gensym_override.unwrap_or_else(|| {
-            self.cl_special_value("*PRINT-GENSYM*")
-                .is_none_or(|v| !v.is_nil())
-        });
-        let level = match level_override {
-            PrintLimitOverride::Unlimited => None,
-            PrintLimitOverride::Bounded(n) => Some(n),
-            PrintLimitOverride::Inherit => {
-                if readably {
-                    None
-                } else {
-                    self.cl_special_value("*PRINT-LEVEL*")
-                        .filter(|v| !v.is_nil())
-                        .and_then(|v| self.heap.get_int(v))
-                        .map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX))
-                }
+        let gensym = readably
+            || gensym_override.unwrap_or_else(|| {
+                self.cl_special_value("*PRINT-GENSYM*")
+                    .is_none_or(|v| !v.is_nil())
+            });
+        let level = if readably {
+            None
+        } else {
+            match level_override {
+                PrintLimitOverride::Unlimited => None,
+                PrintLimitOverride::Bounded(n) => Some(n),
+                PrintLimitOverride::Inherit => self
+                    .cl_special_value("*PRINT-LEVEL*")
+                    .filter(|v| !v.is_nil())
+                    .and_then(|v| self.heap.get_int(v))
+                    .map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
             }
         };
-        let length = match length_override {
-            PrintLimitOverride::Unlimited => None,
-            PrintLimitOverride::Bounded(n) => Some(n),
-            PrintLimitOverride::Inherit => {
-                if readably {
-                    None
-                } else {
-                    self.cl_special_value("*PRINT-LENGTH*")
-                        .filter(|v| !v.is_nil())
-                        .and_then(|v| self.heap.get_int(v))
-                        .map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX))
-                }
+        let length = if readably {
+            None
+        } else {
+            match length_override {
+                PrintLimitOverride::Unlimited => None,
+                PrintLimitOverride::Bounded(n) => Some(n),
+                PrintLimitOverride::Inherit => self
+                    .cl_special_value("*PRINT-LENGTH*")
+                    .filter(|v| !v.is_nil())
+                    .and_then(|v| self.heap.get_int(v))
+                    .map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
             }
         };
         let circle = circle_override.unwrap_or_else(|| {
@@ -3408,12 +3536,25 @@ impl Vm {
             self.cl_special_value("*PRINT-ARRAY*")
                 .is_none_or(|v| !v.is_nil())
         });
-        let mut shared_counts = HashMap::new();
-        if circle {
-            self.collect_circle_counts(val, gensym, &mut shared_counts, 0);
-        }
+        let (shared_counts, assigned_labels, next_label, restore_ext) = if circle {
+            if let Some(pc) = ext_circle {
+                (
+                    std::mem::take(&mut pc.shared_counts),
+                    std::mem::take(&mut pc.assigned_labels),
+                    pc.next_label,
+                    Some(pc),
+                )
+            } else {
+                let mut counts = HashMap::new();
+                self.collect_circle_counts(val, gensym, &mut counts, 0);
+                (counts, HashMap::new(), 0, None)
+            }
+        } else {
+            (HashMap::new(), HashMap::new(), 0, None)
+        };
         let mut ctx = PrintContext {
             escape,
+            readably,
             base,
             radix_mode: if radix {
                 RadixMode::Show
@@ -3435,11 +3576,16 @@ impl Vm {
                 ArrayDetail::Summary
             },
             shared_counts,
-            assigned_labels: HashMap::new(),
-            next_label: 0,
+            assigned_labels,
+            next_label,
             active: Vec::new(),
         };
         self.fmt_with_print_vars(val, out, &mut ctx, 0);
+        if let Some(pc) = restore_ext {
+            pc.shared_counts = ctx.shared_counts;
+            pc.assigned_labels = ctx.assigned_labels;
+            pc.next_label = ctx.next_label;
+        }
     }
 
     fn readtable_case_name(&self) -> String {
@@ -3628,6 +3774,43 @@ impl Vm {
             }
         }
         Self::fmt_symbol_token(out, name, escape, base, rt_case, print_case);
+    }
+
+    pub(crate) fn collect_circle_counts_with_length(
+        &self,
+        val: Value,
+        gensym: bool,
+        counts: &mut HashMap<u64, u32>,
+        top_length: Option<usize>,
+    ) {
+        if let Some(max_len) = top_length
+            && val.as_cons().is_some()
+        {
+            if max_len == 0 {
+                let c = counts.entry(val.0).or_insert(0);
+                *c += 1;
+                return;
+            }
+            let mut cur = val;
+            let mut idx = 0usize;
+            while idx < max_len {
+                if let Some(cid) = cur.as_cons() {
+                    let c = counts.entry(cur.0).or_insert(0);
+                    *c += 1;
+                    if *c > 1 {
+                        break;
+                    }
+                    self.collect_circle_counts(self.heap.conses.car(cid), gensym, counts, 1);
+                    cur = self.heap.conses.cdr(cid);
+                    idx += 1;
+                } else {
+                    self.collect_circle_counts(cur, gensym, counts, 1);
+                    break;
+                }
+            }
+            return;
+        }
+        self.collect_circle_counts(val, gensym, counts, 0);
     }
 
     fn collect_circle_counts(
@@ -3822,6 +4005,31 @@ impl Vm {
     }
 
     fn vector_elements_for_print(&self, val: Value, v_idx: u32, is_multidim: bool) -> Option<Vec<Value>> {
+        if self.heap.vector_meta.get(&v_idx).is_some_and(|m| m.displaced_to.is_some()) {
+            let total = if is_multidim {
+                self.heap.vector_total_size(val).unwrap_or(0)
+            } else {
+                self.heap.vector_active_len(val).or_else(|| self.heap.vector_total_size(val)).unwrap_or(0)
+            };
+            let mut out = Vec::with_capacity(total.min(4096));
+            for i in 0..total {
+                let (t_val, t_idx) = self.heap.resolve_displaced(val, i);
+                if let Some((_, tv_idx)) = t_val.as_vector() {
+                    let elem = match self.heap.vectors.get(tv_idx as usize) {
+                        Some(SpecializedVector::General(items)) => items.get(t_idx).copied().unwrap_or(Value::NIL),
+                        Some(SpecializedVector::U8(items)) => Value::from_fixnum(i64::from(items.get(t_idx).copied().unwrap_or(0))),
+                        Some(SpecializedVector::I32(items)) => Value::from_fixnum(i64::from(items.get(t_idx).copied().unwrap_or(0))),
+                        Some(SpecializedVector::String(_)) => {
+                            let ch = self.heap.get_char_at(t_val, t_idx).unwrap_or('\0');
+                            Value::from_char(ch)
+                        }
+                        _ => return None,
+                    };
+                    out.push(elem);
+                }
+            }
+            return Some(out);
+        }
         let vec_ref = self.heap.vectors.get(v_idx as usize)?;
         Some(match vec_ref {
             SpecializedVector::General(items) => {
@@ -3975,7 +4183,11 @@ impl Vm {
             {
                 return;
             }
-            let rt_case = self.readtable_case_name();
+            let rt_case = if ctx.readably {
+                "UPCASE".to_string()
+            } else {
+                self.readtable_case_name()
+            };
             let cur_pkg = self.current_package_id();
             self.fmt_symbol_with_vars(
                 sym,
@@ -4060,7 +4272,9 @@ impl Vm {
         {
             return;
         }
-        if let Some((5, _)) = val.as_vector() {
+        if let Some((5, _)) = val.as_vector()
+            && self.heap.vector_dimensions(val).is_none_or(|d| d.len() == 1)
+        {
             if ctx.array_detail == ArrayDetail::Summary {
                 out.push_str("#<BIT-VECTOR>");
                 return;
@@ -4072,13 +4286,13 @@ impl Vm {
             return;
         }
         if let Some((sub, v_idx)) = val.as_vector()
-            && matches!(sub, 0 | 2 | 3 | 4)
+            && matches!(sub, 0..=5)
             && self.heap.hash_table_id(val).is_none()
             && !self.is_readtable_val(val)
             && self.stream_compound_kind(val).is_none()
         {
             let dims_opt = self.heap.vector_dimensions(val).map(<[usize]>::to_vec);
-            if let Some(dims) = dims_opt {
+            if let Some(dims) = dims_opt.filter(|d| d.len() != 1) {
                 if ctx.array_detail == ArrayDetail::Summary {
                     out.push_str("#<ARRAY>");
                     return;
@@ -4120,7 +4334,10 @@ impl Vm {
                 ctx.active.pop();
                 return;
             }
-            if let SpecializedVector::General(elems) = &self.heap.vectors[v_idx as usize] {
+            if sub != 1
+                && sub != 5
+                && let Some(elems) = self.vector_elements_for_print(val, v_idx, false)
+            {
                 if ctx.array_detail == ArrayDetail::Summary {
                     out.push_str("#<VECTOR>");
                     return;
@@ -4139,10 +4356,8 @@ impl Vm {
                     return;
                 }
                 ctx.active.push(val.0);
-                let limit = self.heap.vector_active_len(val).unwrap_or(elems.len()).min(elems.len());
-                let snapshot = elems[..limit].to_vec();
                 out.push_str("#(");
-                for (i, elem) in snapshot.into_iter().enumerate() {
+                for (i, elem) in elems.into_iter().enumerate() {
                     if i > 0 {
                         out.push(' ');
                     }
@@ -4154,6 +4369,20 @@ impl Vm {
                 }
                 ctx.active.pop();
                 out.push(')');
+                return;
+            }
+            if let SpecializedVector::F64(f_items) = &self.heap.vectors[v_idx as usize] {
+                if ctx.array_detail == ArrayDetail::Summary {
+                    out.push_str("#<VECTOR>");
+                    return;
+                }
+                let limit = self
+                    .heap
+                    .vector_active_len(val)
+                    .unwrap_or(f_items.len())
+                    .min(f_items.len());
+                out.push('#');
+                Self::fmt_f64_array_dims(&f_items[..limit], &[limit], 0, depth, out, ctx);
                 return;
             }
         }
@@ -4168,10 +4397,24 @@ impl Vm {
                         "DOUBLE-FLOAT" | "LONG-FLOAT"
                     )
                 });
-            let mut s = format!("{f:?}");
-            if !s.contains('.') && !s.contains(['e', 'E']) {
-                s.push_str(".0");
-            }
+            let mut s = if f != 0.0 && (f.abs() < 1e-3 || f.abs() >= 1e7) {
+                let raw = format!("{f:e}");
+                if let Some((mant, exp)) = raw.split_once('e') {
+                    if mant.contains('.') {
+                        raw
+                    } else {
+                        format!("{mant}.0e{exp}")
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                let mut r = format!("{f:?}");
+                if !r.contains('.') && !r.contains(['e', 'E']) {
+                    r.push_str(".0");
+                }
+                r
+            };
             if default_is_double {
                 if s.contains(['e', 'E']) {
                     s = s.replace(['e', 'E'], "f");
@@ -4193,10 +4436,24 @@ impl Vm {
                         "DOUBLE-FLOAT" | "LONG-FLOAT"
                     )
                 });
-            let mut s = format!("{d:?}");
-            if !s.contains('.') && !s.contains(['e', 'E']) {
-                s.push_str(".0");
-            }
+            let mut s = if d != 0.0 && (d.abs() < 1e-3 || d.abs() >= 1e7) {
+                let raw = format!("{d:e}");
+                if let Some((mant, exp)) = raw.split_once('e') {
+                    if mant.contains('.') {
+                        raw
+                    } else {
+                        format!("{mant}.0e{exp}")
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                let mut r = format!("{d:?}");
+                if !r.contains('.') && !r.contains(['e', 'E']) {
+                    r.push_str(".0");
+                }
+                r
+            };
             if !default_is_double {
                 if s.contains(['e', 'E']) {
                     s = s.replace(['e', 'E'], "d");
@@ -4240,6 +4497,41 @@ impl Vm {
             out.push('>');
             return;
         }
+        if let Some((cid, inst_idx)) = self.instance_class_and_idx(val)
+            && let Some(rs_sym) = self
+                .heap
+                .symbols
+                .find_in(self.heap.symbols.cl_pkg, "RANDOM-STATE")
+            && self.class_by_name.get(&rs_sym).copied() == Some(cid)
+        {
+            let seed = self
+                .heap
+                .instances
+                .get(inst_idx as usize)
+                .and_then(|slots| slots.first().copied())
+                .unwrap_or(Value::from_fixnum(1));
+            let rt_case = if ctx.readably {
+                "UPCASE".to_string()
+            } else {
+                self.readtable_case_name()
+            };
+            let cur_pkg = self.current_package_id();
+            out.push_str("#S(");
+            self.fmt_symbol_with_vars(
+                rs_sym,
+                out,
+                true,
+                ctx.base,
+                &rt_case,
+                ctx.print_case,
+                ctx.gensym,
+                cur_pkg,
+            );
+            out.push_str(" :SEED ");
+            self.fmt_with_print_vars(seed, out, ctx, depth + 1);
+            out.push(')');
+            return;
+        }
         if let Some(struct_cid) = self
             .heap
             .symbols
@@ -4268,7 +4560,11 @@ impl Vm {
             }
             ctx.active.push(val.0);
             let meta = &self.classes[cid.0 as usize];
-            let rt_case = self.readtable_case_name();
+            let rt_case = if ctx.readably {
+                "UPCASE".to_string()
+            } else {
+                self.readtable_case_name()
+            };
             let cur_pkg = self.current_package_id();
             out.push_str("#S(");
             self.fmt_symbol_with_vars(
@@ -6218,6 +6514,8 @@ impl Vm {
             }
             Ok(body_val)
         } else {
+            self.multiple_values.clear();
+            self.multiple_values_zero = false;
             Ok(self.heap.alloc_str(&content))
         }
     }
@@ -20235,7 +20533,9 @@ impl Vm {
                 while end < bytes.len() && bytes[end].is_ascii_digit() {
                     end += 1;
                 }
-                let n = rem[..end].parse::<i64>().unwrap_or(0);
+                let n = rem[..end]
+                    .parse::<i64>()
+                    .unwrap_or(if c == '-' { i64::MIN } else { i64::MAX });
                 *pos += end;
                 Some((Some(n), None))
             } else {
@@ -20844,7 +21144,34 @@ impl Vm {
         };
         let is_zero = raw_digits.len() == 1 && raw_digits[0] == 0;
         let k_i32 = scale.clamp(-64, 64) as i32;
-        let sig_count = if let Some(d_val) = frac_opt {
+        let exp_w = exp_opt.unwrap_or(1);
+        let eff_frac_opt = if frac_opt.is_none()
+            && let Some(width) = width_opt
+        {
+            let sign_len = usize::from(neg || at_mod);
+            let int_len = if k_i32 <= 0 { 1 } else { k_i32 as usize };
+            let prelim_exp = if is_zero { 0 } else { raw_exp + 1 - k_i32 };
+            let prelim_exp_len = 2 + prelim_exp.abs().to_string().len().max(exp_w);
+            let natural_after = if k_i32 <= 0 {
+                raw_digits.len() + (-k_i32) as usize
+            } else {
+                raw_digits.len().saturating_sub(k_i32 as usize).max(1)
+            };
+            let natural_len = sign_len + int_len + 1 + natural_after + prelim_exp_len;
+            if natural_len > width {
+                let avail = width.saturating_sub(sign_len + int_len + 1 + prelim_exp_len);
+                Some(if k_i32 > 0 {
+                    avail + (k_i32 as usize) - 1
+                } else {
+                    avail
+                })
+            } else {
+                None
+            }
+        } else {
+            frac_opt
+        };
+        let sig_count = if let Some(d_val) = eff_frac_opt {
             if k_i32 > 0 {
                 if k_i32 as usize <= d_val + 1 {
                     d_val + 1
@@ -20857,15 +21184,35 @@ impl Vm {
         } else {
             raw_digits.len().max(1)
         };
-        let (digits, carry) = if is_zero {
-            (vec![0u8; sig_count.max(1)], false)
+        let (digits, true_exp) = if is_zero {
+            (vec![0u8; sig_count.max(1)], 0)
+        } else if eff_frac_opt.is_some()
+            && sig_count >= 1
+            && let Some(raw_f64) = self.heap.get_real_f64(val)
+            && raw_f64.is_finite()
+        {
+            let abs = raw_f64.abs();
+            let prec = sig_count - 1;
+            let formatted = if is_double {
+                format!("{abs:.prec$e}")
+            } else {
+                format!("{:.prec$e}", abs as f32)
+            };
+            if let Some((mant, exp_str)) = formatted.split_once('e') {
+                let dvec: Vec<u8> = mant
+                    .bytes()
+                    .filter(u8::is_ascii_digit)
+                    .map(|b| b - b'0')
+                    .collect();
+                let texp: i32 = exp_str.parse().unwrap_or(raw_exp);
+                (dvec, texp)
+            } else {
+                let (d, c) = Self::round_decimal_digits(&raw_digits, sig_count);
+                (d, raw_exp + i32::from(c))
+            }
         } else {
-            Self::round_decimal_digits(&raw_digits, sig_count)
-        };
-        let true_exp = if is_zero {
-            0
-        } else {
-            raw_exp + i32::from(carry)
+            let (d, c) = Self::round_decimal_digits(&raw_digits, sig_count);
+            (d, raw_exp + i32::from(c))
         };
         let shown_exp = if is_zero { 0 } else { true_exp + 1 - k_i32 };
 
@@ -20877,7 +21224,7 @@ impl Vm {
         }
         if k_i32 <= 0 {
             let zeros = (-k_i32) as usize;
-            let frac_digits = frac_opt.unwrap_or(digits.len() + zeros);
+            let frac_digits = eff_frac_opt.unwrap_or(digits.len() + zeros);
             body.push_str("0.");
             let lead_z = zeros.min(frac_digits);
             for _ in 0..lead_z {
@@ -20888,18 +21235,18 @@ impl Vm {
             }
         } else {
             let int_cnt = k_i32 as usize;
-            let d_after = frac_opt.unwrap_or_else(|| digits.len().saturating_sub(int_cnt).max(1));
+            let d_after = eff_frac_opt.unwrap_or_else(|| digits.len().saturating_sub(int_cnt).max(1));
             for i in 0..int_cnt {
                 body.push((b'0' + digits.get(i).copied().unwrap_or(0)) as char);
             }
             body.push('.');
-            let total_after = if let Some(d_val) = frac_opt {
+            let total_after = if let Some(d_val) = eff_frac_opt {
                 d_val.saturating_sub(int_cnt - 1)
             } else {
                 d_after
             };
             if total_after == 0 {
-                if frac_opt.is_none() {
+                if eff_frac_opt.is_none() {
                     body.push('0');
                 }
             } else {
@@ -20926,7 +21273,6 @@ impl Vm {
         body.push(exp_ch);
         body.push(if shown_exp < 0 { '-' } else { '+' });
         let exp_digits = shown_exp.abs().to_string();
-        let exp_w = exp_opt.unwrap_or(1);
         let exp_overflow = exp_opt.is_some_and(|ew| exp_digits.len() > ew);
         for _ in exp_digits.len()..exp_w {
             body.push('0');
@@ -20944,6 +21290,36 @@ impl Vm {
             return padded;
         }
         body
+    }
+
+    fn format_push_lit(&mut self, lit: &str, out_buf: &mut String) {
+        if !self.format_fill_spaces || self.format_pprint_stack.is_empty() {
+            out_buf.push_str(lit);
+            return;
+        }
+        let mut rest = lit;
+        while !rest.is_empty() {
+            if let Some(sp_start) = rest.find(' ') {
+                if sp_start > 0 {
+                    out_buf.push_str(&rest[..sp_start]);
+                }
+                let after_non_sp = &rest[sp_start..];
+                let sp_len = after_non_sp
+                    .find(|c: char| c != ' ')
+                    .unwrap_or(after_non_sp.len());
+                out_buf.push_str(&after_non_sp[..sp_len]);
+                if let Some(ops) = self.format_pprint_stack.last_mut() {
+                    if !out_buf.is_empty() {
+                        ops.push(pprint::PprintOp::Text(std::mem::take(out_buf)));
+                    }
+                    ops.push(pprint::PprintOp::Newline(pprint::NewlineKind::Fill));
+                }
+                rest = &after_non_sp[sp_len..];
+            } else {
+                out_buf.push_str(rest);
+                break;
+            }
+        }
     }
 
     pub fn format_control(
@@ -20971,11 +21347,11 @@ impl Vm {
         while pos < bytes.len() {
             if let Some(rel_tilde) = fmt_str[pos..].find('~') {
                 if rel_tilde > 0 {
-                    out.push_str(&fmt_str[pos..pos + rel_tilde]);
+                    self.format_push_lit(&fmt_str[pos..pos + rel_tilde], &mut out);
                 }
                 pos += rel_tilde + 1;
             } else {
-                out.push_str(&fmt_str[pos..]);
+                self.format_push_lit(&fmt_str[pos..], &mut out);
                 break;
             }
             if pos >= bytes.len() {
@@ -20987,16 +21363,33 @@ impl Vm {
                     pos += 1;
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
-                        self.format_into_with_print_vars(
-                            v,
-                            &mut out,
-                            Some(false),
-                            Some(false),
-                            None,
-                            None,
-                            None,
-                            None,
-                        );
+                        if self.pprint_circle.is_some() {
+                            let s = self.format_with_print_vars_checked_mut(
+                                v,
+                                Some(false),
+                                Some(false),
+                                None,
+                                None,
+                                None,
+                                None,
+                                PrintLimitOverride::Inherit,
+                                PrintLimitOverride::Inherit,
+                                None,
+                                None,
+                            )?;
+                            out.push_str(&s);
+                        } else {
+                            self.format_into_with_print_vars(
+                                v,
+                                &mut out,
+                                Some(false),
+                                Some(false),
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -21004,19 +21397,35 @@ impl Vm {
                     pos += 1;
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
-                        let s = self.format_with_print_vars_checked(
-                            v,
-                            Some(true),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            PrintLimitOverride::Inherit,
-                            PrintLimitOverride::Inherit,
-                            None,
-                            None,
-                        )?;
+                        let s = if self.pprint_circle.is_some() {
+                            self.format_with_print_vars_checked_mut(
+                                v,
+                                Some(true),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                PrintLimitOverride::Inherit,
+                                PrintLimitOverride::Inherit,
+                                None,
+                                None,
+                            )?
+                        } else {
+                            self.format_with_print_vars_checked(
+                                v,
+                                Some(true),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                PrintLimitOverride::Inherit,
+                                PrintLimitOverride::Inherit,
+                                None,
+                                None,
+                            )?
+                        };
                         out.push_str(&s);
                     }
                     continue;
@@ -21070,6 +21479,16 @@ impl Vm {
 
             match dir {
                 'a' | 'A' | 's' | 'S' | 'w' | 'W' => {
+                    if matches!(dir, 'w' | 'W') {
+                        saw_pprint_dir = true;
+                        if saw_justify || self.format_in_justify {
+                            return Err(self.make_error(
+                                "ERROR",
+                                "Cannot mix ~W with ~<...~> justification",
+                                Value::NIL,
+                            ));
+                        }
+                    }
                     if let Some(&v) = args.get(arg_idx) {
                         arg_idx += 1;
                         let rendered = if colon_mod && v.is_nil() {
@@ -21341,12 +21760,36 @@ impl Vm {
                         if let Some(width) = w
                             && rendered.chars().count() > width
                         {
-                            if let Some(stripped) = rendered.strip_prefix("0.") {
-                                rendered = format!(".{stripped}");
-                            } else if let Some(stripped) = rendered.strip_prefix("-0.") {
-                                rendered = format!("-.{stripped}");
-                            } else if let Some(stripped) = rendered.strip_prefix("+0.") {
-                                rendered = format!("+.{stripped}");
+                            if d.is_none()
+                                && let Some(raw) = val_opt
+                            {
+                                let scaled = raw * 10f64.powi(k as i32);
+                                let dot_pos = rendered.find('.').unwrap_or(rendered.len());
+                                let avail = width.saturating_sub(dot_pos + 1);
+                                let mut s = String::new();
+                                if at_mod && scaled >= 0.0 {
+                                    s.push('+');
+                                }
+                                let _ = write!(s, "{scaled:.avail$}");
+                                if avail == 0 {
+                                    s.push_str(".0");
+                                }
+                                rendered = s;
+                            }
+                            if rendered.chars().count() > width {
+                                if let Some(stripped) = rendered.strip_prefix("0.")
+                                    && !stripped.is_empty()
+                                {
+                                    rendered = format!(".{stripped}");
+                                } else if let Some(stripped) = rendered.strip_prefix("-0.")
+                                    && !stripped.is_empty()
+                                {
+                                    rendered = format!("-.{stripped}");
+                                } else if let Some(stripped) = rendered.strip_prefix("+0.")
+                                    && !stripped.is_empty()
+                                {
+                                    rendered = format!("+.{stripped}");
+                                }
                             }
                         }
                         if let (Some(width), Some(ov)) = (w, overflowchar)
@@ -21530,40 +21973,67 @@ impl Vm {
                     }
                 }
                 't' | 'T' => {
+                    let colnum = param_int(0).unwrap_or(1).max(0) as usize;
+                    let colinc = param_int(1).unwrap_or(1).max(0) as usize;
                     if colon_mod {
                         saw_pprint_dir = true;
-                        if saw_justify {
+                        if saw_justify || self.format_in_justify {
                             return Err(self.make_error(
                                 "ERROR",
                                 "Cannot mix ~:T with ~<...~> justification",
                                 Value::NIL,
                             ));
                         }
-                    }
-                    let cur_col = out.rsplit('\n').next().map_or(0, |l| l.chars().count());
-                    let colnum = param_int(0).unwrap_or(1).max(0) as usize;
-                    let colinc = param_int(1).unwrap_or(1).max(0) as usize;
-                    let spaces = if at_mod {
-                        let new_col = cur_col + colnum;
-                        if colinc == 0 {
-                            colnum
-                        } else {
-                            let rem = new_col % colinc;
-                            if rem == 0 {
-                                colnum
+                        let pp = self
+                            .heap
+                            .symbols
+                            .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
+                            .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                        if pp {
+                            let kind = if at_mod {
+                                pprint::TabKind::SectionRelative
                             } else {
-                                colnum + (colinc - rem)
+                                pprint::TabKind::Section
+                            };
+                            if let Some(ops) = self.format_pprint_stack.last_mut() {
+                                if !out.is_empty() {
+                                    ops.push(pprint::PprintOp::Text(std::mem::take(&mut out)));
+                                }
+                                ops.push(pprint::PprintOp::Tab(kind, colnum, colinc));
+                            } else if let Some(frame) = self.pprint_stack.last_mut() {
+                                if !out.is_empty() {
+                                    frame
+                                        .block
+                                        .ops
+                                        .push(pprint::PprintOp::Text(std::mem::take(&mut out)));
+                                }
+                                frame.block.ops.push(pprint::PprintOp::Tab(kind, colnum, colinc));
                             }
                         }
-                    } else if cur_col < colnum {
-                        colnum - cur_col
-                    } else if colinc == 0 {
-                        0
                     } else {
-                        colinc - ((cur_col - colnum) % colinc)
-                    };
-                    for _ in 0..spaces {
-                        out.push(' ');
+                        let cur_col = out.rsplit('\n').next().map_or(0, |l| l.chars().count());
+                        let spaces = if at_mod {
+                            let new_col = cur_col + colnum;
+                            if colinc == 0 {
+                                colnum
+                            } else {
+                                let rem = new_col % colinc;
+                                if rem == 0 {
+                                    colnum
+                                } else {
+                                    colnum + (colinc - rem)
+                                }
+                            }
+                        } else if cur_col < colnum {
+                            colnum - cur_col
+                        } else if colinc == 0 {
+                            0
+                        } else {
+                            colinc - ((cur_col - colnum) % colinc)
+                        };
+                        for _ in 0..spaces {
+                            out.push(' ');
+                        }
                     }
                 }
                 '%' => {
@@ -21594,7 +22064,7 @@ impl Vm {
                 }
                 '_' => {
                     saw_pprint_dir = true;
-                    if saw_justify {
+                    if saw_justify || self.format_in_justify {
                         return Err(self.make_error(
                             "ERROR",
                             "Cannot mix ~_ with ~<...~> justification",
@@ -21618,14 +22088,12 @@ impl Vm {
                                 ops.push(pprint::PprintOp::Text(std::mem::take(&mut out)));
                             }
                             ops.push(pprint::PprintOp::Newline(kind));
-                        } else if kind == pprint::NewlineKind::Mandatory {
-                            out.push('\n');
                         }
                     }
                 }
                 'i' | 'I' => {
                     saw_pprint_dir = true;
-                    if saw_justify {
+                    if saw_justify || self.format_in_justify {
                         return Err(self.make_error(
                             "ERROR",
                             "Cannot mix ~I with ~<...~> justification",
@@ -21651,7 +22119,7 @@ impl Vm {
                     }
                 }
                 '<' => {
-                    if let Some((end_tilde, after_end, end_colon, _)) =
+                    if let Some((end_tilde, after_end, end_colon, end_at)) =
                         Self::find_matching_format_close_mods(&fmt_str[pos..], '<', '>')
                     {
                         let body = &fmt_str[pos..pos + end_tilde];
@@ -21659,7 +22127,7 @@ impl Vm {
                         let (segs, seps) = Self::split_format_angle_segments(body);
                         if end_colon {
                             saw_pprint_dir = true;
-                            if saw_justify {
+                            if saw_justify || self.format_in_justify {
                                 return Err(self.make_error(
                                     "ERROR",
                                     "Cannot mix ~<...~:> logical block with ~<...~> justification",
@@ -21705,9 +22173,11 @@ impl Vm {
                                 .symbols
                                 .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
                                 .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                            let fill_spaces = end_colon && end_at && pp;
                             let run_logical_block = |vm: &mut Self,
                                                      sub_body: &str,
                                                      sub_args: &[Value],
+                                                     tail_opt: Option<Value>,
                                                      out_buf: &mut String|
                              -> Result<usize, ControlSignal> {
                                 if !pp {
@@ -21715,6 +22185,23 @@ impl Vm {
                                     let (chunk, consumed, _) =
                                         vm.format_control_inner(sub_body, sub_args, None)?;
                                     out_buf.push_str(&chunk);
+                                    if let Some(tail) = tail_opt {
+                                        let tail_s = vm.format_with_print_vars_checked_mut(
+                                            tail,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            PrintLimitOverride::Inherit,
+                                            PrintLimitOverride::Inherit,
+                                            None,
+                                            None,
+                                        )?;
+                                        out_buf.push_str(" . ");
+                                        out_buf.push_str(&tail_s);
+                                    }
                                     out_buf.push_str(suffix);
                                     return Ok(consumed);
                                 }
@@ -21724,11 +22211,30 @@ impl Vm {
                                     parent_ops.push(pprint::PprintOp::Text(std::mem::take(out_buf)));
                                 }
                                 vm.format_pprint_stack.push(Vec::new());
+                                let prev_fill = vm.format_fill_spaces;
+                                vm.format_fill_spaces = fill_spaces;
                                 let res = vm.format_control_inner(sub_body, sub_args, None);
+                                vm.format_fill_spaces = prev_fill;
                                 let mut ops = vm.format_pprint_stack.pop().unwrap_or_default();
                                 let (chunk, consumed, _) = res?;
                                 if !chunk.is_empty() {
                                     ops.push(pprint::PprintOp::Text(chunk));
+                                }
+                                if let Some(tail) = tail_opt {
+                                    let tail_s = vm.format_with_print_vars_checked_mut(
+                                        tail,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        PrintLimitOverride::Inherit,
+                                        PrintLimitOverride::Inherit,
+                                        None,
+                                        None,
+                                    )?;
+                                    ops.push(pprint::PprintOp::Text(format!(" . {tail_s}")));
                                 }
                                 let block = pprint::PprintBlock {
                                     prefix: pfx.clone(),
@@ -21757,26 +22263,133 @@ impl Vm {
                                 Ok(consumed)
                             };
                             if at_mod {
-                                let consumed =
-                                    run_logical_block(self, block_body, &args[arg_idx..], &mut out)?;
+                                let consumed = run_logical_block(
+                                    self,
+                                    block_body,
+                                    &args[arg_idx..],
+                                    None,
+                                    &mut out,
+                                )?;
                                 arg_idx += consumed;
                             } else if let Some(&list_arg) = args.get(arg_idx) {
                                 arg_idx += 1;
                                 if !list_arg.is_list() {
                                     out.push_str(&self.heap.prin1(list_arg));
                                 } else {
-                                    // Cycle-safe list extraction (avoids infinite loop on circular lists).
-                                    let mut items = Vec::new();
-                                    let mut cur = list_arg;
-                                    let mut seen = std::collections::HashSet::new();
-                                    while let Some(cid) = cur.as_cons() {
-                                        if !seen.insert(cid) || items.len() >= 10_000 {
-                                            break;
+                                    let readably = self
+                                        .cl_special_value("*PRINT-READABLY*")
+                                        .is_some_and(|v| !v.is_nil());
+                                    let print_len = if readably {
+                                        None
+                                    } else {
+                                        self.cl_special_value("*PRINT-LENGTH*")
+                                            .and_then(Value::as_fixnum)
+                                            .filter(|&n| n >= 0)
+                                            .map(|n| n as usize)
+                                    };
+                                    let circle = self
+                                        .cl_special_value("*PRINT-CIRCLE*")
+                                        .is_some_and(|v| !v.is_nil());
+                                    let mut entered_circle = false;
+                                    let mut skipped_circle = false;
+                                    if circle {
+                                        let gensym = self
+                                            .cl_special_value("*PRINT-GENSYM*")
+                                            .is_none_or(|v| !v.is_nil());
+                                        let mut pc = self.pprint_circle.take().unwrap_or_else(|| {
+                                            let mut counts = std::collections::HashMap::new();
+                                            self.collect_circle_counts_with_length(
+                                                list_arg,
+                                                gensym,
+                                                &mut counts,
+                                                print_len,
+                                            );
+                                            crate::pprint::PprintCircleState {
+                                                shared_counts: counts,
+                                                assigned_labels: std::collections::HashMap::new(),
+                                                next_label: 0,
+                                                depth: 0,
+                                            }
+                                        });
+                                        pc.depth += 1;
+                                        entered_circle = true;
+                                        if list_arg.as_cons().is_some() {
+                                            if let Some(&lbl) = pc.assigned_labels.get(&list_arg.0) {
+                                                let _ = write!(out, "#{lbl}#");
+                                                pc.depth = pc.depth.saturating_sub(1);
+                                                if pc.depth > 0 {
+                                                    self.pprint_circle = Some(pc);
+                                                }
+                                                skipped_circle = true;
+                                            } else {
+                                                if pc
+                                                    .shared_counts
+                                                    .get(&list_arg.0)
+                                                    .copied()
+                                                    .unwrap_or(0)
+                                                    > 1
+                                                {
+                                                    pc.next_label += 1;
+                                                    let lbl = pc.next_label;
+                                                    pc.assigned_labels.insert(list_arg.0, lbl);
+                                                    let _ = write!(out, "#{lbl}=");
+                                                }
+                                                self.pprint_circle = Some(pc);
+                                            }
+                                        } else {
+                                            self.pprint_circle = Some(pc);
                                         }
-                                        items.push(self.heap.conses.car(cid));
-                                        cur = self.heap.conses.cdr(cid);
                                     }
-                                    let _ = run_logical_block(self, block_body, &items, &mut out)?;
+                                    if !skipped_circle {
+                                        let mut items = Vec::new();
+                                        let mut cur = list_arg;
+                                        let mut seen = std::collections::HashSet::new();
+                                        let mut idx = 0usize;
+                                        let mut tail_opt = None;
+                                        while let Some(cid) = cur.as_cons() {
+                                            if print_len.is_some_and(|lim| idx >= lim) {
+                                                break;
+                                            }
+                                            if idx > 0
+                                                && self.pprint_circle.as_ref().is_some_and(|pc| {
+                                                    pc.assigned_labels.contains_key(&cur.0)
+                                                        || pc
+                                                            .shared_counts
+                                                            .get(&cur.0)
+                                                            .copied()
+                                                            .unwrap_or(0)
+                                                            > 1
+                                                })
+                                            {
+                                                tail_opt = Some(cur);
+                                                break;
+                                            }
+                                            if !seen.insert(cid) || items.len() >= 10_000 {
+                                                break;
+                                            }
+                                            items.push(self.heap.conses.car(cid));
+                                            cur = self.heap.conses.cdr(cid);
+                                            idx += 1;
+                                        }
+                                        if tail_opt.is_none() && !cur.is_nil() && cur.as_cons().is_none() {
+                                            tail_opt = Some(cur);
+                                        }
+                                        let _ = run_logical_block(
+                                            self,
+                                            block_body,
+                                            &items,
+                                            tail_opt,
+                                            &mut out,
+                                        )?;
+                                        if entered_circle
+                                            && let Some(mut pc) = self.pprint_circle.take()
+                                        {
+                                            pc.depth = pc.depth.saturating_sub(1);
+                                            if pc.depth > 0 {
+                                                self.pprint_circle = Some(pc);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -21808,9 +22421,17 @@ impl Vm {
                                 }
                             }
                             let mut rendered_segs: Vec<String> = Vec::new();
+                            let prev_in_justify = self.format_in_justify;
+                            self.format_in_justify = true;
                             for (si, &seg) in segs.iter().enumerate() {
-                                let (chunk, consumed, esc) =
-                                    self.format_control_inner(seg, &args[arg_idx..], None)?;
+                                let seg_res = self.format_control_inner(seg, &args[arg_idx..], None);
+                                let (chunk, consumed, esc) = match seg_res {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        self.format_in_justify = prev_in_justify;
+                                        return Err(e);
+                                    }
+                                };
                                 arg_idx += consumed;
                                 if esc != crate::FormatEscape::None {
                                     break;
@@ -21821,6 +22442,7 @@ impl Vm {
                                     rendered_segs.push(chunk);
                                 }
                             }
+                            self.format_in_justify = prev_in_justify;
                             let n = rendered_segs.len();
                             let justified = if n == 0 {
                                 std::iter::repeat_n(padchar, mincol).collect::<String>()
@@ -21830,9 +22452,13 @@ impl Vm {
                                 let total_gaps = (n - 1)
                                     + usize::from(left_pad)
                                     + usize::from(right_pad);
+                                let min_total_pad = if n == 1 && !colon_mod && !at_mod {
+                                    0
+                                } else {
+                                    total_gaps * minpad
+                                };
                                 let text_len: usize =
                                     rendered_segs.iter().map(|s| s.chars().count()).sum();
-                                let min_total_pad = total_gaps * minpad;
                                 let base_width = text_len + min_total_pad;
                                 let target_width = if base_width <= mincol {
                                     mincol
@@ -21845,7 +22471,7 @@ impl Vm {
                                 let rem_gap = total_pad.checked_rem(total_gaps).unwrap_or(0);
                                 let mut gap_idx = 0usize;
                                 let mut push_gap = |buf: &mut String| {
-                                    let w = base_gap + usize::from(gap_idx < rem_gap);
+                                    let w = base_gap + usize::from(gap_idx >= total_gaps - rem_gap);
                                     gap_idx += 1;
                                     for _ in 0..w {
                                         buf.push(padchar);

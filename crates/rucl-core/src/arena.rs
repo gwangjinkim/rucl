@@ -3000,6 +3000,11 @@ impl Heap {
                         '\x0c' => out.push_str("#\\Page"),
                         '\r' => out.push_str("#\\Return"),
                         '\x7f' => out.push_str("#\\Rubout"),
+                        '\0' => out.push_str("#\\Nul"),
+                        c if c.is_control() => {
+                            use fmt::Write;
+                            let _ = write!(out, "#\\U+{:04X}", c as u32);
+                        }
                         _ => {
                             out.push_str("#\\");
                             out.push(c);
@@ -3058,27 +3063,62 @@ impl Heap {
                             out.push(')');
                         }
                         SpecializedVector::F64(items) => {
-                            use fmt::Write;
-                            let _ = write!(out, "#F64({items:?})");
+                            let limit = self
+                                .vector_meta
+                                .get(&idx)
+                                .and_then(|m| m.fill_pointer)
+                                .map_or(items.len(), |fp| fp.min(items.len()));
+                            out.push_str("#(");
+                            for (i, &f) in items[..limit].iter().enumerate() {
+                                if i > 0 {
+                                    out.push(' ');
+                                }
+                                use fmt::Write;
+                                if f.fract() == 0.0 {
+                                    let _ = write!(out, "{f:.1}");
+                                } else {
+                                    let _ = write!(out, "{f}");
+                                }
+                            }
+                            out.push(')');
                         }
                         SpecializedVector::I32(items) => {
-                            use fmt::Write;
-                            let _ = write!(out, "#I32({items:?})");
+                            let limit = self
+                                .vector_meta
+                                .get(&idx)
+                                .and_then(|m| m.fill_pointer)
+                                .map_or(items.len(), |fp| fp.min(items.len()));
+                            out.push_str("#(");
+                            for (i, &n) in items[..limit].iter().enumerate() {
+                                if i > 0 {
+                                    out.push(' ');
+                                }
+                                use fmt::Write;
+                                let _ = write!(out, "{n}");
+                            }
+                            out.push(')');
                         }
                         SpecializedVector::U8(items) => {
+                            let limit = self
+                                .vector_meta
+                                .get(&idx)
+                                .and_then(|m| m.fill_pointer)
+                                .map_or(items.len(), |fp| fp.min(items.len()));
                             if sub == 5 {
-                                let limit = self
-                                    .vector_meta
-                                    .get(&idx)
-                                    .and_then(|m| m.fill_pointer)
-                                    .map_or(items.len(), |fp| fp.min(items.len()));
                                 out.push_str("#*");
                                 for &b in &items[..limit] {
                                     out.push(if b == 0 { '0' } else { '1' });
                                 }
                             } else {
-                                use fmt::Write;
-                                let _ = write!(out, "#U8({items:?})");
+                                out.push_str("#(");
+                                for (i, &n) in items[..limit].iter().enumerate() {
+                                    if i > 0 {
+                                        out.push(' ');
+                                    }
+                                    use fmt::Write;
+                                    let _ = write!(out, "{n}");
+                                }
+                                out.push(')');
                             }
                         }
                         SpecializedVector::String(_) => unreachable!("Handled by get_str({sub})"),
