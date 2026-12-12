@@ -4304,7 +4304,11 @@ impl Vm {
             if args.len() > 1 {
                 return Err(vm.make_error("PROGRAM-ERROR", "CLEAR-INPUT takes at most 1 argument", Value::NIL));
             }
-            let target = vm.resolve_stream_target(args.first().copied().unwrap_or(Value::NIL), false);
+            let stream_arg = args.first().copied().unwrap_or(Value::NIL);
+            if !stream_arg.is_nil() && stream_arg != Value::T && !vm.is_stream_value(stream_arg) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected stream, NIL, or T in CLEAR-INPUT", stream_arg));
+            }
+            let target = vm.resolve_stream_target(stream_arg, false);
             if target.as_instance().is_some() && vm.is_gray_stream(target) {
                 vm.gray_clear_input(target)?;
             }
@@ -4469,6 +4473,9 @@ impl Vm {
                 return Err(vm.make_error("PROGRAM-ERROR", "READ-BYTE requires 1 to 3 arguments", Value::NIL));
             }
             let stream_val = args[0];
+            if !vm.is_stream_value(stream_val) {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a STREAM in READ-BYTE", stream_val));
+            }
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
             let target = vm.resolve_stream_target(stream_val, false);
@@ -4618,7 +4625,8 @@ impl Vm {
                     args[0],
                 ));
             }
-            Ok(vm.heap.symbols.intern(":DEFAULT"))
+            let kw = vm.heap.symbols.intern_in(vm.heap.symbols.keyword_pkg, "DEFAULT");
+            Ok(Value::from_symbol_raw(kw.0))
         });
         self.def_builtin("OPEN", Vm::eval_open);
         self.def_builtin("FILE-POSITION", Vm::eval_file_position);
@@ -5858,6 +5866,11 @@ impl Vm {
             let eof_error_p = !args.get(1).is_some_and(|v| v.is_nil());
             let eof_value = args.get(2).copied().unwrap_or(Value::NIL);
             let target = vm.resolve_stream_target(stream_val, false);
+            let err_stream = if stream_val.is_nil() || stream_val == Value::T {
+                target
+            } else {
+                stream_val
+            };
             if target.as_instance().is_some() {
                 if vm.is_fd_stream(target) {
                     return match vm.fd_stream_read_line(target)? {
@@ -5868,7 +5881,7 @@ impl Vm {
                             Ok(lv)
                         }
                         None if eof_error_p => {
-                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", stream_val))
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", err_stream))
                         }
                         None => {
                             vm.multiple_values = vec![eof_value, Value::T];
@@ -5885,7 +5898,7 @@ impl Vm {
                             Ok(lv)
                         }
                         None if eof_error_p => {
-                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", stream_val))
+                            Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", err_stream))
                         }
                         None => {
                             vm.multiple_values = vec![eof_value, Value::T];
@@ -5894,7 +5907,38 @@ impl Vm {
                     };
                 }
             }
-            if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
+            if vm.stream_compound_kind(stream_val) == Some("CONCATENATED") {
+                let mut accum = String::new();
+                let mut got_any = false;
+                let mut found_nl = false;
+                while let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)? {
+                    if let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx] {
+                        if buf.is_empty() {
+                            break;
+                        }
+                        got_any = true;
+                        if let Some((l, r)) = buf.split_once('\n') {
+                            accum.push_str(l.strip_suffix('\r').unwrap_or(l));
+                            *buf = r.to_string();
+                            found_nl = true;
+                            break;
+                        }
+                        accum.push_str(&std::mem::take(buf));
+                    } else {
+                        break;
+                    }
+                }
+                if got_any {
+                    let missing_nl = if found_nl { Value::NIL } else { Value::T };
+                    vm.echo_str_for_stream(stream_val, &accum);
+                    if found_nl {
+                        vm.echo_str_for_stream(stream_val, "\n");
+                    }
+                    let line_val = vm.heap.alloc_str(&accum);
+                    vm.multiple_values = vec![line_val, missing_nl];
+                    return Ok(line_val);
+                }
+            } else if let Some(s_idx) = vm.resolve_input_stream_idx(stream_val)?
                 && let SpecializedVector::String(buf) = &mut vm.heap.vectors[s_idx]
             {
                 if buf.is_empty() {
@@ -5902,7 +5946,7 @@ impl Vm {
                         return Err(vm.make_error(
                             "END-OF-FILE",
                             "End of file in READ-LINE",
-                            stream_val,
+                            err_stream,
                         ));
                     }
                     vm.multiple_values = vec![eof_value, Value::T];
@@ -5925,7 +5969,7 @@ impl Vm {
                 return Ok(line_val);
             }
             if eof_error_p {
-                Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", stream_val))
+                Err(vm.make_error("END-OF-FILE", "End of file in READ-LINE", err_stream))
             } else {
                 vm.multiple_values = vec![eof_value, Value::T];
                 Ok(eof_value)
@@ -8229,11 +8273,6 @@ impl Vm {
               (declare (ignore fn))
               (values nil t nil))
 
-            (defun stream-external-format (stream)
-              (unless (streamp stream)
-                (error 'type-error :datum stream :expected-type 'stream))
-              :utf-8)
-
             (defun translate-pathname (source from-wildname to-wildname &key)
               (let* ((s (namestring (pathname source)))
                      (f (namestring (pathname from-wildname)))
@@ -10090,32 +10129,43 @@ impl Vm {
         }
         let len = self.sequence_elements(seq)?.len();
         let (start, end) = self.parse_seq_bounds(len, start_val, end_val, seq)?;
-        let s_idx = self.resolve_input_stream_idx(stream)?;
-        let Some(s_idx) = s_idx else {
-            return Ok(Value::from_fixnum(start as i64));
-        };
         let need = end - start;
-        let read_vals: Vec<Value> = if self.file_stream_elem_types.contains_key(&(s_idx as u32)) {
-            let mut vals = Vec::with_capacity(need);
-            for _ in 0..need {
-                match self.read_binary_int_from_stream(s_idx) {
-                    Some(v) => vals.push(v),
-                    None => break,
+        let mut read_vals: Vec<Value> = Vec::with_capacity(need);
+        while read_vals.len() < need {
+            let rem = need - read_vals.len();
+            let Some(s_idx) = self.resolve_input_stream_idx(stream)? else {
+                break;
+            };
+            let before = read_vals.len();
+            if self.file_stream_elem_types.contains_key(&(s_idx as u32)) {
+                for _ in 0..rem {
+                    match self.read_binary_int_from_stream(s_idx) {
+                        Some(v) => {
+                            self.echo_byte_for_stream(stream, v)?;
+                            read_vals.push(v);
+                        }
+                        None => break,
+                    }
+                }
+            } else {
+                let mut chunk = String::new();
+                if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
+                    let mut drain_bytes = 0usize;
+                    for ch in buf.chars().take(rem) {
+                        chunk.push(ch);
+                        read_vals.push(Value::from_char(ch));
+                        drain_bytes += ch.len_utf8();
+                    }
+                    buf.drain(..drain_bytes);
+                }
+                if !chunk.is_empty() {
+                    self.echo_str_for_stream(stream, &chunk);
                 }
             }
-            vals
-        } else {
-            let mut vals = Vec::with_capacity(need);
-            if let rucl_core::SpecializedVector::String(buf) = &mut self.heap.vectors[s_idx] {
-                let mut drain_bytes = 0usize;
-                for ch in buf.chars().take(need) {
-                    vals.push(Value::from_char(ch));
-                    drain_bytes += ch.len_utf8();
-                }
-                buf.drain(..drain_bytes);
+            if read_vals.len() == before {
+                break;
             }
-            vals
-        };
+        }
         let count = read_vals.len();
         if seq.is_list() {
             let mut cur = seq;
@@ -10385,11 +10435,22 @@ impl Vm {
             && let Some(rucl_core::SpecializedVector::String(content)) =
                 self.heap.vectors.get(idx as usize)
         {
+            let is_overwrite = self.file_stream_overwrite.contains(&idx);
+            let write_bytes = |bytes: &[u8]| {
+                if is_overwrite
+                    && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path)
+                {
+                    use std::io::Write;
+                    let _ = f.write_all(bytes);
+                    return;
+                }
+                let _ = std::fs::write(&path, bytes);
+            };
             if self.file_stream_elem_types.contains_key(&idx) {
                 let raw: Vec<u8> = content.chars().map(|c| (c as u32 & 0xFF) as u8).collect();
-                let _ = std::fs::write(&path, raw);
+                write_bytes(&raw);
             } else {
-                let _ = std::fs::write(&path, content);
+                write_bytes(content.as_bytes());
             }
         }
     }
@@ -10448,6 +10509,18 @@ impl Vm {
                         return Some((signed, bits.div_ceil(8) * 8));
                     }
                     return Some((true, 64));
+                }
+                "OR" => {
+                    let mut signed = false;
+                    let mut max_bits = 0u32;
+                    for &sub in &parts[1..] {
+                        let (s, b) = self.parse_binary_stream_element_type(sub)?;
+                        signed |= s;
+                        max_bits = max_bits.max(b);
+                    }
+                    if max_bits > 0 {
+                        return Some((signed, max_bits));
+                    }
                 }
                 _ => {}
             }
@@ -10647,15 +10720,31 @@ impl Vm {
                 _ => {}
             }
         }
+        let mut is_overwrite = false;
         let initial_buf = if exists && eff_exists == "APPEND" {
             let bytes = std::fs::read(&resolved).unwrap_or_default();
             decode_bytes(bytes)
-        } else if !exists {
+        } else if exists && eff_exists == "OVERWRITE" {
+            is_overwrite = true;
+            String::new()
+        } else if exists && eff_exists == "RENAME" {
+            let mut bak = resolved.clone();
+            bak.set_extension("bak");
+            let _ = std::fs::rename(&resolved, &bak);
             std::fs::write(&resolved, b"").map_err(|e| {
                 self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
             })?;
             String::new()
-        } else if direction == "OUTPUT" {
+        } else if exists && eff_exists == "RENAME-AND-DELETE" {
+            let _ = std::fs::remove_file(&resolved);
+            std::fs::write(&resolved, b"").map_err(|e| {
+                self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
+            })?;
+            String::new()
+        } else if !exists
+            || direction == "OUTPUT"
+            || eff_exists == "SUPERSEDE"
+        {
             std::fs::write(&resolved, b"").map_err(|e| {
                 self.make_error("FILE-ERROR", &e.to_string(), orig_pn)
             })?;
@@ -10672,6 +10761,9 @@ impl Vm {
         self.string_stream_modes.insert(idx, mode);
         self.file_streams.insert(idx, (resolved, true));
         self.file_stream_pathnames.insert(idx, orig_pn);
+        if is_overwrite {
+            self.file_stream_overwrite.insert(idx);
+        }
         if let Some(bt) = bin_elem_type {
             self.file_stream_elem_types.insert(idx, bt);
         }
@@ -10687,6 +10779,14 @@ impl Vm {
             ));
         }
         let stream = args[0];
+        if self.stream_compound_kind(stream) == Some("SYNONYM") {
+            let target = self.resolve_stream_target(stream, false);
+            return if args.len() == 2 {
+                self.eval_file_position(&[target, args[1]])
+            } else {
+                self.eval_file_position(&[target])
+            };
+        }
         if self.stream_compound_kind(stream) == Some("BROADCAST")
             && let Some((_, v_idx)) = stream.as_vector()
             && let rucl_core::SpecializedVector::General(items) =
@@ -10710,8 +10810,15 @@ impl Vm {
             return Err(self.make_error("TYPE-ERROR", "Expected a STREAM in FILE-POSITION", stream));
         };
         let file_meta = self.file_streams.get(&idx).cloned();
+        let elem_bytes = self
+            .file_stream_elem_types
+            .get(&idx)
+            .map_or(1usize, |&(_, bits)| (bits.div_ceil(8).max(1)) as usize);
+        let is_bin = self.file_stream_elem_types.contains_key(&idx);
         let buf_len = match self.heap.vectors.get(idx as usize) {
-            Some(rucl_core::SpecializedVector::String(s)) => s.len(),
+            Some(rucl_core::SpecializedVector::String(s)) => {
+                if is_bin { s.chars().count() } else { s.len() }
+            }
             _ => 0,
         };
         if args.len() == 1 {
@@ -10729,7 +10836,8 @@ impl Vm {
             } else {
                 0
             };
-            return Ok(Value::from_fixnum(pos as i64));
+            let logical_pos = if is_bin { pos / elem_bytes } else { pos };
+            return Ok(Value::from_fixnum(logical_pos as i64));
         }
         let spec = args[1];
         let target_opt: Option<usize> = if spec.is_nil() {
@@ -10751,27 +10859,38 @@ impl Vm {
         {
             if mode == 4 && self.file_stream_dirty.contains(&idx) {
                 self.flush_file_stream(idx);
+                self.file_stream_overwrite.remove(&idx);
             }
-            let is_bin = self.file_stream_elem_types.contains_key(&idx);
             let bytes = std::fs::read(path)
                 .map_err(|e| self.make_error("FILE-ERROR", &e.to_string(), stream))?;
-            let full: String = if is_bin {
-                bytes.into_iter().map(char::from).collect()
+            let rem = if is_bin {
+                let byte_count = bytes.len();
+                let byte_target = match target_opt {
+                    None => byte_count,
+                    Some(k) => {
+                        let bt = k.saturating_mul(elem_bytes);
+                        if bt > byte_count {
+                            return Ok(Value::NIL);
+                        }
+                        bt
+                    }
+                };
+                bytes[byte_target..].iter().copied().map(char::from).collect()
             } else {
-                match String::from_utf8(bytes.clone()) {
+                let full = match String::from_utf8(bytes.clone()) {
                     Ok(t) => t,
                     Err(_) => bytes.into_iter().map(char::from).collect(),
-                }
-            };
-            let rem = match target_opt {
-                None => String::new(),
-                Some(k) if k > full.len() => return Ok(Value::NIL),
-                Some(k) => {
-                    let safe_k = (0..=k)
-                        .rev()
-                        .find(|&pos| full.is_char_boundary(pos))
-                        .unwrap_or(0);
-                    full[safe_k..].to_string()
+                };
+                match target_opt {
+                    None => String::new(),
+                    Some(k) if k > full.len() => return Ok(Value::NIL),
+                    Some(k) => {
+                        let safe_k = (0..=k)
+                            .rev()
+                            .find(|&pos| full.is_char_boundary(pos))
+                            .unwrap_or(0);
+                        full[safe_k..].to_string()
+                    }
                 }
             };
             if let Some(rucl_core::SpecializedVector::String(buf)) =
@@ -10806,6 +10925,10 @@ impl Vm {
             ));
         }
         let stream = args[0];
+        if self.stream_compound_kind(stream) == Some("SYNONYM") {
+            let target = self.resolve_stream_target(stream, false);
+            return self.eval_file_length(&[target]);
+        }
         if self.stream_compound_kind(stream) == Some("BROADCAST")
             && let Some((_, v_idx)) = stream.as_vector()
             && let rucl_core::SpecializedVector::General(items) =
@@ -10824,12 +10947,19 @@ impl Vm {
         let Some((path, _)) = self.file_streams.get(&idx) else {
             return Err(self.make_error("TYPE-ERROR", "Expected a FILE-STREAM", stream));
         };
+        let is_bin = self.file_stream_elem_types.contains_key(&idx);
+        let elem_bytes = self
+            .file_stream_elem_types
+            .get(&idx)
+            .map_or(1u64, |&(_, bits)| u64::from(bits.div_ceil(8).max(1)));
         let buf_len = match self.heap.vectors.get(idx as usize) {
-            Some(rucl_core::SpecializedVector::String(s)) => s.len() as u64,
+            Some(rucl_core::SpecializedVector::String(s)) => {
+                if is_bin { s.chars().count() as u64 } else { s.len() as u64 }
+            }
             _ => 0,
         };
         let disk_len = std::fs::metadata(path).map_or(0, |m| m.len());
-        Ok(Value::from_fixnum(disk_len.max(buf_len) as i64))
+        Ok(Value::from_fixnum((disk_len.max(buf_len) / elem_bytes) as i64))
     }
 
     fn eval_rename_file(&mut self, args: &[Value]) -> Result<Value, crate::ControlSignal> {
