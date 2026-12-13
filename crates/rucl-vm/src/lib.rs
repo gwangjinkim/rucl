@@ -1041,6 +1041,7 @@ pub struct Vm {
     pub multiple_values_zero: bool,
     pub(crate) compile_file_status: CompileFileStatus,
     pub(crate) nil_elem_arrays: std::collections::HashSet<u32>,
+    pub(crate) base_char_arrays: std::collections::HashSet<u32>,
     pub(crate) method_objects: HashMap<u64, Value>,
     pub(crate) method_meta_by_obj: HashMap<u64, (Option<u32>, MethodEntry, LambdaList)>,
     pub(crate) auto_aok_methods: std::collections::HashSet<u64>,
@@ -1332,6 +1333,7 @@ impl Vm {
             multiple_values_zero: false,
             compile_file_status: CompileFileStatus::default(),
             nil_elem_arrays: std::collections::HashSet::new(),
+            base_char_arrays: std::collections::HashSet::new(),
             method_objects: HashMap::new(),
             method_meta_by_obj: HashMap::new(),
             auto_aok_methods: std::collections::HashSet::new(),
@@ -9381,6 +9383,18 @@ impl Vm {
         Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
     }
 
+    #[inline]
+    pub(crate) fn alloc_string_like(&mut self, template: Value, s: String) -> Value {
+        let out = self.heap.alloc_mutable_string(s);
+        if let Some((_, src_idx)) = template.as_vector()
+            && self.base_char_arrays.contains(&src_idx)
+            && let Some((_, dst_idx)) = out.as_vector()
+        {
+            self.base_char_arrays.insert(dst_idx);
+        }
+        out
+    }
+
     pub(crate) fn reverse_value(&mut self, seq: Value) -> Result<Value, ControlSignal> {
         if seq.is_nil() {
             return Ok(Value::NIL);
@@ -9402,7 +9416,7 @@ impl Vm {
             .heap
             .with_str(seq, |s| s.chars().rev().collect::<String>())
         {
-            return Ok(self.heap.alloc_str(&rev));
+            return Ok(self.alloc_string_like(seq, rev));
         }
         let mut items = self.sequence_elements(seq)?;
         items.reverse();
@@ -9484,6 +9498,12 @@ impl Vm {
             .and_then(Value::as_fixnum)
             .map(|n| n.max(0) as usize);
         if let Some(sub) = self.heap.alloc_subseq_str(seq, start, end_opt) {
+            if let Some((_, src_idx)) = seq.as_vector()
+                && self.base_char_arrays.contains(&src_idx)
+                && let Some((_, dst_idx)) = sub.as_vector()
+            {
+                self.base_char_arrays.insert(dst_idx);
+            }
             Ok(sub)
         } else if seq.is_list() {
             let items = self
@@ -15528,7 +15548,8 @@ impl Vm {
         }
         if let Some(sr) = v.as_symbol_raw() {
             return Some(match self.heap.symbols.name(SymbolId(sr)) {
-                "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => "CHARACTER",
+                "CHARACTER" => "CHARACTER",
+                "BASE-CHAR" | "STANDARD-CHAR" => "BASE-CHAR",
                 "BIT" => "BIT",
                 "DOUBLE-FLOAT" | "LONG-FLOAT" => "DOUBLE-FLOAT",
                 _ => "T",
@@ -15571,7 +15592,7 @@ impl Vm {
         if depth > 16 {
             return Ok(None);
         }
-        const ALL_ELEMS: [&str; 5] = ["T", "CHARACTER", "BIT", "DOUBLE-FLOAT", "NIL"];
+        const ALL_ELEMS: [&str; 6] = ["T", "CHARACTER", "BASE-CHAR", "BIT", "DOUBLE-FLOAT", "NIL"];
         let spec = self.expand_type_spec(raw)?;
         if spec.is_nil() {
             return Ok(Some(Vec::new()));
@@ -15623,23 +15644,25 @@ impl Vm {
                 "STRING" => {
                     for s in expand_pair(false) {
                         out.push((s, "CHARACTER", Some(vec![None])));
+                        out.push((s, "BASE-CHAR", Some(vec![None])));
                         out.push((s, "NIL", Some(vec![None])));
                     }
                     return Ok(Some(out));
                 }
                 "SIMPLE-STRING" => {
                     out.push((true, "CHARACTER", Some(vec![None])));
+                    out.push((true, "BASE-CHAR", Some(vec![None])));
                     out.push((true, "NIL", Some(vec![None])));
                     return Ok(Some(out));
                 }
                 "BASE-STRING" => {
                     for s in expand_pair(false) {
-                        out.push((s, "CHARACTER", Some(vec![None])));
+                        out.push((s, "BASE-CHAR", Some(vec![None])));
                     }
                     return Ok(Some(out));
                 }
                 "SIMPLE-BASE-STRING" => {
-                    out.push((true, "CHARACTER", Some(vec![None])));
+                    out.push((true, "BASE-CHAR", Some(vec![None])));
                     return Ok(Some(out));
                 }
                 "BIT-VECTOR" => {
@@ -15693,10 +15716,10 @@ impl Vm {
                     ),
                     "SIMPLE-VECTOR" => (vec!["T"], parts.get(1).copied()),
                     "STRING" | "SIMPLE-STRING" => {
-                        (vec!["CHARACTER", "NIL"], parts.get(1).copied())
+                        (vec!["CHARACTER", "BASE-CHAR", "NIL"], parts.get(1).copied())
                     }
                     "BASE-STRING" | "SIMPLE-BASE-STRING" => {
-                        (vec!["CHARACTER"], parts.get(1).copied())
+                        (vec!["BASE-CHAR"], parts.get(1).copied())
                     }
                     "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" => (vec!["BIT"], parts.get(1).copied()),
                     _ => unreachable!(),
@@ -24895,7 +24918,7 @@ impl Vm {
             Ok(self.heap.list(&kept))
         } else if self.heap.get_str(seq).is_some() {
             let s: String = kept.into_iter().filter_map(Value::as_char).collect();
-            Ok(self.heap.alloc_str(&s))
+            Ok(self.alloc_string_like(seq, s))
         } else {
             Ok(self.heap.alloc_vector(kept))
         }
@@ -28043,6 +28066,10 @@ impl Vm {
                     && let Some((_, v_idx)) = res.as_vector()
                 {
                     vm.nil_elem_arrays.insert(v_idx);
+                } else if matches!(elem_type.as_deref(), Some("BASE-CHAR" | "STANDARD-CHAR"))
+                    && let Some((_, v_idx)) = res.as_vector()
+                {
+                    vm.base_char_arrays.insert(v_idx);
                 }
                 if let Some(target) = displaced_to {
                     vm.heap
@@ -28369,6 +28396,8 @@ impl Vm {
                     Some(SpecializedVector::String(_)) => {
                         if vm.nil_elem_arrays.contains(&v_idx) {
                             Value::NIL
+                        } else if vm.base_char_arrays.contains(&v_idx) {
+                            vm.heap.symbols.intern_cl("BASE-CHAR")
                         } else {
                             vm.heap.symbols.intern_cl("CHARACTER")
                         }
@@ -28401,8 +28430,11 @@ impl Vm {
             }
             if let Some(s) = ty.as_symbol_raw() {
                 match vm.heap.symbols.name(SymbolId(s)) {
-                    "CHARACTER" | "BASE-CHAR" | "STANDARD-CHAR" => {
+                    "CHARACTER" => {
                         return Ok(vm.heap.symbols.intern_cl("CHARACTER"));
+                    }
+                    "BASE-CHAR" | "STANDARD-CHAR" => {
+                        return Ok(vm.heap.symbols.intern_cl("BASE-CHAR"));
                     }
                     "BIT" => return Ok(vm.heap.symbols.intern_cl("BIT")),
                     "DOUBLE-FLOAT" | "LONG-FLOAT" => {
@@ -31515,7 +31547,7 @@ impl Vm {
                 Ok(vm.heap.list(&elems))
             } else if vm.heap.get_str(seq).is_some() {
                 let s: String = elems.into_iter().filter_map(Value::as_char).collect();
-                Ok(vm.heap.alloc_mutable_string(s))
+                Ok(vm.alloc_string_like(seq, s))
             } else if let Some((sub, v_idx)) = seq.as_vector() {
                 if sub == 5 {
                     let bits: Vec<u8> = elems
@@ -31882,7 +31914,7 @@ impl Vm {
                                 };
                                 s.push(ch);
                             }
-                            Ok(vm.heap.alloc_str(&s))
+                            Ok(vm.heap.alloc_mutable_string(s))
                         }
                         TargetKind::Bit => {
                             if val.as_vector().is_some_and(|(sub, _)| sub == 5)
@@ -32574,12 +32606,9 @@ pub(crate) fn concat_str_values(vm: &mut Vm, args: &[Value]) -> Result<Value, Co
     }
 
     if let Some(owned) = spill {
-        Ok(vm.heap.alloc_owned_str(owned))
-    } else if stack_len <= 6 {
-        let s = std::str::from_utf8(&stack_buf[..stack_len]).expect("valid utf8");
-        Ok(Value::from_short_str(s).expect("<= 6 bytes"))
+        Ok(vm.heap.alloc_mutable_string(owned))
     } else {
         let s = std::str::from_utf8(&stack_buf[..stack_len]).expect("valid utf8");
-        Ok(vm.heap.alloc_owned_str(s.to_owned()))
+        Ok(vm.heap.alloc_mutable_string(s.to_owned()))
     }
 }
