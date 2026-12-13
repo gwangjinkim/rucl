@@ -9897,7 +9897,7 @@ impl Vm {
                 self.kw_allow_other_keys,
                 key_slice,
                 spec_keys,
-                allow_other_keys,
+                allow_other_keys || self.in_gf_key_dispatch,
                 callee_sym_val,
             )?;
             for i in 0..key_len {
@@ -10639,14 +10639,7 @@ impl Vm {
                     }
                 }
                 Op::GetGlobalFn(sym) => {
-                    let fn_val = self.heap.symbols.get(sym).function;
-                    if fn_val == Value::UNBOUND {
-                        return Err(self.make_error(
-                            "UNDEFINED-FUNCTION",
-                            &format!("The function {} is undefined.", self.heap.symbols.name(sym)),
-                            Value::from_symbol_raw(sym.0),
-                        ));
-                    }
+                    let fn_val = self.resolve_global_fn_value(sym, Value::from_symbol_raw(sym.0))?;
                     stack.push(fn_val);
                 }
                 Op::MakeClosure(proto_idx) => {

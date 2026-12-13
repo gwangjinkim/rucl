@@ -419,6 +419,32 @@ pub enum NextMethodStep {
         operator: SymbolId,
         methods: Vec<Value>,
     },
+    LongCombination {
+        gf_idx: u32,
+        comb_sym: SymbolId,
+    },
+    MakeMethod(Value),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MethodGroupDef {
+    pub patterns: Vec<Value>,
+    pub order: Value,
+    pub required: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MethodCombinationDef {
+    Short {
+        operator: SymbolId,
+        identity_with_one_arg: bool,
+    },
+    Long {
+        groups: Vec<MethodGroupDef>,
+        args_ll: Option<LambdaList>,
+        has_gf_var: bool,
+        body_fn: Value,
+    },
 }
 
 /// Cached effective dispatch plan for a CLOS Generic Function.
@@ -436,6 +462,21 @@ pub struct EffectiveMethodCacheEntry {
 }
 
 /// CLOS Generic Function with fast inline `ClassId` method cache!
+#[derive(Clone)]
+pub(crate) struct DirectSlotSpec {
+    pub name: SymbolId,
+    pub first_initarg: Option<SymbolId>,
+    pub initargs: Vec<SymbolId>,
+    pub initfunc: Option<Value>,
+    pub allocation: Option<bool>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectClassSpec {
+    pub direct_slots: Vec<DirectSlotSpec>,
+    pub direct_default_initargs: Vec<(SymbolId, Value)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct GenericFunction {
     pub name: SymbolId,
@@ -516,6 +557,14 @@ pub enum NativeClosure {
         val: Value,
     },
     UnimplementedAnsi(SymbolId),
+    CallNextMethod {
+        args: Vec<Value>,
+        steps: Vec<NextMethodStep>,
+        gf_ctx: Option<(u32, Vec<Value>)>,
+    },
+    NextMethodP {
+        has_next: bool,
+    },
 }
 
 /// Non-local control transfer or structured Condition signal in the VM.
@@ -993,6 +1042,19 @@ pub struct Vm {
     pub(crate) compile_file_status: CompileFileStatus,
     pub(crate) nil_elem_arrays: std::collections::HashSet<u32>,
     pub(crate) method_objects: HashMap<u64, Value>,
+    pub(crate) method_meta_by_obj: HashMap<u64, (Option<u32>, MethodEntry, LambdaList)>,
+    pub(crate) auto_aok_methods: std::collections::HashSet<u64>,
+    pub(crate) defgeneric_methods: HashMap<u32, Vec<Value>>,
+    pub(crate) gf_arg_precedence: HashMap<u32, Vec<usize>>,
+    pub(crate) gf_classes: HashMap<u32, rucl_core::ClassId>,
+    pub(crate) in_gf_key_dispatch: bool,
+    pub(crate) boot_complete: bool,
+    pub(crate) fasl_load_form_ids: HashMap<u64, u32>,
+    pub(crate) fasl_load_form_vals: HashMap<u32, Value>,
+    pub(crate) next_method_gf_stack: Vec<(u32, Vec<Value>)>,
+    pub(crate) method_combinations: HashMap<SymbolId, MethodCombinationDef>,
+    pub(crate) gf_mc_args: HashMap<u32, Vec<Value>>,
+    pub(crate) effective_method_ctx: Vec<(Vec<Value>, LexicalEnv)>,
     pub(crate) typed_structs: HashMap<SymbolId, TypedStructMeta>,
     /// Active dynamic restarts (`restart-case` / `with-simple-restart`).
     pub active_restarts: Vec<RestartOption>,
@@ -1210,6 +1272,12 @@ pub struct Vm {
     pub(crate) restart_objects: HashMap<u64, Value>,
     /// `SB-ALIEN` & `CFFI` struct/enum/type descriptors.
     pub(crate) ffi_meta: FfiRegistry,
+    /// Forward-referenced CLOS classes awaiting their `DEFCLASS` definition.
+    pub(crate) forward_ref_classes: std::collections::HashSet<rucl_core::ClassId>,
+    /// Direct superclass `ClassId`s for CLOS classes (for CPL & re-finalization).
+    pub(crate) class_direct_supers: HashMap<rucl_core::ClassId, Vec<rucl_core::ClassId>>,
+    /// Direct slot & default-initarg specs for CLOS classes (for re-finalization).
+    pub(crate) class_direct_specs: HashMap<rucl_core::ClassId, DirectClassSpec>,
 }
 
 impl Default for Vm {
@@ -1265,6 +1333,19 @@ impl Vm {
             compile_file_status: CompileFileStatus::default(),
             nil_elem_arrays: std::collections::HashSet::new(),
             method_objects: HashMap::new(),
+            method_meta_by_obj: HashMap::new(),
+            auto_aok_methods: std::collections::HashSet::new(),
+            defgeneric_methods: HashMap::new(),
+            gf_arg_precedence: HashMap::new(),
+            gf_classes: HashMap::new(),
+            in_gf_key_dispatch: false,
+            boot_complete: false,
+            fasl_load_form_ids: HashMap::new(),
+            fasl_load_form_vals: HashMap::new(),
+            next_method_gf_stack: Vec::new(),
+            method_combinations: HashMap::new(),
+            gf_mc_args: HashMap::new(),
+            effective_method_ctx: Vec::new(),
             typed_structs: HashMap::new(),
             active_restarts: vec![
                 RestartOption {
@@ -1400,6 +1481,9 @@ impl Vm {
             format_fill_spaces: false,
             restart_objects: HashMap::new(),
             ffi_meta: FfiRegistry::default(),
+            forward_ref_classes: std::collections::HashSet::new(),
+            class_direct_supers: HashMap::new(),
+            class_direct_specs: HashMap::new(),
         };
         vm.heap.symbols.current_pkg = vm.heap.symbols.cl_pkg;
         vm.kw_allow_other_keys = vm.heap.symbols.intern(":ALLOW-OTHER-KEYS");
@@ -1407,6 +1491,7 @@ impl Vm {
         vm.register_core_primitives();
         vm.load_bootstrap_stdlib();
         vm.register_all_978_ansi_symbols();
+        vm.boot_complete = true;
         vm.register_asdf_and_uiop();
         vm.init_ansi_builtin_arities();
         vm.init_package_var();
@@ -5468,6 +5553,13 @@ impl Vm {
                     return self.eval_special_op(op_kind, sym, tail, env, form);
                 }
 
+                if !self.effective_method_ctx.is_empty()
+                    && self.heap.symbols.get(sym).package == self.heap.symbols.cl_pkg
+                    && let Some(res) = self.maybe_eval_effective_method_op(sym, tail, form)
+                {
+                    return res;
+                }
+
                 // 2. Check lexical `flet`/`labels` first (shadows both `macrolet` and global `defmacro`)
                 let func_val = if let Some(local_fn) = env.lookup_func(sym) {
                     local_fn
@@ -7075,15 +7167,7 @@ impl Vm {
             if let Some(local_fn) = env.lookup_func(sym) {
                 return Ok(local_fn);
             }
-            let g_fn = self.heap.symbols.get(sym).function;
-            if g_fn == Value::UNBOUND {
-                return Err(self.make_error(
-                    "UNDEFINED-FUNCTION",
-                    &format!("The function {} is undefined.", self.heap.symbols.name(sym)),
-                    form,
-                ));
-            }
-            Ok(g_fn)
+            self.resolve_global_fn_value(sym, form)
         } else if let Some(base_sym) = self.parse_setf_fn_name(target) {
             if let Some(setf_fn) = env
                 .lookup_setf_func(base_sym)
@@ -10398,6 +10482,284 @@ impl Vm {
         Ok(name_val)
     }
 
+    fn compute_clos_cpl(
+        &self,
+        class_id: rucl_core::ClassId,
+        direct_supers: &[rucl_core::ClassId],
+        is_condition: bool,
+    ) -> Result<Vec<rucl_core::ClassId>, ControlSignal> {
+        let std_obj_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "STANDARD-OBJECT")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        let cond_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "CONDITION")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        let slot_obj_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "SLOT-OBJECT")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        let t_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "T")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+
+        let effective_supers = |cid: rucl_core::ClassId| -> Vec<rucl_core::ClassId> {
+            if cid == class_id {
+                let mut ds = direct_supers.to_vec();
+                if ds.is_empty() {
+                    if is_condition {
+                        if let Some(c) = cond_cid {
+                            ds.push(c);
+                        }
+                    } else if let Some(so) = std_obj_cid {
+                        ds.push(so);
+                    }
+                }
+                return ds;
+            }
+            if let Some(ds) = self.class_direct_supers.get(&cid) {
+                if !ds.is_empty() {
+                    return ds.clone();
+                }
+            }
+            if Some(cid) == t_cid {
+                return Vec::new();
+            }
+            if Some(cid) == slot_obj_cid {
+                return t_cid.into_iter().collect();
+            }
+            if Some(cid) == std_obj_cid {
+                return slot_obj_cid.into_iter().chain(t_cid).take(1).collect();
+            }
+            if let Some(meta) = self.classes.get(cid.0 as usize)
+                && meta.cpl.len() > 1
+            {
+                return vec![meta.cpl[1]];
+            }
+            std_obj_cid.into_iter().collect()
+        };
+
+        let mut all_classes: Vec<rucl_core::ClassId> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen = std::collections::HashSet::new();
+        queue.push_back(class_id);
+        seen.insert(class_id);
+        while let Some(c) = queue.pop_front() {
+            all_classes.push(c);
+            for sup in effective_supers(c) {
+                if seen.insert(sup) {
+                    queue.push_back(sup);
+                }
+            }
+        }
+
+        let mut edges: HashMap<rucl_core::ClassId, Vec<rucl_core::ClassId>> = HashMap::new();
+        let mut indegree: HashMap<rucl_core::ClassId, usize> =
+            all_classes.iter().map(|&c| (c, 0usize)).collect();
+        let mut direct_map: HashMap<rucl_core::ClassId, Vec<rucl_core::ClassId>> = HashMap::new();
+        for &c in &all_classes {
+            let sups = effective_supers(c);
+            direct_map.insert(c, sups.clone());
+            let mut chain = Vec::with_capacity(1 + sups.len());
+            chain.push(c);
+            chain.extend_from_slice(&sups);
+            for win in chain.windows(2) {
+                let u = win[0];
+                let v = win[1];
+                let list = edges.entry(u).or_default();
+                if !list.contains(&v) {
+                    list.push(v);
+                    *indegree.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut remaining: Vec<rucl_core::ClassId> = all_classes;
+        let mut cpl = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let candidates: Vec<rucl_core::ClassId> = remaining
+                .iter()
+                .copied()
+                .filter(|c| indegree.get(c).copied().unwrap_or(0) == 0)
+                .collect();
+            if candidates.is_empty() {
+                return Err(self.make_error(
+                    "ERROR",
+                    "Inconsistent class precedence list in DEFCLASS",
+                    Value::NIL,
+                ));
+            }
+            let chosen = if candidates.len() == 1 {
+                candidates[0]
+            } else {
+                let mut picked = candidates[0];
+                'outer: for &placed in cpl.iter().rev() {
+                    if let Some(sups) = direct_map.get(&placed) {
+                        for &s in sups {
+                            if candidates.contains(&s) {
+                                picked = s;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                picked
+            };
+            cpl.push(chosen);
+            remaining.retain(|&c| c != chosen);
+            if let Some(outs) = edges.get(&chosen) {
+                for &v in outs {
+                    if let Some(deg) = indegree.get_mut(&v) {
+                        *deg = deg.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        for root_cid in [std_obj_cid, slot_obj_cid, t_cid].into_iter().flatten() {
+            if !cpl.contains(&root_cid) {
+                cpl.push(root_cid);
+            }
+        }
+        Ok(cpl)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn inherit_class_slots_and_initargs(
+        &self,
+        class_id: rucl_core::ClassId,
+        cpl: &[rucl_core::ClassId],
+        direct_slots: &[DirectSlotSpec],
+        direct_default_initargs: &[(SymbolId, Value)],
+    ) -> (
+        Vec<(SymbolId, Option<SymbolId>, Value)>,
+        Vec<Vec<SymbolId>>,
+        Vec<Option<rucl_core::ClassId>>,
+        Vec<Option<Value>>,
+        Vec<(SymbolId, Value)>,
+    ) {
+        let mut slots: Vec<(SymbolId, Option<SymbolId>, Value)> = Vec::new();
+        let mut slot_initargs: Vec<Vec<SymbolId>> = Vec::new();
+        let mut slot_class_owner: Vec<Option<rucl_core::ClassId>> = Vec::new();
+        let mut slot_initfuncs: Vec<Option<Value>> = Vec::new();
+
+        for &anc_cid in cpl.iter().rev() {
+            if anc_cid == class_id {
+                for ds in direct_slots {
+                    let p_owner = if ds.allocation == Some(true) {
+                        Some(class_id)
+                    } else {
+                        None
+                    };
+                    if let Some(ex) = slots.iter().position(|(es, _, _)| *es == ds.name) {
+                        if ds.first_initarg.is_some() {
+                            slots[ex].1 = ds.first_initarg;
+                        }
+                        for &ia in &ds.initargs {
+                            if !slot_initargs[ex].contains(&ia) {
+                                slot_initargs[ex].push(ia);
+                            }
+                        }
+                        if ds.initfunc.is_some() {
+                            slot_initfuncs[ex] = ds.initfunc;
+                        }
+                        slot_class_owner[ex] = p_owner;
+                    } else {
+                        slots.push((ds.name, ds.first_initarg, Value::UNBOUND));
+                        slot_initargs.push(ds.initargs.clone());
+                        slot_class_owner.push(p_owner);
+                        slot_initfuncs.push(ds.initfunc);
+                    }
+                }
+            } else if let Some(spec) = self.class_direct_specs.get(&anc_cid) {
+                for ds in &spec.direct_slots {
+                    let p_owner = if ds.allocation == Some(true) {
+                        Some(anc_cid)
+                    } else {
+                        None
+                    };
+                    if let Some(ex) = slots.iter().position(|(es, _, _)| *es == ds.name) {
+                        if ds.first_initarg.is_some() {
+                            slots[ex].1 = ds.first_initarg;
+                        }
+                        for &ia in &ds.initargs {
+                            if !slot_initargs[ex].contains(&ia) {
+                                slot_initargs[ex].push(ia);
+                            }
+                        }
+                        if ds.initfunc.is_some() {
+                            slot_initfuncs[ex] = ds.initfunc;
+                        }
+                        slot_class_owner[ex] = p_owner;
+                    } else {
+                        slots.push((ds.name, ds.first_initarg, Value::UNBOUND));
+                        slot_initargs.push(ds.initargs.clone());
+                        slot_class_owner.push(p_owner);
+                        slot_initfuncs.push(ds.initfunc);
+                    }
+                }
+            } else if let Some(anc) = self.classes.get(anc_cid.0 as usize) {
+                for (idx, &(ps, pi, pv)) in anc.slots.iter().enumerate() {
+                    let p_fn = anc.slot_initfuncs.get(idx).copied().flatten();
+                    let p_ias = anc
+                        .slot_initargs
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| pi.into_iter().collect());
+                    let p_owner = anc.slot_class_owner.get(idx).copied().flatten();
+                    if let Some(ex) = slots.iter().position(|(es, _, _)| *es == ps) {
+                        if pi.is_some() {
+                            slots[ex].1 = pi;
+                        }
+                        for ia in p_ias {
+                            if !slot_initargs[ex].contains(&ia) {
+                                slot_initargs[ex].push(ia);
+                            }
+                        }
+                        if p_fn.is_some() {
+                            slot_initfuncs[ex] = p_fn;
+                        }
+                    } else {
+                        slots.push((ps, pi, pv));
+                        slot_initargs.push(p_ias);
+                        slot_class_owner.push(p_owner);
+                        slot_initfuncs.push(p_fn);
+                    }
+                }
+            }
+        }
+
+        let mut default_initargs = direct_default_initargs.to_vec();
+        for &anc_cid in cpl.iter().skip(1) {
+            if let Some(spec) = self.class_direct_specs.get(&anc_cid) {
+                for &(dk, dt) in &spec.direct_default_initargs {
+                    if !default_initargs.iter().any(|(ek, _)| *ek == dk) {
+                        default_initargs.push((dk, dt));
+                    }
+                }
+            } else if let Some(anc) = self.classes.get(anc_cid.0 as usize) {
+                for &(dk, dt) in &anc.default_initargs {
+                    if !default_initargs.iter().any(|(ek, _)| *ek == dk) {
+                        default_initargs.push((dk, dt));
+                    }
+                }
+            }
+        }
+
+        (
+            slots,
+            slot_initargs,
+            slot_class_owner,
+            slot_initfuncs,
+            default_initargs,
+        )
+    }
+
     fn eval_defclass(
         &mut self,
         tail: Value,
@@ -10419,7 +10781,16 @@ impl Vm {
         if let Some(sp) = self.source_table.span_of(form) {
             self.xref.record_def_span(2, class_sym, sp);
         }
-        let class_id = rucl_core::ClassId(self.classes.len() as u32);
+        let existing_for_sym = self.class_by_name.get(&class_sym).copied();
+        let was_forward_ref =
+            existing_for_sym.is_some_and(|cid| self.forward_ref_classes.contains(&cid));
+        let class_id = if was_forward_ref {
+            let cid = existing_for_sym.unwrap();
+            self.forward_ref_classes.remove(&cid);
+            cid
+        } else {
+            rucl_core::ClassId(self.classes.len() as u32)
+        };
 
         // Compute topological Class Precedence List (CPL) and inherit parent slots!
         let mut super_syms = self
@@ -10433,61 +10804,49 @@ impl Vm {
         if is_define_condition && super_syms.is_empty() {
             super_syms.push(self.heap.symbols.intern_cl("CONDITION"));
         }
-        let mut cpl = vec![class_id];
-        let mut slots = Vec::new();
-        let mut slot_initargs: Vec<Vec<SymbolId>> = Vec::new();
-        let mut slot_class_owner: Vec<Option<rucl_core::ClassId>> = Vec::new();
+        let mut direct_super_cids: Vec<rucl_core::ClassId> = Vec::new();
+        for s_val in &super_syms {
+            if let Some(s_raw) = s_val.as_symbol_raw() {
+                let s_sym = SymbolId(s_raw);
+                if let Some(&parent_cid) = self.class_by_name.get(&s_sym) {
+                    direct_super_cids.push(parent_cid);
+                } else {
+                    let f_cid = rucl_core::ClassId(self.classes.len() as u32);
+                    let f_cpl = self.compute_clos_cpl(f_cid, &[], false)?;
+                    self.classes.push(ClassMeta {
+                        id: f_cid,
+                        name: s_sym,
+                        class_object: Value::NIL,
+                        cpl: f_cpl,
+                        read_only_slots: Vec::new(),
+                        struct_initforms: Vec::new(),
+                        slot_initfuncs: Vec::new(),
+                        slots: Vec::new(),
+                        slot_initargs: Vec::new(),
+                        slot_class_owner: Vec::new(),
+                        class_slot_values: HashMap::new(),
+                        default_initargs: Vec::new(),
+                    });
+                    self.class_by_name.insert(s_sym, f_cid);
+                    self.forward_ref_classes.insert(f_cid);
+                    self.init_class_object(f_cid, "STANDARD-CLASS");
+                    direct_super_cids.push(f_cid);
+                }
+            }
+        }
+        // If `was_forward_ref` is false and we allocated forward refs, `class_id` was
+        // `self.classes.len()` BEFORE forward refs were pushed, so update `class_id` if needed.
+        let class_id = if was_forward_ref {
+            class_id
+        } else {
+            rucl_core::ClassId(self.classes.len() as u32)
+        };
+        self.class_direct_supers
+            .insert(class_id, direct_super_cids.clone());
+        let cpl = self.compute_clos_cpl(class_id, &direct_super_cids, is_define_condition)?;
         let mut class_slot_values: HashMap<SymbolId, Value> = HashMap::new();
-        let mut slot_initfuncs: Vec<Option<Value>> = Vec::new();
-        let mut default_initargs: Vec<(SymbolId, Value)> = Vec::new();
-        for s_val in super_syms {
-            if let Some(s_raw) = s_val.as_symbol_raw()
-                && let Some(&parent_cid) = self.class_by_name.get(&SymbolId(s_raw))
-            {
-                let parent_meta = self.classes[parent_cid.0 as usize].clone();
-                for &anc in &parent_meta.cpl {
-                    if !cpl.contains(&anc) {
-                        cpl.push(anc);
-                    }
-                }
-                for (idx, &(ps, pi, pv)) in parent_meta.slots.iter().enumerate() {
-                    let p_fn = parent_meta.slot_initfuncs.get(idx).copied().flatten();
-                    let p_ias = parent_meta
-                        .slot_initargs
-                        .get(idx)
-                        .cloned()
-                        .unwrap_or_else(|| pi.into_iter().collect());
-                    let p_owner = parent_meta.slot_class_owner.get(idx).copied().flatten();
-                    if let Some(ex) = slots.iter().position(|(existing_s, _, _)| *existing_s == ps)
-                    {
-                        for ia in p_ias {
-                            if !slot_initargs[ex].contains(&ia) {
-                                slot_initargs[ex].push(ia);
-                            }
-                        }
-                    } else {
-                        slots.push((ps, pi, pv));
-                        slot_initargs.push(p_ias);
-                        slot_class_owner.push(p_owner);
-                        slot_initfuncs.push(p_fn);
-                    }
-                }
-                for &(dk, dt) in &parent_meta.default_initargs {
-                    if !default_initargs.iter().any(|(ek, _)| *ek == dk) {
-                        default_initargs.push((dk, dt));
-                    }
-                }
-            }
-        }
-        for root_name in ["STANDARD-OBJECT", "SLOT-OBJECT", "T"] {
-            let r_val = self.heap.symbols.intern_cl(root_name);
-            let r_sym = SymbolId(r_val.as_symbol_raw().unwrap());
-            if let Some(&rcid) = self.class_by_name.get(&r_sym)
-                && !cpl.contains(&rcid)
-            {
-                cpl.push(rcid);
-            }
-        }
+        let mut direct_slots: Vec<DirectSlotSpec> = Vec::new();
+        let mut direct_default_initargs: Vec<(SymbolId, Value)> = Vec::new();
 
         let slot_specs = self
             .heap
@@ -10513,12 +10872,13 @@ impl Vm {
                         spec,
                     ));
                 }
-                if !slots.iter().any(|(existing, _, _)| *existing == s_sym) {
-                    slots.push((s_sym, None, Value::UNBOUND));
-                    slot_initargs.push(Vec::new());
-                    slot_class_owner.push(None);
-                    slot_initfuncs.push(None);
-                }
+                direct_slots.push(DirectSlotSpec {
+                    name: s_sym,
+                    first_initarg: None,
+                    initargs: Vec::new(),
+                    initfunc: None,
+                    allocation: None,
+                });
             } else if let Ok(s_parts) = self.heap.list_to_vec(spec) {
                 if s_parts.is_empty() || !(s_parts.len() - 1).is_multiple_of(2) {
                     return Err(self.make_error(
@@ -10705,37 +11065,14 @@ impl Vm {
                     }
                 }
                 let first_initarg = initargs.first().copied();
-                let is_class_alloc = if let Some(existing_idx) =
-                    slots.iter().position(|(es, _, _)| *es == s_sym)
-                {
-                    if slots[existing_idx].1.is_none() && first_initarg.is_some() {
-                        slots[existing_idx].1 = first_initarg;
-                    }
-                    for &ia in &initargs {
-                        if !slot_initargs[existing_idx].contains(&ia) {
-                            slot_initargs[existing_idx].push(ia);
-                        }
-                    }
-                    if let Some(is_cls) = allocation {
-                        slot_class_owner[existing_idx] = if is_cls { Some(class_id) } else { None };
-                    }
-                    if initfunc.is_some() {
-                        slots[existing_idx].2 = Value::UNBOUND;
-                        slot_initfuncs[existing_idx] = initfunc;
-                    }
-                    slot_class_owner[existing_idx] == Some(class_id)
-                } else {
-                    let owner = if allocation == Some(true) {
-                        Some(class_id)
-                    } else {
-                        None
-                    };
-                    slots.push((s_sym, first_initarg, Value::UNBOUND));
-                    slot_initargs.push(initargs);
-                    slot_class_owner.push(owner);
-                    slot_initfuncs.push(initfunc);
-                    owner.is_some()
-                };
+                direct_slots.push(DirectSlotSpec {
+                    name: s_sym,
+                    first_initarg,
+                    initargs: initargs.clone(),
+                    initfunc,
+                    allocation,
+                });
+                let is_class_alloc = allocation == Some(true);
                 if is_class_alloc
                     && let Some(thunk) = initfunc
                     && !class_slot_values.contains_key(&s_sym)
@@ -10776,6 +11113,12 @@ impl Vm {
                         upval_cells: Vec::new(),
                     });
                     let gf_idx = self.ensure_generic_function(acc_sym);
+                    if self.generics[gf_idx as usize].lambda_list.is_none() {
+                        self.generics[gf_idx as usize].lambda_list = Some(LambdaList {
+                            required: vec![ParamPattern::Symbol(obj_sym)],
+                            ..LambdaList::default()
+                        });
+                    }
                     self.add_or_replace_method(
                         gf_idx,
                         MethodEntry {
@@ -10807,6 +11150,15 @@ impl Vm {
                         upval_cells: Vec::new(),
                     });
                     let gf_idx = self.ensure_generic_function(w_sym);
+                    if self.generics[gf_idx as usize].lambda_list.is_none() {
+                        self.generics[gf_idx as usize].lambda_list = Some(LambdaList {
+                            required: vec![
+                                ParamPattern::Symbol(new_val_sym),
+                                ParamPattern::Symbol(obj_sym),
+                            ],
+                            ..LambdaList::default()
+                        });
+                    }
                     self.add_or_replace_method(
                         gf_idx,
                         MethodEntry {
@@ -10839,6 +11191,15 @@ impl Vm {
                         upval_cells: Vec::new(),
                     });
                     let gf_idx = self.ensure_setf_generic_function(base_sym);
+                    if self.generics[gf_idx as usize].lambda_list.is_none() {
+                        self.generics[gf_idx as usize].lambda_list = Some(LambdaList {
+                            required: vec![
+                                ParamPattern::Symbol(new_val_sym),
+                                ParamPattern::Symbol(obj_sym),
+                            ],
+                            ..LambdaList::default()
+                        });
+                    }
                     self.add_or_replace_method(
                         gf_idx,
                         MethodEntry {
@@ -10930,10 +11291,12 @@ impl Vm {
                             upval_cells: Vec::new(),
                         });
                         let thunk = Value::from_function(0, fn_idx);
-                        if let Some(pos) = default_initargs.iter().position(|(k, _)| *k == kw_sym) {
-                            default_initargs[pos].1 = thunk;
+                        if let Some(pos) =
+                            direct_default_initargs.iter().position(|(k, _)| *k == kw_sym)
+                        {
+                            direct_default_initargs[pos].1 = thunk;
                         } else {
-                            default_initargs.push((kw_sym, thunk));
+                            direct_default_initargs.push((kw_sym, thunk));
                         }
                     }
                 }
@@ -10949,13 +11312,28 @@ impl Vm {
             }
         }
 
+        self.class_direct_specs.insert(
+            class_id,
+            DirectClassSpec {
+                direct_slots: direct_slots.clone(),
+                direct_default_initargs: direct_default_initargs.clone(),
+            },
+        );
+        let (slots, slot_initargs, slot_class_owner, slot_initfuncs, default_initargs) = self
+            .inherit_class_slots_and_initargs(
+                class_id,
+                &cpl,
+                &direct_slots,
+                &direct_default_initargs,
+            );
         let existing_obj = self
             .class_by_name
             .get(&class_sym)
             .and_then(|&cid| self.classes.get(cid.0 as usize))
+            .filter(|m| m.name == class_sym || was_forward_ref)
             .map(|m| m.class_object)
             .filter(|v| !v.is_nil());
-        self.classes.push(ClassMeta {
+        let meta = ClassMeta {
             id: class_id,
             name: class_sym,
             class_object: existing_obj.unwrap_or(Value::NIL),
@@ -10968,7 +11346,12 @@ impl Vm {
             slot_class_owner,
             class_slot_values,
             default_initargs,
-        });
+        };
+        if was_forward_ref {
+            self.classes[class_id.0 as usize] = meta;
+        } else {
+            self.classes.push(meta);
+        }
         self.class_by_name.insert(class_sym, class_id);
         let class_obj = if let Some(prev_obj) = existing_obj {
             if let Some((_, inst_idx)) = prev_obj.as_instance() {
@@ -10978,6 +11361,44 @@ impl Vm {
         } else {
             self.init_class_object(class_id, "STANDARD-CLASS")
         };
+        if was_forward_ref {
+            for sub_idx in 0..self.classes.len() {
+                let sub_cid = rucl_core::ClassId(sub_idx as u32);
+                if sub_cid == class_id || self.forward_ref_classes.contains(&sub_cid) {
+                    continue;
+                }
+                let depends = self
+                    .class_direct_supers
+                    .get(&sub_cid)
+                    .is_some_and(|ds| ds.contains(&class_id))
+                    || self.classes[sub_idx].cpl.contains(&class_id);
+                if depends
+                    && let Some(spec) = self.class_direct_specs.get(&sub_cid).cloned()
+                {
+                    let sub_supers = self
+                        .class_direct_supers
+                        .get(&sub_cid)
+                        .cloned()
+                        .unwrap_or_default();
+                    let sub_cpl = self.compute_clos_cpl(sub_cid, &sub_supers, false)?;
+                    let (s_slots, s_ias, s_owners, s_fns, s_dias) = self
+                        .inherit_class_slots_and_initargs(
+                            sub_cid,
+                            &sub_cpl,
+                            &spec.direct_slots,
+                            &spec.direct_default_initargs,
+                        );
+                    let sub_meta = &mut self.classes[sub_idx];
+                    sub_meta.cpl = sub_cpl;
+                    sub_meta.read_only_slots = vec![false; s_slots.len()];
+                    sub_meta.slots = s_slots;
+                    sub_meta.slot_initargs = s_ias;
+                    sub_meta.slot_class_owner = s_owners;
+                    sub_meta.slot_initfuncs = s_fns;
+                    sub_meta.default_initargs = s_dias;
+                }
+            }
+        }
         if let Some(rep_arg) = report_spec {
             let po_sym = SymbolId(
                 self.heap
@@ -11097,7 +11518,9 @@ impl Vm {
         site: Value,
     ) -> Result<(), ControlSignal> {
         let name = self.heap.symbols.name(gf_sym);
-        if Self::is_ansi_special_operator_name(name) {
+        if Self::is_ansi_special_operator_name(name)
+            || classify_special_op(name).is_some()
+        {
             return Err(self.make_error(
                 "PROGRAM-ERROR",
                 &format!("{name} names a special operator, not a generic function"),
@@ -11242,6 +11665,80 @@ impl Vm {
         gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
     }
 
+    fn lambda_lists_congruent(gf_ll: &LambdaList, m_ll: &LambdaList) -> bool {
+        let req_ok = m_ll.required.len() == gf_ll.required.len();
+        let opt_ok = m_ll.optional.len() == gf_ll.optional.len();
+        let gf_has_rk = gf_ll.rest.is_some() || gf_ll.has_keys;
+        let m_has_rk = m_ll.rest.is_some() || m_ll.has_keys;
+        let rk_ok = if gf_ll.has_keys {
+            m_ll.rest.is_some()
+                || (m_ll.has_keys
+                    && (m_ll.allow_other_keys
+                        || gf_ll.keys.iter().all(|gk| {
+                            m_ll.keys.iter().any(|mk| mk.keyword == gk.keyword)
+                        })))
+        } else if gf_has_rk {
+            m_has_rk
+        } else {
+            !m_has_rk
+        };
+        req_ok && opt_ok && rk_ok
+    }
+
+    fn compute_arg_precedence_order(
+        &self,
+        gf_ll: &LambdaList,
+        apo_vals: &[Value],
+        site: Value,
+    ) -> Result<Vec<usize>, ControlSignal> {
+        let mut req_syms: Vec<SymbolId> = Vec::with_capacity(gf_ll.required.len());
+        for p in &gf_ll.required {
+            let ParamPattern::Symbol(sr) = p else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Invalid required parameter in generic function",
+                    site,
+                ));
+            };
+            req_syms.push(*sr);
+        }
+        if apo_vals.len() != req_syms.len() {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                ":ARGUMENT-PRECEDENCE-ORDER must list each required parameter exactly once",
+                site,
+            ));
+        }
+        let mut order = Vec::with_capacity(req_syms.len());
+        let mut seen = vec![false; req_syms.len()];
+        for &v in apo_vals {
+            let Some(sr) = v.as_symbol_raw() else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    ":ARGUMENT-PRECEDENCE-ORDER entries must be symbols",
+                    v,
+                ));
+            };
+            let Some(idx) = req_syms.iter().position(|&s| s.0 == sr) else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    ":ARGUMENT-PRECEDENCE-ORDER contains unknown parameter",
+                    v,
+                ));
+            };
+            if seen[idx] {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Duplicate parameter in :ARGUMENT-PRECEDENCE-ORDER",
+                    v,
+                ));
+            }
+            seen[idx] = true;
+            order.push(idx);
+        }
+        Ok(order)
+    }
+
     fn eval_defgeneric(
         &mut self,
         tail: Value,
@@ -11275,48 +11772,183 @@ impl Vm {
             self.ensure_generic_function(gf_sym)
         };
         let parsed_gf_ll = self.parse_lambda_list(parts[1], false)?;
+
+        // Validate options up front before mutating the generic function.
+        let mut seen_opts: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+        let mut new_apo: Option<Vec<usize>> = None;
+        let mut new_gf_class: Option<rucl_core::ClassId> = None;
+        let mut new_mc: Option<(SymbolId, bool)> = None;
+        let mut new_mc_args: Option<Vec<Value>> = None;
+        let mut method_clauses: Vec<Value> = Vec::new();
+        for &opt in parts.iter().skip(2) {
+            let Ok(clause) = self.heap.list_to_vec(opt) else {
+                return Err(self.make_error("PROGRAM-ERROR", "Malformed DEFGENERIC option", opt));
+            };
+            let Some(head_raw) = clause.first().and_then(|v| v.as_symbol_raw()) else {
+                return Err(self.make_error("PROGRAM-ERROR", "Malformed DEFGENERIC option", opt));
+            };
+            let opt_name = self.heap.symbols.name(SymbolId(head_raw));
+            match opt_name {
+                "METHOD" => method_clauses.push(opt),
+                "DECLARE" => {}
+                "DOCUMENTATION" => {
+                    if !seen_opts.insert("DOCUMENTATION") {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate :DOCUMENTATION option in DEFGENERIC",
+                            opt,
+                        ));
+                    }
+                    if clause.len() != 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            ":DOCUMENTATION requires 1 string argument",
+                            opt,
+                        ));
+                    }
+                }
+                "ARGUMENT-PRECEDENCE-ORDER" => {
+                    if !seen_opts.insert("ARGUMENT-PRECEDENCE-ORDER") {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate :ARGUMENT-PRECEDENCE-ORDER in DEFGENERIC",
+                            opt,
+                        ));
+                    }
+                    new_apo = Some(self.compute_arg_precedence_order(
+                        &parsed_gf_ll,
+                        &clause[1..],
+                        opt,
+                    )?);
+                }
+                "GENERIC-FUNCTION-CLASS" => {
+                    if !seen_opts.insert("GENERIC-FUNCTION-CLASS") {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate :GENERIC-FUNCTION-CLASS in DEFGENERIC",
+                            opt,
+                        ));
+                    }
+                    if clause.len() != 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            ":GENERIC-FUNCTION-CLASS requires 1 argument",
+                            opt,
+                        ));
+                    }
+                    let cid = self.resolve_class_id(clause[1]).ok_or_else(|| {
+                        self.make_error("ERROR", "Unknown generic function class", clause[1])
+                    })?;
+                    new_gf_class = Some(cid);
+                }
+                "METHOD-CLASS" => {
+                    if !seen_opts.insert("METHOD-CLASS") {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate :METHOD-CLASS in DEFGENERIC",
+                            opt,
+                        ));
+                    }
+                }
+                "METHOD-COMBINATION" => {
+                    if !seen_opts.insert("METHOD-COMBINATION") {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Duplicate :METHOD-COMBINATION in DEFGENERIC",
+                            opt,
+                        ));
+                    }
+                    if clause.len() < 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            ":METHOD-COMBINATION requires at least 1 argument",
+                            opt,
+                        ));
+                    }
+                    if let Some(op_raw) = clause[1].as_symbol_raw() {
+                        let op_sym = SymbolId(op_raw);
+                        let msl = clause
+                            .get(2)
+                            .and_then(|v| v.as_symbol_raw())
+                            .is_some_and(|r| {
+                                self.heap.symbols.name(SymbolId(r)) == "MOST-SPECIFIC-LAST"
+                            });
+                        new_mc = Some((op_sym, msl));
+                        new_mc_args = Some(clause[2..].to_vec());
+                    }
+                }
+                _ => {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        &format!("Unknown DEFGENERIC option {opt_name}"),
+                        opt,
+                    ));
+                }
+            }
+        }
+
+        // Remove previously DEFGENERIC-defined methods before checking congruence with remaining methods.
+        if let Some(prev_dg_methods) = self.defgeneric_methods.remove(&gf_idx) {
+            let gf = &mut self.generics[gf_idx as usize];
+            gf.methods.retain(|m| !prev_dg_methods.contains(&m.closure));
+        }
+
         {
             let gf = &mut self.generics[gf_idx as usize];
-            let arity_changed = gf.lambda_list.as_ref().is_some_and(|old| {
-                old.required.len() != parsed_gf_ll.required.len()
-                    || old.optional.len() != parsed_gf_ll.optional.len()
-            });
-            if arity_changed {
-                gf.methods.clear();
-                gf.max_spec_len = 0;
-                gf.has_eql_specializers = false;
+            if !gf.methods.is_empty() {
+                for m in &gf.methods {
+                    let m_obj = self.method_objects.get(&m.closure.0).copied().unwrap_or(m.closure);
+                    if let Some((_, _, m_ll)) = self.method_meta_by_obj.get(&m_obj.0) {
+                        if !Self::lambda_lists_congruent(&parsed_gf_ll, m_ll) {
+                            return Err(self.make_error(
+                                "ERROR",
+                                "New DEFGENERIC lambda-list is not congruent with existing methods",
+                                form,
+                            ));
+                        }
+                    } else if m.specializers.len() != parsed_gf_ll.required.len() {
+                        return Err(self.make_error(
+                            "ERROR",
+                            "New DEFGENERIC lambda-list is not congruent with existing methods",
+                            form,
+                        ));
+                    }
+                }
             }
             gf.dispatch_cache.clear();
             gf.gf_epoch = gf.gf_epoch.wrapping_add(1);
             gf.lambda_list = Some(parsed_gf_ll);
-        }
-        for &opt in parts.iter().skip(2) {
-            if let Ok(clause) = self.heap.list_to_vec(opt)
-                && let Some(head_raw) = clause.first().and_then(|v| v.as_symbol_raw())
-            {
-                match self.heap.symbols.name(SymbolId(head_raw)) {
-                    "METHOD-COMBINATION" if clause.len() >= 2 => {
-                        if let Some(op_raw) = clause[1].as_symbol_raw() {
-                            let op_sym = SymbolId(op_raw);
-                            let msl = clause
-                                .get(2)
-                                .and_then(|v| v.as_symbol_raw())
-                                .is_some_and(|r| {
-                                    self.heap.symbols.name(SymbolId(r)) == "MOST-SPECIFIC-LAST"
-                                });
-                            self.generics[gf_idx as usize].method_combination =
-                                Some((op_sym, msl));
-                            self.generics[gf_idx as usize].dispatch_cache.clear();
-                        }
-                    }
-                    "METHOD" => {
-                        let rest_list = self.heap.list(&clause[1..]);
-                        let method_tail = self.heap.cons(parts[0], rest_list);
-                        self.eval_defmethod(method_tail, env, opt)?;
-                    }
-                    _ => {}
-                }
+            if let Some(mc) = new_mc {
+                gf.method_combination = Some(mc);
             }
+        }
+        if let Some(apo) = new_apo {
+            self.gf_arg_precedence.insert(gf_idx, apo);
+        } else {
+            self.gf_arg_precedence.remove(&gf_idx);
+        }
+        if let Some(cid) = new_gf_class {
+            self.gf_classes.insert(gf_idx, cid);
+        }
+        if let Some(mc_a) = new_mc_args {
+            self.gf_mc_args.insert(gf_idx, mc_a);
+        }
+        let mut added_dg_closures = Vec::new();
+        for opt in method_clauses {
+            if let Ok(clause) = self.heap.list_to_vec(opt) {
+                let rest_list = self.heap.list(&clause[1..]);
+                let method_tail = self.heap.cons(parts[0], rest_list);
+                let m_res = self.eval_defmethod(method_tail, env, opt)?;
+                let c_val = self
+                    .method_meta_by_obj
+                    .get(&m_res.0)
+                    .map_or(m_res, |(_, e, _)| e.closure);
+                added_dg_closures.push(c_val);
+            }
+        }
+        if !added_dg_closures.is_empty() {
+            self.defgeneric_methods.insert(gf_idx, added_dg_closures);
         }
         Ok(Value::from_function(3, gf_idx))
     }
@@ -11435,6 +12067,7 @@ impl Vm {
                 clean_params.push(p);
             }
         }
+        let mut injected_auto_aok = false;
         if has_key_kw
             && !has_aok_kw
             && matches!(
@@ -11449,50 +12082,36 @@ impl Vm {
             let aok_sym = self.heap.symbols.intern_cl("&ALLOW-OTHER-KEYS");
             let insert_at = aux_pos.unwrap_or(clean_params.len());
             clean_params.insert(insert_at, aok_sym);
+            injected_auto_aok = true;
         }
         let clean_param_list = self.heap.list(&clean_params);
+        let m_ll = self.parse_lambda_list(clean_param_list, false)?;
         // ANSI CL §7.6.4: validate lambda-list congruence with existing DEFGENERIC lambda-list
-        if let Some(gf_ll) = self.generics[gf_idx as usize].lambda_list.clone() {
-            let m_ll = self.parse_lambda_list(clean_param_list, false)?;
-            let req_ok = m_ll.required.len() == gf_ll.required.len();
-            let opt_ok = m_ll.optional.len() == gf_ll.optional.len();
-            let gf_has_rk = gf_ll.rest.is_some() || gf_ll.has_keys;
-            let m_has_rk = m_ll.rest.is_some() || m_ll.has_keys;
-            let rk_ok = if gf_ll.has_keys {
-                m_ll.rest.is_some()
-                    || (m_ll.has_keys
-                        && (m_ll.allow_other_keys
-                            || gf_ll.keys.iter().all(|gk| {
-                                m_ll.keys.iter().any(|mk| mk.keyword == gk.keyword)
-                            })))
-            } else if gf_has_rk {
-                m_has_rk
-            } else {
-                !m_has_rk
-            };
-            if !req_ok || !opt_ok || !rk_ok {
-                return Err(self.make_error(
-                    "ERROR",
-                    "DEFMETHOD lambda-list is not congruent with generic function lambda-list",
-                    form,
-                ));
-            }
+        if let Some(gf_ll) = self.generics[gf_idx as usize].lambda_list.clone()
+            && !Self::lambda_lists_congruent(&gf_ll, &m_ll)
+        {
+            return Err(self.make_error(
+                "ERROR",
+                "DEFMETHOD lambda-list is not congruent with generic function lambda-list",
+                form,
+            ));
         }
         let mut lambda_parts = vec![clean_param_list];
         lambda_parts.extend_from_slice(&parts[ll_idx + 1..]);
         let lambda_tail = self.heap.list(&lambda_parts);
         let closure_val = self.make_closure(Some(gf_sym), lambda_tail, env)?;
+        if injected_auto_aok {
+            self.auto_aok_methods.insert(closure_val.0);
+        }
 
-        self.add_or_replace_method(
-            gf_idx,
-            MethodEntry {
-                qualifier,
-                custom_qualifier,
-                specializers,
-                eql_specializers,
-                closure: closure_val,
-            },
-        );
+        let entry = MethodEntry {
+            qualifier,
+            custom_qualifier,
+            specializers,
+            eql_specializers,
+            closure: closure_val,
+        };
+        self.add_or_replace_method(gf_idx, entry.clone());
         self.maybe_compile_closure_eager(closure_val);
         let std_m_sym = self.heap.symbols.intern_cl("STANDARD-METHOD");
         if let Some(sr) = std_m_sym.as_symbol_raw()
@@ -11500,8 +12119,12 @@ impl Vm {
         {
             let m_obj = self.heap.alloc_instance(m_cid, vec![closure_val]);
             self.method_objects.insert(closure_val.0, m_obj);
+            self.method_meta_by_obj
+                .insert(m_obj.0, (Some(gf_idx), entry, m_ll));
             return Ok(m_obj);
         }
+        self.method_meta_by_obj
+            .insert(closure_val.0, (Some(gf_idx), entry, m_ll));
         Ok(closure_val)
     }
 
@@ -12891,22 +13514,6 @@ impl Vm {
                     _ => Err(self.make_error("TYPE-ERROR", "Expected READTABLE", rt_val)),
                 }
             }
-            "CLASS-NAME" if p_items.len() == 2 => {
-                let cls_val = self.eval(p_items[1], env)?;
-                let new_name = self.eval(val_expr, env)?;
-                let Some(cid) = self.resolve_class_id(cls_val) else {
-                    return Err(self.make_error("TYPE-ERROR", "Expected CLASS", cls_val));
-                };
-                let Some(sr) = new_name.as_symbol_raw() else {
-                    return Err(self.make_error(
-                        "TYPE-ERROR",
-                        "CLASS-NAME must be a SYMBOL",
-                        new_name,
-                    ));
-                };
-                self.classes[cid.0 as usize].name = SymbolId(sr);
-                Ok(new_name)
-            }
             "FIND-CLASS" if p_items.len() >= 2 => {
                 let name_val = self.eval(p_items[1], env)?;
                 for &extra in &p_items[2..] {
@@ -14260,6 +14867,26 @@ impl Vm {
                 "FUNCTION" => val.tag() == Tag::Function,
                 "GENERIC-FUNCTION" | "STANDARD-GENERIC-FUNCTION" => {
                     val.as_function().is_some_and(|(k, _)| k == 3)
+                }
+                _ if val.as_function().is_some_and(|(k, _)| k == 3) => {
+                    let (_, gf_idx) = val.as_function().unwrap();
+                    if let Some(&gf_cid) = self.gf_classes.get(&gf_idx)
+                        && let Some(&expected_cid) = self.class_by_name.get(&ty_sym)
+                    {
+                        self.classes[gf_cid.0 as usize].cpl.contains(&expected_cid)
+                    } else if let Some(std_gf_cid) = self
+                        .heap
+                        .symbols
+                        .find_in(self.heap.symbols.cl_pkg, "STANDARD-GENERIC-FUNCTION")
+                        .and_then(|s| self.class_by_name.get(&s).copied())
+                        && let Some(&expected_cid) = self.class_by_name.get(&ty_sym)
+                    {
+                        self.classes[std_gf_cid.0 as usize]
+                            .cpl
+                            .contains(&expected_cid)
+                    } else {
+                        false
+                    }
                 }
                 "COMPILED-FUNCTION" => match val.as_function() {
                     Some((1 | 2 | 4, _)) => true,
@@ -19053,7 +19680,9 @@ impl Vm {
             }
             NativeClosure::ModifyMacro { .. }
             | NativeClosure::CompilerMacro { .. }
-            | NativeClosure::MacroExpander { .. } => {
+            | NativeClosure::MacroExpander { .. }
+            | NativeClosure::CallNextMethod { .. }
+            | NativeClosure::NextMethodP { .. } => {
                 let mut env = LexicalEnv::new();
                 self.apply_native_closure(idx, args, &mut env)
             }
@@ -19094,6 +19723,42 @@ impl Vm {
         caller_env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
         match &self.native_closures[idx as usize] {
+            NativeClosure::CallNextMethod {
+                args: default_args,
+                steps,
+                gf_ctx,
+            } => {
+                let default_args = default_args.clone();
+                let steps = steps.clone();
+                let gf_ctx = gf_ctx.clone();
+                let call_args = if args.is_empty() {
+                    default_args
+                } else {
+                    if let Some((gf_idx, orig_closures)) = gf_ctx {
+                        let new_closures = self.applicable_method_closures(gf_idx, args);
+                        if new_closures != orig_closures {
+                            return Err(self.make_error(
+                                "ERROR",
+                                "CALL-NEXT-METHOD arguments changed applicable methods",
+                                Value::NIL,
+                            ));
+                        }
+                    }
+                    args.to_vec()
+                };
+                self.exec_next_method_chain(&call_args, &steps, caller_env, Value::NIL)
+            }
+            NativeClosure::NextMethodP { has_next } => {
+                let has_next = *has_next;
+                if !args.is_empty() {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "NEXT-METHOD-P takes 0 arguments",
+                        Value::NIL,
+                    ));
+                }
+                Ok(if has_next { Value::T } else { Value::NIL })
+            }
             NativeClosure::MacroExpander { inner } => {
                 let inner = *inner;
                 if args.len() != 2 {
@@ -19472,17 +20137,198 @@ impl Vm {
             .map_or(u32::MAX, |c| c.0)
     }
 
+    pub(crate) fn is_built_in_class(&self, cid: rucl_core::ClassId) -> bool {
+        let Some(meta) = self.classes.get(cid.0 as usize) else {
+            return false;
+        };
+        let bic_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "BUILT-IN-CLASS")
+            .and_then(|s| self.class_by_name.get(&s).copied());
+        if let Some(bic) = bic_cid
+            && let Some((cls_cid, _)) = self.instance_class_and_idx(meta.class_object)
+        {
+            return cls_cid == bic;
+        }
+        false
+    }
+
+    pub(crate) fn validate_clos_initargs(
+        &self,
+        class_id: rucl_core::ClassId,
+        initargs: &[Value],
+        gf_names: &[&str],
+        site: Value,
+    ) -> Result<(), ControlSignal> {
+        if !initargs.len().is_multiple_of(2) {
+            return Err(self.make_error(
+                "PROGRAM-ERROR",
+                "Odd number of initarg arguments",
+                site,
+            ));
+        }
+        if initargs.is_empty() {
+            return Ok(());
+        }
+        for pair in initargs.as_chunks::<2>().0 {
+            if pair[0].as_symbol_raw().is_none() {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Initarg key must be a symbol",
+                    pair[0],
+                ));
+            }
+        }
+        let meta = &self.classes[class_id.0 as usize];
+        if Self::lookup_keyword_pair(initargs, self.kw_allow_other_keys)
+            .is_some_and(Value::is_truthy)
+        {
+            return Ok(());
+        }
+        if Self::lookup_keyword_pair(initargs, self.kw_allow_other_keys).is_none()
+            && let Some(aok_sr) = self.kw_allow_other_keys.as_symbol_raw()
+            && let Some((_, thunk)) = meta
+                .default_initargs
+                .iter()
+                .find(|(k, _)| k.0 == aok_sr)
+        {
+            let mut env = LexicalEnv::new();
+            let mut vm_clone = self.clone();
+            if let Ok(v) = vm_clone.apply_function(*thunk, &[], &mut env)
+                && v.is_truthy()
+            {
+                return Ok(());
+            }
+        }
+        let mut valid_keys: Vec<SymbolId> = self
+            .kw_allow_other_keys
+            .as_symbol_raw()
+            .map(SymbolId)
+            .into_iter()
+            .collect();
+        for ias in &meta.slot_initargs {
+            for &ia in ias {
+                if !valid_keys.contains(&ia) {
+                    valid_keys.push(ia);
+                }
+            }
+        }
+        for &gf_name in gf_names {
+            let Some(gf_sym) = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, gf_name)
+            else {
+                continue;
+            };
+            let gf_fn = self.heap.symbols.get(gf_sym).function;
+            let Some((3, gf_idx)) = gf_fn.as_function() else {
+                continue;
+            };
+            let gf = &self.generics[gf_idx as usize];
+            for m in &gf.methods {
+                let first_spec_matches = match m.specializers.first().copied().flatten() {
+                    None => true,
+                    Some(req_cid) => {
+                        if matches!(gf_name, "MAKE-INSTANCE" | "ALLOCATE-INSTANCE") {
+                            if let Some((cls_cid, _)) =
+                                self.instance_class_and_idx(meta.class_object)
+                            {
+                                self.classes[cls_cid.0 as usize].cpl.contains(&req_cid)
+                            } else {
+                                false
+                            }
+                        } else {
+                            meta.cpl.contains(&req_cid)
+                        }
+                    }
+                };
+                if !first_spec_matches {
+                    continue;
+                }
+                let eql_matches = match m.eql_specializers.first().copied().flatten() {
+                    None => true,
+                    Some(ev) => {
+                        matches!(gf_name, "MAKE-INSTANCE" | "ALLOCATE-INSTANCE")
+                            && self.values_eql(meta.class_object, ev)
+                    }
+                };
+                if !eql_matches {
+                    continue;
+                }
+                let m_ll_opt = self
+                    .method_objects
+                    .get(&m.closure.0)
+                    .and_then(|m_obj| self.method_meta_by_obj.get(&m_obj.0))
+                    .map(|(_, _, ll)| ll)
+                    .or_else(|| {
+                        m.closure
+                            .as_function()
+                            .filter(|(k, _)| *k == 0)
+                            .map(|(_, ci)| &*self.closures[ci as usize].params)
+                    });
+                if let Some(m_ll) = m_ll_opt {
+                    if m_ll.allow_other_keys && !self.auto_aok_methods.contains(&m.closure.0) {
+                        return Ok(());
+                    }
+                    for kp in &m_ll.keys {
+                        if !valid_keys.contains(&kp.keyword) {
+                            valid_keys.push(kp.keyword);
+                        }
+                    }
+                }
+            }
+        }
+        for pair in initargs.as_chunks::<2>().0 {
+            let k_sym = SymbolId(pair[0].as_symbol_raw().unwrap());
+            if !valid_keys.contains(&k_sym) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    &format!("Invalid initialization argument {}", self.heap.prin1(pair[0])),
+                    pair[0],
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolve_gf_dispatch(
         &mut self,
         gf_idx: u32,
         args: &[Value],
         func: Value,
     ) -> Result<CachedDispatch, ControlSignal> {
-        let (max_spec, has_eql, method_comb) = {
+        let (max_spec, has_eql, method_comb, gf_has_keys) = {
             let gf = &self.generics[gf_idx as usize];
-            (gf.max_spec_len, gf.has_eql_specializers, gf.method_combination)
+            let has_keys = gf
+                .lambda_list
+                .as_ref()
+                .is_some_and(|ll| ll.has_keys || !ll.keys.is_empty());
+            if let Some(ref ll) = gf.lambda_list {
+                let min_a = ll.required.len();
+                let max_a = if ll.rest.is_none()
+                    && !ll.has_keys
+                    && ll.keys.is_empty()
+                    && !ll.allow_other_keys
+                {
+                    Some(min_a + ll.optional.len())
+                } else {
+                    None
+                };
+                if args.len() < min_a || max_a.is_some_and(|mx| args.len() > mx) {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Wrong number of arguments to generic function",
+                        func,
+                    ));
+                }
+            }
+            (
+                gf.max_spec_len,
+                gf.has_eql_specializers,
+                gf.method_combination,
+                has_keys,
+            )
         };
-        let cacheable = !has_eql && max_spec <= 4;
+        let cacheable = !has_eql && !gf_has_keys && max_spec <= 4;
         let mut cache_key = [u32::MAX; 4];
         let mut key_len = 0u8;
         if cacheable {
@@ -19549,7 +20395,64 @@ impl Vm {
                 applicable.push((ranks, m));
             }
         }
-        applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if let Some(apo) = self.gf_arg_precedence.get(&gf_idx) {
+            applicable.sort_by(|(a, _), (b, _)| {
+                for &idx in apo {
+                    let ord = a.get(idx).cmp(&b.get(idx));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.cmp(b)
+            });
+        } else {
+            applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        if gf_has_keys && !applicable.is_empty() {
+            let gf_ll = self.generics[gf_idx as usize].lambda_list.as_ref().unwrap();
+            let key_start = gf_ll.required.len() + gf_ll.optional.len();
+            if args.len() > key_start {
+                let key_slice = &args[key_start..];
+                let mut combined_keys: Vec<SymbolId> =
+                    gf_ll.keys.iter().map(|kp| kp.keyword).collect();
+                let mut combined_aok = gf_ll.allow_other_keys;
+                for (_, m) in &applicable {
+                    let m_obj = self
+                        .method_objects
+                        .get(&m.closure.0)
+                        .copied()
+                        .unwrap_or(m.closure);
+                    if let Some((_, _, m_ll)) = self.method_meta_by_obj.get(&m_obj.0) {
+                        if m_ll.allow_other_keys || (m_ll.rest.is_some() && !m_ll.has_keys) {
+                            combined_aok = true;
+                        }
+                        for kp in &m_ll.keys {
+                            if !combined_keys.contains(&kp.keyword) {
+                                combined_keys.push(kp.keyword);
+                            }
+                        }
+                    } else if let Some((0, c_idx)) = m.closure.as_function() {
+                        let m_ll = &self.closures[c_idx as usize].params;
+                        if m_ll.allow_other_keys || (m_ll.rest.is_some() && !m_ll.has_keys) {
+                            combined_aok = true;
+                        }
+                        for kp in &m_ll.keys {
+                            if !combined_keys.contains(&kp.keyword) {
+                                combined_keys.push(kp.keyword);
+                            }
+                        }
+                    }
+                }
+                Self::check_keyword_pairs(
+                    &self.heap,
+                    self.kw_allow_other_keys,
+                    key_slice,
+                    &combined_keys,
+                    combined_aok,
+                    func,
+                )?;
+            }
+        }
         if applicable.is_empty()
             && !methods.is_empty()
             && methods.iter().all(|m| args.len() < m.specializers.len())
@@ -19566,43 +20469,70 @@ impl Vm {
 
         let custom_comb = method_comb
             .filter(|(op_sym, _)| self.heap.symbols.name(*op_sym) != "STANDARD");
-        let plan = if let Some((op_sym, most_specific_last)) = custom_comb {
-            let mut around = Vec::new();
-            let mut op_primaries = Vec::new();
-            for (_, m) in applicable {
-                match m.qualifier {
-                    MethodQualifier::Around => around.push(m.closure),
-                    MethodQualifier::Primary
-                        if m.custom_qualifier == Some(op_sym)
-                            || m.custom_qualifier.is_some_and(|cq| {
-                                self.heap.symbols.name(cq) == self.heap.symbols.name(op_sym)
-                            }) =>
-                    {
-                        op_primaries.push(m.closure);
+        let plan = if let Some((comb_sym, most_specific_last)) = custom_comb {
+            if matches!(
+                self.method_combinations.get(&comb_sym),
+                Some(MethodCombinationDef::Long { .. })
+            ) {
+                CachedDispatch::Steps(Rc::from([NextMethodStep::LongCombination {
+                    gf_idx,
+                    comb_sym,
+                }]))
+            } else {
+                let (eff_op, identity_one) = match self.method_combinations.get(&comb_sym) {
+                    Some(MethodCombinationDef::Short {
+                        operator,
+                        identity_with_one_arg,
+                    }) => (*operator, *identity_with_one_arg),
+                    _ => (comb_sym, false),
+                };
+                let mut around = Vec::new();
+                let mut op_primaries = Vec::new();
+                for (_, m) in applicable {
+                    match m.qualifier {
+                        MethodQualifier::Around => around.push(m.closure),
+                        MethodQualifier::Primary
+                            if m.custom_qualifier == Some(comb_sym)
+                                || m.custom_qualifier.is_some_and(|cq| {
+                                    self.heap.symbols.name(cq) == self.heap.symbols.name(comb_sym)
+                                }) =>
+                        {
+                            op_primaries.push(m.closure);
+                        }
+                        _ => {
+                            return Err(self.make_error(
+                                "ERROR",
+                                "Invalid method qualifier for method combination",
+                                func,
+                            ));
+                        }
                     }
-                    _ => {}
                 }
+                if most_specific_last {
+                    op_primaries.reverse();
+                }
+                if op_primaries.is_empty() {
+                    return Err(self.make_error(
+                        "ERROR",
+                        &format!(
+                            "No applicable primary method for generic function {}",
+                            self.heap.symbols.name(gf_name)
+                        ),
+                        func,
+                    ));
+                }
+                let mut steps: Vec<NextMethodStep> =
+                    around.into_iter().map(NextMethodStep::Closure).collect();
+                if identity_one && op_primaries.len() == 1 {
+                    steps.push(NextMethodStep::Closure(op_primaries[0]));
+                } else {
+                    steps.push(NextMethodStep::OperatorCombination {
+                        operator: eff_op,
+                        methods: op_primaries,
+                    });
+                }
+                CachedDispatch::Steps(Rc::from(steps))
             }
-            if most_specific_last {
-                op_primaries.reverse();
-            }
-            if op_primaries.is_empty() {
-                return Err(self.make_error(
-                    "ERROR",
-                    &format!(
-                        "No applicable primary method for generic function {}",
-                        self.heap.symbols.name(gf_name)
-                    ),
-                    func,
-                ));
-            }
-            let mut steps: Vec<NextMethodStep> =
-                around.into_iter().map(NextMethodStep::Closure).collect();
-            steps.push(NextMethodStep::OperatorCombination {
-                operator: op_sym,
-                methods: op_primaries,
-            });
-            CachedDispatch::Steps(Rc::from(steps))
         } else {
             let mut around = Vec::new();
             let mut before = Vec::new();
@@ -19665,6 +20595,187 @@ impl Vm {
         Ok(plan)
     }
 
+    pub(crate) fn resolve_global_fn_value(
+        &mut self,
+        sym: SymbolId,
+        site: Value,
+    ) -> Result<Value, ControlSignal> {
+        if !self.next_method_stack.is_empty()
+            && self.heap.symbols.get(sym).package == self.heap.symbols.cl_pkg
+        {
+            match self.heap.symbols.name(sym) {
+                "NEXT-METHOD-P" => {
+                    let has_next = self
+                        .next_method_stack
+                        .last()
+                        .is_some_and(|(_, steps)| !steps.is_empty());
+                    let idx = self.native_closures.len() as u32;
+                    self.native_closures
+                        .push(NativeClosure::NextMethodP { has_next });
+                    return Ok(Value::from_function(4, idx));
+                }
+                "CALL-NEXT-METHOD" => {
+                    if let Some((args, steps)) = self.next_method_stack.last().cloned() {
+                        let gf_ctx = self.next_method_gf_stack.last().cloned();
+                        let idx = self.native_closures.len() as u32;
+                        self.native_closures.push(NativeClosure::CallNextMethod {
+                            args,
+                            steps,
+                            gf_ctx,
+                        });
+                        return Ok(Value::from_function(4, idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fn_val = self.heap.symbols.get(sym).function;
+        if fn_val == Value::UNBOUND {
+            return Err(self.make_error(
+                "UNDEFINED-FUNCTION",
+                &format!("The function {} is undefined.", self.heap.symbols.name(sym)),
+                site,
+            ));
+        }
+        Ok(fn_val)
+    }
+
+    pub(crate) fn applicable_method_closures(&self, gf_idx: u32, args: &[Value]) -> Vec<Value> {
+        let Some(gf) = self.generics.get(gf_idx as usize) else {
+            return Vec::new();
+        };
+        let arg_cids: Vec<Option<rucl_core::ClassId>> = args
+            .iter()
+            .map(|&v| {
+                self.instance_class_and_idx(v)
+                    .map(|(cid, _)| cid)
+                    .or_else(|| self.builtin_class_id(v))
+            })
+            .collect();
+        let mut applicable: Vec<(Vec<usize>, &MethodEntry)> = Vec::new();
+        for m in &gf.methods {
+            let req_len = m.specializers.len();
+            if args.len() < req_len {
+                continue;
+            }
+            let mut ranks = Vec::with_capacity(req_len);
+            let mut matches_all = true;
+            for i in 0..req_len {
+                if let Some(eql_val) = m.eql_specializers[i] {
+                    if self.values_eql(args[i], eql_val) {
+                        ranks.push(0);
+                    } else {
+                        matches_all = false;
+                        break;
+                    }
+                } else if let Some(req_cid) = m.specializers[i] {
+                    let Some(arg_cid) = arg_cids[i] else {
+                        matches_all = false;
+                        break;
+                    };
+                    if let Some(pos) = self.classes[arg_cid.0 as usize]
+                        .cpl
+                        .iter()
+                        .position(|&c| c == req_cid)
+                    {
+                        ranks.push(pos + 1);
+                    } else {
+                        matches_all = false;
+                        break;
+                    }
+                } else {
+                    ranks.push(usize::MAX);
+                }
+            }
+            if matches_all {
+                applicable.push((ranks, m));
+            }
+        }
+        if let Some(apo) = self.gf_arg_precedence.get(&gf_idx) {
+            applicable.sort_by(|(a, _), (b, _)| {
+                for &idx in apo {
+                    let ord = a.get(idx).cmp(&b.get(idx));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.cmp(b)
+            });
+        } else {
+            applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        applicable.into_iter().map(|(_, m)| m.closure).collect()
+    }
+
+    #[inline(never)]
+    fn maybe_eval_effective_method_op(
+        &mut self,
+        sym: SymbolId,
+        tail: Value,
+        form: Value,
+    ) -> Option<Result<Value, ControlSignal>> {
+        match self.heap.symbols.name(sym) {
+            "CALL-METHOD" => Some((|| {
+                let cm_args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let m_spec = cm_args.first().copied().unwrap_or(Value::NIL);
+                let next_list = cm_args.get(1).copied().unwrap_or(Value::NIL);
+                self.eval_call_method(m_spec, next_list)
+            })()),
+            "MAKE-METHOD" => Some((|| {
+                let mm_args = self
+                    .heap
+                    .list_to_vec(tail)
+                    .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                let inner_form = mm_args.first().copied().unwrap_or(Value::NIL);
+                let mut em_env = self
+                    .effective_method_ctx
+                    .last()
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_default();
+                self.eval(inner_form, &mut em_env)
+            })()),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_call_method(
+        &mut self,
+        m_spec: Value,
+        next_list: Value,
+    ) -> Result<Value, ControlSignal> {
+        let (gf_args, mut em_env) = self
+            .effective_method_ctx
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let to_step = |vm: &Self, spec: Value| -> Result<NextMethodStep, ControlSignal> {
+            if let Some(cid) = spec.as_cons()
+                && let Some(sr) = vm.heap.conses.car(cid).as_symbol_raw()
+                && vm.heap.symbols.name(SymbolId(sr)) == "MAKE-METHOD"
+            {
+                let rest = vm.heap.conses.cdr(cid);
+                let form = rest.as_cons().map_or(Value::NIL, |c2| vm.heap.conses.car(c2));
+                return Ok(NextMethodStep::MakeMethod(form));
+            }
+            if spec.as_instance().is_some()
+                && let Some(c_val) = vm.heap.instance_slot(spec, 0)
+            {
+                return Ok(NextMethodStep::Closure(c_val));
+            }
+            Ok(NextMethodStep::Closure(spec))
+        };
+        let mut steps = Vec::new();
+        steps.push(to_step(self, m_spec)?);
+        for nm in self.heap.list_to_vec(next_list).unwrap_or_default() {
+            steps.push(to_step(self, nm)?);
+        }
+        self.exec_next_method_chain(&gf_args, &steps, &mut em_env, Value::NIL)
+    }
+
     pub(crate) fn exec_gf_dispatch(
         &mut self,
         plan: CachedDispatch,
@@ -19672,14 +20783,35 @@ impl Vm {
         caller_env: &mut LexicalEnv,
         func: Value,
     ) -> Result<Value, ControlSignal> {
-        match plan {
+        let prev_gf_key = self.in_gf_key_dispatch;
+        let mut pushed_gf_ctx = false;
+        if let Some((3, gf_idx)) = func.as_function() {
+            if self.generics[gf_idx as usize]
+                .lambda_list
+                .as_ref()
+                .is_some_and(|ll| ll.has_keys || !ll.keys.is_empty())
+            {
+                self.in_gf_key_dispatch = true;
+            }
+            if !matches!(plan, CachedDispatch::SinglePrimary(_)) {
+                let orig = self.applicable_method_closures(gf_idx, args);
+                self.next_method_gf_stack.push((gf_idx, orig));
+                pushed_gf_ctx = true;
+            }
+        }
+        let res = match plan {
             CachedDispatch::SinglePrimary(closure_val) => {
                 self.apply_function(closure_val, args, caller_env)
             }
             CachedDispatch::Steps(steps) => {
                 self.exec_next_method_chain(args, &steps, caller_env, func)
             }
+        };
+        if pushed_gf_ctx {
+            self.next_method_gf_stack.pop();
         }
+        self.in_gf_key_dispatch = prev_gf_key;
+        res
     }
 
     pub fn exec_next_method_chain(
@@ -19776,7 +20908,220 @@ impl Vm {
                     }
                 }
             }
+            NextMethodStep::MakeMethod(form) => {
+                let mut em_env = self
+                    .effective_method_ctx
+                    .last()
+                    .map(|(_, e)| e.clone())
+                    .unwrap_or_default();
+                self.eval(*form, &mut em_env)
+            }
+            NextMethodStep::LongCombination { gf_idx, comb_sym } => {
+                let gf_idx = *gf_idx;
+                let comb_sym = *comb_sym;
+                self.exec_long_method_combination(gf_idx, comb_sym, args, func)
+            }
         }
+    }
+
+    fn method_qualifiers_list(&mut self, m: &MethodEntry) -> Vec<Value> {
+        match m.qualifier {
+            MethodQualifier::Before => vec![self.heap.symbols.intern(":BEFORE")],
+            MethodQualifier::After => vec![self.heap.symbols.intern(":AFTER")],
+            MethodQualifier::Around => vec![self.heap.symbols.intern(":AROUND")],
+            MethodQualifier::Primary => match m.custom_qualifier {
+                Some(cq) => vec![Value::from_symbol_raw(cq.0)],
+                None => Vec::new(),
+            },
+        }
+    }
+
+    fn match_method_group_pattern(
+        &mut self,
+        pat: Value,
+        quals: &[Value],
+        quals_list: Value,
+    ) -> Result<bool, ControlSignal> {
+        if let Some(sr) = pat.as_symbol_raw() {
+            let sym = SymbolId(sr);
+            let name = self.heap.symbols.name(sym);
+            if name == "*" {
+                return Ok(true);
+            }
+            if pat.is_nil() {
+                return Ok(quals.is_empty());
+            }
+            let fn_val = self.heap.symbols.get(sym).function;
+            if fn_val != Value::UNBOUND {
+                let res = self.call_function_fast(fn_val, &[quals_list])?;
+                return Ok(res.is_truthy());
+            }
+            return Ok(false);
+        }
+        if pat.is_cons() {
+            let mut cur_p = pat;
+            let mut idx = 0usize;
+            while let Some(cid) = cur_p.as_cons() {
+                let p_elem = self.heap.conses.car(cid);
+                if let Some(sr) = p_elem.as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(sr)) == "*"
+                {
+                    return Ok(true);
+                }
+                if idx >= quals.len() || !self.values_eql(p_elem, quals[idx]) {
+                    return Ok(false);
+                }
+                idx += 1;
+                cur_p = self.heap.conses.cdr(cid);
+            }
+            if !cur_p.is_nil() {
+                if let Some(sr) = cur_p.as_symbol_raw()
+                    && self.heap.symbols.name(SymbolId(sr)) == "*"
+                {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            return Ok(idx == quals.len());
+        }
+        Ok(false)
+    }
+
+    fn exec_long_method_combination(
+        &mut self,
+        gf_idx: u32,
+        comb_sym: SymbolId,
+        args: &[Value],
+        func: Value,
+    ) -> Result<Value, ControlSignal> {
+        let Some(MethodCombinationDef::Long {
+            groups,
+            args_ll,
+            has_gf_var,
+            body_fn,
+        }) = self.method_combinations.get(&comb_sym).cloned()
+        else {
+            return Err(self.make_error("ERROR", "Unknown method combination", func));
+        };
+        let app_closures = self.applicable_method_closures(gf_idx, args);
+        if app_closures.is_empty() {
+            return Err(self.make_error(
+                "ERROR",
+                "No applicable method for generic function",
+                func,
+            ));
+        }
+        let gf_methods = self.generics[gf_idx as usize].methods.clone();
+        let mut matched_groups: Vec<Vec<Value>> = vec![Vec::new(); groups.len()];
+        for c_val in app_closures {
+            let Some(m) = gf_methods.iter().find(|m| m.closure == c_val) else {
+                continue;
+            };
+            let quals = self.method_qualifiers_list(m);
+            let quals_list = self.heap.list(&quals);
+            let m_obj = self.method_objects.get(&c_val.0).copied().unwrap_or(c_val);
+            let mut matched = false;
+            for (gi, g) in groups.iter().enumerate() {
+                let mut g_ok = false;
+                for &pat in &g.patterns {
+                    if self.match_method_group_pattern(pat, &quals, quals_list)? {
+                        g_ok = true;
+                        break;
+                    }
+                }
+                if g_ok {
+                    matched_groups[gi].push(m_obj);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err(self.make_error(
+                    "ERROR",
+                    "Method does not match any method group specifier",
+                    m_obj,
+                ));
+            }
+        }
+        for (gi, g) in groups.iter().enumerate() {
+            if g.required && matched_groups[gi].is_empty() {
+                return Err(self.make_error(
+                    "ERROR",
+                    "Required method group has no applicable methods",
+                    func,
+                ));
+            }
+            if let Some(sr) = g.order.as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(sr)) == "MOST-SPECIFIC-LAST"
+            {
+                matched_groups[gi].reverse();
+            }
+        }
+        let mc_args = self.gf_mc_args.get(&gf_idx).cloned().unwrap_or_default();
+        let mut call_args = Vec::with_capacity(
+            matched_groups.len() + usize::from(has_gf_var) + mc_args.len(),
+        );
+        for grp in matched_groups {
+            call_args.push(self.heap.list(&grp));
+        }
+        if has_gf_var {
+            call_args.push(func);
+        }
+        call_args.extend(mc_args);
+        let eff_form = self.call_function_fast(body_fn, &call_args)?;
+
+        let mut em_env = LexicalEnv::new();
+        if let Some(ref all) = args_ll {
+            let mut padded = args.to_vec();
+            while padded.len() < all.required.len() {
+                padded.push(Value::NIL);
+            }
+            let mut dyn_restores = Vec::new();
+            let req_n = all.required.len();
+            for (i, pat) in all.required.iter().enumerate() {
+                self.bind_pattern(pat, padded[i], &mut em_env, &mut dyn_restores, func)?;
+            }
+            let mut pos = req_n;
+            for opt in &all.optional {
+                let (val, supplied) = if pos < padded.len() {
+                    let v = padded[pos];
+                    pos += 1;
+                    (v, Value::T)
+                } else {
+                    (self.eval(opt.default, &mut em_env)?, Value::NIL)
+                };
+                self.bind_pattern(&opt.pattern, val, &mut em_env, &mut dyn_restores, func)?;
+                if let Some(sp) = opt.supplied_p {
+                    self.bind_param(sp, supplied, &mut em_env, &mut dyn_restores);
+                }
+            }
+            if let Some(ref rest_pat) = all.rest {
+                let rest_list = self.heap.list(&padded[pos..]);
+                self.bind_pattern(rest_pat, rest_list, &mut em_env, &mut dyn_restores, func)?;
+            }
+            let prev_gf_key = self.in_gf_key_dispatch;
+            let gf_has_keys = self.generics[gf_idx as usize]
+                .lambda_list
+                .as_ref()
+                .is_some_and(|ll| ll.has_keys || !ll.keys.is_empty());
+            if !gf_has_keys {
+                self.in_gf_key_dispatch = true;
+            }
+            let bres = self.bind_keys_and_aux(
+                all,
+                &padded[pos..],
+                &mut em_env,
+                &mut dyn_restores,
+                func,
+            );
+            self.in_gf_key_dispatch = prev_gf_key;
+            bres?;
+        }
+        self.effective_method_ctx
+            .push((args.to_vec(), em_env.clone()));
+        let res = self.eval(eff_form, &mut em_env);
+        self.effective_method_ctx.pop();
+        res
     }
 
     fn bind_pattern(
@@ -19872,7 +21217,7 @@ impl Vm {
                 self.kw_allow_other_keys,
                 key_slice,
                 &kw_syms,
-                params.allow_other_keys,
+                params.allow_other_keys || self.in_gf_key_dispatch,
                 site,
             )?;
             for kp in &params.keys {
@@ -27923,6 +29268,24 @@ impl Vm {
                     )
                 }
             })?;
+            if vm.boot_complete && vm.is_built_in_class(class_id) {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot make instance of built-in class",
+                    args[0],
+                ));
+            }
+            vm.validate_clos_initargs(
+                class_id,
+                &args[1..],
+                &[
+                    "MAKE-INSTANCE",
+                    "ALLOCATE-INSTANCE",
+                    "INITIALIZE-INSTANCE",
+                    "SHARED-INITIALIZE",
+                ],
+                args[0],
+            )?;
             let meta = vm.classes[class_id.0 as usize].clone();
             let std_obj_cid = vm
                 .heap
@@ -28090,6 +29453,8 @@ impl Vm {
             let meta = &vm.classes[class_id.0 as usize];
             let Some(slot_idx) = meta.slots.iter().position(|(s, _, _)| *s == slot_sym) else {
                 let res = vm.invoke_slot_missing(class_id, args[0], slot_sym, "SLOT-BOUNDP", None)?;
+                vm.multiple_values.clear();
+                vm.multiple_values_zero = false;
                 return Ok(if res.is_truthy() {
                     Value::T
                 } else {
@@ -28194,6 +29559,15 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            for pair in kw_args.as_chunks::<2>().0 {
+                if pair[0].as_symbol_raw().is_none() {
+                    return Err(vm.make_error(
+                        "PROGRAM-ERROR",
+                        "Initarg key must be a symbol in SHARED-INITIALIZE",
+                        pair[0],
+                    ));
+                }
+            }
             let (cid, inst_idx) = vm
                 .instance_class_and_idx(inst)
                 .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", inst))?;
@@ -28293,9 +29667,13 @@ impl Vm {
             }
             let inst = args[0];
             let new_cls_val = args[1];
-            let (old_cid, inst_idx) = vm
-                .instance_class_and_idx(inst)
-                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected an INSTANCE", inst))?;
+            let Some((old_cid, inst_idx)) = vm.instance_class_and_idx(inst) else {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot use CHANGE-CLASS on a built-in object",
+                    inst,
+                ));
+            };
             let new_cid = vm.resolve_class_id(new_cls_val).ok_or_else(|| {
                 if new_cls_val.as_symbol_raw().is_some() {
                     vm.make_error("ERROR", "Unknown class in CHANGE-CLASS", new_cls_val)
@@ -28307,6 +29685,13 @@ impl Vm {
                     )
                 }
             })?;
+            if vm.is_built_in_class(old_cid) || vm.is_built_in_class(new_cid) {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot use CHANGE-CLASS with a built-in class",
+                    new_cls_val,
+                ));
+            }
             let old_meta = vm.classes[old_cid.0 as usize].clone();
             let new_meta = vm.classes[new_cid.0 as usize].clone();
             let raw_old_slots = vm
@@ -28406,11 +29791,95 @@ impl Vm {
                     )
                 }
             })?;
+            if vm.boot_complete && vm.is_built_in_class(class_id) {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot allocate instance of built-in class",
+                    args[0],
+                ));
+            }
+            if vm.forward_ref_classes.contains(&class_id)
+                || vm.classes[class_id.0 as usize]
+                    .cpl
+                    .iter()
+                    .any(|c| vm.forward_ref_classes.contains(c))
+            {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Cannot instantiate forward-referenced class",
+                    args[0],
+                ));
+            }
             let n_slots = vm.classes[class_id.0 as usize].slots.len();
             Ok(vm
                 .heap
                 .alloc_instance(class_id, vec![Value::UNBOUND; n_slots]))
         });
+
+        {
+            let cn_sym = SymbolId(self.heap.symbols.intern_cl("CLASS-NAME").as_symbol_raw().unwrap());
+            let new_name_sym = SymbolId(self.heap.symbols.make_uninterned("NEW-NAME").as_symbol_raw().unwrap());
+            let cls_sym = SymbolId(self.heap.symbols.make_uninterned("CLS").as_symbol_raw().unwrap());
+            self.def_builtin_in_pkg("RUCL", "%SET-CLASS-NAME", |vm, args| {
+                let new_name = args.first().copied().unwrap_or(Value::NIL);
+                let cls_val = args.get(1).copied().unwrap_or(Value::NIL);
+                let Some(cid) = vm.resolve_class_id(cls_val) else {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected CLASS", cls_val));
+                };
+                if !new_name.is_nil() && new_name.as_symbol_raw().is_none() {
+                    return Err(vm.make_error("TYPE-ERROR", "CLASS-NAME must be a SYMBOL", new_name));
+                }
+                let sr = new_name.as_symbol_raw().unwrap_or(0);
+                vm.classes[cid.0 as usize].name = SymbolId(sr);
+                Ok(new_name)
+            });
+            let rucl_pkg = self
+                .heap
+                .symbols
+                .find_package("RUCL")
+                .unwrap_or(self.heap.symbols.cl_pkg);
+            let set_cn_sym = self.heap.symbols.intern_in(rucl_pkg, "%SET-CLASS-NAME");
+            let body = self.heap.list(&[
+                Value::from_symbol_raw(set_cn_sym.0),
+                Value::from_symbol_raw(new_name_sym.0),
+                Value::from_symbol_raw(cls_sym.0),
+            ]);
+            let c_idx = self.closures.len() as u32;
+            self.closures.push(Closure {
+                name: None,
+                params: Rc::new(LambdaList {
+                    required: vec![
+                        ParamPattern::Symbol(new_name_sym),
+                        ParamPattern::Symbol(cls_sym),
+                    ],
+                    ..LambdaList::default()
+                }),
+                body: Rc::new(vec![body]),
+                env: LexicalEnv::new(),
+                docstring: None,
+                call_count: 0,
+                compiled_bc: None,
+                upval_cells: Vec::new(),
+            });
+            let gf_idx = self.ensure_setf_generic_function(cn_sym);
+            self.generics[gf_idx as usize].lambda_list = Some(LambdaList {
+                required: vec![
+                    ParamPattern::Symbol(new_name_sym),
+                    ParamPattern::Symbol(cls_sym),
+                ],
+                ..LambdaList::default()
+            });
+            self.add_or_replace_method(
+                gf_idx,
+                MethodEntry {
+                    qualifier: MethodQualifier::Primary,
+                    custom_qualifier: None,
+                    specializers: vec![None, None],
+                    eql_specializers: vec![None, None],
+                    closure: Value::from_function(0, c_idx),
+                },
+            );
+        }
 
         self.def_builtin("ENSURE-GENERIC-FUNCTION", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
@@ -28420,19 +29889,87 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let Some(fn_raw) = args[0].as_symbol_raw() else {
+            let gf_idx = if let Some(base_sym) = vm.parse_setf_fn_name(args[0]) {
+                vm.invalidate_struct_fn(base_sym);
+                vm.ensure_setf_generic_function(base_sym)
+            } else if let Some(fn_raw) = args[0].as_symbol_raw() {
+                let sym = SymbolId(fn_raw);
+                vm.guard_generic_function_name(sym, args[0])?;
+                vm.ensure_generic_function(sym)
+            } else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
-                    "ENSURE-GENERIC-FUNCTION expects a symbol function-name",
+                    "ENSURE-GENERIC-FUNCTION expects a function-name",
                     args[0],
                 ));
             };
-            let sym = SymbolId(fn_raw);
-            vm.guard_generic_function_name(sym, args[0])?;
-            let gf_idx = vm.ensure_generic_function(sym);
-            let gf_val = Value::from_function(3, gf_idx);
-            vm.heap.symbols.get_mut(sym).function = gf_val;
-            Ok(gf_val)
+            let mut new_ll: Option<LambdaList> = None;
+            let mut apo_val: Option<Value> = None;
+            let mut gf_cls_val: Option<Value> = None;
+            for pair in args[1..].as_chunks::<2>().0 {
+                let kw = vm.designator_str(pair[0]);
+                match kw.as_str() {
+                    "LAMBDA-LIST" => {
+                        new_ll = Some(vm.parse_lambda_list(pair[1], false)?);
+                    }
+                    "ARGUMENT-PRECEDENCE-ORDER" => {
+                        apo_val = Some(pair[1]);
+                    }
+                    "GENERIC-FUNCTION-CLASS" => {
+                        gf_cls_val = Some(pair[1]);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref ll) = new_ll {
+                let gf = &vm.generics[gf_idx as usize];
+                if !gf.methods.is_empty() {
+                    for m in &gf.methods {
+                        let m_obj = vm.method_objects.get(&m.closure.0).copied().unwrap_or(m.closure);
+                        if let Some((_, _, m_ll)) = vm.method_meta_by_obj.get(&m_obj.0) {
+                            if !Vm::lambda_lists_congruent(ll, m_ll) {
+                                return Err(vm.make_error(
+                                    "ERROR",
+                                    "New lambda-list is not congruent with existing methods",
+                                    args[0],
+                                ));
+                            }
+                        } else if m.specializers.len() != ll.required.len() {
+                            return Err(vm.make_error(
+                                "ERROR",
+                                "New lambda-list is not congruent with existing methods",
+                                args[0],
+                            ));
+                        }
+                    }
+                }
+                let gf_mut = &mut vm.generics[gf_idx as usize];
+                gf_mut.lambda_list = Some(ll.clone());
+                gf_mut.dispatch_cache.clear();
+                gf_mut.gf_epoch = gf_mut.gf_epoch.wrapping_add(1);
+            }
+            if let Some(apo_list) = apo_val {
+                let apo_items = vm
+                    .heap
+                    .list_to_vec(apo_list)
+                    .map_err(|m| vm.make_error("PROGRAM-ERROR", &m, apo_list))?;
+                let ll = vm.generics[gf_idx as usize].lambda_list.clone().ok_or_else(|| {
+                    vm.make_error(
+                        "PROGRAM-ERROR",
+                        ":ARGUMENT-PRECEDENCE-ORDER requires :LAMBDA-LIST",
+                        apo_list,
+                    )
+                })?;
+                let order = vm.compute_arg_precedence_order(&ll, &apo_items, apo_list)?;
+                vm.gf_arg_precedence.insert(gf_idx, order);
+                vm.generics[gf_idx as usize].dispatch_cache.clear();
+            }
+            if let Some(cls_v) = gf_cls_val
+                && let Some(cid) = vm.resolve_class_id(cls_v)
+            {
+                vm.gf_classes.insert(gf_idx, cid);
+            }
+            Ok(Value::from_function(3, gf_idx))
         });
 
         self.def_builtin_in_pkg("RUCL", "%COMPUTE-APPLICABLE-METHODS", |vm, args| {
@@ -28502,12 +30039,46 @@ impl Vm {
                     applicable.push((ranks, m.closure));
                 }
             }
-            applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+            if let Some(apo) = vm.gf_arg_precedence.get(&gf_idx) {
+                applicable.sort_by(|(a, _), (b, _)| {
+                    for &idx in apo {
+                        let ord = a.get(idx).cmp(&b.get(idx));
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a.cmp(b)
+                });
+            } else {
+                applicable.sort_by(|(a, _), (b, _)| a.cmp(b));
+            }
             let closures: Vec<Value> = applicable
                 .into_iter()
                 .map(|(_, c)| vm.method_objects.get(&c.0).copied().unwrap_or(c))
                 .collect();
             Ok(vm.heap.list(&closures))
+        });
+
+        self.def_builtin_in_pkg("RUCL", "%VALIDATE-INITARGS", |vm, args| {
+            let target = args.first().copied().unwrap_or(Value::NIL);
+            let initargs_list = args.get(1).copied().unwrap_or(Value::NIL);
+            let gfs_list = args.get(2).copied().unwrap_or(Value::NIL);
+            let cid = vm
+                .resolve_class_id(target)
+                .or_else(|| vm.instance_class_and_idx(target).map(|(c, _)| c))
+                .ok_or_else(|| vm.make_error("TYPE-ERROR", "Expected class or instance", target))?;
+            let initargs = vm
+                .heap
+                .list_to_vec(initargs_list)
+                .map_err(|m| vm.make_error("PROGRAM-ERROR", &m, initargs_list))?;
+            let gf_vals = vm
+                .heap
+                .list_to_vec(gfs_list)
+                .map_err(|m| vm.make_error("PROGRAM-ERROR", &m, gfs_list))?;
+            let gf_names: Vec<String> = gf_vals.iter().map(|&v| vm.designator_str(v)).collect();
+            let gf_refs: Vec<&str> = gf_names.iter().map(String::as_str).collect();
+            vm.validate_clos_initargs(cid, &initargs, &gf_refs, target)?;
+            Ok(Value::T)
         });
 
         self.def_builtin_in_pkg("RUCL", "%REMOVE-METHOD", |vm, args| {
@@ -28536,6 +30107,11 @@ impl Vm {
                 g.dispatch_cache.clear();
                 g.gf_epoch = g.gf_epoch.wrapping_add(1);
             }
+            if let Some(meta) = vm.method_meta_by_obj.get_mut(&args[1].0)
+                && meta.0 == Some(gf_idx)
+            {
+                meta.0 = None;
+            }
             Ok(args[0])
         });
 
@@ -28547,12 +30123,64 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            if args[0].as_function().is_none_or(|(k, _)| k != 3) {
+            let Some((3, gf_idx)) = args[0].as_function() else {
                 return Err(vm.make_error(
                     "TYPE-ERROR",
                     "Expected a GENERIC-FUNCTION",
                     args[0],
                 ));
+            };
+            let m_obj = args[1];
+            let Some((attached_gf, entry, m_ll)) = vm.method_meta_by_obj.get(&m_obj.0).cloned()
+            else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a METHOD", m_obj));
+            };
+            if let Some(other_gf) = attached_gf
+                && other_gf != gf_idx
+            {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Method is already attached to another generic function",
+                    m_obj,
+                ));
+            }
+            if let Some(ref gf_ll) = vm.generics[gf_idx as usize].lambda_list
+                && !Vm::lambda_lists_congruent(gf_ll, &m_ll)
+            {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Method lambda-list is not congruent with generic function",
+                    m_obj,
+                ));
+            }
+            // Detach any existing method that has the same qualifiers & specializers.
+            let replaced_closure = vm.generics[gf_idx as usize]
+                .methods
+                .iter()
+                .find(|m| {
+                    m.qualifier == entry.qualifier
+                        && m.custom_qualifier == entry.custom_qualifier
+                        && m.specializers == entry.specializers
+                        && m.eql_specializers.len() == entry.eql_specializers.len()
+                        && m.eql_specializers
+                            .iter()
+                            .zip(entry.eql_specializers.iter())
+                            .all(|(a, b)| match (a, b) {
+                                (Some(va), Some(vb)) => vm.values_eql(*va, *vb),
+                                (None, None) => true,
+                                _ => false,
+                            })
+                })
+                .map(|m| m.closure);
+            if let Some(old_c) = replaced_closure
+                && let Some(&old_m_obj) = vm.method_objects.get(&old_c.0)
+                && let Some(meta) = vm.method_meta_by_obj.get_mut(&old_m_obj.0)
+            {
+                meta.0 = None;
+            }
+            vm.add_or_replace_method(gf_idx, entry);
+            if let Some(meta) = vm.method_meta_by_obj.get_mut(&m_obj.0) {
+                meta.0 = Some(gf_idx);
             }
             Ok(args[0])
         });
@@ -28604,6 +30232,33 @@ impl Vm {
                 }
             }
             Err(vm.make_error("TYPE-ERROR", "Expected a METHOD", args[0]))
+        });
+
+        self.def_builtin_in_pkg("RUCL", "%INIT-SLOT-VALUE", |vm, args| {
+            if args.len() != 3 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "%INIT-SLOT-VALUE requires 3 arguments",
+                    Value::NIL,
+                ));
+            }
+            let obj = args[0];
+            let slot = args[1];
+            let val = args[2];
+            let Some((cid, _)) = vm.instance_class_and_idx(obj) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected an instance", obj));
+            };
+            let Some(sr) = slot.as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected a symbol slot name", slot));
+            };
+            let slot_sym = SymbolId(sr);
+            let slot_idx = vm.classes[cid.0 as usize]
+                .slots
+                .iter()
+                .position(|(s, _, _)| *s == slot_sym)
+                .ok_or_else(|| vm.make_error("ERROR", "Missing slot", slot))?;
+            vm.heap.set_instance_slot(obj, slot_idx, val);
+            Ok(val)
         });
 
         self.def_builtin("MAKE-LOAD-FORM-SAVING-SLOTS", |vm, args| {
@@ -28680,6 +30335,14 @@ impl Vm {
             let fc = vm.heap.list(&[find_cls_sym, q_cls]);
             let creation_form = vm.heap.list(&[alloc_sym, fc]);
 
+            let rucl_pkg = vm
+                .heap
+                .symbols
+                .find_package("RUCL")
+                .unwrap_or(vm.heap.symbols.cl_pkg);
+            let init_slot_sym = Value::from_symbol_raw(
+                vm.heap.symbols.intern_in(rucl_pkg, "%INIT-SLOT-VALUE").0,
+            );
             let mut init_forms = vec![progn_sym];
             for (slot_idx, slot_sym) in slots_to_save {
                 let q_slot = vm.heap.list(&[quote_sym, Value::from_symbol_raw(slot_sym.0)]);
@@ -28687,9 +30350,14 @@ impl Vm {
                 if val == Value::UNBOUND {
                     init_forms.push(vm.heap.list(&[mkunb_sym, obj, q_slot]));
                 } else {
-                    let place = vm.heap.list(&[sv_sym, obj, q_slot]);
                     let q_val = vm.heap.list(&[quote_sym, val]);
-                    init_forms.push(vm.heap.list(&[setf_sym, place, q_val]));
+                    let is_ro = meta.read_only_slots.get(slot_idx).copied().unwrap_or(false);
+                    if is_ro {
+                        init_forms.push(vm.heap.list(&[init_slot_sym, obj, q_slot, q_val]));
+                    } else {
+                        let place = vm.heap.list(&[sv_sym, obj, q_slot]);
+                        init_forms.push(vm.heap.list(&[setf_sym, place, q_val]));
+                    }
                 }
             }
             let init_form = if init_forms.len() == 1 {
@@ -28704,7 +30372,124 @@ impl Vm {
             Ok(creation_form)
         });
 
-        self.def_builtin("NEXT-METHOD-P", |vm, _| {
+        self.def_builtin_in_pkg("RUCL", "%DEFINE-METHOD-COMBINATION-SHORT", |vm, args| {
+            let name_val = args.first().copied().unwrap_or(Value::NIL);
+            let opts_list = args.get(1).copied().unwrap_or(Value::NIL);
+            let Some(nr) = name_val.as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "Method combination name must be a symbol", name_val));
+            };
+            let name_sym = SymbolId(nr);
+            let opts = vm.heap.list_to_vec(opts_list).unwrap_or_default();
+            let mut operator = name_sym;
+            let mut identity_with_one_arg = false;
+            let mut i = 0;
+            while i + 1 < opts.len() {
+                match vm.designator_str(opts[i]).as_str() {
+                    "OPERATOR" => {
+                        if let Some(op_r) = opts[i + 1].as_symbol_raw() {
+                            operator = SymbolId(op_r);
+                        }
+                    }
+                    "IDENTITY-WITH-ONE-ARGUMENT" => {
+                        identity_with_one_arg = opts[i + 1].is_truthy();
+                    }
+                    _ => {}
+                }
+                i += 2;
+            }
+            vm.method_combinations.insert(
+                name_sym,
+                MethodCombinationDef::Short {
+                    operator,
+                    identity_with_one_arg,
+                },
+            );
+            Ok(name_val)
+        });
+
+        self.def_builtin_in_pkg("RUCL", "%DEFINE-METHOD-COMBINATION-LONG", |vm, args| {
+            let name_val = args.first().copied().unwrap_or(Value::NIL);
+            let group_specs_val = args.get(1).copied().unwrap_or(Value::NIL);
+            let args_ll_val = args.get(2).copied().unwrap_or(Value::NIL);
+            let has_gf_var = args.get(3).is_some_and(|v| v.is_truthy());
+            let body_fn = args.get(4).copied().unwrap_or(Value::NIL);
+            let Some(nr) = name_val.as_symbol_raw() else {
+                return Err(vm.make_error("TYPE-ERROR", "Method combination name must be a symbol", name_val));
+            };
+            let name_sym = SymbolId(nr);
+            let group_items = vm.heap.list_to_vec(group_specs_val).unwrap_or_default();
+            let mut groups = Vec::with_capacity(group_items.len());
+            for g in group_items {
+                let parts = vm.heap.list_to_vec(g).unwrap_or_default();
+                let mut patterns = Vec::new();
+                let mut order = vm.heap.symbols.intern(":MOST-SPECIFIC-FIRST");
+                let mut required = false;
+                let mut idx = 0usize;
+                while idx < parts.len() {
+                    let item = parts[idx];
+                    if let Some(sr) = item.as_symbol_raw()
+                        && vm.heap.symbols.is_keyword(SymbolId(sr))
+                    {
+                        if idx + 1 < parts.len() {
+                            match vm.heap.symbols.name(SymbolId(sr)) {
+                                "ORDER" => order = parts[idx + 1],
+                                "REQUIRED" => required = parts[idx + 1].is_truthy(),
+                                _ => {}
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    patterns.push(item);
+                    idx += 1;
+                }
+                groups.push(MethodGroupDef {
+                    patterns,
+                    order,
+                    required,
+                });
+            }
+            let args_ll = if args_ll_val.is_nil() {
+                None
+            } else {
+                Some(vm.parse_lambda_list(args_ll_val, false)?)
+            };
+            vm.method_combinations.insert(
+                name_sym,
+                MethodCombinationDef::Long {
+                    groups,
+                    args_ll,
+                    has_gf_var,
+                    body_fn,
+                },
+            );
+            Ok(name_val)
+        });
+
+        self.def_builtin_in_pkg("RUCL", "%CALL-METHOD", |vm, args| {
+            let m_spec = args.first().copied().unwrap_or(Value::NIL);
+            let next_list = args.get(1).copied().unwrap_or(Value::NIL);
+            vm.eval_call_method(m_spec, next_list)
+        });
+
+        self.def_builtin_in_pkg("RUCL", "%MAKE-METHOD", |vm, args| {
+            let form = args.first().copied().unwrap_or(Value::NIL);
+            let mut em_env = vm
+                .effective_method_ctx
+                .last()
+                .map(|(_, e)| e.clone())
+                .unwrap_or_default();
+            vm.eval(form, &mut em_env)
+        });
+
+        self.def_builtin("NEXT-METHOD-P", |vm, args| {
+            if !args.is_empty() {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "NEXT-METHOD-P takes 0 arguments",
+                    Value::NIL,
+                ));
+            }
             let has_next = vm
                 .next_method_stack
                 .last()
@@ -28723,6 +30508,16 @@ impl Vm {
             let call_args = if override_args.is_empty() {
                 default_args
             } else {
+                if let Some((gf_idx, orig_closures)) = vm.next_method_gf_stack.last().cloned() {
+                    let new_closures = vm.applicable_method_closures(gf_idx, override_args);
+                    if new_closures != orig_closures {
+                        return Err(vm.make_error(
+                            "ERROR",
+                            "CALL-NEXT-METHOD arguments changed applicable methods",
+                            Value::NIL,
+                        ));
+                    }
+                }
                 override_args.to_vec()
             };
             let mut env = LexicalEnv::new();

@@ -51,6 +51,8 @@ enum FaslVal {
     Package(String),
     /// Iterative proper/improper list spine (avoids stack overflow on long quoted lists).
     List(Vec<Self>, Box<Self>),
+    ClassRef(u32),
+    LoadFormRef(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +284,8 @@ enum FaslRecord {
     },
     EvalChunk(FaslChunk),
     EvalForm(FaslVal),
+    LoadFormCreate(u32, FaslVal),
+    LoadFormInit(FaslVal),
 }
 
 struct SymInterner {
@@ -436,6 +440,19 @@ fn encode_val_depth(
             .to_string();
         return Ok(FaslVal::Package(pkg_name));
     }
+    if val.as_instance().is_some()
+        && let Some(cid) = vm.resolve_class_id(val)
+        && let Some(meta) = vm.classes.get(cid.0 as usize)
+        && meta.class_object == val
+    {
+        let sym_idx = interner.intern(vm, meta.name);
+        return Ok(FaslVal::ClassRef(sym_idx));
+    }
+    if val.as_instance().is_some()
+        && let Some(&lf_id) = vm.fasl_load_form_ids.get(&val.0)
+    {
+        return Ok(FaslVal::LoadFormRef(lf_id));
+    }
     Err("Unsupported constant in FASL".to_string())
 }
 
@@ -522,6 +539,23 @@ fn decode_val(vm: &mut Vm, syms: &[SymbolId], val: &FaslVal) -> Result<Value, St
                 .unwrap_or(vm.heap.symbols.cl_user_pkg);
             Ok(vm.package_value(pid))
         }
+        FaslVal::ClassRef(sym_idx) => {
+            let sym = syms
+                .get(*sym_idx as usize)
+                .copied()
+                .ok_or_else(|| "Bad class symbol ref in FASL".to_string())?;
+            let cid = vm
+                .class_by_name
+                .get(&sym)
+                .copied()
+                .ok_or_else(|| "Unknown class in FASL".to_string())?;
+            Ok(vm.classes[cid.0 as usize].class_object)
+        }
+        FaslVal::LoadFormRef(lf_id) => vm
+            .fasl_load_form_vals
+            .get(lf_id)
+            .copied()
+            .ok_or_else(|| format!("Unresolved load-form ref {lf_id} in FASL")),
     }
 }
 
@@ -1406,6 +1440,14 @@ fn write_val(w: &mut BinW, v: &FaslVal) {
             }
             write_val(w, tail);
         }
+        FaslVal::ClassRef(sym_idx) => {
+            w.u8(20);
+            w.u32(*sym_idx);
+        }
+        FaslVal::LoadFormRef(lf_id) => {
+            w.u8(21);
+            w.u32(*lf_id);
+        }
     }
 }
 
@@ -1488,6 +1530,8 @@ fn read_val(r: &mut BinR<'_>) -> Result<FaslVal, String> {
             let tail = read_val(r)?;
             FaslVal::List(items, Box::new(tail))
         }
+        20 => FaslVal::ClassRef(r.u32()?),
+        21 => FaslVal::LoadFormRef(r.u32()?),
         t => return Err(format!("Unknown FaslVal tag {t}")),
     })
 }
@@ -2665,6 +2709,7 @@ pub fn compile_file_to_fasl(
     let mut saved_fns: Vec<(SymbolId, Value)> = Vec::new();
     let mut saved_setf_fns: Vec<(SymbolId, Option<Value>)> = Vec::new();
     vm.compile_file_status = crate::CompileFileStatus::default();
+    vm.fasl_load_form_ids.clear();
 
     let compile_res: Result<(), ControlSignal> = (|| {
         let processed = vm.preprocess_reader_macros(&src)?;
@@ -2672,6 +2717,7 @@ pub fn compile_file_to_fasl(
             .add_source(input_path.display().to_string(), processed.clone());
         let mut reader = vm.make_reader(&processed);
         while let Some(form) = vm.read_next_with_vm(&mut reader)? {
+            collect_and_emit_load_forms(vm, form, &mut interner, &mut records)?;
             compile_fasl_form(
                 vm,
                 form,
@@ -2684,6 +2730,7 @@ pub fn compile_file_to_fasl(
         }
         Ok(())
     })();
+    vm.fasl_load_form_ids.clear();
 
     let restore_fns = |vm: &mut Vm,
                        saved_fns: Vec<(SymbolId, Value)>,
@@ -2802,6 +2849,15 @@ pub fn compile_file_to_fasl(
                 w.u8(2);
                 write_val(&mut w, val);
             }
+            FaslRecord::LoadFormCreate(id, val) => {
+                w.u8(3);
+                w.u32(*id);
+                write_val(&mut w, val);
+            }
+            FaslRecord::LoadFormInit(val) => {
+                w.u8(4);
+                write_val(&mut w, val);
+            }
         }
     }
 
@@ -2918,6 +2974,24 @@ pub fn load_fasl_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<(), ControlSignal> {
                     .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
                 let _ = vm.eval_toplevel(form)?;
             }
+            3 => {
+                let id = r
+                    .u32()
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let fv = read_val(&mut r)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let form = decode_val(vm, &syms, &fv)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let val = vm.eval_toplevel(form)?;
+                vm.fasl_load_form_vals.insert(id, val);
+            }
+            4 => {
+                let fv = read_val(&mut r)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let form = decode_val(vm, &syms, &fv)
+                    .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
+                let _ = vm.eval_toplevel(form)?;
+            }
             t => {
                 return Err(vm.make_error(
                     "FILE-ERROR",
@@ -2925,6 +2999,224 @@ pub fn load_fasl_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<(), ControlSignal> {
                     Value::NIL,
                 ));
             }
+        }
+    }
+    vm.fasl_load_form_vals.clear();
+    Ok(())
+}
+
+fn is_fasl_load_form_instance(vm: &Vm, val: Value) -> bool {
+    let Some((cid, _)) = val.as_instance() else {
+        return false;
+    };
+    if cid == vm.package_class_id || vm.is_pathname_val(val) {
+        return false;
+    }
+    if let Some(rcid) = vm.resolve_class_id(val)
+        && let Some(meta) = vm.classes.get(rcid.0 as usize)
+        && meta.class_object == val
+    {
+        return false;
+    }
+    true
+}
+
+type PendingLoadForm = (u32, Value, Value, Vec<u32>, Vec<u32>);
+
+fn collect_literal_load_form_refs(
+    vm: &mut Vm,
+    val: Value,
+    refs: &mut Vec<u32>,
+    pending: &mut Vec<PendingLoadForm>,
+    visited_vals: &mut std::collections::HashSet<u64>,
+) -> Result<(), ControlSignal> {
+    if (val.as_cons().is_some() || val.as_vector().is_some()) && !visited_vals.insert(val.0) {
+        return Ok(());
+    }
+    let mut cur = val;
+    while let Some(cid) = cur.as_cons() {
+        let car = vm.heap.conses.car(cid);
+        collect_literal_load_form_refs(vm, car, refs, pending, visited_vals)?;
+        cur = vm.heap.conses.cdr(cid);
+        if cur.as_cons().is_some() && !visited_vals.insert(cur.0) {
+            return Ok(());
+        }
+    }
+    if let Some((0, v_idx)) = cur.as_vector()
+        && let Some(rucl_core::SpecializedVector::General(elems)) =
+            vm.heap.vectors.get(v_idx as usize).cloned()
+    {
+        for e in elems {
+            collect_literal_load_form_refs(vm, e, refs, pending, visited_vals)?;
+        }
+        return Ok(());
+    }
+    if is_fasl_load_form_instance(vm, cur) {
+        if let Some(&existing_id) = vm.fasl_load_form_ids.get(&cur.0) {
+            if !refs.contains(&existing_id) {
+                refs.push(existing_id);
+            }
+            return Ok(());
+        }
+        let id = vm.fasl_load_form_ids.len() as u32;
+        vm.fasl_load_form_ids.insert(cur.0, id);
+        if !refs.contains(&id) {
+            refs.push(id);
+        }
+        let mlf_sym = SymbolId(
+            vm.heap
+                .symbols
+                .intern_cl("MAKE-LOAD-FORM")
+                .as_symbol_raw()
+                .unwrap(),
+        );
+        let mlf_fn = vm.heap.symbols.get(mlf_sym).function;
+        let c_form = vm.call_function_fast(mlf_fn, &[cur])?;
+        let i_form = vm.multiple_values.get(1).copied().unwrap_or(Value::NIL);
+        let mut c_deps = Vec::new();
+        let mut i_deps = Vec::new();
+        collect_literal_load_form_refs(vm, c_form, &mut c_deps, pending, visited_vals)?;
+        if !i_form.is_nil() {
+            collect_literal_load_form_refs(vm, i_form, &mut i_deps, pending, visited_vals)?;
+        }
+        c_deps.retain(|&d| d != id);
+        i_deps.retain(|&d| d != id);
+        pending.push((id, c_form, i_form, c_deps, i_deps));
+    }
+    Ok(())
+}
+
+fn collect_and_emit_load_forms(
+    vm: &mut Vm,
+    form: Value,
+    interner: &mut SymInterner,
+    records: &mut Vec<FaslRecord>,
+) -> Result<(), ControlSignal> {
+    let mut top_refs = Vec::new();
+    let mut pending: Vec<PendingLoadForm> = Vec::new();
+    let mut visited_vals = std::collections::HashSet::new();
+    collect_literal_load_form_refs(vm, form, &mut top_refs, &mut pending, &mut visited_vals)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    pending.sort_by_key(|(id, _, _, _, _)| *id);
+    let n = pending.len();
+    let id_to_idx: HashMap<u32, usize> = pending
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _, _, _, _))| (*id, i))
+        .collect();
+    let total_nodes = n * 2;
+    let mut active = vec![false; total_nodes];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut indeg = vec![0usize; total_nodes];
+    for (i, (_, _, i_form, _, _)) in pending.iter().enumerate() {
+        active[2 * i] = true;
+        if !i_form.is_nil() {
+            active[2 * i + 1] = true;
+            edges[2 * i].push(2 * i + 1);
+            indeg[2 * i + 1] += 1;
+        }
+    }
+    let add_edge = |u: usize, v: usize, edges: &mut Vec<Vec<usize>>, indeg: &mut Vec<usize>| {
+        if u != v && active[u] && active[v] && !edges[u].contains(&v) {
+            edges[u].push(v);
+            indeg[v] += 1;
+        }
+    };
+    let can_reach = |start: usize, target: usize, edges: &[Vec<usize>]| -> bool {
+        let mut q = std::collections::VecDeque::new();
+        let mut seen = vec![false; total_nodes];
+        q.push_back(start);
+        seen[start] = true;
+        while let Some(cur) = q.pop_front() {
+            if cur == target {
+                return true;
+            }
+            for &nxt in &edges[cur] {
+                if !seen[nxt] {
+                    seen[nxt] = true;
+                    q.push_back(nxt);
+                }
+            }
+        }
+        false
+    };
+    for (i, (_, _, _, c_deps, i_deps)) in pending.iter().enumerate() {
+        for &d_id in c_deps {
+            if let Some(&j) = id_to_idx.get(&d_id) {
+                add_edge(2 * j, 2 * i, &mut edges, &mut indeg);
+            }
+        }
+        for &d_id in i_deps {
+            if let Some(&j) = id_to_idx.get(&d_id) {
+                add_edge(2 * j, 2 * i + 1, &mut edges, &mut indeg);
+            }
+        }
+    }
+    for (i, (_, _, _, c_deps, i_deps)) in pending.iter().enumerate() {
+        for &d_id in c_deps {
+            if let Some(&j) = id_to_idx.get(&d_id)
+                && active[2 * j + 1]
+                && !can_reach(2 * i, 2 * j + 1, &edges)
+            {
+                add_edge(2 * j + 1, 2 * i, &mut edges, &mut indeg);
+            }
+        }
+        for &d_id in i_deps {
+            if let Some(&j) = id_to_idx.get(&d_id)
+                && active[2 * j + 1]
+                && !can_reach(2 * i + 1, 2 * j + 1, &edges)
+            {
+                add_edge(2 * j + 1, 2 * i + 1, &mut edges, &mut indeg);
+            }
+        }
+    }
+    let mut done = vec![false; total_nodes];
+    let mut create_order: Vec<usize> = Vec::new();
+    let total_active = active.iter().filter(|&&a| a).count();
+    let mut emitted = 0usize;
+    while emitted < total_active {
+        let mut chosen: Option<usize> = None;
+        for &ci in create_order.iter().rev() {
+            let init_node = 2 * ci + 1;
+            if active[init_node] && !done[init_node] && indeg[init_node] == 0 {
+                chosen = Some(init_node);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for node in 0..total_nodes {
+                if active[node] && !done[node] && indeg[node] == 0 {
+                    chosen = Some(node);
+                    break;
+                }
+            }
+        }
+        let Some(node) = chosen else {
+            return Err(vm.make_error(
+                "ERROR",
+                "Circular MAKE-LOAD-FORM creation dependency",
+                form,
+            ));
+        };
+        done[node] = true;
+        emitted += 1;
+        let idx = node / 2;
+        if node % 2 == 0 {
+            create_order.push(idx);
+            let (id, c_form, _, _, _) = &pending[idx];
+            let fv = encode_val(vm, interner, *c_form)
+                .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, *c_form))?;
+            records.push(FaslRecord::LoadFormCreate(*id, fv));
+        } else {
+            let (_, _, i_form, _, _) = &pending[idx];
+            let fv = encode_val(vm, interner, *i_form)
+                .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, *i_form))?;
+            records.push(FaslRecord::LoadFormInit(fv));
+        }
+        for &nxt in &edges[node] {
+            indeg[nxt] = indeg[nxt].saturating_sub(1);
         }
     }
     Ok(())

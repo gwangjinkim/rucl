@@ -764,6 +764,15 @@ impl Vm {
                     .list_to_vec(specs)
                     .map_err(|m| vm.make_error("TYPE-ERROR", &m, specs))?
             };
+            if let Some(ref ll) = vm.generics[gf_idx as usize].lambda_list
+                && spec_list.len() != ll.required.len()
+            {
+                return Err(vm.make_error(
+                    "ERROR",
+                    "Wrong number of specializers in FIND-METHOD",
+                    specs,
+                ));
+            }
             let mut target_cids: Vec<Option<rucl_core::ClassId>> =
                 Vec::with_capacity(spec_list.len());
             let mut target_eqls: Vec<Option<Value>> = Vec::with_capacity(spec_list.len());
@@ -850,6 +859,12 @@ impl Vm {
         });
         self.def_builtin("CLASS-OF", |vm, args| {
             let val = args.first().copied().unwrap_or(Value::NIL);
+            if let Some((3, gf_idx)) = val.as_function()
+                && let Some(&gf_cid) = vm.gf_classes.get(&gf_idx)
+                && let Some(meta) = vm.classes.get(gf_cid.0 as usize)
+            {
+                return Ok(meta.class_object);
+            }
             if let Some((cid, _)) = vm.instance_class_and_idx(val)
                 && let Some(meta) = vm.classes.get(cid.0 as usize)
             {

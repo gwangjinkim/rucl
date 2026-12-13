@@ -124,7 +124,18 @@ impl Vm {
             NativeClosure::ModifyMacro { params, .. } => {
                 Self::visit_lambda_list_ref(params, &mut |v| out.push(v));
             }
-            NativeClosure::UnimplementedAnsi(_) => {}
+            NativeClosure::UnimplementedAnsi(_) | NativeClosure::NextMethodP { .. } => {}
+            NativeClosure::CallNextMethod { args, steps, gf_ctx } => {
+                out.extend_from_slice(args);
+                for st in steps {
+                    if let NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) = st {
+                        out.push(*v);
+                    }
+                }
+                if let Some((_, orig)) = gf_ctx {
+                    out.extend_from_slice(orig);
+                }
+            }
         }
     }
 
@@ -197,7 +208,25 @@ impl Vm {
                     *cursor += 1;
                 });
             }
-            NativeClosure::UnimplementedAnsi(_) => {}
+            NativeClosure::UnimplementedAnsi(_) | NativeClosure::NextMethodP { .. } => {}
+            NativeClosure::CallNextMethod { args, steps, gf_ctx } => {
+                for v in args.iter_mut() {
+                    *v = root_vals[*cursor];
+                    *cursor += 1;
+                }
+                for st in steps.iter_mut() {
+                    if let NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) = st {
+                        *v = root_vals[*cursor];
+                        *cursor += 1;
+                    }
+                }
+                if let Some((_, orig)) = gf_ctx {
+                    for v in orig.iter_mut() {
+                        *v = root_vals[*cursor];
+                        *cursor += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -286,7 +315,7 @@ impl Vm {
                     CachedDispatch::Steps(steps) => {
                         for st in steps.iter() {
                             match st {
-                                NextMethodStep::Closure(v) => root_vals.push(*v),
+                                NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => root_vals.push(*v),
                                 NextMethodStep::CoreCombination {
                                     before,
                                     primary,
@@ -299,6 +328,7 @@ impl Vm {
                                 NextMethodStep::OperatorCombination { methods, .. } => {
                                     root_vals.extend_from_slice(methods);
                                 }
+                                NextMethodStep::LongCombination { .. } => {}
                             }
                         }
                     }
@@ -324,7 +354,7 @@ impl Vm {
             root_vals.extend_from_slice(args);
             for st in steps {
                 match st {
-                    NextMethodStep::Closure(v) => root_vals.push(*v),
+                    NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => root_vals.push(*v),
                     NextMethodStep::CoreCombination {
                         before,
                         primary,
@@ -337,6 +367,7 @@ impl Vm {
                     NextMethodStep::OperatorCombination { methods, .. } => {
                         root_vals.extend_from_slice(methods);
                     }
+                    NextMethodStep::LongCombination { .. } => {}
                 }
             }
         }
@@ -564,7 +595,7 @@ impl Vm {
                             let mut steps_vec = steps_rc.to_vec();
                             for st in &mut steps_vec {
                                 match st {
-                                    NextMethodStep::Closure(v) => {
+                                    NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => {
                                         *v = root_vals[cursor];
                                         cursor += 1;
                                     }
@@ -592,6 +623,7 @@ impl Vm {
                                             cursor += 1;
                                         }
                                     }
+                                    NextMethodStep::LongCombination { .. } => {}
                                 }
                             }
                             *steps_rc = Rc::from(steps_vec);
@@ -626,7 +658,7 @@ impl Vm {
                 }
                 for st in steps.iter_mut() {
                     match st {
-                        NextMethodStep::Closure(v) => {
+                        NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => {
                             *v = root_vals[cursor];
                             cursor += 1;
                         }
@@ -654,6 +686,7 @@ impl Vm {
                                 cursor += 1;
                             }
                         }
+                        NextMethodStep::LongCombination { .. } => {}
                     }
                 }
             }
@@ -901,7 +934,7 @@ impl Vm {
                     CachedDispatch::Steps(steps) => {
                         for st in steps.iter() {
                             match st {
-                                NextMethodStep::Closure(v) => roots.push(*v),
+                                NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => roots.push(*v),
                                 NextMethodStep::CoreCombination {
                                     before,
                                     primary,
@@ -914,6 +947,7 @@ impl Vm {
                                 NextMethodStep::OperatorCombination { methods, .. } => {
                                     roots.extend_from_slice(methods);
                                 }
+                                NextMethodStep::LongCombination { .. } => {}
                             }
                         }
                     }
@@ -937,7 +971,7 @@ impl Vm {
             roots.extend_from_slice(args);
             for st in steps {
                 match st {
-                    NextMethodStep::Closure(v) => roots.push(*v),
+                    NextMethodStep::Closure(v) | NextMethodStep::MakeMethod(v) => roots.push(*v),
                     NextMethodStep::CoreCombination {
                         before,
                         primary,
@@ -950,6 +984,7 @@ impl Vm {
                     NextMethodStep::OperatorCombination { methods, .. } => {
                         roots.extend_from_slice(methods);
                     }
+                    NextMethodStep::LongCombination { .. } => {}
                 }
             }
         }

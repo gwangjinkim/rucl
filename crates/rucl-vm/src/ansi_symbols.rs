@@ -8175,9 +8175,75 @@ impl Vm {
 
             (defvar *method-combinations* (make-hash-table :test 'eq))
             (defmacro define-method-combination (name &rest args)
-              `(progn
-                 (setf (gethash ',name *method-combinations*) ',args)
-                 ',name))
+              (if (or (null args) (keywordp (car args)))
+                  `(progn
+                     (setf (gethash ',name *method-combinations*) ',args)
+                     (rucl::%define-method-combination-short ',name ',args))
+                  (let* ((ll (car args))
+                         (group-specs (cadr args))
+                         (rest-forms (cddr args))
+                         (decls nil)
+                         (args-ll nil)
+                         (gf-var nil)
+                         (body-forms nil))
+                    (dolist (f rest-forms)
+                      (cond
+                        ((and (consp f) (eq (car f) 'declare))
+                         (push f decls))
+                        ((and (consp f) (eq (car f) ':arguments))
+                         (setq args-ll (cdr f)))
+                        ((and (consp f) (eq (car f) ':generic-function))
+                         (setq gf-var (cadr f)))
+                        (t (push f body-forms))))
+                    (setq decls (nreverse decls)
+                          body-forms (nreverse body-forms))
+                    (let ((group-names (mapcar #'car group-specs))
+                          (parsed-groups
+                           (mapcar
+                            #'(lambda (gs)
+                                (let ((rest (cdr gs))
+                                      (out-parts nil))
+                                  (loop while rest do
+                                    (let ((item (car rest)))
+                                      (if (and (keywordp item) (cdr rest))
+                                          (progn
+                                            (push `',item out-parts)
+                                            (if (eq item ':order)
+                                                (push (cadr rest) out-parts)
+                                                (push `',(cadr rest) out-parts))
+                                            (setq rest (cddr rest)))
+                                          (progn
+                                            (push `',item out-parts)
+                                            (setq rest (cdr rest))))))
+                                  `(list ,@(nreverse out-parts))))
+                            group-specs))
+                          (arg-vars nil))
+                      (when args-ll
+                        (dolist (p args-ll)
+                          (unless (member p '(&optional &rest &key &aux &allow-other-keys &whole &environment))
+                            (cond
+                              ((symbolp p) (push p arg-vars))
+                              ((consp p)
+                               (let ((v (if (consp (car p)) (cadar p) (car p))))
+                                 (when (symbolp v) (push v arg-vars)))
+                               (when (and (consp (cdr p)) (consp (cddr p)) (symbolp (caddr p)))
+                                 (push (caddr p) arg-vars))))))
+                        (setq arg-vars (nreverse arg-vars)))
+                      (let ((lambda-params
+                             (append group-names
+                                     (when gf-var (list gf-var))
+                                     ll))
+                            (arg-bindings
+                             (mapcar #'(lambda (v) `(,v ',v)) arg-vars)))
+                        `(rucl::%define-method-combination-long
+                          ',name
+                          (list ,@parsed-groups)
+                          ',args-ll
+                          ',(not (null gf-var))
+                          #'(lambda ,lambda-params
+                              ,@decls
+                              (let ,arg-bindings
+                                ,@body-forms))))))))
 
             (defmacro with-open-stream ((var stream) &body body)
               `(let ((,var ,stream))
@@ -8330,6 +8396,7 @@ impl Vm {
 
             (defgeneric reinitialize-instance (instance &rest initargs))
             (defmethod reinitialize-instance ((instance t) &rest initargs)
+              (rucl::%validate-initargs instance initargs '(reinitialize-instance shared-initialize))
               (apply #'shared-initialize instance nil initargs))
 
             (defgeneric shared-initialize (instance slot-names &rest initargs))
@@ -8338,6 +8405,8 @@ impl Vm {
 
             (defgeneric change-class (instance new-class &rest initargs))
             (defmethod change-class ((instance t) new-class &rest initargs)
+              (let ((target-cls (if (symbolp new-class) (find-class new-class) new-class)))
+                (rucl::%validate-initargs target-cls initargs '(update-instance-for-different-class shared-initialize)))
               (let ((previous (rucl::%change-class instance new-class)))
                 (apply #'update-instance-for-different-class previous instance initargs)
                 instance))
