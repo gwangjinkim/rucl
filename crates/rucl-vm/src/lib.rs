@@ -6073,8 +6073,15 @@ impl Vm {
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let (var_sym, list_expr, result_form, body) = self.unpack_loop_header(tail, form)?;
-        let list_val = match self.eval(list_expr, env) {
+        let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
+        let list_val = match self.eval(list_expr, &mut sub_env) {
             Ok(v) => v,
+            Err(ControlSignal::ReturnFromLexical {
+                name,
+                block_id,
+                value,
+            }) if name.0 == 0 && block_id == 0 => return Ok(value),
             Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => return Ok(value),
             Err(other) => return Err(other),
         };
@@ -6095,8 +6102,6 @@ impl Vm {
         }
         let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
         let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
-        let mut sub_env = env.clone();
-        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         for &sp in &body_specials {
@@ -6176,8 +6181,15 @@ impl Vm {
         form: Value,
     ) -> Result<Value, ControlSignal> {
         let (var_sym, count_expr, result_form, body) = self.unpack_loop_header(tail, form)?;
-        let count_val = match self.eval(count_expr, env) {
+        let mut sub_env = env.clone();
+        sub_env.push_block(SymbolId(0), 0);
+        let count_val = match self.eval(count_expr, &mut sub_env) {
             Ok(v) => v,
+            Err(ControlSignal::ReturnFromLexical {
+                name,
+                block_id,
+                value,
+            }) if name.0 == 0 && block_id == 0 => return Ok(value),
             Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => return Ok(value),
             Err(other) => return Err(other),
         };
@@ -6199,8 +6211,6 @@ impl Vm {
         }
         let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
         let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
-        let mut sub_env = env.clone();
-        sub_env.push_block(SymbolId(0), 0);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         for &sp in &body_specials {
