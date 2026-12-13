@@ -4214,9 +4214,7 @@ impl Vm {
         macro_env: &mut LexicalEnv,
     ) -> Result<(), ControlSignal> {
         if args.is_empty() {
-            let empty = self.heap.alloc_str("");
-            let c = chunk.add_const(empty);
-            chunk.emit(Op::Const(c));
+            chunk.emit(Op::ConcatStr(0));
             scope.stack_depth += 1;
             return Ok(());
         }
@@ -4242,6 +4240,7 @@ impl Vm {
         if folded.len() == 1 && self.heap.is_str(folded[0]) {
             let c = chunk.add_const(folded[0]);
             chunk.emit(Op::Const(c));
+            chunk.emit(Op::ConcatStr(1));
             scope.stack_depth += 1;
         } else {
             let n = folded.len();

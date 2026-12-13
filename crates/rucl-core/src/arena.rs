@@ -937,14 +937,14 @@ impl Heap {
     }
 
     /// Slice a string `Value` by character indices `[char_start..char_end]` in a single lookup,
-    /// avoiding heap allocation for `<= 6` byte slices and avoiding double-copy for longer slices.
+    /// returning a fresh mutable string.
     pub fn alloc_subseq_str(
         &mut self,
         val: Value,
         char_start: usize,
         char_end: Option<usize>,
     ) -> Option<Value> {
-        let extracted = self.with_str(val, |s| {
+        let owned = self.with_str(val, |s| {
             let (b_start, b_end) = if s.is_ascii() {
                 let st = char_start.min(s.len());
                 let en = char_end.unwrap_or(s.len()).min(s.len()).max(st);
@@ -963,17 +963,9 @@ impl Heap {
                 }
                 (st, en.max(st))
             };
-            let slice = &s[b_start..b_end];
-            if let Some(short) = Value::from_short_str(slice) {
-                Ok(short)
-            } else {
-                Err(slice.to_string())
-            }
+            s[b_start..b_end].to_string()
         })?;
-        Some(match extracted {
-            Ok(short) => short,
-            Err(owned) => self.alloc_owned_str(owned),
-        })
+        Some(self.alloc_mutable_string(owned))
     }
 
     /// Allocate a Lisp list of slices `(byte_start, byte_end)` from a string `Value` in reverse

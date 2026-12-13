@@ -1723,7 +1723,7 @@ impl Vm {
                 1 => s.trim_start_matches(|c| bag.contains(c)),
                 _ => s.trim_end_matches(|c| bag.contains(c)),
             };
-            Ok(vm.heap.alloc_str(trimmed))
+            Ok(vm.heap.alloc_mutable_string(trimmed.to_string()))
         }
         self.def_builtin("STRING-TRIM", |vm, args| string_trim_impl(vm, args, 0));
         self.def_builtin("STRING-LEFT-TRIM", |vm, args| string_trim_impl(vm, args, 1));
@@ -5815,8 +5815,7 @@ impl Vm {
                 return Ok(vm.heap.alloc_str(&name));
             }
             if let Some(ch) = x.as_char() {
-                let mut buf = [0u8; 4];
-                return Ok(vm.heap.alloc_str(ch.encode_utf8(&mut buf)));
+                return Ok(vm.heap.alloc_mutable_string(ch.to_string()));
             }
             Err(vm.make_error(
                 "TYPE-ERROR",
@@ -9167,7 +9166,7 @@ impl Vm {
                 })?;
                 s.push(ch);
             }
-            return Ok(self.heap.alloc_mutable_string(s));
+            return Ok(self.alloc_string_like(template, s));
         }
         if let Some((5, _)) = template.as_vector() {
             let mut bits = Vec::with_capacity(elems.len());
@@ -9323,7 +9322,13 @@ impl Vm {
                         })?;
                         s.push(ch);
                     }
-                    return Ok(self.heap.alloc_mutable_string(s));
+                    let out = self.heap.alloc_mutable_string(s);
+                    if matches!(elem_ty.as_deref(), Some("BASE-CHAR" | "STANDARD-CHAR"))
+                        && let Some((_, v_idx)) = out.as_vector()
+                    {
+                        self.base_char_arrays.insert(v_idx);
+                    }
+                    return Ok(out);
                 }
                 if elem_ty.as_deref() == Some("BIT") {
                     let mut bits = Vec::with_capacity(elems.len());
