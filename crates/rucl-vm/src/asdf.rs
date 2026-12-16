@@ -289,13 +289,25 @@ fn compare_versions_le(a: &str, b: &str) -> bool {
 impl Vm {
     pub(crate) fn resolve_default_pathname(&self, path: &Path) -> std::path::PathBuf {
         let cl_pkg = self.heap.symbols.cl_pkg;
-        let dpd_opt = self
+        let dpd_val = self
             .heap
             .symbols
             .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
-            .and_then(|(sym, _)| {
-                let v = self.heap.symbols.get(sym).value;
-                self.pathspec_raw_str(v).ok()
+            .map(|(sym, _)| self.heap.symbols.get(sym).value);
+        let dpd_has_file = dpd_val
+            .and_then(|v| self.pathname_slots(v))
+            .is_some_and(|[_, _, _, name, ty, _]| !name.is_nil() || !ty.is_nil());
+        let dpd_opt = dpd_val
+            .and_then(|v| self.pathspec_raw_str(v).ok())
+            .map(|s| {
+                if dpd_has_file {
+                    std::path::Path::new(&s)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    s
+                }
             })
             .filter(|s| !s.is_empty());
 

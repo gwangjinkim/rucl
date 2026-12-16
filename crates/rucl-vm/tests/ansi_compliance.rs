@@ -4725,3 +4725,36 @@ deftest_ansi!(
              else collect :miss))",
     "((10 20 30) (CAR :MISS CDR))"
 );
+
+deftest_ansi!(
+    ansi_defconstant_and_mvl_arity_errors,
+    "(list
+       (handler-case (eval '(defconstant)) (program-error () :ok))
+       (handler-case (eval '(defconstant x)) (program-error () :ok))
+       (handler-case (eval '(defconstant 1 2)) (program-error () :ok))
+       (handler-case (eval '(defconstant x 1 \"doc\" :extra)) (program-error () :ok))
+       (handler-case (eval '(defconstant x 1 123)) (program-error () :ok))
+       (handler-case (eval '(multiple-value-list)) (program-error () :ok))
+       (handler-case (eval '(multiple-value-list 1 2)) (program-error () :ok)))",
+    "(:OK :OK :OK :OK :OK :OK :OK)"
+);
+
+#[test]
+fn ansi_load_with_file_default_pathname_defaults() {
+    let tmp = std::env::temp_dir().join("rucl_test_dpd_file");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let target = tmp.join("helper.lisp");
+    std::fs::write(&target, "(defparameter *dpd-loaded* 42)\n").unwrap();
+    let dummy_file = tmp.join("entry.lisp");
+    std::fs::write(&dummy_file, "").unwrap();
+
+    let mut vm = rucl_vm::Vm::new();
+    let code = format!(
+        "(let ((*default-pathname-defaults* (pathname {:?}))) (load \"helper.lisp\") *dpd-loaded*)",
+        dummy_file.to_string_lossy()
+    );
+    let res = vm.eval_str(&code).expect("load should resolve relative to file's directory");
+    assert_eq!(vm.heap.prin1(res), "42");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

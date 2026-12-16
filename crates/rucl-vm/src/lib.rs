@@ -5869,16 +5869,36 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                let sym = SymbolId(parts[0].as_symbol_raw().unwrap_or(0));
+                if parts.len() < 2 || parts.len() > 3 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "DEFCONSTANT expects 2 or 3 arguments (name value [documentation])",
+                        form,
+                    ));
+                }
+                let Some(sym_raw) = parts[0].as_symbol_raw() else {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "DEFCONSTANT name must be a symbol",
+                        parts[0],
+                    ));
+                };
+                let sym = SymbolId(sym_raw);
                 let val = self.eval(parts[1], env)?;
                 let entry = self.heap.symbols.get_mut(sym);
                 entry.value = val;
                 entry.is_constant = true;
                 entry.is_special = true;
-                if let Some(&doc_val) = parts.get(2)
-                    && let Some(doc_str) = self.heap.get_str(doc_val)
-                {
-                    self.docstrings.insert((0, sym.0), doc_str);
+                if let Some(&doc_val) = parts.get(2) {
+                    if let Some(doc_str) = self.heap.get_str(doc_val) {
+                        self.docstrings.insert((0, sym.0), doc_str);
+                    } else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "DEFCONSTANT documentation must be a string",
+                            doc_val,
+                        ));
+                    }
                 }
                 Ok(parts[0])
             }
@@ -5932,6 +5952,13 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
+                if args.len() != 1 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "MULTIPLE-VALUE-LIST expects exactly 1 argument",
+                        form,
+                    ));
+                }
                 let primary = self.eval(args[0], env)?;
                 if !self.multiple_values.is_empty() {
                     let vals = std::mem::take(&mut self.multiple_values);
