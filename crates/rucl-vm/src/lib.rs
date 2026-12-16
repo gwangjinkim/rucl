@@ -1686,12 +1686,19 @@ impl Vm {
         target: Value,
         def: Option<Value>,
     ) -> Result<Value, ControlSignal> {
+        if !target.is_nil() && self.parse_fn_specifier(target).is_none() {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "COMPILE name must be NIL or a function name",
+                target,
+            ));
+        }
         if let Some(def) = def {
             let name_sym_opt = target
                 .as_symbol_raw()
                 .filter(|_| !target.is_nil())
                 .map(SymbolId);
-            let mut env = LexicalEnv::new();
+            let env = LexicalEnv::new();
             let fn_val = if let Some(cid) = def.as_cons()
                 && self
                     .heap
@@ -1704,7 +1711,11 @@ impl Vm {
             } else if def.tag() == Tag::Function {
                 def
             } else {
-                self.eval(def, &mut env)?
+                return Err(self.make_error(
+                    "TYPE-ERROR",
+                    "COMPILE definition must be a function or LAMBDA expression",
+                    def,
+                ));
             };
             let compiled_fn = if let Some((0, c_idx)) = fn_val.as_function()
                 && let Some(bc_idx) = self.compile_closure_idx(c_idx as usize)?
@@ -1723,6 +1734,13 @@ impl Vm {
             };
             self.multiple_values = vec![result, Value::NIL, Value::NIL];
             return Ok(result);
+        }
+        if target.is_nil() {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "COMPILE with NIL name requires a definition",
+                target,
+            ));
         }
         if let Some(sym_raw) = target.as_symbol_raw() {
             let fn_val = self.heap.symbols.get(SymbolId(sym_raw)).function;
@@ -5833,6 +5851,7 @@ impl Vm {
                 if args.len() != 2 {
                     return Err(self.make_error("PROGRAM-ERROR", "THE requires 2 arguments", form));
                 }
+                self.validate_type_spec(args[0], true)?;
                 self.eval(args[1], env)
             }
             Some(SpecialOp::LoadTimeValue) => {
@@ -5840,10 +5859,10 @@ impl Vm {
                     .heap
                     .list_to_vec(tail)
                     .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-                if args.is_empty() {
+                if args.is_empty() || args.len() > 2 {
                     return Err(self.make_error(
                         "PROGRAM-ERROR",
-                        "LOAD-TIME-VALUE requires at least 1 argument",
+                        "LOAD-TIME-VALUE requires 1 or 2 arguments",
                         form,
                     ));
                 }
@@ -6528,6 +6547,13 @@ impl Vm {
         self.heap.vectors.push(SpecializedVector::String(init_s));
         self.string_stream_modes.insert(stream_idx, 1);
         let stream_val = Value::from_vector(1, stream_idx);
+        for &f in &args[1..] {
+            if self.is_declare_form(f) {
+                self.validate_declare_form(f)?;
+            } else {
+                break;
+            }
+        }
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
         sub_env.push_block(SymbolId(0), 0);
@@ -6616,6 +6642,13 @@ impl Vm {
             .push(SpecializedVector::String(String::new()));
         self.string_stream_modes.insert(stream_idx, 2);
         let stream_val = Value::from_vector(1, stream_idx);
+        for &f in &args[1..] {
+            if self.is_declare_form(f) {
+                self.validate_declare_form(f)?;
+            } else {
+                break;
+            }
+        }
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
         sub_env.push_block(SymbolId(0), 0);
@@ -6690,6 +6723,13 @@ impl Vm {
         } else {
             None
         };
+        for &f in &args[1..] {
+            if self.is_declare_form(f) {
+                self.validate_declare_form(f)?;
+            } else {
+                break;
+            }
+        }
         let body_specials = self.collect_declared_specials(&args[1..]);
         let mut sub_env = env.clone();
         sub_env.push_block(SymbolId(0), 0);
@@ -6876,6 +6916,15 @@ impl Vm {
         }
     }
 
+    fn is_declare_form(&self, f: Value) -> bool {
+        if let Some(cid) = f.as_cons()
+            && let Some(s) = self.heap.conses.car(cid).as_symbol_raw()
+        {
+            return self.heap.symbols.name(SymbolId(s)) == "DECLARE";
+        }
+        false
+    }
+
     pub fn eval_body(
         &mut self,
         forms: &[Value],
@@ -6885,14 +6934,16 @@ impl Vm {
         for sym in self.collect_declared_specials(forms) {
             env.push_local_special(sym, env.vars.len());
         }
+        let mut idx = 0;
+        while idx < forms.len() && self.is_declare_form(forms[idx]) {
+            self.validate_declare_form(forms[idx])?;
+            idx += 1;
+        }
         let mut last = Value::NIL;
-        for &f in forms {
-            // Skip `(declare ...)` declarations inside function/let bodies
-            if let Some(cid) = f.as_cons()
-                && let Some(s) = self.heap.conses.car(cid).as_symbol_raw()
-                && self.heap.symbols.name(SymbolId(s)) == "DECLARE"
-            {
-                continue;
+        for &f in &forms[idx..] {
+            if self.is_declare_form(f) {
+                env.local_specials.truncate(saved_specials_len);
+                return Err(self.make_error("PROGRAM-ERROR", "Misplaced DECLARE in body", f));
             }
             match self.eval(f, env) {
                 Ok(val) => last = val,
@@ -7009,6 +7060,13 @@ impl Vm {
             .list_to_vec(args[0])
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
 
+        for &f in &args[1..] {
+            if self.is_declare_form(f) {
+                self.validate_declare_form(f)?;
+            } else {
+                break;
+            }
+        }
         let body_specials = self.collect_declared_specials(&args[1..]);
         let saved_vars_len = env.vars.len();
         let saved_specials_len = env.local_specials.len();
@@ -7066,6 +7124,14 @@ impl Vm {
                         return Err(e);
                     }
                 };
+                if syms.contains(&sym) {
+                    self.tier0_root_vals.truncate(base_rv);
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "Duplicate variable name in LET",
+                        b,
+                    ));
+                }
                 let val = match self.eval(init_expr, env) {
                     Ok(v) => v,
                     Err(e) => {
@@ -7164,7 +7230,15 @@ impl Vm {
 
     fn parse_let_binding(&self, b: Value, form: Value) -> Result<(SymbolId, Value), ControlSignal> {
         if let Some(s) = b.as_symbol_raw() {
-            Ok((SymbolId(s), Value::NIL))
+            let sym = SymbolId(s);
+            if self.heap.symbols.name(sym) != "NIL" && self.heap.symbols.get(sym).is_constant {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Cannot bind constant symbol in LET/LET*",
+                    b,
+                ));
+            }
+            Ok((sym, Value::NIL))
         } else if b.is_cons() {
             let parts = self
                 .heap
@@ -7176,12 +7250,20 @@ impl Vm {
             let Some(s) = parts[0].as_symbol_raw() else {
                 return Err(self.make_error("PROGRAM-ERROR", "LET variable must be a symbol", b));
             };
+            let sym = SymbolId(s);
+            if self.heap.symbols.name(sym) != "NIL" && self.heap.symbols.get(sym).is_constant {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Cannot bind constant symbol in LET/LET*",
+                    b,
+                ));
+            }
             let init = if parts.len() == 2 {
                 parts[1]
             } else {
                 Value::NIL
             };
-            Ok((SymbolId(s), init))
+            Ok((sym, init))
         } else {
             Err(self.make_error("PROGRAM-ERROR", "Invalid LET binding", b))
         }
@@ -7201,6 +7283,13 @@ impl Vm {
             return Err(self.make_error("PROGRAM-ERROR", "FUNCTION requires 1 argument", form));
         }
         let target = args[0];
+        if target.is_nil() {
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                "COMPILE with NIL name requires a definition",
+                target,
+            ));
+        }
         if let Some(sym_raw) = target.as_symbol_raw() {
             let sym = SymbolId(sym_raw);
             if let Some(local_fn) = env.lookup_func(sym) {
@@ -7291,11 +7380,30 @@ impl Vm {
             .list_to_vec(self.heap.conses.cdr(cid))
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, lambda_tail))?;
         let mut docstring = None;
-        if body.len() > 1
-            && let Some(doc) = self.heap.get_str(body[0])
-        {
-            docstring = Some(doc);
-            body.remove(0);
+        let mut idx = 0;
+        let mut doc_idx: Option<usize> = None;
+        while idx < body.len() {
+            if self.is_declare_form(body[idx]) {
+                self.validate_declare_form(body[idx])?;
+                idx += 1;
+            } else if doc_idx.is_none()
+                && idx + 1 < body.len()
+                && let Some(doc) = self.heap.get_str(body[idx])
+            {
+                docstring = Some(doc);
+                doc_idx = Some(idx);
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        for &f in &body[idx..] {
+            if self.is_declare_form(f) {
+                return Err(self.make_error("PROGRAM-ERROR", "Misplaced DECLARE in body", f));
+            }
+        }
+        if let Some(di) = doc_idx {
+            body.remove(di);
         }
         let idx = self.closures.len() as u32;
         self.closures.push(Closure {
@@ -7862,8 +7970,11 @@ impl Vm {
             .heap
             .list_to_vec(tail)
             .map_err(|m| self.make_error("PROGRAM-ERROR", &m, form))?;
-        if parts.is_empty() {
-            return Err(self.make_error("PROGRAM-ERROR", "DEFVAR requires a variable name", form));
+        if parts.is_empty() || parts.len() > 3 {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFVAR/DEFPARAMETER expects 1 to 3 arguments", form));
+        }
+        if always_assign && parts.len() < 2 {
+            return Err(self.make_error("PROGRAM-ERROR", "DEFPARAMETER requires an initial value", form));
         }
         let Some(sym_raw) = parts[0].as_symbol_raw() else {
             return Err(self.make_error("PROGRAM-ERROR", "DEFVAR target must be a symbol", form));
@@ -7883,10 +7994,16 @@ impl Vm {
                 self.record_var_write(name, old_val, val)?;
             }
         }
-        if let Some(&doc_val) = parts.get(2)
-            && let Some(doc_str) = self.heap.get_str(doc_val)
-        {
-            self.docstrings.insert((0, sym.0), doc_str);
+        if let Some(&doc_val) = parts.get(2) {
+            if let Some(doc_str) = self.heap.get_str(doc_val) {
+                self.docstrings.insert((0, sym.0), doc_str);
+            } else {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "DEFVAR/DEFPARAMETER documentation must be a string",
+                    doc_val,
+                ));
+            }
         }
         Ok(parts[0])
     }
@@ -7936,6 +8053,13 @@ impl Vm {
                     def,
                 ));
             };
+            if created.iter().any(|&(s, f, _)| s == is_setf && f == fn_sym) {
+                return Err(self.make_error(
+                    "PROGRAM-ERROR",
+                    "Duplicate function name in FLET/LABELS",
+                    def,
+                ));
+            }
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
             let closure_val = self.make_closure(Some(fn_sym), lambda_tail, &new_env)?;
             if is_labels {
@@ -14783,11 +14907,467 @@ impl Vm {
             || self.is_real_str(val)
     }
 
+    fn validate_type_spec(&mut self, raw_spec: Value, allow_values: bool) -> Result<(), ControlSignal> {
+        self.validate_type_spec_depth(raw_spec, allow_values, 0)
+    }
+
+    fn validate_type_spec_depth(
+        &mut self,
+        raw_spec: Value,
+        allow_values: bool,
+        depth: usize,
+    ) -> Result<(), ControlSignal> {
+        if depth > 32 {
+            return Ok(());
+        }
+        let spec = self.expand_type_spec(raw_spec)?;
+        if spec.as_symbol_raw().is_none()
+            && spec.as_cons().is_none()
+            && self.resolve_class_id(spec).is_some()
+        {
+            return Ok(());
+        }
+        if let Some(sr) = spec.as_symbol_raw() {
+            let sym = SymbolId(sr);
+            if self.class_by_name.contains_key(&sym) || self.typed_structs.contains_key(&sym) {
+                return Ok(());
+            }
+            let name = self.heap.symbols.name(sym);
+            let is_builtin = matches!(
+                name,
+                "T" | "NIL"
+                    | "NULL"
+                    | "ATOM"
+                    | "CONS"
+                    | "LIST"
+                    | "SEQUENCE"
+                    | "INTEGER"
+                    | "SIGNED-BYTE"
+                    | "FIXNUM"
+                    | "BIGNUM"
+                    | "BIT"
+                    | "UNSIGNED-BYTE"
+                    | "RATIO"
+                    | "RATIONAL"
+                    | "FLOAT"
+                    | "SINGLE-FLOAT"
+                    | "SHORT-FLOAT"
+                    | "DOUBLE-FLOAT"
+                    | "LONG-FLOAT"
+                    | "REAL"
+                    | "COMPLEX"
+                    | "NUMBER"
+                    | "CHARACTER"
+                    | "BASE-CHAR"
+                    | "STANDARD-CHAR"
+                    | "EXTENDED-CHAR"
+                    | "SYMBOL"
+                    | "KEYWORD"
+                    | "BOOLEAN"
+                    | "STRING"
+                    | "BASE-STRING"
+                    | "SIMPLE-STRING"
+                    | "SIMPLE-BASE-STRING"
+                    | "BIT-VECTOR"
+                    | "SIMPLE-BIT-VECTOR"
+                    | "VECTOR"
+                    | "SIMPLE-VECTOR"
+                    | "ARRAY"
+                    | "SIMPLE-ARRAY"
+                    | "HASH-TABLE"
+                    | "READTABLE"
+                    | "PPRINT-DISPATCH-TABLE"
+                    | "STREAM"
+                    | "FILE-STREAM"
+                    | "STRING-STREAM"
+                    | "BROADCAST-STREAM"
+                    | "CONCATENATED-STREAM"
+                    | "TWO-WAY-STREAM"
+                    | "ECHO-STREAM"
+                    | "SYNONYM-STREAM"
+                    | "FUNCTION"
+                    | "GENERIC-FUNCTION"
+                    | "STANDARD-GENERIC-FUNCTION"
+                    | "COMPILED-FUNCTION"
+                    | "PATHNAME"
+                    | "LOGICAL-PATHNAME"
+                    | "PACKAGE"
+                    | "RANDOM-STATE"
+                    | "RESTART"
+                    | "CONDITION"
+                    | "SERIOUS-CONDITION"
+                    | "ERROR"
+                    | "TYPE-ERROR"
+                    | "SIMPLE-TYPE-ERROR"
+                    | "PROGRAM-ERROR"
+                    | "CONTROL-ERROR"
+                    | "PARSE-ERROR"
+                    | "STREAM-ERROR"
+                    | "END-OF-FILE"
+                    | "FILE-ERROR"
+                    | "PACKAGE-ERROR"
+                    | "CELL-ERROR"
+                    | "UNBOUND-VARIABLE"
+                    | "UNDEFINED-FUNCTION"
+                    | "UNBOUND-SLOT"
+                    | "ARITHMETIC-ERROR"
+                    | "DIVISION-BY-ZERO"
+                    | "FLOATING-POINT-OVERFLOW"
+                    | "FLOATING-POINT-UNDERFLOW"
+                    | "FLOATING-POINT-INEXACT"
+                    | "FLOATING-POINT-INVALID-OPERATION"
+                    | "PRINT-NOT-READABLE"
+                    | "READER-ERROR"
+                    | "STORAGE-CONDITION"
+                    | "WARNING"
+                    | "STYLE-WARNING"
+                    | "SIMPLE-WARNING"
+                    | "SIMPLE-CONDITION"
+                    | "SIMPLE-ERROR"
+                    | "METHOD"
+                    | "STANDARD-METHOD"
+                    | "METHOD-COMBINATION"
+                    | "CLASS"
+                    | "STANDARD-CLASS"
+                    | "BUILT-IN-CLASS"
+                    | "STRUCTURE-CLASS"
+                    | "STANDARD-OBJECT"
+                    | "STRUCTURE-OBJECT"
+            );
+            if is_builtin {
+                return Ok(());
+            }
+            return Err(self.make_error(
+                "TYPE-ERROR",
+                &format!("Invalid type specifier: {name}"),
+                raw_spec,
+            ));
+        }
+        if !spec.is_cons() {
+            return Err(self.make_error("TYPE-ERROR", "Invalid type specifier", raw_spec));
+        }
+        let parts = self
+            .heap
+            .list_to_vec(spec)
+            .map_err(|m| self.make_error("TYPE-ERROR", &m, raw_spec))?;
+        let Some(head_raw) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+            return Err(self.make_error("TYPE-ERROR", "Invalid compound type specifier", raw_spec));
+        };
+        let head_name = self.heap.symbols.name(SymbolId(head_raw)).to_string();
+        let args = &parts[1..];
+        match head_name.as_str() {
+            "OR" | "AND" => {
+                for &sub in args {
+                    self.validate_type_spec_depth(sub, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            "NOT" => {
+                if args.len() != 1 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "NOT type specifier requires 1 argument",
+                        raw_spec,
+                    ));
+                }
+                self.validate_type_spec_depth(args[0], false, depth + 1)
+            }
+            "EQL" => {
+                if args.len() != 1 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "EQL type specifier requires 1 argument",
+                        raw_spec,
+                    ));
+                }
+                Ok(())
+            }
+
+            "SATISFIES" => {
+                if args.len() != 1 || args[0].as_symbol_raw().is_none() {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "SATISFIES type specifier requires 1 symbol argument",
+                        raw_spec,
+                    ));
+                }
+                Ok(())
+            }
+            "VALUES" => {
+                if !allow_values {
+                    return Err(self.make_error(
+                        "ERROR",
+                        "VALUES type specifier is not valid here",
+                        raw_spec,
+                    ));
+                }
+                for &sub in args {
+                    if let Some(sr) = sub.as_symbol_raw()
+                        && matches!(
+                            self.heap.symbols.name(SymbolId(sr)),
+                            "&OPTIONAL" | "&REST" | "&ALLOW-OTHER-KEYS"
+                        )
+                    {
+                        continue;
+                    }
+                    self.validate_type_spec_depth(sub, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            "FUNCTION" => {
+                if args.len() > 2 {
+                    return Err(self.make_error(
+                        "PROGRAM-ERROR",
+                        "FUNCTION type specifier expects at most 2 arguments",
+                        raw_spec,
+                    ));
+                }
+                if let Some(&arg_ts) = args.first()
+                    && !self.is_wildcard_type(arg_ts)
+                {
+                    let arg_parts = self
+                        .heap
+                        .list_to_vec(arg_ts)
+                        .map_err(|m| self.make_error("PROGRAM-ERROR", &m, arg_ts))?;
+                    let mut in_key = false;
+                    for &item in &arg_parts {
+                        if let Some(sr) = item.as_symbol_raw() {
+                            let n = self.heap.symbols.name(SymbolId(sr));
+                            if n == "&KEY" {
+                                in_key = true;
+                                continue;
+                            }
+                            if matches!(n, "&OPTIONAL" | "&REST" | "&ALLOW-OTHER-KEYS") {
+                                in_key = false;
+                                continue;
+                            }
+                        }
+                        if in_key {
+                            let kv = self
+                                .heap
+                                .list_to_vec(item)
+                                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, item))?;
+                            if kv.len() != 2 || kv[0].as_symbol_raw().is_none() {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Invalid &KEY entry in FUNCTION type specifier",
+                                    item,
+                                ));
+                            }
+                            self.validate_type_spec_depth(kv[1], false, depth + 1)?;
+                        } else {
+                            self.validate_type_spec_depth(item, false, depth + 1)?;
+                        }
+                    }
+                }
+                if let Some(&ret_ts) = args.get(1)
+                    && !self.is_wildcard_type(ret_ts)
+                {
+                    self.validate_type_spec_depth(ret_ts, true, depth + 1)?;
+                }
+                Ok(())
+            }
+            "MEMBER" | "INTEGER" | "MOD" | "UNSIGNED-BYTE" | "SIGNED-BYTE" | "RATIONAL" | "REAL"
+            | "FLOAT" | "SINGLE-FLOAT" | "SHORT-FLOAT" | "DOUBLE-FLOAT" | "LONG-FLOAT"
+            | "COMPLEX" | "CONS" | "STRING" | "SIMPLE-STRING" | "BASE-STRING"
+            | "SIMPLE-BASE-STRING" | "BIT-VECTOR" | "SIMPLE-BIT-VECTOR" | "VECTOR"
+            | "SIMPLE-VECTOR" | "ARRAY" | "SIMPLE-ARRAY" => Ok(()),
+            _ => Err(self.make_error(
+                "TYPE-ERROR",
+                &format!("Unknown compound type specifier: {head_name}"),
+                raw_spec,
+            )),
+        }
+    }
+
+    fn validate_declare_form(&mut self, decl_form: Value) -> Result<(), ControlSignal> {
+        let Some(cid) = decl_form.as_cons() else {
+            return Ok(());
+        };
+        let specs = self
+            .heap
+            .list_to_vec(self.heap.conses.cdr(cid))
+            .map_err(|m| self.make_error("PROGRAM-ERROR", &m, decl_form))?;
+        for spec in specs {
+            let parts = self
+                .heap
+                .list_to_vec(spec)
+                .map_err(|m| self.make_error("PROGRAM-ERROR", &m, spec))?;
+            if parts.is_empty() {
+                return Err(self.make_error("PROGRAM-ERROR", "Empty declaration specifier", spec));
+            }
+            let Some(head_raw) = parts.first().and_then(|v| v.as_symbol_raw()) else {
+                // Shorthand type declaration with class object or compound type specifier
+                self.validate_type_spec(parts[0], false)?;
+                for &v in &parts[1..] {
+                    if v.as_symbol_raw().is_none() {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "Type declaration variable must be a symbol",
+                            v,
+                        ));
+                    }
+                }
+                continue;
+            };
+            let head = self.heap.symbols.name(SymbolId(head_raw)).to_string();
+            let args = &parts[1..];
+            match head.as_str() {
+                "IGNORE" | "IGNORABLE" | "DYNAMIC-EXTENT" => {
+                    for &item in args {
+                        let ok = item.as_symbol_raw().is_some()
+                            || (item.is_cons()
+                                && self.heap.list_to_vec(item).is_ok_and(|v| {
+                                    v.len() == 2
+                                        && v[0].as_symbol_raw().is_some_and(|sr| {
+                                            self.heap.symbols.name(SymbolId(sr)) == "FUNCTION"
+                                        })
+                                        && self.parse_fn_specifier(v[1]).is_some()
+                                }));
+                        if !ok {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                &format!("Invalid {head} declaration target"),
+                                item,
+                            ));
+                        }
+                    }
+                }
+                "SPECIAL" => {
+                    for &item in args {
+                        if item.as_symbol_raw().is_none() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "SPECIAL declaration requires symbol arguments",
+                                item,
+                            ));
+                        }
+                    }
+                }
+                "INLINE" | "NOTINLINE" => {
+                    for &item in args {
+                        if self.parse_fn_specifier(item).is_none() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                &format!("{head} declaration requires function names"),
+                                item,
+                            ));
+                        }
+                    }
+                }
+                "TYPE" => {
+                    let Some(&ty) = args.first() else {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "TYPE declaration requires a type specifier",
+                            spec,
+                        ));
+                    };
+                    self.validate_type_spec(ty, true)?;
+                    for &v in &args[1..] {
+                        if v.as_symbol_raw().is_none() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "TYPE declaration variable must be a symbol",
+                                v,
+                            ));
+                        }
+                    }
+                }
+                "FTYPE" => {
+                    if args.len() < 2 {
+                        return Err(self.make_error(
+                            "PROGRAM-ERROR",
+                            "FTYPE declaration requires type specifier and function name(s)",
+                            spec,
+                        ));
+                    }
+                    self.validate_type_spec(args[0], true)?;
+                    for &fn_name in &args[1..] {
+                        if self.parse_fn_specifier(fn_name).is_none() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "FTYPE declaration requires function names",
+                                fn_name,
+                            ));
+                        }
+                    }
+                }
+                "OPTIMIZE" => {
+                    for &item in args {
+                        if let Some(sr) = item.as_symbol_raw() {
+                            let q = self.heap.symbols.name(SymbolId(sr));
+                            if !matches!(
+                                q,
+                                "SPEED" | "SPACE" | "SAFETY" | "DEBUG" | "COMPILATION-SPEED"
+                            ) {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Unknown OPTIMIZE quality",
+                                    item,
+                                ));
+                            }
+                        } else if let Ok(pair) = self.heap.list_to_vec(item) {
+                            if pair.len() != 2
+                                || pair[0].as_symbol_raw().is_none_or(|sr| {
+                                    let sym = SymbolId(sr);
+                                    let name = self.heap.symbols.name(sym);
+                                    name != "INSERT-STEP-CONDITIONS"
+                                        && !matches!(
+                                            name,
+                                            "SPEED"
+                                                | "SPACE"
+                                                | "SAFETY"
+                                                | "DEBUG"
+                                                | "COMPILATION-SPEED"
+                                        )
+                                })
+                                || pair[1].as_fixnum().is_none_or(|n| !(0..=3).contains(&n))
+                            {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "Invalid OPTIMIZE declaration",
+                                    item,
+                                ));
+                            }
+                        } else {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "Invalid OPTIMIZE declaration",
+                                item,
+                            ));
+                        }
+                    }
+                }
+                "DECLARATION" => {
+                    for &item in args {
+                        if item.as_symbol_raw().is_none() {
+                            return Err(self.make_error(
+                                "PROGRAM-ERROR",
+                                "DECLARATION requires symbol names",
+                                item,
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    for &v in args {
+                        if v.as_symbol_raw().is_none() {
+                            // Shorthand `(typespec var...)` or custom declaration
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_typep(
         &mut self,
         val: Value,
         raw_spec: Value,
     ) -> Result<bool, ControlSignal> {
+        self.validate_type_spec(raw_spec, false)?;
         let spec = self.expand_type_spec(raw_spec)?;
         if spec.as_symbol_raw().is_none()
             && let Some(expected_cid) = self.resolve_class_id(spec)
@@ -16320,6 +16900,10 @@ impl Vm {
     ) -> Result<(bool, bool), ControlSignal> {
         if depth > 24 {
             return Ok((false, false));
+        }
+        if depth == 0 {
+            self.validate_type_spec(raw_t1, false)?;
+            self.validate_type_spec(raw_t2, false)?;
         }
         let mut t1 = self.expand_type_spec(raw_t1)?;
         let mut t2 = self.expand_type_spec(raw_t2)?;
@@ -20689,7 +21273,15 @@ impl Vm {
                 _ => {}
             }
         }
-        let fn_val = self.heap.symbols.get(sym).function;
+        let sym_entry = self.heap.symbols.get(sym);
+        if sym_entry.is_macro {
+            return Err(self.make_error(
+                "UNDEFINED-FUNCTION",
+                &format!("The function {} is undefined (it names a macro).", self.heap.symbols.name(sym)),
+                site,
+            ));
+        }
+        let fn_val = sym_entry.function;
         if fn_val == Value::UNBOUND {
             return Err(self.make_error(
                 "UNDEFINED-FUNCTION",
