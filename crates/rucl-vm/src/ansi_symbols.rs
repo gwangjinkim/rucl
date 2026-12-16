@@ -8494,7 +8494,7 @@ impl Vm {
                     *terminal-io* s))
 
             (defun function-lambda-expression (fn)
-              (declare (ignore fn))
+              (check-type fn function)
               (values nil t nil))
 
             (defun translate-pathname (source from-wildname to-wildname &key)

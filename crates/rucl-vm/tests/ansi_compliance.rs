@@ -4758,3 +4758,20 @@ fn ansi_load_with_file_default_pathname_defaults() {
     assert_eq!(vm.heap.prin1(res), "42");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+deftest_ansi!(
+    ansi_beyond_validation_errors,
+    "(list
+       (handler-case (typep nil 'not-a-type) (type-error () :ok))
+       (handler-case (subtypep 'not-a-type t) (type-error () :ok))
+       (handler-case (typep nil '(not nil nil)) (program-error () :ok))
+       (handler-case (typep nil '(eql)) (program-error () :ok))
+       (handler-case (typep nil '(member . foo)) (type-error () :ok))
+       (handler-case (compile nil) (type-error () :ok))
+       (handler-case (compile 42) (type-error () :ok))
+       (handler-case (eval '(let ((x 1) (x 2)) x)) (program-error () :ok))
+       (handler-case (eval '(let ((t 1)) t)) (program-error () :ok))
+       (handler-case (eval '(let () (declare (type . foo)) nil)) (program-error () :ok))
+       (handler-case (eval '(defun tmp-decl-err () nil (declare))) (program-error () :ok)))",
+    "(:OK :OK :OK :OK :OK :OK :OK :OK :OK :OK :OK)"
+);
