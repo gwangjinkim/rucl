@@ -12204,6 +12204,7 @@ impl Vm {
                     stack.push(new_val);
                 }
                 Op::SetElem(kind) => {
+                    self.clear_stale_mv();
                     let new_val = stack.pop().unwrap_or(Value::NIL);
                     let idx_val = stack.pop().unwrap_or(Value::NIL);
                     let seq = stack.pop().unwrap_or(Value::NIL);
@@ -15407,6 +15408,9 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                             },
                             3,
                         )),
+                        [Op::SetLocal(slot), Op::ClearMV, Op::Pop] => {
+                            Some(PeepholeAction::Emit(Op::PopSetLocal(*slot), 3))
+                        }
                         [Op::Const(a), Op::Const(b), op] => {
                             fold_const_binop(&mut chunk.consts, *a, *b, *op)
                                 .map(|folded| PeepholeAction::Emit(folded, 3))
@@ -15425,6 +15429,9 @@ pub fn optimize_chunk_with(chunk: &mut BytecodeChunk, allow_self_call: bool) {
                         | [Op::Nil, Op::JumpIfTruthy(_)] => Some(PeepholeAction::Delete(2)),
                         [Op::SetLocal(slot), Op::Pop] => {
                             Some(PeepholeAction::Emit(Op::PopSetLocal(*slot), 2))
+                        }
+                        [Op::SetElem(k), Op::ClearMV] => {
+                            Some(PeepholeAction::Emit(Op::SetElem(*k), 2))
                         }
                         [Op::Not, Op::JumpIfNil(target)] => {
                             Some(PeepholeAction::Emit(Op::JumpIfTruthy(*target), 2))
