@@ -682,6 +682,18 @@ impl Vm {
             return Ok(());
         }
         self.asdf_find_system(&canon, true)?;
+        if canon == "cl-ppcre"
+            && let Some(pkg) = self.heap.symbols.find_package("CL-PPCRE")
+        {
+            self.accelerated_pkgs.retain(|&p| p != pkg);
+            let syms = self.heap.symbols.package_present_symbols(pkg);
+            for sym in syms {
+                let entry = self.heap.symbols.get_mut(sym);
+                if entry.function.as_function().is_some_and(|(k, _)| k == 1) {
+                    entry.function = Value::UNBOUND;
+                }
+            }
+        }
         let sys = self.asdf_systems.get(&canon).cloned().ok_or_else(|| {
             let v = self.heap.alloc_str(&canon);
             self.make_error("ERROR", &format!("System {canon} not defined"), v)

@@ -2235,8 +2235,18 @@ impl Vm {
                (defgeneric sb-gray:stream-write-byte (stream byte))
                (defgeneric sb-gray:stream-line-column (stream))
                (defgeneric sb-gray:stream-start-line-p (stream))
+               (defgeneric sb-gray:stream-advance-to-column (stream column))
+               (defgeneric sb-gray:stream-read-sequence (stream seq &optional start end))
+               (defgeneric sb-gray:stream-write-sequence (stream seq &optional start end))
 
                (defmethod sb-gray:stream-line-column ((s sb-gray:fundamental-output-stream)) nil)
+               (defmethod sb-gray:stream-advance-to-column ((s sb-gray:fundamental-character-output-stream) column)
+                 (let ((col (sb-gray:stream-line-column s)))
+                   (when col
+                     (loop while (< col column) do
+                       (sb-gray:stream-write-char s #\\Space)
+                       (incf col))
+                     t)))
                (defmethod sb-gray:stream-start-line-p ((s sb-gray:fundamental-output-stream))
                  (let ((col (sb-gray:stream-line-column s)))
                    (and col (zerop col))))
@@ -2281,6 +2291,16 @@ impl Vm {
                    (values (get-output-stream-string acc) eof-p))))",
         )
         .expect("SB-GRAY generics and defaults must compile cleanly");
+        if let Some(gray_pkg) = self.heap.symbols.find_package("SB-GRAY") {
+            for name in [
+                "STREAM-ADVANCE-TO-COLUMN",
+                "STREAM-READ-SEQUENCE",
+                "STREAM-WRITE-SEQUENCE",
+            ] {
+                let sym = self.heap.symbols.intern_in(gray_pkg, name);
+                self.heap.symbols.export(gray_pkg, sym);
+            }
+        }
         self.heap.symbols.current_pkg = saved_pkg;
     }
 }
