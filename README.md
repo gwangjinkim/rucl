@@ -34,24 +34,24 @@
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.58 ms** | 16.94 ms | **1.97x faster** |
-| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **37.83 ms** | 71.65 ms | **1.89x faster** |
-| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **35.71 ms** | 66.34 ms | **1.86x faster** |
-| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **25.85 ms** | 78.97 ms | **3.05x faster** |
-| **Cold Start (`(+ 1 2)`)** | **6.14 ms** | 13.11 ms | **2.14x faster** |
+| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.23 ms** | 18.89 ms | **2.29x faster** |
+| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **47.48 ms** | 79.54 ms | **1.68x faster** |
+| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **61.19 ms** | 79.97 ms | **1.31x faster** |
+| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **29.88 ms** | 88.25 ms | **2.95x faster** |
+| **Cold Start (`(+ 1 2)`)** | **7.19 ms** | 15.53 ms | **2.16x faster** |
 
 ### Pure In-Process Steady-State Compute (`./scripts/bench_steady_state_vs_sbcl.sh`, excl. startup & compile)
 
 | Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `DFLOAT-LOOP-20M` / `FIXNUM-LOOP-50M` | **0.93 / 3.33** | 13.20 / 40.05 | **14.24x / 12.02x faster** |
-| `CONS-TRAV-5M` / `CLOS-DISPATCH-500K` | **1.42 / 1.54** | 5.28 / 4.34 | **3.72x / 2.82x faster** |
-| `VECTOR-SIEVE-100K` / `FIB-35` | **1.96 / 39.59** | 3.24 / 58.73 | **1.66x / 1.48x faster** |
-| `HASH-TABLE-100K` / `TAK-200` | **2.25 / 15.78** | 3.00 / 16.65 | **1.33x / 1.06x faster** |
-| **Geometric Mean (all 8 steady-state kernels — 8/8 wins)** | — | — | **`2.98x` faster than SBCL 2.6.9** |
+| `DFLOAT-LOOP-20M` / `FIXNUM-LOOP-50M` | **0.96 / 3.49** | 13.86 / 42.24 | **14.40x / 12.11x faster** |
+| `CONS-TRAV-5M` / `CLOS-DISPATCH-500K` | **1.49 / 1.62** | 5.60 / 4.54 | **3.76x / 2.80x faster** |
+| `VECTOR-SIEVE-100K` / `FIB-35` | **1.91 / 41.66** | 3.22 / 61.72 | **1.68x / 1.48x faster** |
+| `HASH-TABLE-100K` / `TAK-200` | **2.22 / 16.41** | 3.19 / 17.50 | **1.44x / 1.07x faster** |
+| **Geometric Mean (all 8 steady-state kernels — 8/8 wins)** | — | — | **`3.03x` faster than SBCL 2.6.9** |
 
 **Real-World Readiness Corpora (Tiers 1–6):**
-- **Upstream Paul Dietz `ansi-test`**: **`712/712` files OK** (`0` file errors, `0` crashes, `0` timeouts), **`21,933 / 21,934` passing (`100.0%` of valid tests; 23/24 chapters at `100.0%`, `objects` `862/863` where the sole remaining test `CLASS-04.ERROR.3` is an upstream `ansi-test` typo calling undefined `s1-w` which also signals `UNDEFINED-FUNCTION` on SBCL)** (`make test-ansi`: `149 passed; 0 failed`)
+- **Upstream Paul Dietz `ansi-test`**: **`712/712` files OK** (`0` file errors, `0` crashes, `0` timeouts), **`21,933 / 21,934` passing (`100.0%` of valid tests; 23/24 chapters at `100.0%`, `objects` `862/863` where the sole remaining test `CLASS-04.ERROR.3` is an upstream `ansi-test` typo calling undefined `s1-w` which also signals `UNDEFINED-FUNCTION` on SBCL)** (`make test-ansi`: `150 passed; 0 failed`; `beyond-ansi`: `284/288`)
 - **Real Unmodified Quicklisp Matrix**: **`10/10` loaded via `asdf:load-system`**, **`10/10` smoke-passing** (`trivial-features`, `alexandria`, `split-sequence`, `trivial-gray-streams`, `babel`, `flexi-streams`, `cl-ppcre`, `bordeaux-threads`, `closer-mop`, `fiveam`), **`3` upstream test suites passing** (`split-sequence/tests`, `trivial-gray-streams-test`, `flexi-streams-test`)
 - **Tier 4–6 Production Gates**: **10,000-request Quicklisp + Major-GC stress** (`1.07s`, constant live heap `157,772` conses / `244` CLOS instances, `4` Bordeaux-Threads CLOS workers, `200/200` `sb-bsd-sockets` HTTP loopback), **real `dlopen`/`dlsym` CFFI** (`libsqlite3`, `libz`, `libc`, `libm`), **live Emacs `--batch` TCP Slynk debugging**, and **live `x86_64` Rosetta 2 native JIT verification** (`7/8` steady-state kernels running native `x86_64` JIT: `Aref`/`SetElem`, `CallGeneric`, `InstanceSlotGet`, `ConsStep`, `GetGlobal`/`SetGlobal`). See [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md) and [docs/sbcl-performance-analysis.md](file:///Users/josephus/projects/antigravity/rucl/docs/sbcl-performance-analysis.md).
 

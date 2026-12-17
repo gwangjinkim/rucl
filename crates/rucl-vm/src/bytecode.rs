@@ -12548,7 +12548,10 @@ impl Vm {
         if let Some(existing) = closure.compiled_bc {
             return Ok(Some(existing));
         }
-        if closure.env.has_funcs_or_symbol_macros() || !closure.upval_cells.is_empty() {
+        if closure.env.has_funcs_or_symbol_macros()
+            || !closure.upval_cells.is_empty()
+            || Self::body_has_optimize_safety_static(&self.heap, &closure.body)
+        {
             return Ok(None);
         }
         let mut seeded_syms: Vec<SymbolId> = Vec::new();

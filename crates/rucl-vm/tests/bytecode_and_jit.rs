@@ -531,6 +531,9 @@ fn p20b_optional_key_rest_closures_flet_labels_case_do_and_funcall() {
 
 #[test]
 fn p24_compiles_loop_setf_places_specials_and_let_over_defun() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
     let mut vm = Vm::new();
     let res = vm
         .eval_str(
@@ -671,6 +674,10 @@ fn p24_compiles_loop_setf_places_specials_and_let_over_defun() {
     assert_eq!(vm.heap.prin1(nl_items[1]), "(11 :OUTER)");
     assert_eq!(vm.heap.prin1(nl_items[2]), "(:NEG 99)");
     assert_eq!(vm.heap.prin1(nl_items[3]), ":OUTER");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

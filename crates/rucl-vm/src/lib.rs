@@ -56,6 +56,7 @@ pub struct LexicalEnv {
     local_macros: Vec<(SymbolId, Value)>,
     local_specials: Vec<(SymbolId, usize)>,
     blocks: Vec<(SymbolId, u64)>,
+    safety_3: bool,
 }
 
 impl LexicalEnv {
@@ -1575,6 +1576,13 @@ impl Vm {
         let Some((0, c_idx)) = fn_val.as_function() else {
             return;
         };
+        if self
+            .closures
+            .get(c_idx as usize)
+            .is_some_and(|cl| Self::body_has_optimize_safety_static(&self.heap, &cl.body))
+        {
+            return;
+        }
         let should_compile = self.evaluator_mode() == EvaluatorMode::Compile
             || self.global_optimize.speed >= 3
             || self.explain_opt
@@ -1718,6 +1726,7 @@ impl Vm {
                 ));
             };
             let compiled_fn = if let Some((0, c_idx)) = fn_val.as_function()
+                && !Self::body_has_optimize_safety_static(&self.heap, &self.closures[c_idx as usize].body)
                 && let Some(bc_idx) = self.compile_closure_idx(c_idx as usize)?
             {
                 Value::from_function(2, bc_idx)
@@ -5852,7 +5861,22 @@ impl Vm {
                     return Err(self.make_error("PROGRAM-ERROR", "THE requires 2 arguments", form));
                 }
                 self.validate_type_spec(args[0], true)?;
-                self.eval(args[1], env)
+                let val = self.eval(args[1], env)?;
+                if env.safety_3
+                    && self.type_spec_head_name(args[0]) != Some("VALUES")
+                    && !self.check_typep(val, args[0])?
+                {
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        &format!(
+                            "Value {} is not of type {}",
+                            self.heap.prin1(val),
+                            self.heap.prin1(args[0])
+                        ),
+                        val,
+                    ));
+                }
+                Ok(val)
             }
             Some(SpecialOp::LoadTimeValue) => {
                 let args = self
@@ -6925,11 +6949,136 @@ impl Vm {
         false
     }
 
+    fn body_has_optimize_safety_static(heap: &Heap, forms: &[Value]) -> bool {
+        let mut idx = 0;
+        if forms.len() > 1 && heap.get_str(forms[0]).is_some() {
+            idx = 1;
+        }
+        while let Some(&f) = forms.get(idx) {
+            let Some(cid) = f.as_cons() else {
+                break;
+            };
+            let Some(s) = heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if heap.symbols.name(SymbolId(s)) != "DECLARE" {
+                break;
+            }
+            if let Ok(specs) = heap.list_to_vec(heap.conses.cdr(cid)) {
+                for spec in specs {
+                    if let Ok(parts) = heap.list_to_vec(spec)
+                        && let Some(head_s) = parts.first().and_then(|v| v.as_symbol_raw())
+                        && heap.symbols.name(SymbolId(head_s)) == "OPTIMIZE"
+                    {
+                        for &item in &parts[1..] {
+                            if let Some(sr) = item.as_symbol_raw()
+                                && heap.symbols.name(SymbolId(sr)) == "SAFETY"
+                            {
+                                return true;
+                            }
+                            if let Ok(pair) = heap.list_to_vec(item)
+                                && pair.len() == 2
+                                && pair[0]
+                                    .as_symbol_raw()
+                                    .is_some_and(|sr| heap.symbols.name(SymbolId(sr)) == "SAFETY")
+                                && pair[1].as_fixnum() == Some(3)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    fn collect_declared_safety_and_types(&self, forms: &[Value]) -> (Option<bool>, Vec<(SymbolId, Value)>) {
+        let mut safety_3: Option<bool> = None;
+        let mut types = Vec::new();
+        let mut idx = 0;
+        if forms.len() > 1 && self.heap.get_str(forms[0]).is_some() {
+            idx = 1;
+        }
+        while let Some(&f) = forms.get(idx) {
+            let Some(cid) = f.as_cons() else {
+                break;
+            };
+            let Some(s) = self.heap.conses.car(cid).as_symbol_raw() else {
+                break;
+            };
+            if self.heap.symbols.name(SymbolId(s)) != "DECLARE" {
+                break;
+            }
+            if let Ok(specs) = self.heap.list_to_vec(self.heap.conses.cdr(cid)) {
+                for spec in specs {
+                    if let Ok(parts) = self.heap.list_to_vec(spec)
+                        && !parts.is_empty()
+                    {
+                        if let Some(head_s) = parts[0].as_symbol_raw() {
+                            match self.heap.symbols.name(SymbolId(head_s)) {
+                                "OPTIMIZE" => {
+                                    for &item in &parts[1..] {
+                                        if let Some(sr) = item.as_symbol_raw()
+                                            && self.heap.symbols.name(SymbolId(sr)) == "SAFETY"
+                                        {
+                                            safety_3 = Some(true);
+                                        } else if let Ok(pair) = self.heap.list_to_vec(item)
+                                            && pair.len() == 2
+                                            && pair[0].as_symbol_raw().is_some_and(|sr| {
+                                                self.heap.symbols.name(SymbolId(sr)) == "SAFETY"
+                                            })
+                                        {
+                                            safety_3 = Some(pair[1].as_fixnum() == Some(3));
+                                        }
+                                    }
+                                }
+                                "TYPE" if parts.len() >= 3 => {
+                                    let ty = parts[1];
+                                    for &v in &parts[2..] {
+                                        if let Some(vr) = v.as_symbol_raw() {
+                                            types.push((SymbolId(vr), ty));
+                                        }
+                                    }
+                                }
+                                "IGNORE" | "IGNORABLE" | "DYNAMIC-EXTENT" | "SPECIAL"
+                                | "INLINE" | "NOTINLINE" | "FTYPE" | "DECLARATION" => {}
+                                _ => {
+                                    let ty = parts[0];
+                                    for &v in &parts[1..] {
+                                        if let Some(vr) = v.as_symbol_raw() {
+                                            types.push((SymbolId(vr), ty));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let ty = parts[0];
+                            for &v in &parts[1..] {
+                                if let Some(vr) = v.as_symbol_raw() {
+                                    types.push((SymbolId(vr), ty));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        (safety_3, types)
+    }
+
     pub fn eval_body(
         &mut self,
         forms: &[Value],
         env: &mut LexicalEnv,
     ) -> Result<Value, ControlSignal> {
+        let saved_safety_3 = env.safety_3;
+        let (decl_safety, _) = self.collect_declared_safety_and_types(forms);
+        if let Some(s3) = decl_safety {
+            env.safety_3 = s3;
+        }
         let saved_specials_len = env.local_specials.len();
         for sym in self.collect_declared_specials(forms) {
             env.push_local_special(sym, env.vars.len());
@@ -6943,17 +7092,20 @@ impl Vm {
         for &f in &forms[idx..] {
             if self.is_declare_form(f) {
                 env.local_specials.truncate(saved_specials_len);
+                env.safety_3 = saved_safety_3;
                 return Err(self.make_error("PROGRAM-ERROR", "Misplaced DECLARE in body", f));
             }
             match self.eval(f, env) {
                 Ok(val) => last = val,
                 Err(e) => {
                     env.local_specials.truncate(saved_specials_len);
+                    env.safety_3 = saved_safety_3;
                     return Err(e);
                 }
             }
         }
         env.local_specials.truncate(saved_specials_len);
+        env.safety_3 = saved_safety_3;
         Ok(last)
     }
 
@@ -7161,6 +7313,37 @@ impl Vm {
         for sym in &body_specials {
             env.push_local_special(*sym, env.vars.len());
         }
+        let (decl_safety, decl_types) = self.collect_declared_safety_and_types(&args[1..]);
+        let saved_safety_3 = env.safety_3;
+        if let Some(s3) = decl_safety {
+            env.safety_3 = s3;
+        }
+        if env.safety_3 && !decl_types.is_empty() {
+            for &(var_sym, ty) in &decl_types {
+                let val_opt = if env.is_locally_special(var_sym) || self.heap.symbols.get(var_sym).is_special {
+                    Some(self.heap.symbols.get(var_sym).value)
+                } else {
+                    env.lookup_var(var_sym)
+                };
+                if let Some(v) = val_opt
+                    && v != Value::UNBOUND
+                    && !self.check_typep(v, ty)?
+                {
+                    env.vars.truncate(saved_vars_len);
+                    env.local_specials.truncate(saved_specials_len);
+                    env.safety_3 = saved_safety_3;
+                    if let Some(sm) = saved_sm {
+                        env.symbol_macros = sm;
+                    }
+                    self.restore_dynamic_vars(dynamic_restores);
+                    return Err(self.make_error(
+                        "TYPE-ERROR",
+                        &format!("Declared type {} violated for {}", self.heap.prin1(ty), self.heap.symbols.name(var_sym)),
+                        v,
+                    ));
+                }
+            }
+        }
 
         let saved_t0_roots = self.tier0_root_cells.len();
         for (_, rc) in &env.vars[saved_vars_len..] {
@@ -7221,6 +7404,7 @@ impl Vm {
         self.tier0_root_cells.truncate(saved_t0_roots);
         env.vars.truncate(saved_vars_len);
         env.local_specials.truncate(saved_specials_len);
+        env.safety_3 = saved_safety_3;
         if let Some(sm) = saved_sm {
             env.symbol_macros = sm;
         }
@@ -8122,6 +8306,35 @@ impl Vm {
             let lambda_tail = self.heap.cdr(def).unwrap_or(Value::NIL);
             let cval = self.make_macro_closure(Some(sym), lambda_tail, env)?;
             new_env.bind_local_macro(sym, cval);
+        }
+        for &f in &args[1..] {
+            if !self.is_declare_form(f) {
+                break;
+            }
+            if let Some(cid) = f.as_cons()
+                && let Ok(specs) = self.heap.list_to_vec(self.heap.conses.cdr(cid))
+            {
+                for spec in specs {
+                    if let Ok(parts) = self.heap.list_to_vec(spec)
+                        && parts.first().and_then(|v| v.as_symbol_raw()).is_some_and(|sr| {
+                            self.heap.symbols.name(SymbolId(sr)) == "FTYPE"
+                        })
+                        && parts.len() >= 3
+                    {
+                        for &fn_name in &parts[2..] {
+                            if let Some(sr) = fn_name.as_symbol_raw()
+                                && new_env.lookup_local_macro(SymbolId(sr)).is_some()
+                            {
+                                return Err(self.make_error(
+                                    "PROGRAM-ERROR",
+                                    "FTYPE declaration cannot name a MACROLET macro",
+                                    fn_name,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.eval_body(&args[1..], &mut new_env)
     }
@@ -18004,7 +18217,7 @@ impl Vm {
                 ("FORMAT-ARGUMENTS", Value::NIL),
             ],
         );
-        self.register_builtin_class_hierarchy(
+        let se_cid = self.register_builtin_class_hierarchy(
             "SIMPLE-ERROR",
             &[
                 "SIMPLE-CONDITION",
@@ -18013,7 +18226,7 @@ impl Vm {
                 "CONDITION",
             ],
         );
-        self.register_builtin_class_hierarchy(
+        let sw_cid = self.register_builtin_class_hierarchy(
             "SIMPLE-WARNING",
             &["SIMPLE-CONDITION", "WARNING", "CONDITION"],
         );
@@ -18028,7 +18241,7 @@ impl Vm {
                 ("EXPECTED-TYPE", Value::UNBOUND),
             ],
         );
-        self.register_builtin_class_hierarchy(
+        let ste_cid = self.register_builtin_class_hierarchy(
             "SIMPLE-TYPE-ERROR",
             &[
                 "SIMPLE-CONDITION",
@@ -18038,6 +18251,13 @@ impl Vm {
                 "CONDITION",
             ],
         );
+        if let Some(&err_cid) = self.class_by_name.get(&SymbolId(self.heap.symbols.intern_cl("ERROR").as_symbol_raw().unwrap())) {
+            self.class_direct_supers.insert(se_cid, vec![sc_cid, err_cid]);
+        }
+        if let Some(&warn_cid) = self.class_by_name.get(&SymbolId(self.heap.symbols.intern_cl("WARNING").as_symbol_raw().unwrap())) {
+            self.class_direct_supers.insert(sw_cid, vec![sc_cid, warn_cid]);
+        }
+        self.class_direct_supers.insert(ste_cid, vec![sc_cid, te_cid]);
         self.register_builtin_class_hierarchy(
             "INDEX-ERROR",
             &["TYPE-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION"],
@@ -20566,6 +20786,36 @@ impl Vm {
                         }
                     }
                     call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
+                    let (decl_safety, decl_types) = self.collect_declared_safety_and_types(&closure_body);
+                    if let Some(s3) = decl_safety {
+                        call_env.safety_3 = s3;
+                    }
+                    if call_env.safety_3 && !decl_types.is_empty() {
+                        for &(var_sym, ty) in &decl_types {
+                            let val_opt = if call_env.is_locally_special(var_sym)
+                                || self.heap.symbols.get(var_sym).is_special
+                            {
+                                Some(self.heap.symbols.get(var_sym).value)
+                            } else {
+                                call_env.lookup_var(var_sym)
+                            };
+                            if let Some(v) = val_opt
+                                && v != Value::UNBOUND
+                                && !self.check_typep(v, ty)?
+                            {
+                                self.restore_dynamic_vars(dynamic_restores);
+                                return Err(self.make_error(
+                                    "TYPE-ERROR",
+                                    &format!(
+                                        "Declared type {} violated for {}",
+                                        self.heap.prin1(ty),
+                                        self.heap.symbols.name(var_sym)
+                                    ),
+                                    v,
+                                ));
+                            }
+                        }
+                    }
                     return self.exec_closure_body(
                         closure_name,
                         &closure_body,
@@ -20610,6 +20860,36 @@ impl Vm {
                         }
                     }
                     call_env.finalize_binding_specials(saved_specials_len, call_env.vars.len());
+                    let (decl_safety, decl_types) = self.collect_declared_safety_and_types(&closure_body);
+                    if let Some(s3) = decl_safety {
+                        call_env.safety_3 = s3;
+                    }
+                    if call_env.safety_3 && !decl_types.is_empty() {
+                        for &(var_sym, ty) in &decl_types {
+                            let val_opt = if call_env.is_locally_special(var_sym)
+                                || self.heap.symbols.get(var_sym).is_special
+                            {
+                                Some(self.heap.symbols.get(var_sym).value)
+                            } else {
+                                call_env.lookup_var(var_sym)
+                            };
+                            if let Some(v) = val_opt
+                                && v != Value::UNBOUND
+                                && !self.check_typep(v, ty)?
+                            {
+                                self.restore_dynamic_vars(dynamic_restores);
+                                return Err(self.make_error(
+                                    "TYPE-ERROR",
+                                    &format!(
+                                        "Declared type {} violated for {}",
+                                        self.heap.prin1(ty),
+                                        self.heap.symbols.name(var_sym)
+                                    ),
+                                    v,
+                                ));
+                            }
+                        }
+                    }
 
                     let frame_id = self.next_frame_id();
                     let sym_opt = closure_name.or(fn_sym_opt);
