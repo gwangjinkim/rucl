@@ -6917,14 +6917,14 @@ pub(crate) fn compile_arm64(
                 target: t_body,
             } = op
             && t_body as usize == pc + 2
-            && pc + 14 < program.ops.len()
+            && pc + 15 < program.ops.len()
             && branch_target_counts[pc + 1] == 0
             && branch_target_counts[pc + 2] == 1
-            && (3..=10).all(|k| branch_target_counts[pc + k] == 0)
-            && branch_target_counts[pc + 11] == 1
+            && (3..=11).all(|k| branch_target_counts[pc + k] == 0)
             && branch_target_counts[pc + 12] == 1
-            && branch_target_counts[pc + 13] == 0
+            && branch_target_counts[pc + 13] == 1
             && branch_target_counts[pc + 14] == 0
+            && branch_target_counts[pc + 15] == 0
             && let JitOp::Jump(end_pc) = program.ops[pc + 1]
             && let JitOp::GetLocal(vec_slot) = program.ops[pc + 2]
             && matches!(program.ops[pc + 3], JitOp::GetLocal(i2) if i2 == idx_slot)
@@ -6932,22 +6932,23 @@ pub(crate) fn compile_arm64(
             && let JitOp::Const(target_val) = program.ops[pc + 5]
             && target_val.as_fixnum().is_some()
             && matches!(program.ops[pc + 6], JitOp::Cmp2(JitCmp::NumEq))
-            && matches!(program.ops[pc + 7], JitOp::JumpIfNil(t) if t as usize == pc + 11)
+            && matches!(program.ops[pc + 7], JitOp::JumpIfNil(t) if t as usize == pc + 12)
             && let JitOp::AddLocalConst {
                 slot: cnt_slot,
                 imm: inc_val,
             } = program.ops[pc + 8]
             && inc_val == Value::from_fixnum(1)
             && matches!(program.ops[pc + 9], JitOp::SetLocal(c2) if c2 == cnt_slot)
-            && matches!(program.ops[pc + 10], JitOp::Jump(t) if t as usize == pc + 12)
-            && matches!(program.ops[pc + 11], JitOp::Nil)
-            && matches!(program.ops[pc + 12], JitOp::Pop)
+            && matches!(program.ops[pc + 10], JitOp::ClearMV)
+            && matches!(program.ops[pc + 11], JitOp::Jump(t) if t as usize == pc + 13)
+            && matches!(program.ops[pc + 12], JitOp::Nil)
+            && matches!(program.ops[pc + 13], JitOp::Pop)
             && matches!(
-                program.ops[pc + 13],
+                program.ops[pc + 14],
                 JitOp::AddConstAssignLocal { dst: i3, imm }
                     if i3 == idx_slot && imm == Value::from_fixnum(1)
             )
-            && matches!(program.ops[pc + 14], JitOp::Jump(t) if t as usize == pc)
+            && matches!(program.ops[pc + 15], JitOp::Jump(t) if t as usize == pc)
             && cnt_slot != idx_slot
             && cnt_slot != vec_slot
             && cnt_slot != lim_slot
@@ -6968,7 +6969,7 @@ pub(crate) fn compile_arm64(
                 target: t_body,
             } = op
             && t_body as usize == pc + 2
-            && pc + 21 < program.ops.len()
+            && pc + 22 < program.ops.len()
             && branch_target_counts[pc + 1] == 0
             && branch_target_counts[pc + 2] == 1
             && (3..=8).all(|k| branch_target_counts[pc + k] == 0)
@@ -6976,7 +6977,7 @@ pub(crate) fn compile_arm64(
             && branch_target_counts[pc + 10] == 0
             && branch_target_counts[pc + 11] == 0
             && branch_target_counts[pc + 12] == 1
-            && (13..=21).all(|k| branch_target_counts[pc + k] == 0)
+            && (13..=22).all(|k| branch_target_counts[pc + k] == 0)
             && let JitOp::Jump(end_pc) = program.ops[pc + 1]
             && matches!(program.ops[pc + 2], JitOp::GetLocal(i2) if i2 == idx_slot)
             && matches!(program.ops[pc + 3], JitOp::Const(v) if v == Value::from_fixnum(1))
@@ -7000,14 +7001,15 @@ pub(crate) fn compile_arm64(
             && matches!(program.ops[pc + 15], JitOp::Add2)
             && matches!(program.ops[pc + 16], JitOp::Add2)
             && matches!(program.ops[pc + 17], JitOp::SetLocal(a2) if a2 == acc_slot)
-            && matches!(program.ops[pc + 18], JitOp::TrimLocals(_))
-            && matches!(program.ops[pc + 19], JitOp::Pop)
+            && matches!(program.ops[pc + 18], JitOp::ClearMV)
+            && matches!(program.ops[pc + 19], JitOp::TrimLocals(_))
+            && matches!(program.ops[pc + 20], JitOp::Pop)
             && matches!(
-                program.ops[pc + 20],
+                program.ops[pc + 21],
                 JitOp::AddConstAssignLocal { dst: i3, imm }
                     if i3 == idx_slot && imm == Value::from_fixnum(1)
             )
-            && matches!(program.ops[pc + 21], JitOp::Jump(t) if t as usize == pc)
+            && matches!(program.ops[pc + 22], JitOp::Jump(t) if t as usize == pc)
             && let end_f64 = active_f64.get(end_pc as usize).copied().unwrap_or(0)
             && let end_d = depth_mask(layout.depths.get(end_pc as usize).copied().flatten())
             && (end_f64 & (1_u64 << acc_slot)) != 0
