@@ -1,6 +1,6 @@
 # RUCL v1.0 World Launch Acceptance Scorecard (`docs/launch-scorecard.md`)
 
-**Date:** 2026-11-30  
+**Date:** 2026-12-18  
 **Hardware / Reference Oracle:** Apple Silicon ARM64 (`macOS`) vs **SBCL 2.6.9**  
 **Workspace Policy:** Safe Rust (`#![forbid(unsafe_code)]` outside isolated `rucl-jit` executable pages), 0 Clippy warnings, zero external crates added beyond the workspace baseline (`Cargo.lock`).
 

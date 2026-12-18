@@ -37,7 +37,7 @@ jobs:
           PKG="rucl-${TAG}-${{ matrix.target }}"
           mkdir -p "$PKG"
           cp "target/${{ matrix.target }}/release/rucl" "$PKG/rucl"
-          cp README.md docs/launch-scorecard.md "$PKG/"
+          cp README.md LICENSE-MIT LICENSE-APACHE docs/launch-scorecard.md "$PKG/"
           tar -czf "${PKG}.tar.gz" "$PKG"
           shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4

@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["RUCL Contributors"]
+repository = "https://github.com/rucl-lisp/rucl"
+homepage = "https://github.com/rucl-lisp/rucl"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
