@@ -86,12 +86,12 @@ cargo build --release -p rucl-cli
 
 | Workload | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `ASDF` cold compile+load (5 libs, fresh FASL cache) | **7.1–40.5 ms** | 134.5–1794.6 ms | **18.9x–47.7x faster** |
-| `FLEXI-UTF8-5K` (`flexi-streams` UTF-8 round-trip) | **1.05 ms** | 11.35 ms | **10.84x faster** |
-| `JSON-PARSE-2K` (nested parser + `equal` hash tables) | **3.02 ms** | 3.14 ms | **1.04x faster** |
-| `ALEXANDRIA-CSV-5K` (`alexandria` + `split-sequence`) | 4.15 ms | **3.04 ms** | *1.37x slower* |
-| `PPCRE-LOGS-10K` (`cl-ppcre` regex log pipeline) | 50.86 ms | **14.52 ms** | *3.50x slower* |
-| **Geometric Mean (all 4 real-world workloads)** | — | — | **`1.24x` faster than SBCL 2.6.9** |
+| `ASDF` cold compile+load (5 libs, fresh FASL cache) | **6.9–40.5 ms** | 135.9–1783.9 ms | **19.7x–46.2x faster** |
+| `FLEXI-UTF8-5K` (`flexi-streams` UTF-8 round-trip) | **1.09 ms** | 11.32 ms | **10.41x faster** |
+| `JSON-PARSE-2K` (nested parser + `equal` hash tables) | **2.94 ms** | 3.13 ms | **1.06x faster** |
+| `ALEXANDRIA-CSV-5K` (`alexandria` + `split-sequence`) | 4.49 ms | **3.06 ms** | *1.47x slower* |
+| `PPCRE-LOGS-10K` (`cl-ppcre` regex log pipeline) | 48.59 ms | **14.50 ms** | *3.35x slower* |
+| **Geometric Mean (all 4 real-world workloads)** | — | — | **`1.23x` faster than SBCL 2.6.9** |
 
 **Known Boundaries (where SBCL is still ahead):**
 - Allocation-heavy long-running loops/functions do not yet trigger automatic in-loop nursery GC safepoints (GC currently runs at top-level `eval_depth == 0` boundaries).

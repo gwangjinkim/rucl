@@ -1044,20 +1044,16 @@ impl Heap {
     }
 
     /// Slice a string `Value` by character indices `[char_start..char_end]` in a single lookup,
-    /// returning a fresh mutable string.
+    /// returning a fresh mutable string with zero intermediate buffer copy or UTF-8 re-validation.
     pub fn alloc_subseq_str(
         &mut self,
         val: Value,
         char_start: usize,
         char_end: Option<usize>,
     ) -> Option<Value> {
-        let mut tmp = [0u8; 128];
-        enum SubResult {
-            Pooled(usize),
-            Heap(String),
-        }
-        let res = self.with_str(val, |s| {
-            let (b_start, b_end) = if s.is_ascii() {
+        #[inline]
+        fn slice_bounds(s: &str, char_start: usize, char_end: Option<usize>) -> (usize, usize) {
+            if s.is_ascii() {
                 let st = char_start.min(s.len());
                 let en = char_end.unwrap_or(s.len()).min(s.len()).max(st);
                 (st, en)
@@ -1074,22 +1070,39 @@ impl Heap {
                     }
                 }
                 (st, en.max(st))
-            };
-            let len = b_end - b_start;
-            if len <= 128 {
-                tmp[..len].copy_from_slice(&s.as_bytes()[b_start..b_end]);
-                SubResult::Pooled(len)
+            }
+        }
+
+        let mut buf = self.vectors.string_pool.pop().unwrap_or_default();
+        let ok = if let Some((1, idx)) = val.as_vector() {
+            match self.vectors.items.get(idx as usize) {
+                Some(SpecializedVector::String(s)) => {
+                    let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                    buf.push_str(&s[b_start..b_end]);
+                    true
+                }
+                _ => false,
+            }
+        } else if let Some((bytes, len)) = val.as_short_str_bytes() {
+            if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
+                let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                buf.push_str(&s[b_start..b_end]);
+                true
             } else {
-                SubResult::Heap(s[b_start..b_end].to_string())
+                false
             }
-        })?;
-        match res {
-            SubResult::Pooled(len) => {
-                let sub = std::str::from_utf8(&tmp[..len]).ok()?;
-                let idx = self.vectors.alloc_pooled_str(sub);
-                Some(Value::from_vector(1, idx))
+        } else {
+            false
+        };
+        if ok {
+            let idx = self.vectors.alloc(SpecializedVector::String(buf));
+            Some(Value::from_vector(1, idx))
+        } else {
+            if self.vectors.string_pool.len() < 4096 {
+                buf.clear();
+                self.vectors.string_pool.push(buf);
             }
-            SubResult::Heap(owned) => Some(self.alloc_mutable_string(owned)),
+            None
         }
     }
 
