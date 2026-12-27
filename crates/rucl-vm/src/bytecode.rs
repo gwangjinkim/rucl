@@ -17240,6 +17240,28 @@ mod tests {
     }
 
     #[test]
+    fn fast_seq_fill_specialized_vectors_and_strings() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(let ((gv (make-array 5 :initial-element 0))
+                       (u8v (make-array 5 :element-type '(unsigned-byte 8) :initial-element 1))
+                       (fv (make-array 4 :element-type 'double-float :initial-element 0.0d0))
+                       (s (copy-seq \"abcdefg\")))
+                   (fill gv 9 :start 1 :end 4)
+                   (fill u8v 7 :start 2 :end 5)
+                   (fill fv 2.5d0 :start 1 :end 3)
+                   (fill s #\\X :start 2 :end 5)
+                   (list (aref gv 0) (aref gv 2) (aref gv 4)
+                         (aref u8v 1) (aref u8v 4)
+                         (aref fv 0) (aref fv 2)
+                         s))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(0 9 0 1 7 0.0 2.5 \"abXXXfg\")");
+    }
+
+    #[test]
     fn ignored_pure_subseq_bindings_eliminated() {
         let mut vm = Vm::new();
         let res = vm

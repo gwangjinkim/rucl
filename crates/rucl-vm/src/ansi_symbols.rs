@@ -9914,6 +9914,74 @@ impl Vm {
             }
             return Ok(seq);
         }
+        // Native Rust vectorized `slice::fill` fast path for simple vectors without metadata
+        // (avoids per-element tag checks, bounds checks, and `vector_meta` HashMap lookups).
+        if let Some((sub, idx)) = seq.as_vector()
+            && !self.heap.vector_meta.contains_key(&idx)
+        {
+            let f_opt = if matches!(
+                self.heap.vectors[idx as usize],
+                rucl_core::SpecializedVector::F64(_)
+            ) {
+                self.num_to_f64(item).ok()
+            } else {
+                None
+            };
+            let handled = match &mut self.heap.vectors[idx as usize] {
+                rucl_core::SpecializedVector::General(v) if sub == 0 => {
+                    v[start..end].fill(item);
+                    true
+                }
+                rucl_core::SpecializedVector::U8(v) => {
+                    if let Some(n) = item.as_fixnum()
+                        && (sub == 5 && (0..=1).contains(&n) || sub != 5 && (0..=255).contains(&n))
+                    {
+                        v[start..end].fill(n as u8);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                rucl_core::SpecializedVector::I32(v) => {
+                    if let Some(n) = item.as_fixnum()
+                        && let Ok(i) = i32::try_from(n)
+                    {
+                        v[start..end].fill(i);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                rucl_core::SpecializedVector::F64(v) => {
+                    if let Some(f) = f_opt {
+                        v[start..end].fill(f);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                rucl_core::SpecializedVector::String(s)
+                    if sub == 1 && s.is_ascii() =>
+                {
+                    if let Some(ch) = item.as_char()
+                        && ch.is_ascii()
+                    {
+                        let mut bytes = std::mem::take(s).into_bytes();
+                        bytes[start..end].fill(ch as u8);
+                        // SAFETY: Verified both original string and replacement byte are ASCII (< 0x80).
+                        *s = String::from_utf8(bytes).expect("ASCII fill stays valid UTF-8");
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if handled {
+                self.heap.vectors.mark_dirty(idx);
+                return Ok(seq);
+            }
+        }
         for i in start..end {
             self.write_array_elem(seq, i, item, seq)?;
         }
