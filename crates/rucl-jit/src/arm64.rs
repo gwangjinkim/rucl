@@ -8788,6 +8788,19 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::ldr_w_uimm(10, 11, 16)); // w10 = arity_packed
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+                // Fast exact fixed-arity check: compare w10 directly against `(argc | (argc << 16))`.
+                // Independent movz/movk dual-issue with the loads above; cuts 7 instr / 2 branches -> 3-4 instr / 1 branch.
+                if argc == 0 {
+                    asm.emit(enc::cmp_w_imm12(10, 0));
+                } else {
+                    let a = u16::from(argc);
+                    asm.emit(enc::movz(11, a, 0));
+                    asm.emit(enc::movk(11, a, 1));
+                    asm.emit(enc::cmp_w_reg(10, 11));
+                }
+                let br_arity_ok = asm.here();
+                asm.emit(0);
+                // Variadic fallback range check (only executed when min_arity != max_arity).
                 asm.emit(enc::and_imm_0xffff(14, 10)); // min_arity
                 asm.emit(enc::lsr_imm(10, 10, 16)); // max_arity
                 asm.emit(enc::movz(11, u16::from(argc), 0));
@@ -8795,21 +8808,21 @@ pub(crate) fn compile_arm64(
                 asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::cmp_w_reg(11, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hi), BranchTarget::Cold(miss_cold));
+                let lbl_arity_ok = asm.here();
+                asm.code[br_arity_ok] =
+                    enc::b_cond_off(Cond::Eq, (lbl_arity_ok - br_arity_ok) as i32);
 
-                // Save caller's (cur_closure_idx, cur_upvals_ptr) in `[sp, #host_out_off..+16]`.
-                // `cur_upvals_len` is no longer read after `emit_upval_cell_addr` invariant elision.
+                // Save caller's (cur_closure_idx, cur_upvals_ptr) with a single paired STP.
                 asm.emit(enc::ldr_w_uimm(10, 28, 80));
                 asm.emit(enc::ldr_uimm(14, 28, 192));
-                asm.emit(enc::str_w_uimm(10, 31, asm.host_out_off));
-                asm.emit(enc::str_uimm(14, 31, asm.host_out_off + 8));
+                asm.emit(enc::stp_base(10, 14, 31, asm.host_out_off));
 
                 // Install callee's (cur_closure_idx, cur_upvals_ptr).
                 asm.emit(enc::str_w_uimm(9, 28, 80));
                 asm.emit(enc::str_uimm(13, 28, 192));
                 asm.emit_indirect_call_args_and_blr(arg_base, argc);
-                // Unconditionally restore caller's closure context before normal return, deopt, or error unwind.
-                asm.emit(enc::ldr_w_uimm(10, 31, asm.host_out_off));
-                asm.emit(enc::ldr_uimm(14, 31, asm.host_out_off + 8));
+                // Unconditionally restore caller's closure context with a single paired LDP.
+                asm.emit(enc::ldp_base(10, 14, 31, asm.host_out_off));
                 asm.emit(enc::str_w_uimm(10, 28, 80));
                 asm.emit(enc::str_uimm(14, 28, 192));
 
