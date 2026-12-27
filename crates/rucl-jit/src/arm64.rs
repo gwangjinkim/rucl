@@ -1760,17 +1760,17 @@ impl Arm64Assembler {
     }
 
     fn emit_upval_cell_addr(&mut self, up_idx: u16, fallback_target: BranchTarget) {
+        // Dual-issue cur_upvals_len and cur_upvals_ptr loads (adjacent in JitRuntimeCtx).
         self.emit(enc::ldr_w_uimm(11, 28, 200)); // cur_upvals_len
+        self.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
         if up_idx < 1024 {
             self.emit(enc::cmp_w_imm12(11, up_idx));
             self.emit_branch(BranchKind::Cond(Cond::Ls), fallback_target);
-            self.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
             self.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
         } else {
             self.emit(enc::movz(10, up_idx, 0));
             self.emit(enc::cmp_w_reg(10, 11));
             self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-            self.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
             self.emit(enc::add_lsl(13, 13, 10, 2));
             self.emit(enc::ldr_w_uimm(10, 13, 0)); // x10 = cell_id
         }
@@ -8828,11 +8828,11 @@ pub(crate) fn compile_arm64(
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
                 // Single-cache-line flat JitClosureDesc lookup (SBCL-style):
-                // Replaces 6 dependent table loads & 4 bounds checks with 1 bounds check + 2 LDP loads.
+                // Dual-issue closure_descs_len and closure_descs_ptr (adjacent in JitRuntimeCtx).
                 asm.emit(enc::ldr_w_uimm(10, 28, 320)); // closure_descs_len
+                asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
                 asm.emit(enc::cmp_w_reg(9, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
-                asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
                 asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
                 asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
                 asm.emit(enc::ldp_w_base(10, 12, 11, 16)); // w10 = arity_packed, w12 = upvals_len
