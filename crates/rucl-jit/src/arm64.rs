@@ -5324,6 +5324,7 @@ impl Arm64Assembler {
             | JitOp::Jump(_)
             | JitOp::GetGlobal(_)
             | JitOp::GetUpval(_)
+            | JitOp::GetFlatUpval(_)
             | JitOp::AddConstUpval { .. }
             | JitOp::ClearMV
             | JitOp::UnbindDynamic(_)
@@ -5672,7 +5673,8 @@ fn compute_slot_allocation(
             | JitOp::True
             | JitOp::Const(_)
             | JitOp::GetCellLocal(_)
-            | JitOp::GetUpval(_) => add_w(d, w),
+            | JitOp::GetUpval(_)
+            | JitOp::GetFlatUpval(_) => add_w(d, w),
             JitOp::Dup => {
                 add_w(d - 1, w);
                 add_w(d, w);
@@ -5857,6 +5859,7 @@ fn compute_slot_allocation(
             | JitOp::True
             | JitOp::Const(_)
             | JitOp::GetUpval(_)
+            | JitOp::GetFlatUpval(_)
             | JitOp::GetGlobal(_)
             | JitOp::AddConstUpval { .. } => {
                 set_bit(&mut defs, pc, d);
@@ -9553,6 +9556,19 @@ pub(crate) fn compile_arm64(
                 }
                 let rd = asm.dst_reg(d, 14);
                 asm.emit(enc::ldr_x_reg_lsl3(rd, 12, 10));
+                asm.finish_slot_write(d, rd);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::GetFlatUpval(up_idx) => {
+                // Step A1 flat inline immutable capture: 2 instructions, 1 load, 0 indirection.
+                asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr (as *const Value)
+                let rd = asm.dst_reg(d, 14);
+                if up_idx < 1024 {
+                    asm.emit(enc::ldr_uimm(rd, 13, up_idx * 8));
+                } else {
+                    asm.emit(enc::movz(10, up_idx, 0));
+                    asm.emit(enc::ldr_x_reg_lsl3(rd, 13, 10));
+                }
                 asm.finish_slot_write(d, rd);
                 asm.clear_mv_if_needed();
             }

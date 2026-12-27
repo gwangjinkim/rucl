@@ -1363,6 +1363,10 @@ pub struct Vm {
     pub(crate) jit_closure_upval_meta: Vec<u64>,
     /// Concatenated `Closure::upval_cells` indices exposed to native ARM64 `GetUpval`/`SetUpval`.
     pub(crate) jit_closure_upval_data: Vec<u32>,
+    /// Per-closure offset into `jit_closure_flat_data` (`u32::MAX` = non-flat).
+    pub(crate) jit_closure_flat_offs: Vec<u32>,
+    /// Inline immutable captured `Value`s for `flat_upvals` closures (Step A1).
+    pub(crate) jit_closure_flat_data: Vec<Value>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -1648,6 +1652,8 @@ impl Vm {
             jit_closure_descs_dirty: true,
             jit_closure_upval_meta: Vec::new(),
             jit_closure_upval_data: Vec::new(),
+            jit_closure_flat_offs: Vec::new(),
+            jit_closure_flat_data: Vec::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),

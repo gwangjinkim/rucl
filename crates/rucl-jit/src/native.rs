@@ -542,6 +542,7 @@ pub enum JitOp {
     GetCellLocal(u16),
     SetCellLocal(u16),
     GetUpval(u16),
+    GetFlatUpval(u16),
     SetUpval(u16),
     AddConstUpval {
         up_idx: u16,
@@ -683,6 +684,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::GetLocal(_)
         | JitOp::GetCellLocal(_)
         | JitOp::GetUpval(_)
+        | JitOp::GetFlatUpval(_)
         | JitOp::AddConstUpval { .. }
         | JitOp::GetGlobal(_)
         | JitOp::AddLocalLocal { .. }
@@ -882,6 +884,7 @@ fn run_forward_masks(
             JitOp::Nil
             | JitOp::GetCellLocal(_)
             | JitOp::GetUpval(_)
+            | JitOp::GetFlatUpval(_)
             | JitOp::AddConstUpval { .. }
             | JitOp::GetGlobal(_) => {
                 st.clear_slot(d);
@@ -1489,6 +1492,7 @@ pub fn verify_layout_with_declared(
             | JitOp::GetLocal(_)
             | JitOp::GetCellLocal(_)
             | JitOp::GetUpval(_)
+            | JitOp::GetFlatUpval(_)
             | JitOp::AddConstUpval { .. }
             | JitOp::GetGlobal(_) => {
                 if matches!(op, JitOp::Dup) && d == 0 {

@@ -464,6 +464,8 @@ pub struct BytecodeChunk {
     pub jit_uses_floats: bool,
     /// True if chunk or any child closure directly references `CALL-NEXT-METHOD` / `NEXT-METHOD-P`.
     pub uses_cnm: bool,
+    /// True if every upvalue read in this chunk is provably immutable (Step A1 flat inline captures).
+    pub flat_upvals: bool,
     /// Compile-time static type errors detected in `(the ...)` or `(declare (type ...))`.
     #[allow(clippy::box_collection)]
     pub static_type_errors: Option<Box<Vec<String>>>,
@@ -2143,6 +2145,104 @@ fn plan_local_fn_inlining(
 }
 
 /// Unbox local slots that are never captured as `LocalCell(slot)` in any emitted `closure_protos`.
+fn chunk_mutated_upval_mask(chunks: &[BytecodeChunk], bc_idx: usize) -> (u64, bool) {
+    let chunk = &chunks[bc_idx];
+    let mut mask = 0_u64;
+    let mut any_ge64 = false;
+    for &op in &chunk.code {
+        if let Op::SetUpval(u) = op {
+            if u < 64 {
+                mask |= 1_u64 << u;
+            } else {
+                any_ge64 = true;
+            }
+        }
+    }
+    for proto in &chunk.closure_protos {
+        let (cmask, cany) = chunk_mutated_upval_mask(chunks, proto.bc_idx as usize);
+        if cmask == 0 && !cany {
+            continue;
+        }
+        for (cu, &cap) in proto.captures.iter().enumerate() {
+            let child_mut = cany || (cu < 64 && (cmask & (1_u64 << cu)) != 0);
+            if child_mut && let CaptureSrc::OuterUpval(pu) = cap {
+                if pu < 64 {
+                    mask |= 1_u64 << pu;
+                } else {
+                    any_ge64 = true;
+                }
+            }
+        }
+    }
+    (mask, any_ge64)
+}
+
+fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usize) {
+    let mut mut_locals = std::collections::HashSet::<u16>::new();
+    let mut mut_up_mask = 0_u64;
+    let mut mut_up_any = false;
+    for &op in &chunks[bc_idx].code {
+        match op {
+            Op::SetCellLocal(s) => {
+                mut_locals.insert(s);
+            }
+            Op::SetUpval(u) => {
+                if u < 64 {
+                    mut_up_mask |= 1_u64 << u;
+                } else {
+                    mut_up_any = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let protos = chunks[bc_idx].closure_protos.clone();
+    // Propagate child mutations into parent's mutated locals / upvals first.
+    for proto in &protos {
+        let (cmask, cany) = chunk_mutated_upval_mask(chunks, proto.bc_idx as usize);
+        if cmask == 0 && !cany {
+            continue;
+        }
+        for (cu, &cap) in proto.captures.iter().enumerate() {
+            let child_mut = cany || (cu < 64 && (cmask & (1_u64 << cu)) != 0);
+            if !child_mut {
+                continue;
+            }
+            match cap {
+                CaptureSrc::LocalCell(s) => {
+                    mut_locals.insert(s);
+                }
+                CaptureSrc::OuterUpval(pu) => {
+                    if pu < 64 {
+                        mut_up_mask |= 1_u64 << pu;
+                    } else {
+                        mut_up_any = true;
+                    }
+                }
+            }
+        }
+    }
+    let parent_is_flat = chunks[bc_idx].flat_upvals;
+    for proto in &protos {
+        let child_bc = proto.bc_idx as usize;
+        let (cmask, cany) = chunk_mutated_upval_mask(chunks, child_bc);
+        let child_mutates_any = cmask != 0 || cany;
+        let captures_all_immutable = !child_mutates_any
+            && !proto.captures.is_empty()
+            && proto.captures.iter().all(|cap| match *cap {
+                CaptureSrc::LocalCell(s) => !mut_locals.contains(&s),
+                CaptureSrc::OuterUpval(pu) => {
+                    parent_is_flat || (!mut_up_any && pu < 64 && (mut_up_mask & (1_u64 << pu)) == 0)
+                }
+            });
+        // Only mark true if not yet JIT-compiled; never flip a chunk that might have mutable callers.
+        if captures_all_immutable && chunks[child_bc].jit_code.is_none() {
+            chunks[child_bc].flat_upvals = true;
+        }
+        compute_flat_upvals_tree(chunks, child_bc);
+    }
+}
+
 fn unbox_unreferenced_local_cells(chunk: &mut BytecodeChunk) {
     let has_any_box = chunk.code.iter().any(|op| matches!(op, Op::BoxLocal(_)));
     if !has_any_box {
@@ -2859,6 +2959,9 @@ impl Vm {
             self.last_opt_notes.clone_from(&fn_chunk.opt_notes);
         }
         self.bytecode_chunks.push(fn_chunk);
+        if is_top_level_scope {
+            compute_flat_upvals_tree(&mut self.bytecode_chunks, bc_idx as usize);
+        }
         Ok(CompiledLambda {
             bc_idx,
             captures: fn_scope.capture_sources,
@@ -9792,6 +9895,52 @@ impl Vm {
                         &self.jit_closure_upval_data,
                     );
                 }
+                if self.jit_closure_flat_offs.len() == c_idx as usize {
+                    let is_flat = self
+                        .bytecode_chunks
+                        .get(proto_bc_idx as usize)
+                        .is_some_and(|ch| ch.flat_upvals);
+                    if is_flat && upval_len > 0 {
+                        let old_ptr = self.jit_closure_flat_data.as_ptr();
+                        let flat_off = self.jit_closure_flat_data.len() as u32;
+                        for &cid in &self.closures[c_idx as usize].upval_cells {
+                            let v = if !self.env_cell_bridges.is_empty()
+                                && let Some(rc) = self.env_cell_bridges.get(&cid)
+                            {
+                                *rc.borrow()
+                            } else {
+                                self.lexical_cells[cid as usize]
+                            };
+                            self.jit_closure_flat_data.push(v);
+                        }
+                        self.jit_closure_flat_offs.push(flat_off);
+                        if self.jit_closure_flat_data.as_ptr() != old_ptr {
+                            self.jit_closure_descs_dirty = true;
+                            let n = self.jit_closure_descs.len();
+                            for j in 0..n {
+                                if let Some(&fo) = self.jit_closure_flat_offs.get(j)
+                                    && fo != u32::MAX
+                                {
+                                    self.jit_closure_descs[j].upvals_ptr = self
+                                        .jit_closure_flat_data[fo as usize..]
+                                        .as_ptr()
+                                        .cast::<u32>();
+                                }
+                            }
+                            ctx.set_closure_descs(&self.jit_closure_descs);
+        let cur_c = ctx.cur_closure_idx as usize;
+        if cur_c < self.jit_closure_descs.len() {
+            ctx.cur_upvals_ptr = self.jit_closure_descs[cur_c].upvals_ptr;
+        }
+                            let active_c = ctx.cur_closure_idx as usize;
+                            if active_c < self.jit_closure_descs.len() {
+                                ctx.cur_upvals_ptr = self.jit_closure_descs[active_c].upvals_ptr;
+                            }
+                        }
+                    } else {
+                        self.jit_closure_flat_offs.push(u32::MAX);
+                    }
+                }
                 Ok(Value::from_function(0, c_idx))
             }
             host_op::BOX_LOCAL => {
@@ -10692,6 +10841,32 @@ impl Vm {
             }
             self.jit_closure_descs_dirty = true;
         }
+        if self.jit_closure_flat_offs.len() < self.closures.len() {
+            let start = self.jit_closure_flat_offs.len();
+            for c in &self.closures[start..] {
+                let is_flat = c
+                    .compiled_bc
+                    .and_then(|bc| self.bytecode_chunks.get(bc as usize))
+                    .is_some_and(|ch| ch.flat_upvals);
+                if is_flat && !c.upval_cells.is_empty() {
+                    let flat_off = self.jit_closure_flat_data.len() as u32;
+                    for &cid in &c.upval_cells {
+                        let v = if !self.env_cell_bridges.is_empty()
+                            && let Some(rc) = self.env_cell_bridges.get(&cid)
+                        {
+                            *rc.borrow()
+                        } else {
+                            self.lexical_cells[cid as usize]
+                        };
+                        self.jit_closure_flat_data.push(v);
+                    }
+                    self.jit_closure_flat_offs.push(flat_off);
+                } else {
+                    self.jit_closure_flat_offs.push(u32::MAX);
+                }
+            }
+            self.jit_closure_descs_dirty = true;
+        }
         ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
         if self.jit_closure_descs_dirty || self.jit_closure_descs.len() != self.jit_closure_bcs.len()
         {
@@ -10709,7 +10884,21 @@ impl Vm {
                     (0, 0)
                 };
                 let (upvals_ptr, upvals_len) =
-                    if let Some(&meta) = self.jit_closure_upval_meta.get(i) {
+                    if let Some(&flat_off) = self.jit_closure_flat_offs.get(i)
+                        && flat_off != u32::MAX
+                        && let Some(&meta) = self.jit_closure_upval_meta.get(i)
+                    {
+                        let len = (meta & 0xFFFF_FFFF) as u32;
+                        let off = flat_off as usize;
+                        if len > 0 && off + (len as usize) <= self.jit_closure_flat_data.len() {
+                            (
+                                self.jit_closure_flat_data[off..].as_ptr().cast::<u32>(),
+                                len,
+                            )
+                        } else {
+                            (std::ptr::null(), 0)
+                        }
+                    } else if let Some(&meta) = self.jit_closure_upval_meta.get(i) {
                         let len = (meta & 0xFFFF_FFFF) as u32;
                         let off = (meta >> 32) as usize;
                         if len > 0 && off + (len as usize) <= self.jit_closure_upval_data.len() {
@@ -10731,6 +10920,10 @@ impl Vm {
             self.jit_closure_descs_dirty = false;
         }
         ctx.set_closure_descs(&self.jit_closure_descs);
+        let cur_c = ctx.cur_closure_idx as usize;
+        if cur_c < self.jit_closure_descs.len() {
+            ctx.cur_upvals_ptr = self.jit_closure_descs[cur_c].upvals_ptr;
+        }
         if self.in_jit_depth == 0 {
             self.sync_bridges_to_cells();
         }
@@ -15601,6 +15794,8 @@ impl crate::Vm {
                     {
                         out_ops.push(JitOp::AddConstUpval { up_idx: u, imm });
                         skip_bc = 3;
+                    } else if chunk.flat_upvals {
+                        out_ops.push(JitOp::GetFlatUpval(u));
                     } else {
                         out_ops.push(JitOp::GetUpval(u));
                     }
