@@ -10642,7 +10642,15 @@ impl JitHost for Vm {
             if let Some(fill_val) = fill {
                 let val = self.heap.alloc_vector_filled(n as usize, fill_val);
                 let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
-                if self.jit_vec_descs.len() != items.len()
+                if self.jit_vec_descs.len() + 1 == items.len()
+                    && self.jit_vec_fps.len() == self.jit_vec_descs.len()
+                    && dirty.is_empty()
+                {
+                    let idx = self.jit_vec_descs.len();
+                    self.jit_vec_fps.push(-1);
+                    self.jit_vec_descs
+                        .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx]));
+                } else if self.jit_vec_descs.len() != items.len()
                     || self.jit_vec_fps.len() != items.len()
                     || !dirty.is_empty()
                 {
@@ -10731,6 +10739,60 @@ impl JitHost for Vm {
                     ctx.mv_val1 = Value::from_fixnum(end_pos as i64).0;
                     return Some(Value::from_fixnum(val));
                 }
+            }
+        }
+        // Ultra-fast path for `(make-hash-table)` and `(make-hash-table :test #'eq|eql|equal|equalp)`:
+        // skips cons/float/vec/dyn/mv sync, builtin dispatch, and RefreshKind::Full.
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.make_hash_table_builtin_idx
+            && (args.is_empty() || args.len() == 2)
+        {
+            let test = if args.is_empty() {
+                Some(rucl_core::HashTest::Eql)
+            } else if let Some(kw) = args[0].as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(kw)).eq_ignore_ascii_case("TEST")
+            {
+                let t_val = args[1];
+                let test_name = if let Some(s) = t_val.as_symbol_raw() {
+                    Some(self.heap.symbols.name(SymbolId(s)))
+                } else if let Some((1, bi)) = t_val.as_function() {
+                    self.builtins.get(bi as usize).map(|(n, _)| *n)
+                } else {
+                    None
+                };
+                test_name.and_then(|name| {
+                    if name.eq_ignore_ascii_case("EQ") {
+                        Some(rucl_core::HashTest::Eq)
+                    } else if name.eq_ignore_ascii_case("EQL") {
+                        Some(rucl_core::HashTest::Eql)
+                    } else if name.eq_ignore_ascii_case("EQUAL") {
+                        Some(rucl_core::HashTest::Equal)
+                    } else if name.eq_ignore_ascii_case("EQUALP") {
+                        Some(rucl_core::HashTest::Equalp)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(test) = test {
+                if ctx.ht_dirty != 0 {
+                    self.sync_ht_dirty(ctx);
+                }
+                let val = self.heap.alloc_hash_table_with(test, 0);
+                if self.jit_ht_descs.len() != self.heap.hash_tables.len()
+                    || !self.heap.hash_table_dirty.is_empty()
+                {
+                    rucl_jit::fill_ht_descs(
+                        &mut self.jit_ht_descs,
+                        &mut self.heap.hash_tables,
+                        &mut self.heap.hash_table_dirty,
+                    );
+                }
+                ctx.set_ht_descs(&mut self.jit_ht_descs);
+                ctx.mv_active = 0;
+                return Some(val);
             }
         }
         {

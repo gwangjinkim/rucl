@@ -1425,6 +1425,7 @@ pub struct Vm {
     /// Builtin index of `SB-EXT:GC` so Tier-1 VM and Tier-0 eval root live stacks/envs on GC.
     pub(crate) gc_builtin_idx: u32,
     pub(crate) make_array_builtin_idx: u32,
+    pub(crate) make_hash_table_builtin_idx: u32,
     pub(crate) equalp_builtin_idx: u32,
     pub(crate) maphash_collect_keys_idx: u32,
     pub(crate) maphash_collect_vals_idx: u32,
@@ -1689,6 +1690,7 @@ impl Vm {
             finalizers: Vec::new(),
             gc_builtin_idx: u32::MAX,
             make_array_builtin_idx: u32::MAX,
+            make_hash_table_builtin_idx: u32::MAX,
             equalp_builtin_idx: u32::MAX,
             maphash_collect_keys_idx: u32::MAX,
             maphash_collect_vals_idx: u32::MAX,
@@ -31934,6 +31936,7 @@ impl Vm {
         });
 
         // Hash Table Primitives (`MAKE-HASH-TABLE`, `GETHASH`, `REMHASH`, `HASH-TABLE-COUNT`, `HASH-TABLE-TEST`, `HASH-TABLE-SIZE`, `HASH-TABLE-P`)
+        self.make_hash_table_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("MAKE-HASH-TABLE", |vm, args| {
             let mut test = rucl_core::HashTest::Eql;
             let mut size = 0usize;
@@ -31951,18 +31954,20 @@ impl Vm {
                             None
                         };
                         if let Some(name) = test_name {
-                            match name.to_ascii_uppercase().as_str() {
-                                "EQ" => test = rucl_core::HashTest::Eq,
-                                "EQL" => test = rucl_core::HashTest::Eql,
-                                "EQUAL" => test = rucl_core::HashTest::Equal,
-                                "EQUALP" => test = rucl_core::HashTest::Equalp,
-                                _ => {
-                                    return Err(vm.make_error(
-                                        "TYPE-ERROR",
-                                        "Invalid :TEST for MAKE-HASH-TABLE",
-                                        t_val,
-                                    ));
-                                }
+                            if name.eq_ignore_ascii_case("EQ") {
+                                test = rucl_core::HashTest::Eq;
+                            } else if name.eq_ignore_ascii_case("EQL") {
+                                test = rucl_core::HashTest::Eql;
+                            } else if name.eq_ignore_ascii_case("EQUAL") {
+                                test = rucl_core::HashTest::Equal;
+                            } else if name.eq_ignore_ascii_case("EQUALP") {
+                                test = rucl_core::HashTest::Equalp;
+                            } else {
+                                return Err(vm.make_error(
+                                    "TYPE-ERROR",
+                                    "Invalid :TEST for MAKE-HASH-TABLE",
+                                    t_val,
+                                ));
                             }
                         }
                     } else if kw_name.eq_ignore_ascii_case("SIZE")
