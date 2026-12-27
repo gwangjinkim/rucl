@@ -9156,7 +9156,7 @@ impl Vm {
                     if proto.captures.is_empty() && proto.name.is_none() {
                         return Ok(Value::from_function(2, proto.bc_idx));
                     }
-                    let mut upval_cells = Vec::with_capacity(proto.captures.len());
+                    let mut upval_cells = crate::UpvalCells::default();
                     let mut local_i = 0_usize;
                     let active_c = ctx.cur_closure_idx as usize;
                     for &cap in &proto.captures {
@@ -11025,7 +11025,7 @@ impl Vm {
                         stack.push(Value::from_function(2, proto.bc_idx));
                         continue;
                     }
-                    let mut upval_cells = Vec::with_capacity(proto.captures.len());
+                    let mut upval_cells = crate::UpvalCells::default();
                     for &cap in &proto.captures {
                         let cid = match cap {
                             CaptureSrc::LocalCell(slot) => {
@@ -12995,7 +12995,7 @@ impl Vm {
                 {
                     info.source_span = Some(sp);
                 }
-                self.closures[c_idx].upval_cells = seeded_cids;
+                self.closures[c_idx].upval_cells = seeded_cids.into();
                 self.closures[c_idx].compiled_bc = Some(bc_idx);
                 if c_idx < self.jit_closure_bcs.len() {
                     self.jit_closure_bcs[c_idx] = bc_idx;

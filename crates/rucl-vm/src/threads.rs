@@ -832,7 +832,7 @@ impl Vm {
                     docstring: None,
                     call_count: 0,
                     compiled_bc,
-                    upval_cells,
+                    upval_cells: upval_cells.into(),
                 });
                 Ok(Value::from_function(0, idx))
             }

@@ -344,6 +344,86 @@ impl LambdaList {
     }
 }
 
+/// Inline small-buffer storage for captured `Vm::lexical_cells` indices on Tier-1 closures.
+/// Avoids heap allocation (`malloc`) for closures capturing 0..=4 variables (99%+ of Lisp code).
+#[derive(Clone, Debug)]
+pub enum UpvalCells {
+    Inline { len: u8, cells: [u32; 4] },
+    Heap(Vec<u32>),
+}
+
+impl<'a> IntoIterator for &'a UpvalCells {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl Default for UpvalCells {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            cells: [0; 4],
+        }
+    }
+}
+
+impl UpvalCells {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, cells } => &cells[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, cid: u32) {
+        match self {
+            Self::Inline { len, cells } if (*len as usize) < 4 => {
+                cells[*len as usize] = cid;
+                *len += 1;
+            }
+            Self::Inline { len, cells } => {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&cells[..(*len as usize)]);
+                v.push(cid);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(cid),
+        }
+    }
+}
+
+impl std::ops::Deref for UpvalCells {
+    type Target = [u32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u32>> for UpvalCells {
+    #[inline]
+    fn from(v: Vec<u32>) -> Self {
+        if v.len() <= 4 {
+            let mut cells = [0u32; 4];
+            cells[..v.len()].copy_from_slice(&v);
+            Self::Inline {
+                len: v.len() as u8,
+                cells,
+            }
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Closure {
     pub name: Option<SymbolId>,
@@ -354,7 +434,7 @@ pub struct Closure {
     pub call_count: u32,
     pub compiled_bc: Option<u32>,
     /// Captured `Vm::lexical_cells` indices for Tier-1 bytecode closures.
-    pub upval_cells: Vec<u32>,
+    pub upval_cells: UpvalCells,
 }
 
 /// CLOS / `defstruct` Class Metadata using RUCL's 24-bit inline `ClassId`.
@@ -1703,7 +1783,7 @@ impl Vm {
             docstring: None,
             call_count: 0,
             compiled_bc: None,
-            upval_cells: Vec::new(),
+            upval_cells: UpvalCells::default(),
         });
         Value::from_function(0, idx)
     }
@@ -7771,7 +7851,7 @@ impl Vm {
             docstring,
             call_count: 0,
             compiled_bc: None,
-            upval_cells: Vec::new(),
+            upval_cells: UpvalCells::default(),
         });
         Ok(Value::from_function(0, idx))
     }
@@ -10210,7 +10290,7 @@ impl Vm {
             docstring: None,
             call_count: 0,
             compiled_bc: None,
-            upval_cells: Vec::new(),
+            upval_cells: UpvalCells::default(),
         });
         let fn_val = Value::from_function(0, idx);
         self.heap.symbols.get_mut(fn_sym).function = fn_val;
@@ -10862,7 +10942,7 @@ impl Vm {
                         compiled_bc: None,
                         call_count: 0,
                         docstring: None,
-                        upval_cells: Vec::new(),
+                        upval_cells: UpvalCells::default(),
                     });
                     self.setf_functions
                         .insert(acc_sym, Value::from_function(0, closure_idx));
@@ -11555,7 +11635,7 @@ impl Vm {
                                 docstring: None,
                                 call_count: 0,
                                 compiled_bc: None,
-                                upval_cells: Vec::new(),
+                                upval_cells: UpvalCells::default(),
                             });
                             initfunc = Some(Value::from_function(0, fn_idx));
                         }
@@ -11678,7 +11758,7 @@ impl Vm {
                         docstring: None,
                         call_count: 0,
                         compiled_bc: None,
-                        upval_cells: Vec::new(),
+                        upval_cells: UpvalCells::default(),
                     });
                     let gf_idx = self.ensure_generic_function(acc_sym);
                     if self.generics[gf_idx as usize].lambda_list.is_none() {
@@ -11715,7 +11795,7 @@ impl Vm {
                         docstring: None,
                         call_count: 0,
                         compiled_bc: None,
-                        upval_cells: Vec::new(),
+                        upval_cells: UpvalCells::default(),
                     });
                     let gf_idx = self.ensure_generic_function(w_sym);
                     if self.generics[gf_idx as usize].lambda_list.is_none() {
@@ -11756,7 +11836,7 @@ impl Vm {
                         docstring: None,
                         call_count: 0,
                         compiled_bc: None,
-                        upval_cells: Vec::new(),
+                        upval_cells: UpvalCells::default(),
                     });
                     let gf_idx = self.ensure_setf_generic_function(base_sym);
                     if self.generics[gf_idx as usize].lambda_list.is_none() {
@@ -11856,7 +11936,7 @@ impl Vm {
                             docstring: None,
                             call_count: 0,
                             compiled_bc: None,
-                            upval_cells: Vec::new(),
+                            upval_cells: UpvalCells::default(),
                         });
                         let thunk = Value::from_function(0, fn_idx);
                         if let Some(pos) =
@@ -12019,7 +12099,7 @@ impl Vm {
                 docstring: None,
                 call_count: 0,
                 compiled_bc: None,
-                upval_cells: Vec::new(),
+                upval_cells: UpvalCells::default(),
             });
             let gf_idx = self.ensure_generic_function(po_sym);
             self.add_or_replace_method(
@@ -31104,7 +31184,7 @@ impl Vm {
                 docstring: None,
                 call_count: 0,
                 compiled_bc: None,
-                upval_cells: Vec::new(),
+                upval_cells: UpvalCells::default(),
             });
             let gf_idx = self.ensure_setf_generic_function(cn_sym);
             self.generics[gf_idx as usize].lambda_list = Some(LambdaList {
