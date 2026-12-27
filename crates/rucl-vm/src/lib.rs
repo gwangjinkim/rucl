@@ -4348,6 +4348,11 @@ impl Vm {
                     .collect()
             }
             SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
+            SpecializedVector::StringSlice { base, start, len } => {
+                let st = *start as usize;
+                let en = st + (*len as usize);
+                base[st..en].chars().map(Value::from_char).collect()
+            }
         })
     }
 
@@ -10171,7 +10176,7 @@ impl Vm {
                     vec.resize(new_cap, 0);
                     self.heap.vectors[v_idx as usize] = SpecializedVector::U8(vec);
                 }
-                SpecializedVector::String(_) => {}
+                SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {}
             }
             self.write_array_elem(arr, fp, elt, arr)?;
             return Ok(Value::from_fixnum(fp as i64));
@@ -12901,7 +12906,7 @@ impl Vm {
                         vec[idx] = new_val.as_fixnum().unwrap_or(0) as u8;
                     }
                 }
-                SpecializedVector::String(_) => {}
+                SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {}
             }
         }
         Ok(())
@@ -12921,7 +12926,7 @@ impl Vm {
                 SpecializedVector::General(vec) => {
                     Ok(vec.get(target_idx).copied().unwrap_or(Value::NIL))
                 }
-                SpecializedVector::String(_) => {
+                SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
                     let ch = self
                         .heap
                         .get_char_at(target_arr, target_idx)
@@ -25534,7 +25539,9 @@ impl Vm {
                     .take(active)
                     .map(|f| self.heap.alloc_f64(f))
                     .collect()),
-                SpecializedVector::String(_) => Ok(Vec::new()),
+                SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
+                    Ok(Vec::new())
+                }
             };
         }
         Err(self.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
@@ -25627,6 +25634,16 @@ impl Vm {
                             None
                         }
                     }
+                    SpecializedVector::StringSlice { base, start, len } => {
+                        let st = *start as usize;
+                        let en = st + (*len as usize);
+                        let s = &base[st..en];
+                        if s.is_ascii() {
+                            Some(self.heap.vector_active_len(seq).unwrap_or(s.len()))
+                        } else {
+                            None
+                        }
+                    }
                     SpecializedVector::General(v) => {
                         Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
                     }
@@ -25656,6 +25673,14 @@ impl Vm {
                 match &self.heap.vectors[v_idx as usize] {
                     SpecializedVector::String(s) => {
                         s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
+                    }
+                    SpecializedVector::StringSlice { base, start, len } => {
+                        let st = *start as usize;
+                        let en = st + (*len as usize);
+                        base[st..en]
+                            .as_bytes()
+                            .get(idx)
+                            .map(|&b| Value::from_char(b as char))
                     }
                     SpecializedVector::General(v) => v.get(idx).copied(),
                     SpecializedVector::U8(v) => {
@@ -29267,6 +29292,14 @@ impl Vm {
                                     .map_or(Value::NIL, |n| Value::from_fixnum(i64::from(n))),
                                 SpecializedVector::String(s) => {
                                     s.chars().nth(abs_idx).map_or(Value::NIL, Value::from_char)
+                                }
+                                SpecializedVector::StringSlice { base, start, len } => {
+                                    let st = *start as usize;
+                                    let en = st + (*len as usize);
+                                    base[st..en]
+                                        .chars()
+                                        .nth(abs_idx)
+                                        .map_or(Value::NIL, Value::from_char)
                                 }
                             }
                         } else {

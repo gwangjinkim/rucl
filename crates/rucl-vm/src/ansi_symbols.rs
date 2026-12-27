@@ -1921,7 +1921,8 @@ impl Vm {
                                 .take(active)
                                 .map(|f| vm.heap.alloc_f64(f))
                                 .collect()),
-                            rucl_core::SpecializedVector::String(_) => Ok(Vec::new()),
+                            rucl_core::SpecializedVector::String(_)
+                            | rucl_core::SpecializedVector::StringSlice { .. } => Ok(Vec::new()),
                         };
                     }
                     Err(vm.make_error("TYPE-ERROR", "Expected SEQUENCE", seq))
@@ -3030,7 +3031,8 @@ impl Vm {
                             let is_simple = vm.heap.vector_fill_pointer(v).is_none()
                                 && !vm.heap.vector_adjustable(v);
                             match &vm.heap.vectors[idx as usize] {
-                                SpecializedVector::String(_) => {
+                                SpecializedVector::String(_)
+                                | SpecializedVector::StringSlice { .. } => {
                                     if vm.nil_elem_arrays.contains(&idx) {
                                         if is_simple {
                                             "SIMPLE-STRING"
@@ -7424,6 +7426,14 @@ impl Vm {
                                     .chars()
                                     .nth(i)
                                     .map(|ch| EqElem::Val(Value::from_char(ch))),
+                                SpecializedVector::StringSlice { base, start, len } => {
+                                    let st = *start as usize;
+                                    let en = st + (*len as usize);
+                                    base[st..en]
+                                        .chars()
+                                        .nth(i)
+                                        .map(|ch| EqElem::Val(Value::from_char(ch)))
+                                }
                             }
                         }
                         return (0..len_a).all(|i| {
@@ -9009,6 +9019,15 @@ impl Vm {
                     .collect(),
                 rucl_core::SpecializedVector::String(s) => {
                     s.chars().take(active).map(Value::from_char).collect()
+                }
+                rucl_core::SpecializedVector::StringSlice { base, start, len } => {
+                    let st = start as usize;
+                    let en = st + (len as usize);
+                    base[st..en]
+                        .chars()
+                        .take(active)
+                        .map(Value::from_char)
+                        .collect()
                 }
             }
         } else {

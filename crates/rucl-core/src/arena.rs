@@ -62,12 +62,51 @@ pub enum SpecializedVector {
     General(Vec<Value>),
     /// Mutable UTF-8 Lisp string.
     String(String),
+    /// Zero-copy Copy-on-Write slice of an `Arc<str>`. Fits in the same 24-byte payload as `String`.
+    StringSlice {
+        base: std::sync::Arc<str>,
+        start: u32,
+        len: u32,
+    },
     /// `(simple-array double-float (*))` — contiguous `f64` slice for zero-copy C/Fortran/Rust FFI!
     F64(Vec<f64>),
     /// `(simple-array (signed-byte 32) (*))` — contiguous `i32` slice.
     I32(Vec<i32>),
     /// `(simple-array (unsigned-byte 8) (*))` — contiguous byte buffer.
     U8(Vec<u8>),
+}
+
+const _: () = assert!(std::mem::size_of::<SpecializedVector>() == 32);
+
+impl SpecializedVector {
+    /// Borrow the underlying UTF-8 `&str` for either `String` or `StringSlice` without allocating.
+    #[inline]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            Self::StringSlice { base, start, len } => {
+                let s = *start as usize;
+                let e = s + (*len as usize);
+                base.get(s..e)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return a mutable `String`, materializing a private copy if `self` is a `StringSlice` (CoW).
+    #[inline]
+    pub fn make_str_mut(&mut self) -> Option<&mut String> {
+        if let Self::StringSlice { base, start, len } = self {
+            let s = *start as usize;
+            let e = s + (*len as usize);
+            let owned = base[s..e].to_owned();
+            *self = Self::String(owned);
+        }
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// Contiguous storage for [`SpecializedVector`]s with dirty-index tracking so native JIT can
@@ -973,8 +1012,8 @@ impl Heap {
             Tag::Vector => {
                 let (sub, idx) = val.as_vector()?;
                 if sub == 1 {
-                    if let SpecializedVector::String(s) = &self.vectors[idx as usize] {
-                        return Some(s.clone());
+                    if let Some(s) = self.vectors[idx as usize].as_str() {
+                        return Some(s.to_owned());
                     }
                 }
                 None
@@ -1007,9 +1046,9 @@ impl Heap {
             Tag::Vector => {
                 let (sub, idx) = val.as_vector()?;
                 if sub == 1
-                    && let SpecializedVector::String(s) = &self.vectors[idx as usize]
+                    && let Some(s) = self.vectors[idx as usize].as_str()
                 {
-                    return Some(f(s.as_str()));
+                    return Some(f(s));
                 }
                 None
             }
@@ -1263,6 +1302,11 @@ impl Heap {
         match self.vectors.get(idx as usize)? {
             SpecializedVector::General(v) => Some(v.len()),
             SpecializedVector::String(s) => Some(s.chars().count()),
+            SpecializedVector::StringSlice { base, start, len } => {
+                let s = *start as usize;
+                let e = s + (*len as usize);
+                base.get(s..e).map(|sl| sl.chars().count())
+            }
             SpecializedVector::F64(v) => Some(v.len()),
             SpecializedVector::I32(v) => Some(v.len()),
             SpecializedVector::U8(v) => Some(v.len()),
@@ -1284,6 +1328,11 @@ impl Heap {
         match self.vectors.get(idx as usize)? {
             SpecializedVector::General(v) => Some(v.len()),
             SpecializedVector::String(s) => Some(s.chars().count()),
+            SpecializedVector::StringSlice { base, start, len } => {
+                let s = *start as usize;
+                let e = s + (*len as usize);
+                base.get(s..e).map(|sl| sl.chars().count())
+            }
             SpecializedVector::F64(v) => Some(v.len()),
             SpecializedVector::I32(v) => Some(v.len()),
             SpecializedVector::U8(v) => Some(v.len()),
@@ -1398,6 +1447,12 @@ impl Heap {
                 let rev: String = s.chars().rev().collect();
                 *s = rev;
             }
+            SpecializedVector::StringSlice { base, start, len } => {
+                let st = *start as usize;
+                let en = st + (*len as usize);
+                let rev: String = base[st..en].chars().rev().collect();
+                *vec = SpecializedVector::String(rev);
+            }
         }
         self.vectors.mark_dirty(idx);
         Some(val)
@@ -1412,7 +1467,9 @@ impl Heap {
                 .unwrap_or(meta.total_size)
                 .min(chars.len());
             let prefix: String = chars[..active].iter().collect();
-            if let Some(SpecializedVector::String(s)) = self.vectors.get_mut(idx as usize) {
+            if let Some(sv) = self.vectors.get_mut(idx as usize)
+                && let Some(s) = sv.make_str_mut()
+            {
                 *s = prefix;
             }
         }
@@ -1483,7 +1540,7 @@ impl Heap {
                 SpecializedVector::F64(vec) => vec.resize(new_cap, 0.0),
                 SpecializedVector::I32(vec) => vec.resize(new_cap, 0),
                 SpecializedVector::U8(vec) => vec.resize(new_cap, 0),
-                SpecializedVector::String(_) => {}
+                SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {}
             }
         }
         enum PushVal {
@@ -1495,7 +1552,7 @@ impl Heap {
         }
         let val = match &self.vectors[idx as usize] {
             SpecializedVector::General(_) => PushVal::General,
-            SpecializedVector::String(_) => PushVal::Char(
+            SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => PushVal::Char(
                 item.as_char()
                     .ok_or_else(|| "Character vector requires CHARACTER element".to_string())?,
             ),
@@ -1518,12 +1575,12 @@ impl Heap {
         let target_idx = target_arr.as_vector().map_or(idx, |(_, i)| i);
         match (&mut self.vectors[target_idx as usize], val) {
             (SpecializedVector::General(vec), PushVal::General) => vec[target_fp] = item,
-            (SpecializedVector::String(_), PushVal::Char(ch)) => {
+            (SpecializedVector::String(_) | SpecializedVector::StringSlice { .. }, PushVal::Char(ch)) => {
                 if let Some(meta) = self.vector_meta.get_mut(&target_idx)
                     && let Some(chars) = &mut meta.string_chars
                 {
                     chars[target_fp] = ch;
-                } else if let SpecializedVector::String(s) = &mut self.vectors[target_idx as usize] {
+                } else if let Some(s) = self.vectors[target_idx as usize].make_str_mut() {
                     let mut chars: Vec<char> = s.chars().collect();
                     if target_fp < chars.len() {
                         chars[target_fp] = ch;
@@ -1562,7 +1619,7 @@ impl Heap {
         let new_fp = fp - 1;
         let popped = match &self.vectors[idx as usize] {
             SpecializedVector::General(vec) => vec[new_fp],
-            SpecializedVector::String(_) => {
+            SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
                 let ch = self
                     .vector_meta
                     .get(&idx)
@@ -1712,6 +1769,42 @@ impl Heap {
                     Value::from_vector(sub, target_idx)
                 });
             }
+            SpecializedVector::StringSlice { base, start, len } => {
+                let st = start as usize;
+                let en = st + (len as usize);
+                let mut chars = self
+                    .vector_meta
+                    .get(&target_idx)
+                    .and_then(|m| m.string_chars.clone())
+                    .unwrap_or_else(|| base[st..en].chars().collect());
+                let fill = init_elem.and_then(Value::as_char).unwrap_or('\0');
+                if let Some(vals) = init_contents {
+                    chars = (0..new_len)
+                        .map(|i| vals.get(i).and_then(|v| v.as_char()).unwrap_or(fill))
+                        .collect();
+                } else {
+                    chars.resize(new_len, fill);
+                }
+                let updated: String = chars.iter().collect();
+                self.vectors[target_idx as usize] = SpecializedVector::String(updated);
+                self.vector_meta.insert(
+                    target_idx,
+                    VectorMeta {
+                        fill_pointer: new_fp,
+                        total_size: new_len,
+                        adjustable: is_adjustable,
+                        string_chars: Some(chars),
+                        displaced_to: None,
+                        dimensions: None,
+                    },
+                );
+                self.sync_char_prefix(target_idx);
+                return Ok(if is_adjustable {
+                    arr
+                } else {
+                    Value::from_vector(sub, target_idx)
+                });
+            }
         }
 
         if new_fp.is_some() || is_adjustable || self.vector_meta.contains_key(&target_idx) {
@@ -1817,7 +1910,9 @@ impl Heap {
             self.sync_char_prefix(v_idx);
             return Ok(());
         }
-        if let Some(SpecializedVector::String(s)) = self.vectors.get_mut(v_idx as usize) {
+        if let Some(sv) = self.vectors.get_mut(v_idx as usize)
+            && let Some(s) = sv.make_str_mut()
+        {
             if ch.is_ascii()
                 && idx < s.len()
                 && s.as_bytes()[idx] < 0x80
@@ -2029,7 +2124,7 @@ impl Heap {
                     return Self::mix64(key.0);
                 };
                 if sub == 1 && matches!(test, HashTest::Equal) {
-                    if let Some(SpecializedVector::String(s)) = self.vectors.get(idx as usize) {
+                    if let Some(s) = self.vectors.get(idx as usize).and_then(SpecializedVector::as_str) {
                         return Self::hash_bytes(s.as_bytes());
                     }
                 } else if sub == 5 && matches!(test, HashTest::Equal | HashTest::Equalp) {
@@ -3299,7 +3394,9 @@ impl Heap {
                                 out.push(')');
                             }
                         }
-                        SpecializedVector::String(_) => unreachable!("Handled by get_str({sub})"),
+                        SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
+                            unreachable!("Handled by get_str({sub})")
+                        }
                     }
                 }
             }

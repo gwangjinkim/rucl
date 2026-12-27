@@ -1710,6 +1710,11 @@ fn collect_array_dims_and_elems(
         let mut vec_items = match &heap.vectors[v_idx as usize] {
             rucl_core::SpecializedVector::General(v) => v.clone(),
             rucl_core::SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
+            rucl_core::SpecializedVector::StringSlice { base, start, len } => {
+                let st = *start as usize;
+                let en = st + (*len as usize);
+                base[st..en].chars().map(Value::from_char).collect()
+            }
             rucl_core::SpecializedVector::F64(v) => {
                 return Err(format!("Unsupported F64 nested vector in #A: {}", v.len()));
             }

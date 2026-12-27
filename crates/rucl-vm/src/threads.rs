@@ -904,6 +904,11 @@ impl Vm {
                     SpecializedVector::I32(v) => VecSnap::I32s(v.clone()),
                     SpecializedVector::F64(v) => VecSnap::F64s(v.clone()),
                     SpecializedVector::String(s) => VecSnap::Str(s.clone()),
+                    SpecializedVector::StringSlice { base, start, len } => {
+                        let st = *start as usize;
+                        let en = st + (*len as usize);
+                        VecSnap::Str(base[st..en].to_owned())
+                    }
                 };
                 match snap {
                     VecSnap::General(items) => PortableValue::Vec(

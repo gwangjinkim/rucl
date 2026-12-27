@@ -1446,6 +1446,20 @@ impl Vm {
                             Vec::new(),
                             format!("String length {} bytes / {} chars", s.len(), s.chars().count()),
                         ),
+                        SpecializedVector::StringSlice { base, start, len } => {
+                            let st = *start as usize;
+                            let en = st + (*len as usize);
+                            let s = &base[st..en];
+                            (
+                                "STRING",
+                                Vec::new(),
+                                format!(
+                                    "StringSlice length {} bytes / {} chars",
+                                    s.len(),
+                                    s.chars().count()
+                                ),
+                            )
+                        }
                         SpecializedVector::F64(fs) => (
                             "DOUBLE-FLOAT-ARRAY",
                             Vec::new(),

@@ -2291,6 +2291,13 @@ fn collect_seq_values(vm: &Vm, seq: Value, out: &mut Vec<Value>) -> Result<(), C
                     out.push(Value::from_char(ch));
                 }
             }
+            SpecializedVector::StringSlice { base, start, len } => {
+                let st = *start as usize;
+                let en = st + (*len as usize);
+                for ch in base[st..en].chars() {
+                    out.push(Value::from_char(ch));
+                }
+            }
             SpecializedVector::U8(bytes) => {
                 for &b in bytes {
                     out.push(Value::from_fixnum(b as i64));

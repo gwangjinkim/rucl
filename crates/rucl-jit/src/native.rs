@@ -1809,6 +1809,9 @@ impl JitVecDesc {
                     Self::default()
                 }
             }
+            // Shared CoW slices must not be mutated through a raw JIT pointer;
+            // returning KIND_INELIGIBLE forces writes through `host_op::SET_ELEM` -> CoW materialization.
+            SpecializedVector::StringSlice { .. } => Self::default(),
             SpecializedVector::U8(vec) => Self {
                 ptr: vec.as_mut_ptr(),
                 len: vec.len().min(u32::MAX as usize) as u32,
