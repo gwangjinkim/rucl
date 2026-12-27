@@ -945,6 +945,7 @@ mod enc {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn stp_w_base(rt1: u8, rt2: u8, rn: u8, byte_off: u16) -> u32 {
         debug_assert!(byte_off <= 252 && byte_off.is_multiple_of(4));
         let imm7 = u32::from((byte_off >> 2) & 0x3f);
@@ -8835,7 +8836,7 @@ pub(crate) fn compile_arm64(
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
                 asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
-                asm.emit(enc::ldp_w_base(10, 12, 11, 16)); // w10 = arity_packed, w12 = upvals_len
+                asm.emit(enc::ldr_w_uimm(10, 11, 16)); // w10 = arity_packed
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::and_imm_0xffff(14, 10)); // min_arity
@@ -8846,33 +8847,21 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_w_reg(11, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hi), BranchTarget::Cold(miss_cold));
 
-                // Save caller's (cur_closure_idx, cur_upvals_len, cur_upvals_ptr) in `[sp, #host_out_off..+16]`.
+                // Save caller's (cur_closure_idx, cur_upvals_ptr) in `[sp, #host_out_off..+16]`.
+                // `cur_upvals_len` is no longer read after `emit_upval_cell_addr` invariant elision.
                 asm.emit(enc::ldr_w_uimm(10, 28, 80));
-                asm.emit(enc::ldr_w_uimm(11, 28, 200));
                 asm.emit(enc::ldr_uimm(14, 28, 192));
-                if asm.host_out_off <= 252 && asm.host_out_off.is_multiple_of(4) {
-                    asm.emit(enc::stp_w_base(10, 11, 31, asm.host_out_off));
-                } else {
-                    asm.emit(enc::str_w_uimm(10, 31, asm.host_out_off));
-                    asm.emit(enc::str_w_uimm(11, 31, asm.host_out_off + 4));
-                }
+                asm.emit(enc::str_w_uimm(10, 31, asm.host_out_off));
                 asm.emit(enc::str_uimm(14, 31, asm.host_out_off + 8));
 
-                // Install callee's (cur_closure_idx, cur_upvals_len, cur_upvals_ptr).
+                // Install callee's (cur_closure_idx, cur_upvals_ptr).
                 asm.emit(enc::str_w_uimm(9, 28, 80));
-                asm.emit(enc::str_w_uimm(12, 28, 200));
                 asm.emit(enc::str_uimm(13, 28, 192));
                 asm.emit_indirect_call_args_and_blr(arg_base, argc);
                 // Unconditionally restore caller's closure context before normal return, deopt, or error unwind.
-                if asm.host_out_off <= 252 && asm.host_out_off.is_multiple_of(4) {
-                    asm.emit(enc::ldp_w_base(10, 11, 31, asm.host_out_off));
-                } else {
-                    asm.emit(enc::ldr_w_uimm(10, 31, asm.host_out_off));
-                    asm.emit(enc::ldr_w_uimm(11, 31, asm.host_out_off + 4));
-                }
+                asm.emit(enc::ldr_w_uimm(10, 31, asm.host_out_off));
                 asm.emit(enc::ldr_uimm(14, 31, asm.host_out_off + 8));
                 asm.emit(enc::str_w_uimm(10, 28, 80));
-                asm.emit(enc::str_w_uimm(11, 28, 200));
                 asm.emit(enc::str_uimm(14, 28, 192));
 
                 let check_ret = asm.here();
