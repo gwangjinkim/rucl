@@ -10842,6 +10842,40 @@ impl JitHost for Vm {
                                 &mut self.heap.floats,
                                 &self.jit_entries,
                             );
+                        } else if b_idx == self.alist_hash_table_builtin_idx {
+                            if self.jit_ht_descs.len() != self.heap.hash_tables.len()
+                                || !self.heap.hash_table_dirty.is_empty()
+                            {
+                                rucl_jit::fill_ht_descs(
+                                    &mut self.jit_ht_descs,
+                                    &mut self.heap.hash_tables,
+                                    &mut self.heap.hash_table_dirty,
+                                );
+                            }
+                            ctx.set_ht_descs(&mut self.jit_ht_descs);
+                        } else if b_idx == self.split_sequence_builtin_idx && args.len() == 2 {
+                            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
+                            ctx.refresh_from_vecs(
+                                nursery,
+                                old,
+                                &mut self.heap.floats,
+                                &self.jit_entries,
+                            );
+                            let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                            if self.jit_vec_descs.len() != items.len()
+                                || self.jit_vec_fps.len() != items.len()
+                                || !dirty.is_empty()
+                            {
+                                sync_jit_vec_descs(
+                                    &mut self.jit_vec_descs,
+                                    &mut self.jit_vec_fps,
+                                    items,
+                                    dirty,
+                                    &self.heap.vector_meta,
+                                );
+                            }
+                            ctx.set_vec_descs(&self.jit_vec_descs);
+                            ctx.set_vec_fps(&self.jit_vec_fps);
                         } else if b_idx == self.make_array_builtin_idx {
                             let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
                             if self.jit_vec_descs.len() != items.len()

@@ -374,6 +374,7 @@ impl Vm {
             Ok(vm.heap.list(out.as_slice()))
         });
 
+        self.alist_hash_table_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("ALEXANDRIA", "ALIST-HASH-TABLE", |vm, args| {
             let alist = args.first().copied().unwrap_or(Value::NIL);
             let ht = vm.heap.alloc_hash_table();
@@ -1990,6 +1991,7 @@ impl Vm {
             Ok(list)
         }
 
+        self.split_sequence_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("SPLIT-SEQUENCE", "SPLIT-SEQUENCE", |vm, args| {
             eval_split_common(vm, args, 0)
         });
