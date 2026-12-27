@@ -9151,42 +9151,44 @@ impl Vm {
             host_op::MAKE_CLOSURE => {
                 let caller_bc = (op_arg >> 32) as usize;
                 let proto_idx = (op_arg & 0xFFFF_FFFF) as usize;
-                let proto = &self.bytecode_chunks[caller_bc].closure_protos[proto_idx];
-                if proto.captures.is_empty() && proto.name.is_none() {
-                    return Ok(Value::from_function(2, proto.bc_idx));
-                }
-                let proto = proto.clone();
-                let mut upval_cells = Vec::with_capacity(proto.captures.len());
-                let mut local_i = 0_usize;
-                for &cap in &proto.captures {
-                    let cid = match cap {
-                        CaptureSrc::LocalCell(_) => {
-                            let c = args[local_i].as_fixnum().unwrap_or(0) as u32;
-                            local_i += 1;
-                            c
-                        }
-                        CaptureSrc::OuterUpval(up_idx) => {
-                            let active_c = ctx.cur_closure_idx as usize;
-                            self.closures[active_c].upval_cells[up_idx as usize]
-                        }
-                    };
-                    upval_cells.push(cid);
-                }
+                let (proto_name, proto_params, proto_bc_idx, upval_cells) = {
+                    let proto = &self.bytecode_chunks[caller_bc].closure_protos[proto_idx];
+                    if proto.captures.is_empty() && proto.name.is_none() {
+                        return Ok(Value::from_function(2, proto.bc_idx));
+                    }
+                    let mut upval_cells = Vec::with_capacity(proto.captures.len());
+                    let mut local_i = 0_usize;
+                    let active_c = ctx.cur_closure_idx as usize;
+                    for &cap in &proto.captures {
+                        let cid = match cap {
+                            CaptureSrc::LocalCell(_) => {
+                                let c = args[local_i].as_fixnum().unwrap_or(0) as u32;
+                                local_i += 1;
+                                c
+                            }
+                            CaptureSrc::OuterUpval(up_idx) => {
+                                self.closures[active_c].upval_cells[up_idx as usize]
+                            }
+                        };
+                        upval_cells.push(cid);
+                    }
+                    (proto.name, Rc::clone(&proto.params), proto.bc_idx, upval_cells)
+                };
                 let upval_len = upval_cells.len() as u64;
                 let new_closure = Closure {
-                    name: proto.name,
-                    params: proto.params,
+                    name: proto_name,
+                    params: proto_params,
                     body: Rc::new(Vec::new()),
                     env: LexicalEnv::new(),
                     docstring: None,
                     call_count: 0,
-                    compiled_bc: Some(proto.bc_idx),
+                    compiled_bc: Some(proto_bc_idx),
                     upval_cells,
                 };
                 let c_idx = self.closures.len() as u32;
                 self.closures.push(new_closure);
                 if self.jit_closure_bcs.len() == c_idx as usize {
-                    self.jit_closure_bcs.push(proto.bc_idx);
+                    self.jit_closure_bcs.push(proto_bc_idx);
                     ctx.set_closure_bcs(&self.jit_closure_bcs);
                 }
                 if self.jit_closure_upval_meta.len() == c_idx as usize {
@@ -9918,6 +9920,14 @@ impl JitHost for Vm {
                         let b_idx = op_arg as u32;
                         if b_idx == self.parse_integer_builtin_idx {
                             // PARSE-INTEGER never allocates/mutates heap containers.
+                        } else if b_idx == self.flatten_builtin_idx {
+                            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
+                            ctx.refresh_from_vecs(
+                                nursery,
+                                old,
+                                &mut self.heap.floats,
+                                &self.jit_entries,
+                            );
                         } else if b_idx == self.make_array_builtin_idx {
                             let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
                             if self.jit_vec_descs.len() != items.len()

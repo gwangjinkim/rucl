@@ -1340,6 +1340,7 @@ pub struct Vm {
     pub(crate) gc_builtin_idx: u32,
     pub(crate) make_array_builtin_idx: u32,
     pub(crate) parse_integer_builtin_idx: u32,
+    pub(crate) flatten_builtin_idx: u32,
     /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
     pub(crate) active_bc_stacks: Vec<Vec<Value>>,
     /// Live Tier-0 lexical binding cells rooted during `SB-EXT:GC`.
@@ -1594,6 +1595,7 @@ impl Vm {
             gc_builtin_idx: u32::MAX,
             make_array_builtin_idx: u32::MAX,
             parse_integer_builtin_idx: u32::MAX,
+            flatten_builtin_idx: u32::MAX,
             active_bc_stacks: Vec::new(),
             tier0_root_cells: Vec::new(),
             tier0_root_vals: Vec::new(),

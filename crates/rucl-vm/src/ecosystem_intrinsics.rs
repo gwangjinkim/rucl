@@ -246,6 +246,7 @@ impl Vm {
             make_pred_combinator(vm, args, false)
         });
 
+        self.flatten_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("ALEXANDRIA", "FLATTEN", |vm, args| {
             let tree = args.first().copied().unwrap_or(Value::NIL);
             if tree.is_nil() {
