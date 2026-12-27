@@ -1594,6 +1594,134 @@ impl<'a> CaptureScan<'a> {
     }
 }
 
+fn collect_declared_ignores(forms: &[Value], heap: &Heap) -> Vec<SymbolId> {
+    let mut out = Vec::new();
+    for &f in forms {
+        let Some(cid) = f.as_cons() else {
+            continue;
+        };
+        let head = heap.conses.car(cid);
+        if head
+            .as_symbol_raw()
+            .is_none_or(|sr| heap.symbols.name(SymbolId(sr)) != "DECLARE")
+        {
+            break;
+        }
+        let Ok(items) = heap.list_to_vec(f) else {
+            continue;
+        };
+        for &clause in &items[1..] {
+            let Ok(parts) = heap.list_to_vec(clause) else {
+                continue;
+            };
+            if let Some(cs) = parts.first().and_then(|v| v.as_symbol_raw())
+                && heap.symbols.name(SymbolId(cs)) == "IGNORE"
+            {
+                for &v in &parts[1..] {
+                    if let Some(sr) = v.as_symbol_raw() {
+                        out.push(SymbolId(sr));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` for expressions guaranteed to evaluate to a pure slicing/identity function
+/// (e.g., `(function subseq)`, `(function identity)`, or `(if nil _ (function subseq))`).
+fn is_pure_slice_fn_expr(expr: Value, heap: &Heap) -> bool {
+    let Ok(items) = heap.list_to_vec(expr) else {
+        return false;
+    };
+    let Some(h) = items.first().and_then(|v| v.as_symbol_raw()) else {
+        return false;
+    };
+    match heap.symbols.name(SymbolId(h)) {
+        "FUNCTION" if items.len() == 2 => items[1]
+            .as_symbol_raw()
+            .is_some_and(|sr| matches!(heap.symbols.name(SymbolId(sr)), "SUBSEQ" | "IDENTITY")),
+        "IF" if items.len() == 4 => {
+            if items[1].is_nil() {
+                is_pure_slice_fn_expr(items[3], heap)
+            } else if items[1] == Value::T {
+                is_pure_slice_fn_expr(items[2], heap)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Conservatively returns `true` if `expr` only performs pure read/slice operations
+/// (no observable side effects), so binding it to an `(ignore ...)`d variable can be elided.
+fn is_pure_dead_slice_expr(
+    expr: Value,
+    pure_fn_vars: &[SymbolId],
+    local_syms: &[SymbolId],
+    heap: &Heap,
+) -> bool {
+    if expr.is_nil()
+        || expr == Value::T
+        || expr.as_fixnum().is_some()
+        || expr.as_char().is_some()
+        || expr.is_symbol()
+    {
+        return true;
+    }
+    let Ok(items) = heap.list_to_vec(expr) else {
+        return false;
+    };
+    let Some(h) = items.first().and_then(|v| v.as_symbol_raw()) else {
+        return false;
+    };
+    match heap.symbols.name(SymbolId(h)) {
+        "QUOTE" | "FUNCTION" => true,
+        "IF" if items.len() == 3 || items.len() == 4 => items[1..]
+            .iter()
+            .all(|&e| is_pure_dead_slice_expr(e, pure_fn_vars, local_syms, heap)),
+        "LET" if items.len() >= 3 => {
+            let Ok(binds) = heap.list_to_vec(items[1]) else {
+                return false;
+            };
+            let mut next_locals = local_syms.to_vec();
+            for b in binds {
+                let Ok(bp) = heap.list_to_vec(b) else {
+                    return false;
+                };
+                if bp.len() != 2 {
+                    return false;
+                }
+                let Some(bs) = bp[0].as_symbol_raw() else {
+                    return false;
+                };
+                if !is_pure_dead_slice_expr(bp[1], pure_fn_vars, local_syms, heap) {
+                    return false;
+                }
+                next_locals.push(SymbolId(bs));
+            }
+            items[2..]
+                .iter()
+                .all(|&e| is_pure_dead_slice_expr(e, pure_fn_vars, &next_locals, heap))
+        }
+        "AREF" | "SVREF" | "CHAR" | "SCHAR" | "LENGTH" | "SUBSEQ" | "IDENTITY" => items[1..]
+            .iter()
+            .all(|&e| is_pure_dead_slice_expr(e, pure_fn_vars, local_syms, heap)),
+        "FUNCALL" if items.len() >= 2 => {
+            let callee_pure = is_pure_slice_fn_expr(items[1], heap)
+                || items[1]
+                    .as_symbol_raw()
+                    .is_some_and(|sr| pure_fn_vars.contains(&SymbolId(sr)));
+            callee_pure
+                && items[2..]
+                    .iter()
+                    .all(|&e| is_pure_dead_slice_expr(e, pure_fn_vars, local_syms, heap))
+        }
+        _ => false,
+    }
+}
+
 fn ast_has_special_or_closure(forms: &[Value], heap: &Heap, max_nodes: usize) -> bool {
     let mut stack: Vec<Value> = forms.to_vec();
     let mut seen = 0_usize;
@@ -5204,6 +5332,7 @@ impl Vm {
                             parsed.push((var_sym, init_expr));
                         }
                         let body_specials = self.collect_declared_specials(&items[2..]);
+                        let ignored_vars = collect_declared_ignores(&items[2..], &self.heap);
                         for &f in &items[2..] {
                             let _ = self.check_elidable_declare(f)?;
                         }
@@ -5216,10 +5345,36 @@ impl Vm {
                             .then(|| macro_env.symbol_macros.clone());
 
                         if is_star {
+                            let mut pure_fn_vars: Vec<SymbolId> = Vec::new();
                             for (i, &(var_sym, init_expr)) in parsed.iter().enumerate() {
                                 let is_sp = self.heap.symbols.get(var_sym).is_special
                                     || body_specials.contains(&var_sym);
-                                self.compile_expr(init_expr, chunk, scope, macro_env)?;
+                                let used_in_later_init = !is_sp
+                                    && ignored_vars.contains(&var_sym)
+                                    && {
+                                        let mut scan = CaptureScan::new(&self.heap);
+                                        for &(_, later_init) in &parsed[i + 1..] {
+                                            scan.scan(later_init, false);
+                                        }
+                                        scan.vars.contains(&var_sym)
+                                    };
+                                let effective_init = if !is_sp
+                                    && ignored_vars.contains(&var_sym)
+                                    && !used_in_later_init
+                                    && is_pure_dead_slice_expr(
+                                        init_expr,
+                                        &pure_fn_vars,
+                                        &[],
+                                        &self.heap,
+                                    ) {
+                                    Value::NIL
+                                } else {
+                                    init_expr
+                                };
+                                if !is_sp && is_pure_slice_fn_expr(effective_init, &self.heap) {
+                                    pure_fn_vars.push(var_sym);
+                                }
+                                self.compile_expr(effective_init, chunk, scope, macro_env)?;
                                 macro_env.remove_symbol_macro(var_sym);
                                 if is_sp {
                                     chunk.emit(Op::BindDynamic(var_sym));
@@ -5251,10 +5406,18 @@ impl Vm {
                             }
                             let mut vars = Vec::with_capacity(parsed.len());
                             for (var_sym, init_expr) in parsed {
-                                self.compile_expr(init_expr, chunk, scope, macro_env)?;
-                                let slot = scope.stack_depth - 1;
                                 let is_sp = self.heap.symbols.get(var_sym).is_special
                                     || body_specials.contains(&var_sym);
+                                let effective_init = if !is_sp
+                                    && ignored_vars.contains(&var_sym)
+                                    && is_pure_dead_slice_expr(init_expr, &[], &[], &self.heap)
+                                {
+                                    Value::NIL
+                                } else {
+                                    init_expr
+                                };
+                                self.compile_expr(effective_init, chunk, scope, macro_env)?;
+                                let slot = scope.stack_depth - 1;
                                 if is_sp {
                                     vars.push(LetSlot::Dyn(var_sym, slot));
                                 } else {
@@ -16967,5 +17130,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "(2 30 30 2 T)");
+    }
+
+    #[test]
+    fn ignored_pure_subseq_bindings_eliminated() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(defun f (s)
+                   (let* ((fn (if nil (function identity) (function subseq)))
+                          (a (let ((st 1)) (if st (funcall (function identity) (funcall fn s st 4)) nil)))
+                          (b (subseq s 2 5)))
+                     (declare (ignore a))
+                     b))
+                 (f \"abcdefg\")",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "\"cde\"");
     }
 }
