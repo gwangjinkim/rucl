@@ -458,6 +458,8 @@ pub struct BytecodeChunk {
     pub jit_callees: Vec<(SymbolId, Value)>,
     /// Generic function epochs `(gf_idx, gf_epoch)` depended on by `jit_code` (`CallGeneric1`).
     pub jit_gfs: Vec<(u32, u64)>,
+    /// Immutable special/constant value guards `(sym, expected_val)` baked into `jit_code`.
+    pub jit_special_guards: Vec<(SymbolId, Value)>,
     /// True if `jit_code` (or an inlined/external callee) may allocate `Cons` cells in nursery.
     pub jit_uses_cons: bool,
     /// True if `jit_code` (or a callee) may allocate `DoubleFloat` values in `heap.floats`.
@@ -9378,6 +9380,10 @@ impl Vm {
                     .get(gf_idx as usize)
                     .is_some_and(|gf| gf.gf_epoch == expected_epoch)
             })
+            && chunk
+                .jit_special_guards
+                .iter()
+                .all(|&(sym, expected)| self.heap.symbols.get(sym).value == expected)
     }
 
     fn invalidate_jit_idx(&mut self, bc_idx: u32) {
@@ -9386,6 +9392,7 @@ impl Vm {
         chunk.jit_attempted = false;
         chunk.jit_callees.clear();
         chunk.jit_gfs.clear();
+        chunk.jit_special_guards.clear();
         chunk.jit_uses_cons = false;
         chunk.jit_uses_floats = false;
         if (bc_idx as usize) < self.jit_entries.len() {
@@ -9421,7 +9428,8 @@ impl Vm {
         }
         if self.bytecode_chunks[bc_idx as usize].jit_code.is_some()
             && !(self.bytecode_chunks[bc_idx as usize].jit_callees.is_empty()
-                && self.bytecode_chunks[bc_idx as usize].jit_gfs.is_empty())
+                && self.bytecode_chunks[bc_idx as usize].jit_gfs.is_empty()
+                && self.bytecode_chunks[bc_idx as usize].jit_special_guards.is_empty())
             && !self.is_jit_valid(bc_idx)
         {
             self.invalidate_jit_idx(bc_idx);
@@ -14716,7 +14724,47 @@ impl crate::Vm {
             return false;
         }
         self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
-        let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let mut chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        // Prototype: epoch-guarded promotion of immutable special/constant reads to `Op::Const`.
+        // Safe when the symbol is not written/bound inside this chunk and either is `is_constant`
+        // or the chunk contains no arbitrary calls that could rebind the special mid-execution.
+        let mut special_guards: Vec<(SymbolId, Value)> = Vec::new();
+        let mut written_syms: Vec<SymbolId> = Vec::new();
+        let mut has_calls = false;
+        for op in &chunk.code {
+            match *op {
+                Op::SetGlobal(s) | Op::BindDynamic(s) => written_syms.push(s),
+                Op::CallGlobal { .. }
+                | Op::CallIndirect(_)
+                | Op::CallSetfFn { .. }
+                | Op::ApplyCollectedMV(_) => has_calls = true,
+                _ => {}
+            }
+        }
+        for i in 0..chunk.code.len() {
+            if let Op::GetGlobal(sym) = chunk.code[i]
+                && !written_syms.contains(&sym)
+            {
+                let entry = self.heap.symbols.get(sym);
+                let eligible = entry.is_constant || (!has_calls && entry.is_special);
+                let val = entry.value;
+                if eligible
+                    && val != Value::UNBOUND
+                    && (val.is_nil()
+                        || val == Value::T
+                        || val.as_fixnum().is_some()
+                        || val.as_char().is_some()
+                        || val.is_symbol()
+                        || val.as_short_str_bytes().is_some())
+                {
+                    let ci = chunk.add_const(val);
+                    chunk.code[i] = Op::Const(ci);
+                    if !special_guards.iter().any(|&(gs, _)| gs == sym) {
+                        special_guards.push((sym, val));
+                    }
+                }
+            }
+        }
         let Some(abi) = jit_chunk_abi(&chunk) else {
             return false;
         };
@@ -14797,6 +14845,7 @@ impl crate::Vm {
         let slot = &mut self.bytecode_chunks[bc_idx as usize];
         slot.jit_callees = lowered.callees;
         slot.jit_gfs = lowered.gfs;
+        slot.jit_special_guards = special_guards;
         slot.jit_uses_cons = lowered.uses_cons;
         slot.jit_uses_floats = lowered.uses_floats;
         slot.jit_code = Some(jit);
@@ -17160,5 +17209,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "\"cde\"");
+    }
+
+    #[test]
+    fn dyn_epoch_special_const_invalidates_on_rebind() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defvar *test-scale* 3)
+                   (defun scale-sum (n)
+                     (let ((acc 0))
+                       (dotimes (i n acc)
+                         (incf acc (* i *test-scale*)))))
+                   (let ((r1 (scale-sum 100)))
+                     (let ((*test-scale* 5))
+                       (let ((r2 (scale-sum 100)))
+                         (setf *test-scale* 2)
+                         (list r1 r2 (scale-sum 100))))))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(14850 24750 9900)");
     }
 }
