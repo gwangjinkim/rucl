@@ -116,6 +116,7 @@ pub struct VectorSlab {
     items: Vec<SpecializedVector>,
     dirty: Vec<u32>,
     free: Vec<u32>,
+    free_bitset: Vec<u64>,
     string_pool: Vec<String>,
     general_pool: Vec<Vec<Value>>,
 }
@@ -126,6 +127,7 @@ impl Clone for VectorSlab {
             items: self.items.clone(),
             dirty: Vec::new(),
             free: self.free.clone(),
+            free_bitset: Vec::new(),
             string_pool: Vec::new(),
             general_pool: Vec::new(),
         }
@@ -189,18 +191,19 @@ impl VectorSlab {
     pub fn sweep_unmarked(&mut self, marked: &[u64]) -> Vec<u32> {
         let len = self.items.len();
         let words = len.div_ceil(64);
-        let mut already_free = vec![0u64; words];
+        self.free_bitset.clear();
+        self.free_bitset.resize(words, 0);
         for &f in &self.free {
             let fi = f as usize;
             if fi < len {
-                already_free[fi / 64] |= 1u64 << (fi % 64);
+                self.free_bitset[fi / 64] |= 1u64 << (fi % 64);
             }
         }
         let mut swept = Vec::new();
         for (i, slot) in self.items.iter_mut().enumerate() {
             let word = i / 64;
             let bit = 1u64 << (i % 64);
-            if (already_free[word] & bit) != 0 {
+            if (self.free_bitset[word] & bit) != 0 {
                 continue;
             }
             let is_marked = marked.get(word).is_some_and(|w| (w & bit) != 0);

@@ -1339,6 +1339,8 @@ pub struct Vm {
     /// Builtin index of `SB-EXT:GC` so Tier-1 VM and Tier-0 eval root live stacks/envs on GC.
     pub(crate) gc_builtin_idx: u32,
     pub(crate) make_array_builtin_idx: u32,
+    pub(crate) make_array_syms: [u32; 5],
+    pub(crate) empty_closure_body: Rc<Vec<Value>>,
     pub(crate) parse_integer_builtin_idx: u32,
     pub(crate) flatten_builtin_idx: u32,
     /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
@@ -1594,6 +1596,8 @@ impl Vm {
             finalizers: Vec::new(),
             gc_builtin_idx: u32::MAX,
             make_array_builtin_idx: u32::MAX,
+            make_array_syms: [u32::MAX; 5],
+            empty_closure_body: Rc::new(Vec::new()),
             parse_integer_builtin_idx: u32::MAX,
             flatten_builtin_idx: u32::MAX,
             active_bc_stacks: Vec::new(),
@@ -28982,8 +28986,31 @@ impl Vm {
             vm.write_str_to_stream(None, &asm);
             Ok(Value::NIL)
         });
+        self.make_array_syms = [
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.keyword_pkg, "INITIAL-ELEMENT")
+                .0,
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.keyword_pkg, "ELEMENT-TYPE")
+                .0,
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.cl_pkg, "T")
+                .0,
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.cl_pkg, "FIXNUM")
+                .0,
+            self.heap
+                .symbols
+                .intern_in(self.heap.symbols.cl_pkg, "INTEGER")
+                .0,
+        ];
         self.make_array_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("MAKE-ARRAY", |vm, args| {
+            let [kw_init_elem, kw_elem_type, sym_t, sym_fixnum, sym_integer] = vm.make_array_syms;
             if args.len() == 1
                 && let Some(n) = args[0].as_fixnum()
                 && n >= 0
@@ -28994,26 +29021,17 @@ impl Vm {
                 && let Some(n) = args[0].as_fixnum()
                 && n >= 0
                 && let Some(kw_raw) = args[1].as_symbol_raw()
-                && vm.heap.symbols.is_keyword(SymbolId(kw_raw))
             {
-                match vm.heap.symbols.name(SymbolId(kw_raw)) {
-                    "INITIAL-ELEMENT" => {
-                        return Ok(vm.heap.alloc_vector_filled(n as usize, args[2]));
-                    }
-                    "ELEMENT-TYPE" => {
-                        if args[2] == Value::T {
-                            return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
-                        }
-                        if let Some(ty_raw) = args[2].as_symbol_raw()
-                            && matches!(
-                                vm.heap.symbols.name(SymbolId(ty_raw)),
-                                "T" | "FIXNUM" | "INTEGER"
-                            )
-                        {
-                            return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
-                        }
-                    }
-                    _ => {}
+                if kw_raw == kw_init_elem {
+                    return Ok(vm.heap.alloc_vector_filled(n as usize, args[2]));
+                }
+                if kw_raw == kw_elem_type
+                    && (args[2] == Value::T
+                        || args[2].as_symbol_raw().is_some_and(|tr| {
+                            tr == sym_t || tr == sym_fixnum || tr == sym_integer
+                        }))
+                {
+                    return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
                 }
             }
             if args.len() == 5
@@ -29021,14 +29039,10 @@ impl Vm {
                 && n >= 0
                 && let Some(k1) = args[1].as_symbol_raw()
                 && let Some(k2) = args[3].as_symbol_raw()
-                && vm.heap.symbols.is_keyword(SymbolId(k1))
-                && vm.heap.symbols.is_keyword(SymbolId(k2))
             {
-                let s1 = vm.heap.symbols.name(SymbolId(k1));
-                let s2 = vm.heap.symbols.name(SymbolId(k2));
-                let (ty_val, fill_val) = if s1 == "ELEMENT-TYPE" && s2 == "INITIAL-ELEMENT" {
+                let (ty_val, fill_val) = if k1 == kw_elem_type && k2 == kw_init_elem {
                     (Some(args[2]), args[4])
-                } else if s1 == "INITIAL-ELEMENT" && s2 == "ELEMENT-TYPE" {
+                } else if k1 == kw_init_elem && k2 == kw_elem_type {
                     (Some(args[4]), args[2])
                 } else {
                     (None, Value::NIL)
@@ -29036,10 +29050,7 @@ impl Vm {
                 if let Some(ty) = ty_val
                     && (ty == Value::T
                         || ty.as_symbol_raw().is_some_and(|tr| {
-                            matches!(
-                                vm.heap.symbols.name(SymbolId(tr)),
-                                "T" | "FIXNUM" | "INTEGER"
-                            )
+                            tr == sym_t || tr == sym_fixnum || tr == sym_integer
                         }))
                 {
                     return Ok(vm.heap.alloc_vector_filled(n as usize, fill_val));

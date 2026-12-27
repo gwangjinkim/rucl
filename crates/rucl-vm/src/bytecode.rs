@@ -9178,7 +9178,7 @@ impl Vm {
                 let new_closure = Closure {
                     name: proto_name,
                     params: proto_params,
-                    body: Rc::new(Vec::new()),
+                    body: Rc::clone(&self.empty_closure_body),
                     env: LexicalEnv::new(),
                     docstring: None,
                     call_count: 0,
