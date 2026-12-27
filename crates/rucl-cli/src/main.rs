@@ -1,6 +1,9 @@
 //! `rucl` CLI: Interactive REPL, `rucll` Linter (`--fix`), `ruclo` `.asd` Package Manager,
 //! and `--agent-eval` JSON Sandbox Mode.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use rucl_mcp::McpServer;
 use rucl_vm::{EvaluatorMode, Vm};
 use rucll::Rucll;

@@ -504,6 +504,7 @@ impl Vm {
         self.jit_vec_descs.clear();
         self.jit_vec_fps.clear();
         self.jit_inst_descs.clear();
+        self.jit_ht_descs.clear();
         self.bc_stack_pool.clear();
         self.active_catch_tags.clear();
         self.active_go_tags.clear();

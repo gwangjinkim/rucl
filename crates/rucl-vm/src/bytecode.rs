@@ -307,6 +307,7 @@ pub enum Op {
     CharCase {
         up: bool,
     },
+    CharPred(rucl_jit::CharPredKind),
     /// Fast `(position item seq)`: pops `[item, seq]`, pushes index or `NIL`.
     Position2,
     /// Mutate `(symbol-value sym)`: pops `[sym, val]`, pushes `val`.
@@ -921,6 +922,7 @@ enum CompileOp {
     Inc1,
     Dec1,
     NumEq,
+    NumNe,
     Lt,
     Gt,
     Le,
@@ -948,8 +950,11 @@ enum CompileOp {
     CharCode,
     CodeChar,
     CharEq,
+    CharNe,
+    CharCmp(CmpKind),
     StrEq,
     CharCase { up: bool },
+    CharPred(rucl_jit::CharPredKind),
     Position,
     FillPointer,
     VectorPush,
@@ -1054,6 +1059,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "1+" => CompileOp::Inc1,
         "1-" => CompileOp::Dec1,
         "=" => CompileOp::NumEq,
+        "/=" => CompileOp::NumNe,
         "<" => CompileOp::Lt,
         ">" => CompileOp::Gt,
         "<=" => CompileOp::Le,
@@ -1079,7 +1085,7 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CADDDR" | "FOURTH" => CompileOp::Cxr(&[false, false, false, true]),
         "CONSP" => CompileOp::Consp,
         "LISTP" => CompileOp::Listp,
-        "AREF" | "SVREF" => CompileOp::Aref,
+        "AREF" | "SVREF" | "BIT" | "SBIT" => CompileOp::Aref,
         "NTH" => CompileOp::Nth,
         "LAST" => CompileOp::Last,
         "ASSOC" => CompileOp::Assoc,
@@ -1088,9 +1094,17 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "CHAR-CODE" => CompileOp::CharCode,
         "CODE-CHAR" => CompileOp::CodeChar,
         "CHAR=" => CompileOp::CharEq,
+        "CHAR/=" => CompileOp::CharNe,
+        "CHAR<" => CompileOp::CharCmp(CmpKind::Lt),
+        "CHAR<=" => CompileOp::CharCmp(CmpKind::Le),
+        "CHAR>" => CompileOp::CharCmp(CmpKind::Gt),
+        "CHAR>=" => CompileOp::CharCmp(CmpKind::Ge),
         "STRING=" => CompileOp::StrEq,
         "CHAR-DOWNCASE" => CompileOp::CharCase { up: false },
         "CHAR-UPCASE" => CompileOp::CharCase { up: true },
+        "DIGIT-CHAR-P" => CompileOp::CharPred(rucl_jit::CharPredKind::Digit),
+        "ALPHA-CHAR-P" => CompileOp::CharPred(rucl_jit::CharPredKind::Alpha),
+        "ALPHANUMERICP" => CompileOp::CharPred(rucl_jit::CharPredKind::Alphanumeric),
         "POSITION" => CompileOp::Position,
         "FILL-POINTER" => CompileOp::FillPointer,
         "VECTOR-PUSH" => CompileOp::VectorPush,
@@ -2690,6 +2704,12 @@ impl Vm {
             )?;
         }
 
+        for c in &mut fn_chunk.consts {
+            *c = self.heap.conses.promote_subtree_to_old(*c);
+        }
+        for (_, exp) in &mut fn_chunk.jit_callees {
+            *exp = self.heap.conses.promote_subtree_to_old(*exp);
+        }
         let bc_idx = self.bytecode_chunks.len() as u32;
         if let Some(fn_sym) = name
             && let Some(ref mut info) = fn_chunk.debug_info
@@ -4383,6 +4403,59 @@ impl Vm {
         res
     }
 
+    /// Match `(or (char= x #\c1) (char= x #\c2) ...)` where `x` is the same
+    /// symbol in every clause and every char codepoint fits in a positive
+    /// 61-bit fixnum bitmask (`0..60`). Returns `(x_sym_val, mask)`.
+    fn match_or_char_eq_bitmask(
+        &self,
+        args: &[Value],
+        scope: &CompilerScope,
+    ) -> Option<(Value, i64)> {
+        if args.len() < 2 {
+            return None;
+        }
+        let mut target_sym: Option<Value> = None;
+        let mut mask: i64 = 0;
+        for &arg in args {
+            let cid = arg.as_cons()?;
+            let head = self.heap.conses.car(cid);
+            let head_raw = head.as_symbol_raw()?;
+            let head_sym = SymbolId(head_raw);
+            if self.heap.symbols.name(head_sym) != "CHAR="
+                || scope.resolve_local_fn(head_sym).is_some()
+                || scope.self_fn_sym == Some(head_sym)
+                || scope.has_outer_local_fn(head_sym)
+            {
+                return None;
+            }
+            let r1 = self.heap.conses.cdr(cid).as_cons()?;
+            let a = self.heap.conses.car(r1);
+            let r2 = self.heap.conses.cdr(r1).as_cons()?;
+            let b = self.heap.conses.car(r2);
+            if !self.heap.conses.cdr(r2).is_nil() {
+                return None;
+            }
+            let (sym_val, ch) = if let Some(c) = b.as_char() {
+                (a, c)
+            } else {
+                let c = a.as_char()?;
+                (b, c)
+            };
+            sym_val.as_symbol_raw()?;
+            let code = ch as u32;
+            if code >= 60 {
+                return None;
+            }
+            match target_sym {
+                None => target_sym = Some(sym_val),
+                Some(prev) if prev == sym_val => {}
+                Some(_) => return None,
+            }
+            mask |= 1i64 << code;
+        }
+        Some((target_sym?, mask))
+    }
+
     fn compile_expr_inner(
         &mut self,
         raw_form: Value,
@@ -4586,6 +4659,7 @@ impl Vm {
                             | CompileOp::Inc1
                             | CompileOp::Dec1
                             | CompileOp::NumEq
+                            | CompileOp::NumNe
                             | CompileOp::Lt
                             | CompileOp::Gt
                             | CompileOp::Le
@@ -4610,8 +4684,11 @@ impl Vm {
                             | CompileOp::CharCode
                             | CompileOp::CodeChar
                             | CompileOp::CharEq
+                            | CompileOp::CharNe
+                            | CompileOp::CharCmp(_)
                             | CompileOp::StrEq
                             | CompileOp::CharCase { .. }
+                            | CompileOp::CharPred(_)
                             | CompileOp::Position
                             | CompileOp::FillPointer
                             | CompileOp::VectorPush
@@ -4855,6 +4932,16 @@ impl Vm {
                             chunk.emit(Op::Nil);
                             chunk.emit(Op::ClearMV);
                             scope.stack_depth += 1;
+                        } else if let Some((var_val, mask)) =
+                            self.match_or_char_eq_bitmask(args, scope)
+                        {
+                            let base_depth = scope.stack_depth;
+                            self.compile_expr(var_val, chunk, scope, macro_env)?;
+                            chunk.emit(Op::CharCode);
+                            let mask_idx = chunk.add_const(Value::from_fixnum(mask));
+                            chunk.emit(Op::Const(mask_idx));
+                            chunk.emit(Op::Logbitp);
+                            scope.stack_depth = base_depth + 1;
                         } else {
                             let base_depth = scope.stack_depth;
                             let mut win_jumps = Vec::new();
@@ -6196,6 +6283,13 @@ impl Vm {
                         chunk.emit(Op::NumEq2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::NumNe if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::NumEq2);
+                        chunk.emit(Op::Not);
+                        scope.stack_depth -= 1;
+                    }
                     CompileOp::Lt if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
@@ -6352,6 +6446,96 @@ impl Vm {
                         chunk.emit(Op::CharEq2);
                         scope.stack_depth -= 1;
                     }
+                    CompileOp::CharEq
+                        if items.len() == 4 && items[2].as_symbol_raw().is_some() =>
+                    {
+                        let base_depth = scope.stack_depth;
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharEq2);
+                        chunk.emit(Op::Dup);
+                        let fail_j = chunk.emit(Op::JumpIfNil(0));
+                        chunk.emit(Op::Pop);
+                        scope.stack_depth = base_depth;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        self.compile_expr(items[3], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharEq2);
+                        let fail_pc = chunk.code.len() as u32;
+                        chunk.code[fail_j] = Op::JumpIfNil(fail_pc);
+                        scope.stack_depth = base_depth + 1;
+                    }
+                    CompileOp::CharNe if items.len() == 3 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharEq2);
+                        chunk.emit(Op::Not);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::CharCmp(cmp) if items.len() == 3 => {
+                        if let Some(ch) = items[1].as_char() {
+                            let idx = chunk.add_const(Value::from_fixnum(ch as i64));
+                            chunk.emit(Op::Const(idx));
+                            scope.stack_depth += 1;
+                        } else {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            chunk.emit(Op::CharCode);
+                        }
+                        if let Some(ch) = items[2].as_char() {
+                            let idx = chunk.add_const(Value::from_fixnum(ch as i64));
+                            chunk.emit(Op::Const(idx));
+                            scope.stack_depth += 1;
+                        } else {
+                            self.compile_expr(items[2], chunk, scope, macro_env)?;
+                            chunk.emit(Op::CharCode);
+                        }
+                        chunk.emit(match cmp {
+                            CmpKind::Lt => Op::Lt2,
+                            CmpKind::Le => Op::Le2,
+                            CmpKind::Gt => Op::Gt2,
+                            CmpKind::Ge => Op::Ge2,
+                        });
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::CharCmp(cmp)
+                        if items.len() == 4 && items[2].as_symbol_raw().is_some() =>
+                    {
+                        let cmp_op = match cmp {
+                            CmpKind::Lt => Op::Lt2,
+                            CmpKind::Le => Op::Le2,
+                            CmpKind::Gt => Op::Gt2,
+                            CmpKind::Ge => Op::Ge2,
+                        };
+                        let base_depth = scope.stack_depth;
+                        if let Some(ch) = items[1].as_char() {
+                            let idx = chunk.add_const(Value::from_fixnum(ch as i64));
+                            chunk.emit(Op::Const(idx));
+                            scope.stack_depth += 1;
+                        } else {
+                            self.compile_expr(items[1], chunk, scope, macro_env)?;
+                            chunk.emit(Op::CharCode);
+                        }
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharCode);
+                        chunk.emit(cmp_op);
+                        chunk.emit(Op::Dup);
+                        let fail_j = chunk.emit(Op::JumpIfNil(0));
+                        chunk.emit(Op::Pop);
+                        scope.stack_depth = base_depth;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharCode);
+                        if let Some(ch) = items[3].as_char() {
+                            let idx = chunk.add_const(Value::from_fixnum(ch as i64));
+                            chunk.emit(Op::Const(idx));
+                            scope.stack_depth += 1;
+                        } else {
+                            self.compile_expr(items[3], chunk, scope, macro_env)?;
+                            chunk.emit(Op::CharCode);
+                        }
+                        chunk.emit(cmp_op);
+                        let fail_pc = chunk.code.len() as u32;
+                        chunk.code[fail_j] = Op::JumpIfNil(fail_pc);
+                        scope.stack_depth = base_depth + 1;
+                    }
                     CompileOp::StrEq if items.len() == 3 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
@@ -6361,6 +6545,10 @@ impl Vm {
                     CompileOp::CharCase { up } if items.len() == 2 => {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         chunk.emit(Op::CharCase { up });
+                    }
+                    CompileOp::CharPred(pred) if items.len() == 2 => {
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::CharPred(pred));
                     }
                     CompileOp::Position
                     | CompileOp::VectorPush
@@ -7181,6 +7369,7 @@ impl Vm {
                 | CompileOp::Inc1
                 | CompileOp::Dec1
                 | CompileOp::NumEq
+                | CompileOp::NumNe
                 | CompileOp::Lt
                 | CompileOp::Gt
                 | CompileOp::Le
@@ -7208,8 +7397,11 @@ impl Vm {
                 | CompileOp::CharCode
                 | CompileOp::CodeChar
                 | CompileOp::CharEq
+                | CompileOp::CharNe
+                | CompileOp::CharCmp(_)
                 | CompileOp::StrEq
                 | CompileOp::CharCase { .. }
+                | CompileOp::CharPred(_)
                 | CompileOp::Position
                 | CompileOp::FillPointer
                 | CompileOp::VectorPush
@@ -8477,17 +8669,63 @@ impl Vm {
     }
 
     #[inline(always)]
+    fn sync_ht_dirty(&mut self, ctx: &mut JitRuntimeCtx) {
+        let dirty = ctx.ht_dirty;
+        if dirty == 0 || self.jit_ht_descs.is_empty() {
+            return;
+        }
+        ctx.ht_dirty = 0;
+        if dirty <= 8 {
+            for &raw_idx in &ctx.ht_dirty_buf[..dirty as usize] {
+                let idx = raw_idx as usize;
+                if let (Some(desc), Some(ht)) = (
+                    self.jit_ht_descs.get(idx),
+                    self.heap.hash_tables.get_mut(idx),
+                ) {
+                    rucl_jit::sync_ht_desc_one(desc, ht);
+                }
+            }
+            return;
+        }
+        rucl_jit::sync_ht_descs_from_slice(&self.jit_ht_descs, &mut self.heap.hash_tables);
+    }
+
+    #[inline(always)]
+    fn sync_bridges_to_cells(&mut self) {
+        if !self.env_cell_bridges.is_empty() {
+            for (&cid, rc) in &self.env_cell_bridges {
+                if let Some(slot) = self.lexical_cells.get_mut(cid as usize) {
+                    *slot = *rc.borrow();
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sync_cells_to_bridges(&mut self) {
+        if !self.env_cell_bridges.is_empty() {
+            for (&cid, rc) in &self.env_cell_bridges {
+                if let Some(&v) = self.lexical_cells.get(cid as usize) {
+                    *rc.borrow_mut() = v;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn finish_jit_ctx(&mut self, ctx: &mut JitRuntimeCtx, dyn_mark: usize) {
         {
             let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
             ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
         }
-        if !self.jit_ht_descs.is_empty() {
-            rucl_jit::sync_ht_descs_from_slice(&self.jit_ht_descs, &mut self.heap.hash_tables);
+        self.sync_ht_dirty(ctx);
+        if self.in_jit_depth == 0 {
+            self.sync_cells_to_bridges();
         }
+        ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
         while self.jit_dyn_saves.len() > dyn_mark {
-            let (sym, old_val) = self.jit_dyn_saves.pop().unwrap();
-            self.heap.symbols.get_mut(sym).value = old_val;
+            let save = self.jit_dyn_saves.pop().unwrap();
+            self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
         }
     }
 
@@ -8554,19 +8792,29 @@ impl Vm {
             0
         };
         let (mut ctx, dyn_mark) = self.prepare_jit_ctx(closure_idx, min_spare, min_float_spare);
+        if let Some(prof) = self.host_call_profile.as_deref_mut() {
+            prof.record_jit_entry();
+        }
         self.in_jit_depth += 1;
         let outcome = jit.call_with_ctx(args, &mut ctx, self);
         self.in_jit_depth -= 1;
         self.finish_jit_ctx(&mut ctx, dyn_mark);
         match outcome {
             JitHostCallResult::Value(val) => {
-                if ctx.mv_active == 0 {
-                    self.multiple_values.clear();
-                } else if ctx.mv_active == 2 {
-                    self.multiple_values.clear();
-                    self.multiple_values.push(val);
-                    self.multiple_values.push(Value(ctx.mv_val1));
-                }
+                ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
+        if ctx.mv_active == 0 {
+            self.multiple_values.clear();
+        } else if (2..=4).contains(&ctx.mv_active) {
+            self.multiple_values.clear();
+            self.multiple_values.push(val);
+            self.multiple_values.push(Value(ctx.mv_val1));
+            if ctx.mv_active >= 3 {
+                self.multiple_values.push(Value(ctx.mv_val2));
+            }
+            if ctx.mv_active >= 4 {
+                self.multiple_values.push(Value(ctx.mv_val3));
+            }
+        }
                 Some(Ok(val))
             }
             JitHostCallResult::Deopt => {
@@ -8868,12 +9116,18 @@ impl Vm {
                 self.call_function_fast(fn_val, args)
             }
             host_op::CALL_BUILTIN => {
+                if let Some(prof) = self.host_call_profile.as_deref_mut() {
+                    *prof.builtin_calls.entry(op_arg as u32).or_insert(0) += 1;
+                }
                 self.clear_stale_mv();
                 self.invoke_builtin(op_arg as u32, args)
             }
             host_op::CALL_BC => self.exec_bytecode_idx(op_arg as u32, args),
             host_op::CALL_INDIRECT => {
                 let raw_fn = args[0];
+                if let Some(prof) = self.host_call_profile.as_deref_mut() {
+                    *prof.indirect_misses.entry(raw_fn.0).or_insert(0) += 1;
+                }
                 let call_args = &args[1..];
                 let fn_val = if raw_fn.is_symbol() {
                     self.resolve_callable(raw_fn)?
@@ -8950,9 +9204,10 @@ impl Vm {
             host_op::BOX_LOCAL => {
                 let cell_id = self.lexical_cells.len();
                 self.lexical_cells.push(args[0]);
-                if self.env_cell_bridges.is_empty() {
-                    ctx.set_lexical_cells(&mut self.lexical_cells);
-                }
+                if self.in_jit_depth == 0 {
+            self.sync_bridges_to_cells();
+        }
+        ctx.set_lexical_cells(&mut self.lexical_cells);
                 Ok(Value::from_fixnum(cell_id as i64))
             }
             host_op::GET_CELL => {
@@ -9201,14 +9456,18 @@ impl Vm {
             host_op::BIND_DYNAMIC => {
                 let sym = SymbolId(op_arg as u32);
                 let old_val = self.heap.symbols.get(sym).value;
-                self.jit_dyn_saves.push((sym, old_val));
+                self.jit_dyn_saves.push(rucl_jit::JitDynSave {
+                    sym: sym.0,
+                    pad: 0,
+                    val: old_val.0,
+                });
                 self.heap.symbols.get_mut(sym).value = args[0];
                 Ok(Value::NIL)
             }
             host_op::UNBIND_DYNAMIC => {
                 for _ in 0..op_arg {
-                    if let Some((sym, old_val)) = self.jit_dyn_saves.pop() {
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                    if let Some(save) = self.jit_dyn_saves.pop() {
+                        self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
                     }
                 }
                 Ok(Value::NIL)
@@ -9507,6 +9766,24 @@ impl Vm {
                 };
                 Ok(Value::from_char(out))
             }
+            host_op::FALLBACK_CHAR_PRED_DIGIT
+            | host_op::FALLBACK_CHAR_PRED_ALPHA
+            | host_op::FALLBACK_CHAR_PRED_ALNUM => {
+                let c = args[0]
+                    .as_char()
+                    .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", args[0]))?;
+                Ok(match op_kind {
+                    host_op::FALLBACK_CHAR_PRED_DIGIT => c
+                        .to_digit(10)
+                        .map_or(Value::NIL, |d| Value::from_fixnum(i64::from(d))),
+                    host_op::FALLBACK_CHAR_PRED_ALPHA => {
+                        if c.is_alphabetic() { Value::T } else { Value::NIL }
+                    }
+                    _ => {
+                        if c.is_alphanumeric() { Value::T } else { Value::NIL }
+                    }
+                })
+            }
             host_op::FALLBACK_POSITION2 => self.fast_position2(args[0], args[1]),
             host_op::FILL_POINTER => self
                 .heap
@@ -9571,16 +9848,18 @@ impl Vm {
     }
 
     fn sync_new_jit_vec(&mut self, ctx: &mut JitRuntimeCtx, val: Value) {
-        if let Some((1, idx)) = val.as_vector() {
-            if self.jit_vec_descs.len() == idx as usize && self.jit_vec_fps.len() == idx as usize {
+        if let Some((sub, idx)) = val.as_vector() {
+            if self.jit_vec_descs.len() == idx as usize
+                && self.jit_vec_fps.len() == idx as usize
+                && sub == 1
+                && self.heap.vector_meta.is_empty()
+            {
                 let (items, _) = self.heap.vectors.items_and_dirty_mut();
                 self.jit_vec_descs
                     .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
                 self.jit_vec_fps.push(-1);
             } else {
-                ctx.native_closures_ptr = self.jit_native_closures.as_ptr();
-        ctx.native_closures_len = self.jit_native_closures.len() as u32;
-        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
                 sync_jit_vec_descs(
                     &mut self.jit_vec_descs,
                     &mut self.jit_vec_fps,
@@ -9607,24 +9886,82 @@ impl JitHost for Vm {
             let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
             ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
         }
-        if !self.jit_ht_descs.is_empty() {
-            rucl_jit::sync_ht_descs_from_slice(&self.jit_ht_descs, &mut self.heap.hash_tables);
+        self.sync_ht_dirty(ctx);
+        if self.in_jit_depth == 0 {
+            self.sync_cells_to_bridges();
         }
+        ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
         if ctx.mv_active == 0 {
             self.clear_stale_mv();
-        } else if ctx.mv_active == 2 && host_op::consumes_mv(op_kind) {
+        } else if (2..=4).contains(&ctx.mv_active) && host_op::consumes_mv(op_kind) {
             self.multiple_values.clear();
             self.multiple_values.push(args[0]);
             self.multiple_values.push(Value(ctx.mv_val1));
+            if ctx.mv_active >= 3 {
+                self.multiple_values.push(Value(ctx.mv_val2));
+            }
+            if ctx.mv_active >= 4 {
+                self.multiple_values.push(Value(ctx.mv_val3));
+            }
         }
+        let prof_t0 = self.host_call_profile.as_ref().map(|_| std::time::Instant::now());
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
-        if res.is_ok() && host_op::may_reallocate_jit_ctx(op_kind) {
-            self.refresh_jit_ctx(ctx, 0);
+        if res.is_ok() {
+            match host_op::refresh_kind(op_kind) {
+                host_op::RefreshKind::None => {}
+                host_op::RefreshKind::ConsAndFloats => {
+                    let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
+                    ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
+                }
+                host_op::RefreshKind::Full => {
+                    if op_kind == host_op::CALL_BUILTIN {
+                        let b_idx = op_arg as u32;
+                        if b_idx == self.parse_integer_builtin_idx {
+                            // PARSE-INTEGER never allocates/mutates heap containers.
+                        } else if b_idx == self.make_array_builtin_idx {
+                            let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                            if self.jit_vec_descs.len() != items.len()
+                                || self.jit_vec_fps.len() != items.len()
+                                || !dirty.is_empty()
+                            {
+                                sync_jit_vec_descs(
+                                    &mut self.jit_vec_descs,
+                                    &mut self.jit_vec_fps,
+                                    items,
+                                    dirty,
+                                    &self.heap.vector_meta,
+                                );
+                            }
+                            ctx.set_vec_descs(&self.jit_vec_descs);
+                            ctx.set_vec_fps(&self.jit_vec_fps);
+                        } else {
+                            self.refresh_jit_ctx(ctx, 0);
+                        }
+                    } else {
+                        self.refresh_jit_ctx(ctx, 0);
+                    }
+                }
+            }
+        }
+        if let (Some(t0), Some(prof)) = (prof_t0, self.host_call_profile.as_deref_mut()) {
+            prof.record_host_op(op_kind, t0.elapsed().as_nanos() as u64);
         }
         match res {
             Ok(val) => {
                 if host_op::may_produce_mv(op_kind) {
-                    ctx.mv_active = u32::from(!self.multiple_values.is_empty());
+                    let mv_len = self.multiple_values.len();
+                    if (2..=4).contains(&mv_len) {
+                        ctx.mv_val1 = self.multiple_values[1].0;
+                        if mv_len >= 3 {
+                            ctx.mv_val2 = self.multiple_values[2].0;
+                        }
+                        if mv_len >= 4 {
+                            ctx.mv_val3 = self.multiple_values[3].0;
+                        }
+                        ctx.mv_active = mv_len as u32;
+                    } else {
+                        ctx.mv_active = u32::from(mv_len != 0);
+                    }
                 } else if !host_op::preserves_mv(op_kind) {
                     self.clear_stale_mv();
                     ctx.mv_active = 0;
@@ -9663,15 +10000,30 @@ impl Vm {
         }
         ctx.set_vec_descs(&self.jit_vec_descs);
         ctx.set_vec_fps(&self.jit_vec_fps);
-        if self.jit_inst_descs.len() != self.heap.instances.len() {
-            sync_jit_inst_descs(&mut self.jit_inst_descs, &mut self.heap.instances);
+        if self.jit_inst_descs.len() != self.heap.instances.len()
+            || !self.heap.instance_dirty.is_empty()
+        {
+            sync_jit_inst_descs(
+                &mut self.jit_inst_descs,
+                &mut self.heap.instances,
+                &mut self.heap.instance_dirty,
+            );
         }
         ctx.set_inst_descs(&self.jit_inst_descs);
         if !self.heap.hash_tables.is_empty() {
-            rucl_jit::fill_ht_descs(&mut self.jit_ht_descs, &mut self.heap.hash_tables);
+            if self.jit_ht_descs.len() != self.heap.hash_tables.len()
+                || !self.heap.hash_table_dirty.is_empty()
+            {
+                rucl_jit::fill_ht_descs(
+                    &mut self.jit_ht_descs,
+                    &mut self.heap.hash_tables,
+                    &mut self.heap.hash_table_dirty,
+                );
+            }
             ctx.set_ht_descs(&mut self.jit_ht_descs);
         } else {
             self.jit_ht_descs.clear();
+            self.heap.hash_table_dirty.clear();
             ctx.set_ht_descs(&mut []);
         }
         ctx.set_jit_arities(&self.jit_arities);
@@ -9695,12 +10047,15 @@ impl Vm {
             }
         }
         ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
-        if self.env_cell_bridges.is_empty() {
-            ctx.set_lexical_cells(&mut self.lexical_cells);
-        } else {
-            ctx.set_lexical_cells(&mut []);
+        if self.in_jit_depth == 0 {
+            self.sync_bridges_to_cells();
         }
+        ctx.set_lexical_cells(&mut self.lexical_cells);
         ctx.set_symbols(self.heap.symbols.entries_slice_mut());
+        if self.jit_dyn_saves.capacity() - self.jit_dyn_saves.len() < 16 {
+            self.jit_dyn_saves.reserve(64);
+        }
+        ctx.set_dyn_saves(&mut self.jit_dyn_saves);
     }
 
     pub(crate) fn rassoc_eq_p_fast(&self, key: Value, alist: Value) -> Result<Value, ControlSignal> {
@@ -9995,6 +10350,9 @@ impl Vm {
         init_closure: Option<u32>,
         initial_args: &[Value],
     ) -> Result<Value, ControlSignal> {
+        if let (Some(bc_idx), Some(prof)) = (init_slot, self.host_call_profile.as_deref_mut()) {
+            prof.record_vm_bc(bc_idx);
+        }
         let (mut stack, mut frames) = self
             .bc_stack_pool
             .pop()
@@ -11876,6 +12234,25 @@ impl Vm {
                     };
                     stack.push(Value::from_char(out));
                 }
+                Op::CharPred(pred) => {
+                    self.clear_stale_mv();
+                    let v = stack.pop().unwrap_or(Value::NIL);
+                    let c = v
+                        .as_char()
+                        .ok_or_else(|| self.make_error("TYPE-ERROR", "Expected CHARACTER", v))?;
+                    let out = match pred {
+                        rucl_jit::CharPredKind::Digit => c
+                            .to_digit(10)
+                            .map_or(Value::NIL, |d| Value::from_fixnum(i64::from(d))),
+                        rucl_jit::CharPredKind::Alpha => {
+                            if c.is_alphabetic() { Value::T } else { Value::NIL }
+                        }
+                        rucl_jit::CharPredKind::Alphanumeric => {
+                            if c.is_alphanumeric() { Value::T } else { Value::NIL }
+                        }
+                    };
+                    stack.push(out);
+                }
                 Op::Position2 => {
                     self.clear_stale_mv();
                     let seq = stack.pop().unwrap_or(Value::NIL);
@@ -12865,6 +13242,7 @@ fn map_simple_jit_op(chunk: &BytecodeChunk, op: Op) -> Option<JitOp> {
         Op::CharEq2 => JitOp::CharEq2,
         Op::StrEq2 => JitOp::StrEq2,
         Op::CharCase { up } => JitOp::CharCase { up },
+        Op::CharPred(pred) => JitOp::CharPred(pred),
         Op::Position2 => JitOp::Position2,
         Op::Ash => JitOp::Ash,
         Op::Logand2 => JitOp::Logand2,
@@ -13052,6 +13430,7 @@ fn compute_chunk_depths(code: &[Op], arity: u16) -> Option<Vec<Option<u16>>> {
             | Op::CharCode
             | Op::CodeChar
             | Op::CharCase { .. }
+            | Op::CharPred(_)
             | Op::Zerop
             | Op::Minusp
             | Op::Plusp
@@ -13772,6 +14151,8 @@ impl crate::Vm {
             cdr_id: cl_builtin_idx("CDR"),
             eq_id: cl_builtin_idx("EQ"),
             eql_id: cl_builtin_idx("EQL"),
+            subseq_id: cl_builtin_idx("SUBSEQ"),
+            simple_string_p_id: cl_builtin_idx("SIMPLE-STRING-P"),
         };
         let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
             &JitProgram {
@@ -14663,18 +15044,8 @@ impl crate::Vm {
                         arg: 0,
                     });
                 }
-                Op::BindDynamic(sym) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::BIND_DYNAMIC as u16,
-                    argc: 1,
-                    pushes: 0,
-                    arg: u64::from(sym.0),
-                }),
-                Op::UnbindDynamic(n) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::UNBIND_DYNAMIC as u16,
-                    argc: 0,
-                    pushes: 0,
-                    arg: u64::from(n),
-                }),
+                Op::BindDynamic(sym) => out_ops.push(JitOp::BindDynamic(sym.0)),
+                Op::UnbindDynamic(n) => out_ops.push(JitOp::UnbindDynamic(n)),
                 Op::ReturnFromNonLocal(sym) => {
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::RETURN_FROM_NON_LOCAL as u16,
@@ -15756,6 +16127,7 @@ mod tests {
             "GETHASH should skip full refresh_jit_ctx"
         );
 
+        let old_nursery_len = ctx.nursery_len;
         let cons_res = <Vm as JitHost>::host_call(
             &mut vm,
             &mut ctx,
@@ -15764,9 +16136,13 @@ mod tests {
             &[Value::from_fixnum(1), Value::NIL],
         );
         assert!(cons_res.is_some());
-        assert_ne!(
+        assert!(
+            ctx.nursery_len > old_nursery_len,
+            "FALLBACK_CONS must refresh cons nursery in JitRuntimeCtx"
+        );
+        assert_eq!(
             ctx.vec_descs_len, sentinel,
-            "FALLBACK_CONS must refresh JitRuntimeCtx"
+            "FALLBACK_CONS should skip vector descriptor refresh"
         );
     }
 
@@ -15815,5 +16191,177 @@ mod tests {
                 chunk.code
             );
         }
+    }
+    #[test]
+    fn env_cell_bridges_guard_disables_raw_lexical_cells_in_jit_ctx() {
+        let mut vm = Vm::new();
+        vm.lexical_cells.push(Value::from_fixnum(10));
+        let bridge = std::rc::Rc::new(std::cell::RefCell::new(Value::from_fixnum(99)));
+        vm.env_cell_bridges.insert(0, std::rc::Rc::clone(&bridge));
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        vm.refresh_jit_ctx(&mut ctx, 0);
+        assert!(
+            ctx.lexical_cells_len >= 1,
+            "lexical cells stay fast-path enabled when synced with env_cell_bridges"
+        );
+        assert_eq!(vm.lexical_cells[0], Value::from_fixnum(99));
+
+        vm.lexical_cells[0] = Value::from_fixnum(123);
+        vm.sync_cells_to_bridges();
+        assert_eq!(*bridge.borrow(), Value::from_fixnum(123));
+    }
+
+    #[test]
+    fn minor_gc_does_not_wipe_unrelated_jit_chunks() {
+        let mut vm = Vm::new();
+        vm.eval_str(
+            "(progn
+               (defun keep-hot (x) (+ x 1))
+               (defun has-cons-const () '(1 2 3))
+               (dotimes (i 200) (keep-hot i)))",
+        )
+        .unwrap();
+        let keep_sym = vm
+            .heap
+            .symbols
+            .find_in(vm.heap.symbols.cl_user_pkg, "KEEP-HOT")
+            .unwrap();
+        let keep_bc = match vm.heap.symbols.get(keep_sym).function.as_function().unwrap() {
+            (2, bc) => bc as usize,
+            (0, ci) => vm.compile_closure_idx(ci as usize).unwrap().unwrap() as usize,
+            (k, i) => panic!("Unexpected fn {k}:{i}"),
+        };
+        let had_jit = vm.bytecode_chunks[keep_bc].jit_code.is_some();
+        vm.collect_minor_gc();
+        if had_jit {
+            assert!(
+                vm.bytecode_chunks[keep_bc].jit_code.is_some(),
+                "minor GC must not wipe unrelated compiled JIT chunk KEEP-HOT"
+            );
+        }
+    }
+
+    #[test]
+    fn host_call_profile_records_and_formats() {
+        let mut vm = Vm::new();
+        let mut prof = crate::HostCallProfile::default();
+        prof.record_host_op(host_op::GETHASH, 250);
+        prof.record_jit_entry();
+        prof.record_vm_bc(0);
+        let report = prof.format_report(&vm);
+        assert!(report.contains("RUCL_PROFILE_HOST_CALLS Report"));
+        assert!(report.contains("GETHASH"));
+        assert!(report.contains("1 JIT, 1 VM"));
+        vm.host_call_profile = None;
+    }
+
+    #[test]
+    fn inline_mv2_values_and_bind_handles_0_2_and_3_values() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun mv2-pair (x) (values (+ x 1) (+ x 2)))
+                   (defun mv2-one (x) (+ x 10))
+                   (defun mv2-three (x) (values x (+ x 1) (+ x 2)))
+                   (defun mv2-use (n)
+                     (let ((acc 0))
+                       (dotimes (i n)
+                         (multiple-value-bind (a b) (mv2-pair i)
+                           (incf acc (+ a b)))
+                         (multiple-value-bind (c d) (mv2-one i)
+                           (incf acc c)
+                           (when d (incf acc 100000)))
+                         (multiple-value-bind (e f) (mv2-three i)
+                           (incf acc (+ e f))))
+                       acc))
+                   (mv2-use 100))",
+            )
+            .unwrap();
+        // Sum over i=0..99 of (2i+3) + (i+10) + (2i+1) = 5i + 14 => 5*4950 + 1400 = 26150
+        assert_eq!(res, Value::from_fixnum(26150));
+    }
+
+    #[test]
+    fn jit_char_pred_returns_t_not_nil_after_jit_compile() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun t-an (c) (alphanumericp c))
+                   (defun t-al (c) (alpha-char-p c))
+                   (defun t-dg (c) (digit-char-p c))
+                   (dotimes (i 150) (t-an #\\a) (t-al #\\a) (t-dg #\\5))
+                   (list (t-an #\\a) (t-an #\\5) (t-an #\\_) (t-al #\\a) (t-dg #\\5)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(T T NIL T 5)");
+    }
+
+    #[test]
+    fn batch_a_inline_mv4_and_simple_string_p() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun mv4-ret (x) (values x (+ x 1) (+ x 2) (+ x 3)))
+                   (defun mv5-ret (x) (values x (+ x 1) (+ x 2) (+ x 3) (+ x 4)))
+                   (defun mv4-use (n)
+                     (let ((acc 0))
+                       (dotimes (i n)
+                         (multiple-value-bind (a b c d) (mv4-ret i)
+                           (incf acc (+ a b c d)))
+                         (multiple-value-bind (a b c d) (mv5-ret i)
+                           (incf acc (+ a b c d))))
+                       acc))
+                   (defun ssp-test (x) (simple-string-p x))
+                   (dotimes (i 150) (ssp-test \"hi\") (ssp-test \"hello world\") (ssp-test 42))
+                   (list (mv4-use 50)
+                         (ssp-test \"hi\")
+                         (ssp-test \"hello world\")
+                         (ssp-test 42)
+                         (ssp-test (make-array 5 :element-type 'character :fill-pointer 2 :initial-element #\\a))))",
+            )
+            .unwrap();
+        // Per iter: 2*(4i+6) = 8i+12. Sum i=0..49 = 8*1225 + 600 = 10400
+        assert_eq!(vm.heap.prin1(res), "(10400 T T NIL NIL)");
+    }
+
+    #[test]
+    fn batch_b_make_array_3arg_and_num_ne_fast_paths() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun ne2 (a b) (/= a b))
+                   (list (ne2 1 2)
+                         (ne2 3 3)
+                         (ne2 3 3.0)
+                         (length (make-array 4 :initial-element 7))
+                         (aref (make-array 4 :initial-element 7) 2)
+                         (length (make-array 3 :element-type 'fixnum))
+                         (bit-vector-p (make-array 4 :element-type 'bit))))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(T NIL NIL 4 7 3 T)");
+    }
+
+    #[test]
+    fn generic_function_with_keys_uses_dispatch_cache_safely() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defgeneric gf-k (x &key a b))
+                   (defmethod gf-k ((x integer) &key (a 1) (b 2)) (+ x a b))
+                   (defmethod gf-k ((x string) &key (a 10) (b 20)) (+ (length x) a b))
+                   (list (gf-k 5)
+                         (gf-k 5 :a 10)
+                         (gf-k 5 :a 10 :b 20)
+                         (gf-k \"hi\" :b 5)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(8 17 35 17)");
+        assert!(vm.eval_str("(gf-k 5 :bogus 99)").is_err());
     }
 }

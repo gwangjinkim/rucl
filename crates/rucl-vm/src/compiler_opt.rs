@@ -827,7 +827,8 @@ pub fn analyze_chunk_types_and_notes<S1: std::hash::BuildHasher, S2: std::hash::
             | Op::Reverse
             | Op::Nreverse
             | Op::CodeChar
-            | Op::CharCase { .. } => {
+            | Op::CharCase { .. }
+            | Op::CharPred(_) => {
                 let _ = st.pop();
                 st.push(InferredType::Any, None);
             }

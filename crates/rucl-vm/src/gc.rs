@@ -418,8 +418,8 @@ impl Vm {
             root_vals.push(*rc.borrow());
         }
         root_vals.extend_from_slice(&self.tier0_root_vals);
-        for &(_, v) in &self.jit_dyn_saves {
-            root_vals.push(v);
+        for save in &self.jit_dyn_saves {
+            root_vals.push(Value(save.val));
         }
         root_vals.extend_from_slice(&self.jit_mv_stash);
         root_vals.push(self.jit_mv_pair_stash);
@@ -470,6 +470,11 @@ impl Vm {
         for bp in &self.breakpoints {
             if let Some(v) = bp.condition {
                 root_vals.push(v);
+            }
+        }
+        for sys in self.asdf_systems.values() {
+            if let Some((_, body)) = &sys.test_perform {
+                root_vals.extend_from_slice(body);
             }
         }
 
@@ -540,6 +545,10 @@ impl Vm {
                 }
                 if changed {
                     chunk.jit_code = None;
+                    chunk.jit_attempted = false;
+                    if bc_idx < self.jit_entries.len() {
+                        self.jit_entries[bc_idx] = 0;
+                    }
                 }
                 cursor = start + c_len + j_len;
             }
@@ -763,8 +772,8 @@ impl Vm {
                 *v = root_vals[cursor];
                 cursor += 1;
             }
-            for (_, v) in &mut self.jit_dyn_saves {
-                *v = root_vals[cursor];
+            for save in &mut self.jit_dyn_saves {
+                save.val = root_vals[cursor].0;
                 cursor += 1;
             }
             for v in &mut self.jit_mv_stash {
@@ -851,6 +860,14 @@ impl Vm {
                 if let Some(ref mut v) = bp.condition {
                     *v = root_vals[cursor];
                     cursor += 1;
+                }
+            }
+            for sys in self.asdf_systems.values_mut() {
+                if let Some((_, body)) = &mut sys.test_perform {
+                    for v in body.iter_mut() {
+                        *v = root_vals[cursor];
+                        cursor += 1;
+                    }
                 }
             }
             debug_assert_eq!(cursor, root_vals.len());
@@ -1035,8 +1052,8 @@ impl Vm {
             roots.push(*rc.borrow());
         }
         roots.extend_from_slice(&self.tier0_root_vals);
-        for &(_, v) in &self.jit_dyn_saves {
-            roots.push(v);
+        for save in &self.jit_dyn_saves {
+            roots.push(Value(save.val));
         }
         roots.extend_from_slice(&self.jit_mv_stash);
         roots.push(self.jit_mv_pair_stash);
@@ -1087,6 +1104,11 @@ impl Vm {
                 roots.push(v);
             }
         }
+        for sys in self.asdf_systems.values() {
+            if let Some((_, body)) = &sys.test_perform {
+                roots.extend_from_slice(body);
+            }
+        }
     }
 
     /// Run a full non-moving mark-sweep Major GC across all heap arenas,
@@ -1101,7 +1123,10 @@ impl Vm {
         let mut marks: HeapMarkState = self.heap.new_mark_state();
         let mut wave: Vec<Value> = Vec::with_capacity(4096);
         self.push_strong_roots_for_major_gc(extra, &mut wave);
-        let mut seen_fns: HashSet<u64> = HashSet::new();
+        let mut seen_fns: HashSet<
+            u64,
+            std::hash::BuildHasherDefault<rucl_core::arena::U32FxHasher>,
+        > = HashSet::default();
 
         while !wave.is_empty() {
             let mut found_fns = Vec::new();
@@ -1175,6 +1200,7 @@ impl Vm {
         });
         self.jit_vec_descs.clear();
         self.jit_inst_descs.clear();
+        self.jit_ht_descs.clear();
         self.next_major_gc_threshold = (self.heap.conses.old_len() * 2).max(65_536);
 
         for cb in triggered_callbacks {

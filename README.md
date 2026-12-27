@@ -1,6 +1,38 @@
 # RUCL — Rust Unified Common Lisp
 
-**RUCL** is a high-performance, ANSI X3.226-1994 Common Lisp implementation written in safe Rust (`MIT OR Apache-2.0`, `#![forbid(unsafe_code)]` across 8 of 9 crates, with executable JIT mapping isolated in `rucl-jit`), built for both human Lisp programmers and autonomous AI coding agents.
+> ANSI X3.226-1994 Common Lisp in safe Rust with a custom ARM64/x86-64 JIT, time-travel MCP debugging for AI agents, and 19–46× faster cold ASDF loads than SBCL.
+
+`MIT OR Apache-2.0` · `#![forbid(unsafe_code)]` across 8 of 9 crates (executable JIT page mapping isolated in `rucl-jit`) · **21,933 / 21,934** upstream Paul Dietz `ansi-test` passing · **10/10** unmodified Quicklisp libraries smoke-passing.
+
+### Install & Try in 30 Seconds
+
+```bash
+# Build from source (requires Rust stable)
+git clone https://github.com/gwangjinkim/rucl.git && cd rucl
+cargo build --release -p rucl-cli
+
+# Launch interactive REPL or Slynk TCP server for Emacs SLY/SLIME
+./target/release/rucl
+./target/release/rucl --slynk 4005
+
+# Run the flagship demos
+./target/release/rucl examples/01_human_debugger_demo.lisp
+./examples/02_agent_time_travel_mcp.sh
+./target/release/rucl examples/03_sbcl_http_and_standalone_exe.lisp
+```
+
+**Plug into any MCP-compatible AI coding agent (`mcp.json`):**
+
+```json
+{
+  "mcpServers": {
+    "rucl": {
+      "command": "/absolute/path/to/rucl/target/release/rucl",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ---
 
@@ -34,21 +66,37 @@
 
 | Benchmark | RUCL (`target/release/rucl`) | SBCL 2.6.9 | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **8.23 ms** | 18.89 ms | **2.29x faster** |
-| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **47.48 ms** | 79.54 ms | **1.68x faster** |
-| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **61.19 ms** | 79.97 ms | **1.31x faster** |
-| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **29.88 ms** | 88.25 ms | **2.95x faster** |
-| **Cold Start (`(+ 1 2)`)** | **7.19 ms** | 15.53 ms | **2.16x faster** |
+| **Gabriel + Fib + Rationals** (`benches/gabriel_bench.lisp`) | **6.37 ms** | 15.71 ms | **2.47x faster** |
+| **Wouldwork AI Planner** (`benches/wouldwork_bench.lisp`) | **36.82 ms** | 74.37 ms | **2.02x faster** |
+| **Ecosystem Suite** (`benches/ecosystem_packages_bench.lisp`) | **31.73 ms** | 70.78 ms | **2.23x faster** |
+| **Real-World App Suite** (`benches/realworld_app_bench.lisp`) | **24.56 ms** | 82.32 ms | **3.35x faster** |
+| **Cold Start (`(+ 1 2)`)** | **6.09 ms** | 12.31 ms | **2.02x faster** |
 
 ### Pure In-Process Steady-State Compute (`./scripts/bench_steady_state_vs_sbcl.sh`, excl. startup & compile)
 
 | Benchmark | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
 | :--- | ---: | ---: | ---: |
-| `DFLOAT-LOOP-20M` / `FIXNUM-LOOP-50M` | **0.96 / 3.49** | 13.86 / 42.24 | **14.40x / 12.11x faster** |
-| `CONS-TRAV-5M` / `CLOS-DISPATCH-500K` | **1.49 / 1.62** | 5.60 / 4.54 | **3.76x / 2.80x faster** |
-| `VECTOR-SIEVE-100K` / `FIB-35` | **1.91 / 41.66** | 3.22 / 61.72 | **1.68x / 1.48x faster** |
-| `HASH-TABLE-100K` / `TAK-200` | **2.22 / 16.41** | 3.19 / 17.50 | **1.44x / 1.07x faster** |
-| **Geometric Mean (all 8 steady-state kernels — 8/8 wins)** | — | — | **`3.03x` faster than SBCL 2.6.9** |
+| `DFLOAT-LOOP-20M` / `FIXNUM-LOOP-50M` | **0.97 / 3.49** | 13.73 / 41.66 | **14.17x / 11.94x faster** |
+| `CONS-TRAV-5M` / `CLOS-DISPATCH-500K` | **1.48 / 1.62** | 5.53 / 4.53 | **3.75x / 2.80x faster** |
+| `VECTOR-SIEVE-100K` / `FIB-35` | **1.83 / 40.47** | 3.25 / 61.61 | **1.77x / 1.52x faster** |
+| `HASH-TABLE-100K` / `TAK-200` | **2.39 / 16.17** | 3.12 / 17.34 | **1.30x / 1.07x faster** |
+| **Geometric Mean (all 8 steady-state kernels — 8/8 wins)** | — | — | **`3.01x` faster than SBCL 2.6.9** |
+
+### Honest Real-World Quicklisp Workloads (`scripts/bench_realworld_libs_vs_sbcl.py`, verified checksums)
+
+| Workload | RUCL (`ms`) | SBCL 2.6.9 (`ms`) | RUCL vs SBCL |
+| :--- | ---: | ---: | ---: |
+| `ASDF` cold compile+load (5 libs, fresh FASL cache) | **7.1–40.5 ms** | 134.5–1794.6 ms | **18.9x–47.7x faster** |
+| `FLEXI-UTF8-5K` (`flexi-streams` UTF-8 round-trip) | **1.05 ms** | 11.35 ms | **10.84x faster** |
+| `JSON-PARSE-2K` (nested parser + `equal` hash tables) | **3.02 ms** | 3.14 ms | **1.04x faster** |
+| `ALEXANDRIA-CSV-5K` (`alexandria` + `split-sequence`) | 4.15 ms | **3.04 ms** | *1.37x slower* |
+| `PPCRE-LOGS-10K` (`cl-ppcre` regex log pipeline) | 50.86 ms | **14.52 ms** | *3.50x slower* |
+| **Geometric Mean (all 4 real-world workloads)** | — | — | **`1.24x` faster than SBCL 2.6.9** |
+
+**Known Boundaries (where SBCL is still ahead):**
+- Allocation-heavy long-running loops/functions do not yet trigger automatic in-loop nursery GC safepoints (GC currently runs at top-level `eval_depth == 0` boundaries).
+- `cl-ppcre` regex loops, `equal` hash-table churn, and escaping scalar `double-float` paths still have clear optimization headroom.
+- Threading uses isolated-heap actor workers rather than SBCL's shared-heap model; CFFI excludes variadic varargs and by-value C structs.
 
 **Real-World Readiness Corpora (Tiers 1–6):**
 - **Upstream Paul Dietz `ansi-test`**: **`712/712` files OK** (`0` file errors, `0` crashes, `0` timeouts), **`21,933 / 21,934` passing (`100.0%` of valid tests; 23/24 chapters at `100.0%`, `objects` `862/863` where the sole remaining test `CLASS-04.ERROR.3` is an upstream `ansi-test` typo calling undefined `s1-w` which also signals `UNDEFINED-FUNCTION` on SBCL)** (`make test-ansi`: `150 passed; 0 failed`; `beyond-ansi`: `284/288`)
@@ -80,20 +128,15 @@
 
 ---
 
-## Quick Start, Demos & Verification
+## Verification & Project Scaffolding (`ruclo`)
 
 ```bash
 # Run all checks, tests, ANSI suite, release build, and SBCL benchmarks
 make launch-gate
 
-# Try the interactive CLISP+SLY REPL or start a Slynk server for Emacs
-./target/release/rucl
-./target/release/rucl --slynk 4005
-
-# Run the flagship demos
-./target/release/rucl examples/01_human_debugger_demo.lisp
-./examples/02_agent_time_travel_mcp.sh
-./target/release/rucl examples/03_sbcl_http_and_standalone_exe.lisp
+# Reproduce steady-state and real-world Quicklisp comparisons
+./scripts/bench_steady_state_vs_sbcl.sh
+python3 scripts/bench_realworld_libs_vs_sbcl.py
 
 # Scaffold, lint, test, and build a standalone Common Lisp binary
 ./target/release/rucl ruclo new ./hello-app
@@ -102,4 +145,4 @@ make launch-gate
 ./target/release/rucl ruclo build ./hello-app -o ./hello-bin
 ```
 
-See [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md), [docs/capabilities-and-benchmarks.md](file:///Users/josephus/projects/antigravity/rucl/docs/capabilities-and-benchmarks.md), and [`docs/`](file:///Users/josephus/projects/antigravity/rucl/docs/) for full verification gates and architecture details.
+See [docs/launch-scorecard.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-scorecard.md), [docs/launch-kit.md](file:///Users/josephus/projects/antigravity/rucl/docs/launch-kit.md), [docs/capabilities-and-benchmarks.md](file:///Users/josephus/projects/antigravity/rucl/docs/capabilities-and-benchmarks.md), and [`docs/`](file:///Users/josephus/projects/antigravity/rucl/docs/) for full verification gates and architecture details.

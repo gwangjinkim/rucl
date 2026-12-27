@@ -271,6 +271,7 @@ enum FaslOp {
     Reverse,
     CopyList,
     CharCase { up: bool },
+    CharPred(u8),
     Position2,
     SetSymbolValue,
 }
@@ -875,6 +876,11 @@ fn encode_op(vm: &Vm, interner: &mut SymInterner, op: Op) -> FaslOp {
         Op::Reverse => FaslOp::Reverse,
         Op::CopyList => FaslOp::CopyList,
         Op::CharCase { up } => FaslOp::CharCase { up },
+        Op::CharPred(p) => FaslOp::CharPred(match p {
+            rucl_jit::CharPredKind::Digit => 0,
+            rucl_jit::CharPredKind::Alpha => 1,
+            rucl_jit::CharPredKind::Alphanumeric => 2,
+        }),
         Op::Position2 => FaslOp::Position2,
         Op::SetSymbolValue => FaslOp::SetSymbolValue,
     }
@@ -1067,6 +1073,11 @@ fn decode_op(syms: &[SymbolId], op: &FaslOp) -> Result<Op, String> {
         FaslOp::Reverse => Op::Reverse,
         FaslOp::CopyList => Op::CopyList,
         FaslOp::CharCase { up } => Op::CharCase { up },
+        FaslOp::CharPred(p) => Op::CharPred(match p {
+            0 => rucl_jit::CharPredKind::Digit,
+            1 => rucl_jit::CharPredKind::Alpha,
+            _ => rucl_jit::CharPredKind::Alphanumeric,
+        }),
         FaslOp::Position2 => Op::Position2,
         FaslOp::SetSymbolValue => Op::SetSymbolValue,
     })
@@ -1201,6 +1212,9 @@ fn decode_chunk(vm: &mut Vm, syms: &[SymbolId], fc: &FaslChunk) -> Result<u32, S
     let mut consts = Vec::with_capacity(fc.consts.len());
     for c in &fc.consts {
         consts.push(decode_val(vm, syms, c)?);
+    }
+    for c in &mut consts {
+        *c = vm.heap.conses.promote_subtree_to_old(*c);
     }
     let chunk = BytecodeChunk {
         name: fc.name.map(get_sym).transpose()?,
@@ -2008,6 +2022,10 @@ fn write_op(w: &mut BinW, op: &FaslOp) {
             w.u8(129);
             w.bool(up);
         }
+        FaslOp::CharPred(p) => {
+            w.u8(132);
+            w.u8(p);
+        }
         FaslOp::Position2 => w.u8(130),
         FaslOp::SetSymbolValue => w.u8(131),
     }
@@ -2213,6 +2231,7 @@ fn read_op(r: &mut BinR<'_>) -> Result<FaslOp, String> {
         129 => FaslOp::CharCase { up: r.bool()? },
         130 => FaslOp::Position2,
         131 => FaslOp::SetSymbolValue,
+        132 => FaslOp::CharPred(r.u8()?),
         t => return Err(format!("Unknown FaslOp tag {t}")),
     })
 }

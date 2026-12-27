@@ -1399,15 +1399,21 @@ impl Vm {
 
         self.def_builtin_in_pkg("FLEXI-STREAMS", "STRING-TO-OCTETS", |vm, args| {
             let s_val = args.first().copied().unwrap_or(Value::NIL);
-            let is_latin1 = lookup_kw(vm, &args[1..], "EXTERNAL-FORMAT")
-                .is_some_and(|v| matches!(vm.designator_str(v).as_str(), "LATIN-1" | "ISO-8859-1"));
+            let is_latin1 = is_latin1_external_format(vm, &args[1..]);
             let elems = with_str_arg(vm, s_val, |s| {
                 if is_latin1 {
-                    s.chars()
-                        .map(|c| Value::from_fixnum((c as u8) as i64))
-                        .collect()
+                    let mut v = Vec::with_capacity(s.len());
+                    for c in s.chars() {
+                        v.push(Value::from_fixnum((c as u8) as i64));
+                    }
+                    v
                 } else {
-                    s.bytes().map(|b| Value::from_fixnum(b as i64)).collect()
+                    let bytes = s.as_bytes();
+                    let mut v = Vec::with_capacity(bytes.len());
+                    for &b in bytes {
+                        v.push(Value::from_fixnum(i64::from(b)));
+                    }
+                    v
                 }
             })?;
             Ok(vm.heap.alloc_vector(elems))
@@ -1415,12 +1421,22 @@ impl Vm {
 
         self.def_builtin_in_pkg("FLEXI-STREAMS", "OCTETS-TO-STRING", |vm, args| {
             let octets_val = args.first().copied().unwrap_or(Value::NIL);
-            let is_latin1 = lookup_kw(vm, &args[1..], "EXTERNAL-FORMAT")
-                .is_some_and(|v| matches!(vm.designator_str(v).as_str(), "LATIN-1" | "ISO-8859-1"));
+            let is_latin1 = is_latin1_external_format(vm, &args[1..]);
+            if let Some((_, vec_idx)) = octets_val.as_vector()
+                && let SpecializedVector::U8(u8s) = &vm.heap.vectors[vec_idx as usize]
+            {
+                return if is_latin1 {
+                    let text: String = u8s.iter().map(|&b| b as char).collect();
+                    Ok(vm.heap.alloc_str(&text))
+                } else {
+                    let text = String::from_utf8_lossy(u8s);
+                    let owned = text.into_owned();
+                    Ok(vm.heap.alloc_str(&owned))
+                };
+            }
             let mut bytes = Vec::new();
             if let Some((_, vec_idx)) = octets_val.as_vector() {
                 match &vm.heap.vectors[vec_idx as usize] {
-                    SpecializedVector::U8(u8s) => bytes.extend_from_slice(u8s),
                     SpecializedVector::General(vals) => {
                         bytes.reserve(vals.len());
                         for v in vals {
@@ -1428,7 +1444,10 @@ impl Vm {
                         }
                     }
                     SpecializedVector::I32(ints) => {
-                        bytes.extend(ints.iter().map(|&n| n as u8));
+                        bytes.reserve(ints.len());
+                        for &n in ints {
+                            bytes.push(n as u8);
+                        }
                     }
                     _ => {}
                 }
@@ -1579,22 +1598,28 @@ impl Vm {
                 vm.multiple_values.extend_from_slice(&[list, stop_idx]);
                 return Ok(list);
             }
-            let remove_empty =
-                lookup_kw(vm, kw, "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
-            let from_end = lookup_kw(vm, kw, "FROM-END").is_some_and(Value::is_truthy);
-            let count_limit = lookup_kw(vm, kw, "COUNT").and_then(Value::as_fixnum);
-            let key_fn = match lookup_kw(vm, kw, "KEY") {
-                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
-                _ => None,
-            };
-            let test_fn = match lookup_kw(vm, kw, "TEST") {
-                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
-                _ => None,
-            };
-            let test_not_fn = match lookup_kw(vm, kw, "TEST-NOT") {
-                Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
-                _ => None,
-            };
+            let (remove_empty, from_end, count_limit, key_fn, test_fn, test_not_fn) =
+                if kw.is_empty() {
+                    (false, false, None, None, None, None)
+                } else {
+                    let remove_empty =
+                        lookup_kw(vm, kw, "REMOVE-EMPTY-SUBSEQS").is_some_and(Value::is_truthy);
+                    let from_end = lookup_kw(vm, kw, "FROM-END").is_some_and(Value::is_truthy);
+                    let count_limit = lookup_kw(vm, kw, "COUNT").and_then(Value::as_fixnum);
+                    let key_fn = match lookup_kw(vm, kw, "KEY") {
+                        Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                        _ => None,
+                    };
+                    let test_fn = match lookup_kw(vm, kw, "TEST") {
+                        Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                        _ => None,
+                    };
+                    let test_not_fn = match lookup_kw(vm, kw, "TEST-NOT") {
+                        Some(v) if !v.is_nil() => Some(vm.resolve_callable(v)?),
+                        _ => None,
+                    };
+                    (remove_empty, from_end, count_limit, key_fn, test_fn, test_not_fn)
+                };
             let mode = match kind {
                 1 => SplitMode::If(vm.resolve_callable(target)?),
                 2 => SplitMode::IfNot(vm.resolve_callable(target)?),
@@ -1613,43 +1638,75 @@ impl Vm {
                         if !s.is_ascii() {
                             return Ok(None);
                         }
-                        let (start, end) = parse_start_end(vm, kw, s.len())?;
+                        let (start, end) = if kw.is_empty() {
+                            (0, s.len())
+                        } else {
+                            parse_start_end(vm, kw, s.len())?
+                        };
                         let delim_b = delim_ch as u8;
                         let bytes = s.as_bytes();
-                        let mut ranges = Vec::new();
+                        let mut stack_ranges = [(0usize, 0usize); 8];
+                        let mut stack_len = 0usize;
+                        let mut heap_ranges: Option<Vec<(usize, usize)>> = None;
                         let mut cur = start;
                         let mut stop = end;
                         let mut hit_limit = false;
-                        while let Some(rel) = bytes[cur..end].iter().position(|&b| b == delim_b) {
+                        while let Some(rel) = memchr::memchr(delim_b, &bytes[cur..end]) {
                             let pos = cur + rel;
                             if !remove_empty || pos > cur {
+                                let cur_count = heap_ranges.as_ref().map_or(stack_len, Vec::len);
                                 if let Some(lim) = count_limit
-                                    && ranges.len() as i64 >= lim
+                                    && cur_count as i64 >= lim
                                 {
                                     stop = cur;
                                     hit_limit = true;
                                     break;
                                 }
-                                ranges.push((cur, pos));
+                                if let Some(v) = &mut heap_ranges {
+                                    v.push((cur, pos));
+                                } else if stack_len < stack_ranges.len() {
+                                    stack_ranges[stack_len] = (cur, pos);
+                                    stack_len += 1;
+                                } else {
+                                    let mut v = Vec::with_capacity(16);
+                                    v.extend_from_slice(&stack_ranges);
+                                    v.push((cur, pos));
+                                    heap_ranges = Some(v);
+                                }
                             }
                             cur = pos + 1;
                         }
                         if !hit_limit {
+                            let cur_count = heap_ranges.as_ref().map_or(stack_len, Vec::len);
                             if let Some(lim) = count_limit
-                                && ranges.len() as i64 >= lim
+                                && cur_count as i64 >= lim
                             {
                                 stop = cur;
                             } else if !remove_empty || end > cur {
-                                ranges.push((cur, end));
+                                if let Some(v) = &mut heap_ranges {
+                                    v.push((cur, end));
+                                } else if stack_len < stack_ranges.len() {
+                                    stack_ranges[stack_len] = (cur, end);
+                                    stack_len += 1;
+                                } else {
+                                    let mut v = Vec::with_capacity(16);
+                                    v.extend_from_slice(&stack_ranges);
+                                    v.push((cur, end));
+                                    heap_ranges = Some(v);
+                                }
                             }
                         }
-                        Ok(Some((ranges, stop)))
+                        Ok(Some((stack_ranges, stack_len, heap_ranges, stop)))
                     })
-                    && let Some((ranges, stop)) = ascii_res?
+                    && let Some((stack_ranges, stack_len, heap_ranges, stop)) = ascii_res?
                 {
+                    let slice = match &heap_ranges {
+                        Some(v) => v.as_slice(),
+                        None => &stack_ranges[..stack_len],
+                    };
                     let list = vm
                         .heap
-                        .alloc_str_ranges_list(seq, &ranges)
+                        .alloc_str_ranges_list(seq, slice)
                         .unwrap_or(Value::NIL);
                     let stop_idx = Value::from_fixnum(stop as i64);
                     vm.multiple_values.clear();
@@ -2074,6 +2131,20 @@ fn classify_fast_predicate(vm: &Vm, pred: Value) -> Option<FastPred> {
         return check_name(vm.builtins[idx as usize].0);
     }
     None
+}
+
+#[inline]
+fn is_latin1_external_format(vm: &Vm, kw_args: &[Value]) -> bool {
+    let Some(v) = lookup_kw(vm, kw_args, "EXTERNAL-FORMAT") else {
+        return false;
+    };
+    if let Some(sr) = v.as_symbol_raw() {
+        let name = vm.heap.symbols.name(SymbolId(sr));
+        let stripped = name.strip_prefix(':').unwrap_or(name);
+        return stripped.eq_ignore_ascii_case("LATIN-1")
+            || stripped.eq_ignore_ascii_case("ISO-8859-1");
+    }
+    matches!(vm.designator_str(v).as_str(), "LATIN-1" | "ISO-8859-1")
 }
 
 #[inline]

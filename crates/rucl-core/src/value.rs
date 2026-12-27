@@ -234,9 +234,9 @@ impl Value {
     }
 
     /// Encode a short UTF-8 string (0..=6 bytes) directly inside the 64-bit `Value`!
+    /// Encode up to 6 raw bytes as an inline `ShortStr`.
     #[inline]
-    pub fn from_short_str(s: &str) -> Option<Self> {
-        let bytes = s.as_bytes();
+    pub fn from_short_str_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > 6 {
             return None;
         }
@@ -245,6 +245,10 @@ impl Value {
             word |= (b as u64) << (16 + i * 8);
         }
         Some(Self(word))
+    }
+
+    pub fn from_short_str(s: &str) -> Option<Self> {
+        Self::from_short_str_bytes(s.as_bytes())
     }
 
     /// Decode an inline short string into a stack buffer `[u8; 6]` and length.

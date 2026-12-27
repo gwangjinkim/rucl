@@ -458,76 +458,75 @@ fn scalar_f64(val: &FfiVal) -> Result<f64, String> {
     }
 }
 
-macro_rules! dispatch_c_ret {
-    ($fn_ptr:expr, $gp:expr, $fp:expr, $ret_ty:expr, $($fp_t:ty),+) => {{
-        let raw = $fn_ptr as *const ();
+macro_rules! dispatch_c_ret_sigs {
+    ($raw:expr, $ret_ty:expr, [$($gp_e:expr),+], [$($fp_e:expr),+], [$($gp_t:ty),+], [$($fp_t:ty),+]) => {{
         match $ret_ty {
             FfiType::Void => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> ();
-                let f: F = unsafe { std::mem::transmute(raw) };
-                f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]);
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> ();
+                let f: F = unsafe { std::mem::transmute($raw) };
+                f($($gp_e),+, $($fp_e),+);
                 FfiVal::Void
             }
             FfiType::Int8 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> i8;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Int(i64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> i8;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Int(i64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Uint8 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> u8;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::UInt(u64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> u8;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::UInt(u64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Int16 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> i16;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Int(i64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> i16;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Int(i64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Uint16 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> u16;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::UInt(u64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> u16;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::UInt(u64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Int32 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> i32;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Int(i64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> i32;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Int(i64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Uint32 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> u32;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::UInt(u64::from(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7])))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> u32;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::UInt(u64::from(f($($gp_e),+, $($fp_e),+)))
             }
             FfiType::Int64 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> i64;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Int(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> i64;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Int(f($($gp_e),+, $($fp_e),+))
             }
             FfiType::Uint64 => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> u64;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::UInt(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> u64;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::UInt(f($($gp_e),+, $($fp_e),+))
             }
             FfiType::Float => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> f32;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Float(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> f32;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Float(f($($gp_e),+, $($fp_e),+))
             }
             FfiType::Double => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> f64;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Double(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]))
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> f64;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Double(f($($gp_e),+, $($fp_e),+))
             }
             FfiType::Pointer => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> *const c_void;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                let p = f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]);
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> *const c_void;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                let p = f($($gp_e),+, $($fp_e),+);
                 FfiVal::Ptr(p as usize as u64)
             }
             FfiType::CString => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> *const c_char;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                let p = f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]);
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> *const c_char;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                let p = f($($gp_e),+, $($fp_e),+);
                 if p.is_null() {
                     FfiVal::Ptr(0)
                 } else {
@@ -536,16 +535,68 @@ macro_rules! dispatch_c_ret {
                 }
             }
             FfiType::Boolean => {
-                type F = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, $($fp_t),+) -> c_int;
-                let f: F = unsafe { std::mem::transmute(raw) };
-                FfiVal::Bool(f($gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7], $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]) != 0)
+                type F = extern "C" fn($($gp_t),+, $($fp_t),+) -> c_int;
+                let f: F = unsafe { std::mem::transmute($raw) };
+                FfiVal::Bool(f($($gp_e),+, $($fp_e),+) != 0)
             }
         }
     }};
 }
 
-/// Invoke a native C ABI function pointer supporting up to 8 integer/pointer arguments
-/// and up to 8 floating-point arguments via register banks on AAPCS64 and SysV x86-64.
+macro_rules! dispatch_c_ret {
+    ($fn_ptr:expr, $gp:expr, $gp_len:expr, $fp:expr, $fp_len:expr, $ret_ty:expr, $ft:ty) => {{
+        let raw = $fn_ptr as *const ();
+        match ($gp_len > 8, $fp_len > 8) {
+            (false, false) => dispatch_c_ret_sigs!(
+                raw,
+                $ret_ty,
+                [$gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7]],
+                [$fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]],
+                [u64, u64, u64, u64, u64, u64, u64, u64],
+                [$ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft]
+            ),
+            (true, false) => dispatch_c_ret_sigs!(
+                raw,
+                $ret_ty,
+                [
+                    $gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7],
+                    $gp[8], $gp[9], $gp[10], $gp[11], $gp[12], $gp[13], $gp[14], $gp[15]
+                ],
+                [$fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7]],
+                [u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64],
+                [$ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft]
+            ),
+            (false, true) => dispatch_c_ret_sigs!(
+                raw,
+                $ret_ty,
+                [$gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7]],
+                [
+                    $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7],
+                    $fp[8], $fp[9], $fp[10], $fp[11], $fp[12], $fp[13], $fp[14], $fp[15]
+                ],
+                [u64, u64, u64, u64, u64, u64, u64, u64],
+                [$ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft]
+            ),
+            (true, true) => dispatch_c_ret_sigs!(
+                raw,
+                $ret_ty,
+                [
+                    $gp[0], $gp[1], $gp[2], $gp[3], $gp[4], $gp[5], $gp[6], $gp[7],
+                    $gp[8], $gp[9], $gp[10], $gp[11], $gp[12], $gp[13], $gp[14], $gp[15]
+                ],
+                [
+                    $fp[0], $fp[1], $fp[2], $fp[3], $fp[4], $fp[5], $fp[6], $fp[7],
+                    $fp[8], $fp[9], $fp[10], $fp[11], $fp[12], $fp[13], $fp[14], $fp[15]
+                ],
+                [u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64],
+                [$ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft, $ft]
+            ),
+        }
+    }};
+}
+
+/// Invoke a native C ABI function pointer supporting up to 16 integer/pointer arguments
+/// and up to 16 floating-point arguments (register banks + stack spill) on AAPCS64 and SysV x86-64.
 ///
 /// # Safety
 /// The caller must supply a valid C function address matching the argument and return types.
@@ -557,10 +608,10 @@ pub unsafe fn call_c_fn(
     if fn_ptr == 0 {
         return Err("Cannot call null foreign function pointer".to_string());
     }
-    let mut gp = [0_u64; 8];
+    let mut gp = [0_u64; 16];
     let mut gp_len = 0usize;
-    let mut fp_f64 = [0.0_f64; 8];
-    let mut fp_f32 = [0.0_f32; 8];
+    let mut fp_f64 = [0.0_f64; 16];
+    let mut fp_f32 = [0.0_f32; 16];
     let mut fp_len = 0usize;
     let mut any_f32 = false;
     let mut any_f64 = false;
@@ -569,8 +620,8 @@ pub unsafe fn call_c_fn(
     for (ty, val) in args {
         match ty {
             FfiType::Float => {
-                if fp_len >= 8 {
-                    return Err("Too many floating-point CFFI arguments (max 8)".to_string());
+                if fp_len >= 16 {
+                    return Err("Too many floating-point CFFI arguments (max 16)".to_string());
                 }
                 any_f32 = true;
                 let f = scalar_f64(val)? as f32;
@@ -579,8 +630,8 @@ pub unsafe fn call_c_fn(
                 fp_len += 1;
             }
             FfiType::Double => {
-                if fp_len >= 8 {
-                    return Err("Too many floating-point CFFI arguments (max 8)".to_string());
+                if fp_len >= 16 {
+                    return Err("Too many floating-point CFFI arguments (max 16)".to_string());
                 }
                 any_f64 = true;
                 let d = scalar_f64(val)?;
@@ -590,8 +641,8 @@ pub unsafe fn call_c_fn(
             }
             FfiType::Void => {}
             _ => {
-                if gp_len >= 8 {
-                    return Err("Too many integer/pointer CFFI arguments (max 8)".to_string());
+                if gp_len >= 16 {
+                    return Err("Too many integer/pointer CFFI arguments (max 16)".to_string());
                 }
                 gp[gp_len] = ffi_arg_to_u64(*ty, val, &mut cstrings)?;
                 gp_len += 1;
@@ -600,9 +651,9 @@ pub unsafe fn call_c_fn(
     }
 
     if any_f32 && !any_f64 {
-        Ok(dispatch_c_ret!(fn_ptr, gp, fp_f32, ret_ty, f32, f32, f32, f32, f32, f32, f32, f32))
+        Ok(dispatch_c_ret!(fn_ptr, gp, gp_len, fp_f32, fp_len, ret_ty, f32))
     } else {
-        Ok(dispatch_c_ret!(fn_ptr, gp, fp_f64, ret_ty, f64, f64, f64, f64, f64, f64, f64, f64))
+        Ok(dispatch_c_ret!(fn_ptr, gp, gp_len, fp_f64, fp_len, ret_ty, f64))
     }
 }
 
@@ -665,5 +716,29 @@ mod tests {
             .collect();
         let fp_sum = unsafe { call_c_fn(sum8_fp as *const () as usize as u64, &fp_args, FfiType::Double) }.unwrap();
         assert_eq!(fp_sum, FfiVal::Double(18.0));
+
+        extern "C" fn sum12_gp(
+            a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+            a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64,
+        ) -> i64 {
+            a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11
+        }
+        extern "C" fn sum12_fp(
+            a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64,
+            a6: f64, a7: f64, a8: f64, a9: f64, a10: f64, a11: f64,
+        ) -> f64 {
+            a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11
+        }
+        let gp12_args: Vec<(FfiType, FfiVal)> = (1..=12)
+            .map(|i| (FfiType::Int64, FfiVal::Int(i)))
+            .collect();
+        let gp12_sum = unsafe { call_c_fn(sum12_gp as *const () as usize as u64, &gp12_args, FfiType::Int64) }.unwrap();
+        assert_eq!(gp12_sum, FfiVal::Int(78));
+
+        let fp12_args: Vec<(FfiType, FfiVal)> = (1..=12)
+            .map(|i| (FfiType::Double, FfiVal::Double(i as f64 * 0.5)))
+            .collect();
+        let fp12_sum = unsafe { call_c_fn(sum12_fp as *const () as usize as u64, &fp12_args, FfiType::Double) }.unwrap();
+        assert_eq!(fp12_sum, FfiVal::Double(39.0));
     }
 }

@@ -103,6 +103,9 @@ pub mod host_op {
     pub const FALLBACK_CADDR: u32 = 0x8025;
     pub const FALLBACK_RASSOC_EQ_P: u32 = 0x8026;
     pub const FALLBACK_ADD_CONST_UPVAL: u32 = 0x8027;
+    pub const FALLBACK_CHAR_PRED_DIGIT: u32 = 0x8031;
+    pub const FALLBACK_CHAR_PRED_ALPHA: u32 = 0x8032;
+    pub const FALLBACK_CHAR_PRED_ALNUM: u32 = 0x8033;
     pub const FALLBACK_MAX2: u32 = 0x8028;
     pub const FALLBACK_MIN2: u32 = 0x8029;
     pub const FALLBACK_ASSOC_CDR: u32 = 0x802A;
@@ -112,6 +115,120 @@ pub mod host_op {
     pub const FALLBACK_INTEGERP: u32 = 0x802E;
     pub const FALLBACK_TRUNCATE2: u32 = 0x802F;
     pub const FALLBACK_FLOOR2: u32 = 0x8030;
+
+    /// Human-readable opcode name for profiling (`RUCL_PROFILE_HOST_CALLS=1`).
+    #[must_use]
+    pub const fn name(kind: u32) -> &'static str {
+        match kind {
+            GET_GLOBAL => "GET_GLOBAL",
+            SET_GLOBAL => "SET_GLOBAL",
+            GET_GLOBAL_FN => "GET_GLOBAL_FN",
+            GET_SETF_FN => "GET_SETF_FN",
+            CALL_GLOBAL => "CALL_GLOBAL",
+            CALL_BUILTIN => "CALL_BUILTIN",
+            CALL_BC => "CALL_BC",
+            CALL_INDIRECT => "CALL_INDIRECT",
+            CALL_SETF_FN => "CALL_SETF_FN",
+            MAKE_CLOSURE => "MAKE_CLOSURE",
+            BOX_LOCAL => "BOX_LOCAL",
+            GET_CELL => "GET_CELL",
+            SET_CELL => "SET_CELL",
+            GET_UPVAL => "GET_UPVAL",
+            SET_UPVAL => "SET_UPVAL",
+            CLEAR_MV => "CLEAR_MV",
+            COLLECT_MV => "COLLECT_MV",
+            BIND_MV_1 => "BIND_MV_1",
+            BIND_MV_STASH => "BIND_MV_STASH",
+            BIND_MV_SLOT => "BIND_MV_SLOT",
+            PUSH_MV => "PUSH_MV",
+            POP_MV => "POP_MV",
+            APPLY_COLLECTED_MV => "APPLY_COLLECTED_MV",
+            AREF => "AREF",
+            SET_CAR => "SET_CAR",
+            SET_CDR => "SET_CDR",
+            SET_ELEM => "SET_ELEM",
+            SET_GETHASH => "SET_GETHASH",
+            SLOT_SET => "SLOT_SET",
+            SET_SLOT_DYN => "SET_SLOT_DYN",
+            SET_FILL_POINTER => "SET_FILL_POINTER",
+            SET_SYMBOL_VALUE => "SET_SYMBOL_VALUE",
+            TYPEP_CONST => "TYPEP_CONST",
+            ASSERT_FAIL => "ASSERT_FAIL",
+            SIGNAL_CONDITION => "SIGNAL_CONDITION",
+            BIND_DYNAMIC => "BIND_DYNAMIC",
+            UNBIND_DYNAMIC => "UNBIND_DYNAMIC",
+            RETURN_FROM_NON_LOCAL => "RETURN_FROM_NON_LOCAL",
+            RAISE_TYPE_ERROR => "RAISE_TYPE_ERROR",
+            GET_CONST => "GET_CONST",
+            SET_SUBSEQ => "SET_SUBSEQ",
+            TAKE_MV_PAIR => "TAKE_MV_PAIR",
+            NTH_VALUE_CONST => "NTH_VALUE_CONST",
+            RUCL_INSTANCE_OF_P => "RUCL_INSTANCE_OF_P",
+            FILL_POINTER => "FILL_POINTER",
+            VECTOR_PUSH2 => "VECTOR_PUSH2",
+            GETHASH => "GETHASH",
+            VECTOR_PUSH_EXTEND => "VECTOR_PUSH_EXTEND",
+            VALUES => "VALUES",
+            CONCAT_STR => "CONCAT_STR",
+            SUBSEQ => "SUBSEQ",
+            NREVERSE => "NREVERSE",
+            REVERSE => "REVERSE",
+            COPY_LIST => "COPY_LIST",
+            BOX_F64 => "BOX_F64",
+            FALLBACK_ADD2 => "FALLBACK_ADD2",
+            FALLBACK_SUB2 => "FALLBACK_SUB2",
+            FALLBACK_MUL2 => "FALLBACK_MUL2",
+            FALLBACK_DIV2 => "FALLBACK_DIV2",
+            FALLBACK_CMP_LE => "FALLBACK_CMP_LE",
+            FALLBACK_CMP_LT => "FALLBACK_CMP_LT",
+            FALLBACK_CMP_GE => "FALLBACK_CMP_GE",
+            FALLBACK_CMP_GT => "FALLBACK_CMP_GT",
+            FALLBACK_CMP_EQ => "FALLBACK_CMP_EQ",
+            FALLBACK_EQL2 => "FALLBACK_EQL2",
+            FALLBACK_ASH => "FALLBACK_ASH",
+            FALLBACK_LOGAND2 => "FALLBACK_LOGAND2",
+            FALLBACK_LOGIOR2 => "FALLBACK_LOGIOR2",
+            FALLBACK_LOGXOR2 => "FALLBACK_LOGXOR2",
+            FALLBACK_MOD2 => "FALLBACK_MOD2",
+            FALLBACK_CHAR_CODE => "FALLBACK_CHAR_CODE",
+            FALLBACK_CODE_CHAR => "FALLBACK_CODE_CHAR",
+            FALLBACK_CHAR_EQ2 => "FALLBACK_CHAR_EQ2",
+            FALLBACK_ZEROP => "FALLBACK_ZEROP",
+            FALLBACK_MINUSP => "FALLBACK_MINUSP",
+            FALLBACK_PLUSP => "FALLBACK_PLUSP",
+            FALLBACK_CAR => "FALLBACK_CAR",
+            FALLBACK_CDR => "FALLBACK_CDR",
+            FALLBACK_CONS => "FALLBACK_CONS",
+            FALLBACK_SCHAR => "FALLBACK_SCHAR",
+            FALLBACK_LENGTH => "FALLBACK_LENGTH",
+            FALLBACK_CHAR_DOWNCASE => "FALLBACK_CHAR_DOWNCASE",
+            FALLBACK_CHAR_UPCASE => "FALLBACK_CHAR_UPCASE",
+            FALLBACK_POSITION2 => "FALLBACK_POSITION2",
+            FALLBACK_STR_EQ2 => "FALLBACK_STR_EQ2",
+            FALLBACK_NTH => "FALLBACK_NTH",
+            FALLBACK_LAST1 => "FALLBACK_LAST1",
+            FALLBACK_ASSOC => "FALLBACK_ASSOC",
+            FALLBACK_LOGBITP => "FALLBACK_LOGBITP",
+            FALLBACK_MEMBER2 => "FALLBACK_MEMBER2",
+            FALLBACK_CADR => "FALLBACK_CADR",
+            FALLBACK_CADDR => "FALLBACK_CADDR",
+            FALLBACK_RASSOC_EQ_P => "FALLBACK_RASSOC_EQ_P",
+            FALLBACK_ADD_CONST_UPVAL => "FALLBACK_ADD_CONST_UPVAL",
+            FALLBACK_CHAR_PRED_DIGIT => "FALLBACK_CHAR_PRED_DIGIT",
+            FALLBACK_CHAR_PRED_ALPHA => "FALLBACK_CHAR_PRED_ALPHA",
+            FALLBACK_CHAR_PRED_ALNUM => "FALLBACK_CHAR_PRED_ALNUM",
+            FALLBACK_MAX2 => "FALLBACK_MAX2",
+            FALLBACK_MIN2 => "FALLBACK_MIN2",
+            FALLBACK_ASSOC_CDR => "FALLBACK_ASSOC_CDR",
+            FALLBACK_FUSED_AREF_MUL_ADD => "FALLBACK_FUSED_AREF_MUL_ADD",
+            FALLBACK_REM2 => "FALLBACK_REM2",
+            FALLBACK_ABS => "FALLBACK_ABS",
+            FALLBACK_INTEGERP => "FALLBACK_INTEGERP",
+            FALLBACK_TRUNCATE2 => "FALLBACK_TRUNCATE2",
+            FALLBACK_FLOOR2 => "FALLBACK_FLOOR2",
+            _ => "UNKNOWN_HOST_OP",
+        }
+    }
 
     /// Returns `true` if `kind` can populate `Vm::multiple_values` on return.
     #[must_use]
@@ -148,47 +265,63 @@ pub mod host_op {
         )
     }
 
+    /// Refresh scope required after a successful host call.
+    #[repr(u8)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum RefreshKind {
+        None = 0,
+        ConsAndFloats = 1,
+        Full = 2,
+    }
+
+    /// Returns the minimal [`RefreshKind`] required after `kind` succeeds so non-structural
+    /// host ops skip resynchronizing vector/instance/hash-table/closure/symbol descriptors.
+    #[must_use]
+    pub const fn refresh_kind(kind: u32) -> RefreshKind {
+        match kind {
+            COPY_LIST
+            | FALLBACK_CONS
+            | BOX_F64
+            | COLLECT_MV
+            | PUSH_MV
+            | SUBSEQ
+            | NREVERSE
+            | REVERSE
+            | FALLBACK_ADD2
+            | FALLBACK_SUB2
+            | FALLBACK_MUL2
+            | FALLBACK_DIV2
+            | FALLBACK_MOD2
+            | FALLBACK_REM2
+            | FALLBACK_ABS
+            | FALLBACK_TRUNCATE2
+            | FALLBACK_FLOOR2
+            | FALLBACK_FUSED_AREF_MUL_ADD => RefreshKind::ConsAndFloats,
+            CALL_GLOBAL
+            | CALL_BUILTIN
+            | CALL_BC
+            | CALL_INDIRECT
+            | CALL_SETF_FN
+            | APPLY_COLLECTED_MV
+            | SET_ELEM
+            | SET_GETHASH
+            | SET_FILL_POINTER
+            | TYPEP_CONST
+            | ASSERT_FAIL
+            | SIGNAL_CONDITION
+            | SET_SUBSEQ
+            | VECTOR_PUSH2
+            | VECTOR_PUSH_EXTEND => RefreshKind::Full,
+            _ => RefreshKind::None,
+        }
+    }
+
     /// Returns `true` if `kind` may allocate/mutate `conses`, `floats`, `vectors`,
     /// `instances`, or `jit_entries` (or invoke arbitrary Lisp handlers), requiring
     /// `refresh_jit_ctx` before resuming native JIT execution.
     #[must_use]
     pub const fn may_reallocate_jit_ctx(kind: u32) -> bool {
-        matches!(
-            kind,
-            CALL_GLOBAL
-                | CALL_BUILTIN
-                | CALL_BC
-                | CALL_INDIRECT
-                | CALL_SETF_FN
-                | COLLECT_MV
-                | PUSH_MV
-                | APPLY_COLLECTED_MV
-                | SET_ELEM
-                | SET_GETHASH
-                | SET_FILL_POINTER
-                | TYPEP_CONST
-                | ASSERT_FAIL
-                | SIGNAL_CONDITION
-                | SET_SUBSEQ
-                | SUBSEQ
-                | NREVERSE
-                | REVERSE
-                | COPY_LIST
-                | BOX_F64
-                | VECTOR_PUSH2
-                | VECTOR_PUSH_EXTEND
-                | FALLBACK_ADD2
-                | FALLBACK_SUB2
-                | FALLBACK_MUL2
-                | FALLBACK_DIV2
-                | FALLBACK_MOD2
-                | FALLBACK_REM2
-                | FALLBACK_ABS
-                | FALLBACK_TRUNCATE2
-                | FALLBACK_FLOOR2
-                | FALLBACK_CONS
-                | FALLBACK_FUSED_AREF_MUL_ADD
-        )
+        !matches!(refresh_kind(kind), RefreshKind::None)
     }
 }
 
@@ -224,6 +357,21 @@ pub enum JitCmp {
 }
 
 /// Self-contained, side-effect-free JIT bytecode operation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CharPredKind {
+    Digit,
+    Alpha,
+    Alphanumeric,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitDynSave {
+    pub sym: u32,
+    pub pad: u32,
+    pub val: u64,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum JitOp {
     Const(Value),
@@ -269,6 +417,7 @@ pub enum JitOp {
     CharCase {
         up: bool,
     },
+    CharPred(CharPredKind),
     Position2,
     Schar,
     Length,
@@ -400,6 +549,8 @@ pub enum JitOp {
     },
     GetGlobal(u32),
     SetGlobal(u32),
+    BindDynamic(u32),
+    UnbindDynamic(u16),
     TrimLocals(u16),
     Truncate(u16),
     Return,
@@ -549,6 +700,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::SubConstAssignLocal { .. }
         | JitOp::FusedArefMulAddLocal { .. }
         | JitOp::ClearMV
+        | JitOp::UnbindDynamic(_)
         | JitOp::Return => d,
         JitOp::Pop
         | JitOp::PopSetLocal(_)
@@ -556,6 +708,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::CharCode
         | JitOp::CodeChar
         | JitOp::CharCase { .. }
+        | JitOp::CharPred(_)
         | JitOp::Length
         | JitOp::Last1
         | JitOp::FillPointer
@@ -581,7 +734,8 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::BindMV1
         | JitOp::SetCellLocal(_)
         | JitOp::SetUpval(_)
-        | JitOp::SetGlobal(_) => d.saturating_sub(1),
+        | JitOp::SetGlobal(_)
+        | JitOp::BindDynamic(_) => d.saturating_sub(1),
         JitOp::Add2
         | JitOp::Sub2
         | JitOp::Mul2
@@ -742,7 +896,7 @@ fn run_forward_masks(
                 st.copy_slot(d - 1, d);
                 push_edge(pc + 1, st);
             }
-            JitOp::Pop => {
+            JitOp::Pop | JitOp::BindDynamic(_) => {
                 st.truncate(d - 1);
                 push_edge(pc + 1, st);
             }
@@ -839,7 +993,11 @@ fn run_forward_masks(
                 st.truncate(dst + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::ClearMV | JitOp::SetCellLocal(_) | JitOp::SetUpval(_) | JitOp::SetGlobal(_) => {
+            JitOp::ClearMV
+            | JitOp::SetCellLocal(_)
+            | JitOp::SetUpval(_)
+            | JitOp::SetGlobal(_)
+            | JitOp::UnbindDynamic(_) => {
                 push_edge(pc + 1, st);
             }
             JitOp::Length | JitOp::FillPointer => {
@@ -868,7 +1026,8 @@ fn run_forward_masks(
             | JitOp::Atom
             | JitOp::Symbolp
             | JitOp::Integerp
-            | JitOp::Last1 => {
+            | JitOp::Last1
+            | JitOp::CharPred(_) => {
                 st.clear_slot(d - 1);
                 push_edge(pc + 1, st);
             }
@@ -1344,7 +1503,7 @@ pub fn verify_layout_with_declared(
                 max_slots = max_slots.max(nd);
                 visit_edge(pc + 1, nd, &mut depths, &mut work)?;
             }
-            JitOp::Pop => {
+            JitOp::Pop | JitOp::BindDynamic(_) => {
                 if d == 0 {
                     return None;
                 }
@@ -1415,6 +1574,7 @@ pub fn verify_layout_with_declared(
             | JitOp::CharCode
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
+            | JitOp::CharPred(_)
             | JitOp::Length
             | JitOp::Last1
             | JitOp::FillPointer
@@ -1443,7 +1603,7 @@ pub fn verify_layout_with_declared(
                 }
                 visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
             }
-            JitOp::ClearMV => {
+            JitOp::ClearMV | JitOp::UnbindDynamic(_) => {
                 visit_edge(pc + 1, d, &mut depths, &mut work)?;
             }
             JitOp::HostCall { argc, pushes, .. } => {
@@ -1685,9 +1845,10 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
         descs.clear();
     }
     let start = descs.len();
+    let has_meta = !meta_map.is_empty();
     for (offset, sv) in items[start..].iter_mut().enumerate() {
         let idx = (start + offset) as u32;
-        let meta = meta_map.get(&idx);
+        let meta = if has_meta { meta_map.get(&idx) } else { None };
         let fp_i32 = meta.map_or(-1, |m| {
             if m.displaced_to.is_some() {
                 -1
@@ -1712,7 +1873,7 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
         if i >= items.len() {
             continue;
         }
-        let meta = meta_map.get(&idx);
+        let meta = if has_meta { meta_map.get(&idx) } else { None };
         fps[i] = meta.map_or(-1, |m| {
             if m.displaced_to.is_some() {
                 -1
@@ -1741,8 +1902,12 @@ pub struct JitInstDesc {
     pub len: u64,
 }
 
-/// Incrementally synchronize instance descriptors against `instances` in `O(new)` time.
-pub fn sync_jit_inst_descs(descs: &mut Vec<JitInstDesc>, instances: &mut [Vec<Value>]) {
+/// Incrementally synchronize instance descriptors against `instances` in `O(new + dirty)` time.
+pub fn sync_jit_inst_descs(
+    descs: &mut Vec<JitInstDesc>,
+    instances: &mut [Vec<Value>],
+    dirty: &mut Vec<u32>,
+) {
     if descs.len() > instances.len() {
         descs.clear();
     }
@@ -1751,6 +1916,17 @@ pub fn sync_jit_inst_descs(descs: &mut Vec<JitInstDesc>, instances: &mut [Vec<Va
             ptr: inst.as_mut_ptr(),
             len: inst.len() as u64,
         });
+    }
+    for idx in dirty.drain(..) {
+        let i = idx as usize;
+        if i < descs.len()
+            && let Some(inst) = instances.get_mut(i)
+        {
+            descs[i] = JitInstDesc {
+                ptr: inst.as_mut_ptr(),
+                len: inst.len() as u64,
+            };
+        }
     }
 }
 
@@ -1798,7 +1974,13 @@ pub struct JitRuntimeCtx {
     pub mv_val1: u64,
     pub ht_descs_ptr: *mut JitHtDesc,
     pub ht_descs_len: u32,
-    pub ht_descs_pad: u32,
+    pub ht_dirty: u32,
+    pub dyn_saves_ptr: *mut JitDynSave,
+    pub dyn_saves_len: u32,
+    pub dyn_saves_cap: u32,
+    pub ht_dirty_buf: [u32; 8],
+    pub mv_val2: u64,
+    pub mv_val3: u64,
 }
 
 /// Flat 32-byte open-addressed hash table descriptor for zero-FFI inline ARM64 `GETHASH` / `SET_GETHASH`.
@@ -1828,56 +2010,79 @@ impl Default for JitHtDesc {
 
 /// Populate `descs` from `hash_tables`, pre-reserving `entries` up to the 0.7 load limit so
 /// inline ARM64 `SET_GETHASH` only falls back to Rust on actual bucket-array rehashes.
-pub fn fill_ht_descs(descs: &mut Vec<JitHtDesc>, hash_tables: &mut [rucl_core::LispHashTable]) {
-    descs.clear();
-    descs.reserve(hash_tables.len());
-    for ht in hash_tables.iter_mut() {
-        let test_kind = match ht.test {
-            rucl_core::HashTest::Eq => 0,
-            rucl_core::HashTest::Eql => 1,
-            rucl_core::HashTest::Equal => 2,
-            rucl_core::HashTest::Equalp => 3,
-        };
-        let tombstones = ht.tombstones();
-        let b_len = ht.buckets_slice_mut().len();
-        let b_ptr = ht.buckets_slice_mut().as_mut_ptr();
-        let entries = ht.entries_vec_mut();
-        let e_len = entries.len();
-        let load_limit = if b_len == 0 {
-            0
-        } else {
-            ((b_len * 3) / 4).saturating_sub(tombstones + 1)
-        };
-        if load_limit > entries.capacity() {
-            entries.reserve(load_limit - entries.len());
+fn build_ht_desc(ht: &mut rucl_core::LispHashTable) -> JitHtDesc {
+    let test_kind = match ht.test {
+        rucl_core::HashTest::Eq => 0,
+        rucl_core::HashTest::Eql => 1,
+        rucl_core::HashTest::Equal => 2,
+        rucl_core::HashTest::Equalp => 3,
+    };
+    let tombstones = ht.tombstones();
+    let b_len = ht.buckets_slice_mut().len();
+    let b_ptr = ht.buckets_slice_mut().as_mut_ptr();
+    let entries = ht.entries_vec_mut();
+    let e_len = entries.len();
+    let load_limit = if b_len == 0 {
+        0
+    } else {
+        ((b_len * 3) / 4).saturating_sub(tombstones + 1)
+    };
+    if load_limit > entries.capacity() {
+        entries.reserve(load_limit - entries.len());
+    }
+    let e_cap = load_limit.min(entries.capacity());
+    JitHtDesc {
+        buckets_ptr: b_ptr,
+        entries_ptr: entries.as_mut_ptr().cast::<u64>(),
+        buckets_mask: b_len.saturating_sub(1) as u32,
+        entries_len: e_len as u32,
+        entries_cap: e_cap as u32,
+        test_kind,
+    }
+}
+
+/// Incrementally synchronize hash-table descriptors in `O(new + dirty)` time.
+pub fn fill_ht_descs(
+    descs: &mut Vec<JitHtDesc>,
+    hash_tables: &mut [rucl_core::LispHashTable],
+    dirty: &mut Vec<u32>,
+) {
+    if descs.len() > hash_tables.len() {
+        descs.clear();
+    }
+    for ht in &mut hash_tables[descs.len()..] {
+        descs.push(build_ht_desc(ht));
+    }
+    for idx in dirty.drain(..) {
+        let i = idx as usize;
+        if i < descs.len()
+            && let Some(ht) = hash_tables.get_mut(i)
+        {
+            descs[i] = build_ht_desc(ht);
         }
-        let e_cap = load_limit.min(entries.capacity());
-        descs.push(JitHtDesc {
-            buckets_ptr: b_ptr,
-            entries_ptr: entries.as_mut_ptr().cast::<u64>(),
-            buckets_mask: b_len.saturating_sub(1) as u32,
-            entries_len: e_len as u32,
-            entries_cap: e_cap as u32,
-            test_kind,
-        });
     }
 }
 
 /// Sync any inline ARM64 `SET_GETHASH` insertions back to `LispHashTable::entries` lengths.
+#[inline(always)]
+pub fn sync_ht_desc_one(desc: &JitHtDesc, ht: &mut rucl_core::LispHashTable) {
+    let new_len = desc.entries_len as usize;
+    let entries = ht.entries_vec_mut();
+    if new_len > entries.len() && new_len <= entries.capacity() {
+        // SAFETY: Inline ARM64 `SET_GETHASH` initialized `entries[old_len..new_len]`
+        // with valid `(hash, key, val)` `HtEntry` structs before incrementing `desc.entries_len`.
+        unsafe {
+            entries.set_len(new_len);
+        }
+    }
+}
+
 pub fn sync_ht_descs_from_slice(
     descs: &[JitHtDesc],
     hash_tables: &mut [rucl_core::LispHashTable],
 ) {
     for (desc, ht) in descs.iter().zip(hash_tables.iter_mut()) {
-        let new_len = desc.entries_len as usize;
-        let entries = ht.entries_vec_mut();
-        if new_len > entries.len() && new_len <= entries.capacity() {
-            // SAFETY: Inline ARM64 `SET_GETHASH` initialized `entries[old_len..new_len]`
-            // with valid `(hash, key, val)` `HtEntry` structs before incrementing `desc.entries_len`.
-            unsafe {
-                entries.set_len(new_len);
-            }
-        }
+        sync_ht_desc_one(desc, ht);
     }
 }
 
@@ -1949,7 +2154,13 @@ impl JitRuntimeCtx {
             mv_val1: 0,
             ht_descs_ptr: std::ptr::null_mut(),
             ht_descs_len: 0,
-            ht_descs_pad: 0,
+            ht_dirty: 0,
+            dyn_saves_ptr: std::ptr::null_mut(),
+            dyn_saves_len: 0,
+            dyn_saves_cap: 0,
+            ht_dirty_buf: [0; 8],
+            mv_val2: 0,
+            mv_val3: 0,
         }
     }
 
@@ -2034,6 +2245,25 @@ impl JitRuntimeCtx {
     }
 
     /// Expose flat `JitHtDesc` slice to Tier-2 ARM64 JIT (`GETHASH`, `SET_GETHASH`).
+    #[inline]
+    pub fn set_dyn_saves(&mut self, saves: &mut Vec<JitDynSave>) {
+        self.dyn_saves_ptr = saves.as_mut_ptr();
+        self.dyn_saves_len = saves.len().min(u32::MAX as usize) as u32;
+        self.dyn_saves_cap = saves.capacity().min(u32::MAX as usize) as u32;
+    }
+
+    #[inline]
+    pub fn sync_dyn_saves_to_vec(&self, saves: &mut Vec<JitDynSave>) {
+        let new_len = self.dyn_saves_len as usize;
+        if new_len != saves.len() && new_len <= saves.capacity() {
+            // SAFETY: Inline ARM64 `BindDynamic` initializes `(sym, pad, val)` before
+            // incrementing `dyn_saves_len`, and `UnbindDynamic` only decrements it.
+            unsafe {
+                saves.set_len(new_len);
+            }
+        }
+    }
+
     #[inline]
     pub fn set_ht_descs(&mut self, descs: &mut [JitHtDesc]) {
         self.ht_descs_len = descs.len().min(u32::MAX as usize) as u32;
@@ -2422,6 +2652,8 @@ pub struct FastBuiltinIds {
     pub cdr_id: u32,
     pub eq_id: u32,
     pub eql_id: u32,
+    pub subseq_id: u32,
+    pub simple_string_p_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -2449,6 +2681,8 @@ impl Default for FastBuiltinIds {
             cdr_id: u32::MAX,
             eq_id: u32::MAX,
             eql_id: u32::MAX,
+            subseq_id: u32::MAX,
+            simple_string_p_id: u32::MAX,
         }
     }
 }

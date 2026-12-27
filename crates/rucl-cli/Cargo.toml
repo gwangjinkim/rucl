@@ -17,6 +17,7 @@ ruclo = { path = "../ruclo" }
 rucl-mcp = { path = "../rucl-mcp" }
 rucl-jit = { path = "../rucl-jit" }
 rucl-repl = { path = "../rucl-repl" }
+mimalloc = "0.1.52"
 
 [lints]
 workspace = true

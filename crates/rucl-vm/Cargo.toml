@@ -8,6 +8,7 @@ license.workspace = true
 rucl-core = { path = "../rucl-core" }
 rucl-reader = { path = "../rucl-reader" }
 rucl-jit = { path = "../rucl-jit" }
+memchr = "2.8.3"
 
 [lints]
 workspace = true

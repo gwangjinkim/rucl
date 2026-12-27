@@ -7,6 +7,31 @@ use crate::value::{ConsId, Tag, Value};
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
+/// Ultra-fast non-cryptographic hasher for `u32` arena index maps (replaces SipHash).
+#[derive(Default)]
+pub struct U32FxHasher(u64);
+
+impl std::hash::Hasher for U32FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub type VectorMetaMap = HashMap<u32, VectorMeta, std::hash::BuildHasherDefault<U32FxHasher>>;
+
 /// Optional metadata for arrays/strings created with fill-pointers, `:adjustable t`, or `:displaced-to`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VectorMeta {
@@ -52,6 +77,8 @@ pub struct VectorSlab {
     items: Vec<SpecializedVector>,
     dirty: Vec<u32>,
     free: Vec<u32>,
+    string_pool: Vec<String>,
+    general_pool: Vec<Vec<Value>>,
 }
 
 impl Clone for VectorSlab {
@@ -60,6 +87,8 @@ impl Clone for VectorSlab {
             items: self.items.clone(),
             dirty: Vec::new(),
             free: self.free.clone(),
+            string_pool: Vec::new(),
+            general_pool: Vec::new(),
         }
     }
 }
@@ -84,28 +113,79 @@ impl VectorSlab {
     }
 
     #[inline]
+    pub fn alloc_pooled_str(&mut self, src: &str) -> u32 {
+        let mut buf = self.string_pool.pop().unwrap_or_default();
+        if buf.capacity() < src.len() {
+            buf.reserve(src.len());
+        }
+        buf.push_str(src);
+        self.alloc(SpecializedVector::String(buf))
+    }
+
+    #[inline]
+    pub fn alloc_pooled_general(&mut self, elems: &[Value]) -> u32 {
+        let mut buf = self.general_pool.pop().unwrap_or_default();
+        if buf.capacity() < elems.len() {
+            buf.reserve(elems.len());
+        }
+        buf.extend_from_slice(elems);
+        self.alloc(SpecializedVector::General(buf))
+    }
+
+    #[inline]
+    pub fn alloc_pooled_general_filled(&mut self, len: usize, fill: Value) -> u32 {
+        let mut buf = self.general_pool.pop().unwrap_or_default();
+        if buf.capacity() < len {
+            buf.reserve(len);
+        }
+        buf.resize(len, fill);
+        self.alloc(SpecializedVector::General(buf))
+    }
+
+    #[inline]
     pub fn live_len(&self) -> usize {
         self.items.len().saturating_sub(self.free.len())
     }
 
     pub fn sweep_unmarked(&mut self, marked: &[u64]) -> Vec<u32> {
         let len = self.items.len();
-        let mut already_free = vec![false; len];
+        let words = len.div_ceil(64);
+        let mut already_free = vec![0u64; words];
         for &f in &self.free {
-            if (f as usize) < len {
-                already_free[f as usize] = true;
+            let fi = f as usize;
+            if fi < len {
+                already_free[fi / 64] |= 1u64 << (fi % 64);
             }
         }
         let mut swept = Vec::new();
         for (i, slot) in self.items.iter_mut().enumerate() {
-            if already_free[i] {
+            let word = i / 64;
+            let bit = 1u64 << (i % 64);
+            if (already_free[word] & bit) != 0 {
                 continue;
             }
-            let word = i / 64;
-            let bit = i % 64;
-            let is_marked = marked.get(word).is_some_and(|w| (w & (1u64 << bit)) != 0);
+            let is_marked = marked.get(word).is_some_and(|w| (w & bit) != 0);
             if !is_marked {
-                *slot = SpecializedVector::U8(Vec::new());
+                let prev = std::mem::replace(slot, SpecializedVector::U8(Vec::new()));
+                match prev {
+                    SpecializedVector::String(mut s)
+                        if s.capacity() > 0
+                            && s.capacity() <= 256
+                            && self.string_pool.len() < 4096 =>
+                    {
+                        s.clear();
+                        self.string_pool.push(s);
+                    }
+                    SpecializedVector::General(mut v)
+                        if v.capacity() > 0
+                            && v.capacity() <= 32
+                            && self.general_pool.len() < 4096 =>
+                    {
+                        v.clear();
+                        self.general_pool.push(v);
+                    }
+                    _ => {}
+                }
                 self.free.push(i as u32);
                 swept.push(i as u32);
             }
@@ -624,7 +704,7 @@ pub struct Heap {
     pub conses: ConsArena,
     pub symbols: SymbolTable,
     pub vectors: VectorSlab,
-    pub vector_meta: HashMap<u32, VectorMeta>,
+    pub vector_meta: VectorMetaMap,
     pub floats: Vec<f64>,
     pub float_free: Vec<u32>,
     pub bignums: Vec<BigInt>,
@@ -636,9 +716,13 @@ pub struct Heap {
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
     pub instances: Vec<Vec<Value>>,
     pub instance_free: Vec<u32>,
+    /// Instance indices whose `Vec<Value>` buffer or length changed (e.g., free-slot reuse or sweep).
+    pub instance_dirty: Vec<u32>,
     /// Open-addressed O(1) hash tables stored on the heap (`(make-hash-table)`).
     pub hash_tables: Vec<LispHashTable>,
     pub hash_table_free: Vec<u32>,
+    /// Hash-table indices whose `buckets`/`entries` changed and need `JitHtDesc` refresh.
+    pub hash_table_dirty: Vec<u32>,
     /// Weak pointer slots (`Some(target)` while target is alive, `None` once cleared by Major GC).
     pub weak_pointers: Vec<Option<Value>>,
     pub weak_pointer_free: Vec<u32>,
@@ -691,6 +775,19 @@ impl LispHashTable {
             buckets: vec![0; cap],
             tombstones: 0,
         }
+    }
+
+    /// Reset a hash table for pooling, keeping small `buckets`/`entries` capacities alive to avoid malloc/free churn.
+    #[inline]
+    pub fn reset_for_pool(&mut self) {
+        self.entries.clear();
+        if self.buckets.len() <= 64 {
+            self.buckets.fill(0);
+        } else {
+            self.buckets = Vec::new();
+            self.entries = Vec::new();
+        }
+        self.tombstones = 0;
     }
 
     #[inline]
@@ -853,7 +950,7 @@ impl Heap {
         if let Some(short) = Value::from_short_str(s) {
             return short;
         }
-        let idx = self.vectors.alloc(SpecializedVector::String(s.to_string()));
+        let idx = self.vectors.alloc_pooled_str(s);
         Value::from_vector(1, idx)
     }
 
@@ -932,6 +1029,16 @@ impl Heap {
         if len <= 6 {
             return self.with_str(val, |s| Value::from_short_str(&s[byte_start..byte_end]))?;
         }
+        if len <= 128 {
+            let mut tmp = [0u8; 128];
+            let copied = self.with_str(val, |s| {
+                tmp[..len].copy_from_slice(&s.as_bytes()[byte_start..byte_end]);
+            });
+            copied?;
+            let sub = std::str::from_utf8(&tmp[..len]).ok()?;
+            let idx = self.vectors.alloc_pooled_str(sub);
+            return Some(Value::from_vector(1, idx));
+        }
         let owned = self.with_str(val, |s| s[byte_start..byte_end].to_string())?;
         Some(self.alloc_owned_str(owned))
     }
@@ -944,7 +1051,12 @@ impl Heap {
         char_start: usize,
         char_end: Option<usize>,
     ) -> Option<Value> {
-        let owned = self.with_str(val, |s| {
+        let mut tmp = [0u8; 128];
+        enum SubResult {
+            Pooled(usize),
+            Heap(String),
+        }
+        let res = self.with_str(val, |s| {
             let (b_start, b_end) = if s.is_ascii() {
                 let st = char_start.min(s.len());
                 let en = char_end.unwrap_or(s.len()).min(s.len()).max(st);
@@ -963,9 +1075,22 @@ impl Heap {
                 }
                 (st, en.max(st))
             };
-            s[b_start..b_end].to_string()
+            let len = b_end - b_start;
+            if len <= 128 {
+                tmp[..len].copy_from_slice(&s.as_bytes()[b_start..b_end]);
+                SubResult::Pooled(len)
+            } else {
+                SubResult::Heap(s[b_start..b_end].to_string())
+            }
         })?;
-        Some(self.alloc_mutable_string(owned))
+        match res {
+            SubResult::Pooled(len) => {
+                let sub = std::str::from_utf8(&tmp[..len]).ok()?;
+                let idx = self.vectors.alloc_pooled_str(sub);
+                Some(Value::from_vector(1, idx))
+            }
+            SubResult::Heap(owned) => Some(self.alloc_mutable_string(owned)),
+        }
     }
 
     /// Allocate a Lisp list of slices `(byte_start, byte_end)` from a string `Value` in reverse
@@ -990,7 +1115,32 @@ impl Heap {
 
     /// Allocate a general vector `#(...)`.
     pub fn alloc_vector(&mut self, elems: Vec<Value>) -> Value {
-        let idx = self.vectors.alloc(SpecializedVector::General(elems));
+        let idx = if elems.len() <= 32 && elems.is_empty() {
+            self.vectors.alloc_pooled_general(&elems)
+        } else {
+            self.vectors.alloc(SpecializedVector::General(elems))
+        };
+        Value::from_vector(0, idx)
+    }
+
+    /// Allocate a general vector from a borrowed slice, reusing pooled buffers when `elems.len() <= 32`.
+    pub fn alloc_vector_slice(&mut self, elems: &[Value]) -> Value {
+        let idx = if elems.len() <= 32 {
+            self.vectors.alloc_pooled_general(elems)
+        } else {
+            self.vectors
+                .alloc(SpecializedVector::General(elems.to_vec()))
+        };
+        Value::from_vector(0, idx)
+    }
+
+    /// Allocate a general vector filled with `len` copies of `fill`, reusing pooled buffers when possible.
+    pub fn alloc_vector_filled(&mut self, len: usize, fill: Value) -> Value {
+        let idx = if len <= 32 {
+            self.vectors.alloc_pooled_general_filled(len, fill)
+        } else {
+            self.vectors.alloc(SpecializedVector::General(vec![fill; len]))
+        };
         Value::from_vector(0, idx)
     }
 
@@ -1693,13 +1843,25 @@ impl Heap {
 
     /// Allocate a Common Lisp Hash Table with explicit `:test` and initial `:size`.
     pub fn alloc_hash_table_with(&mut self, test: HashTest, size: usize) -> Value {
-        let ht = LispHashTable::with_capacity_and_test(test, size);
         let idx = if let Some(free_idx) = self.hash_table_free.pop() {
-            self.hash_tables[free_idx as usize] = ht;
+            let slot = &mut self.hash_tables[free_idx as usize];
+            let needed = if size == 0 {
+                0
+            } else {
+                ((size * 10) / 7 + 1).next_power_of_two().max(16)
+            };
+            if size == 0 || slot.buckets.len() >= needed {
+                slot.test = test;
+                slot.tombstones = 0;
+            } else {
+                *slot = LispHashTable::with_capacity_and_test(test, size);
+            }
+            self.hash_table_dirty.push(free_idx);
             free_idx
         } else {
             let idx = self.hash_tables.len() as u32;
-            self.hash_tables.push(ht);
+            self.hash_tables
+                .push(LispHashTable::with_capacity_and_test(test, size));
             idx
         };
         Value::from_vector(9, idx)
@@ -1726,6 +1888,9 @@ impl Heap {
     }
 
     fn hash_bytes(bytes: &[u8]) -> u64 {
+        if let Some(short) = Value::from_short_str_bytes(bytes) {
+            return Self::mix64(short.0);
+        }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in bytes {
             h ^= u64::from(b);
@@ -1782,19 +1947,11 @@ impl Heap {
             | Tag::Char
             | Tag::Unbound
             | Tag::Function
-            | Tag::Instance => Self::mix64(key.0),
+            | Tag::Instance
+            | Tag::ShortStr => Self::mix64(key.0),
             Tag::SingleFloat => {
                 let f = key.as_f32().unwrap_or(0.0);
                 Self::mix64(u64::from(f.to_bits()) ^ 0xF320_0001)
-            }
-            Tag::ShortStr => {
-                if matches!(test, HashTest::Eql) {
-                    Self::mix64(key.0)
-                } else if let Some((buf, len)) = key.as_short_str_bytes() {
-                    Self::hash_bytes(&buf[..len])
-                } else {
-                    Self::mix64(key.0)
-                }
             }
             Tag::HeapNumber => {
                 let Some((kind, idx)) = key.as_heap_number() else {
@@ -2120,7 +2277,7 @@ impl Heap {
         {
             let cur = ht.buckets.len();
             let next_cap = if cur == 0 {
-                64
+                16
             } else if cur <= 65_536 {
                 cur * 4
             } else {
@@ -2154,6 +2311,7 @@ impl Heap {
             ht.entries[e_idx].val = new_val;
         } else {
             Self::hash_table_insert_slot(ht, hash, key, new_val);
+            self.hash_table_dirty.push(ht_id as u32);
         }
     }
 
@@ -2163,6 +2321,7 @@ impl Heap {
         let (hash, found) = self.hash_table_probe(ht_id, key);
         if found.is_none() {
             Self::hash_table_insert_slot(&mut self.hash_tables[ht_id], hash, key, val);
+            self.hash_table_dirty.push(ht_id as u32);
         }
     }
 
@@ -2176,6 +2335,7 @@ impl Heap {
             ht.entries[e_idx].val = Value::from_fixnum(next);
         } else {
             Self::hash_table_insert_slot(ht, hash, key, Value::from_fixnum(1));
+            self.hash_table_dirty.push(ht_id as u32);
         }
     }
 
@@ -2191,6 +2351,7 @@ impl Heap {
         ht.tombstones += 1;
         let last_idx = ht.entries.len() - 1;
         ht.entries.swap_remove(e_idx);
+        self.hash_table_dirty.push(ht_id as u32);
         if e_idx != last_idx {
             let moved_hash = ht.entries[e_idx].hash;
             let mask = ht.buckets.len() - 1;
@@ -2227,6 +2388,7 @@ impl Heap {
     pub fn alloc_instance(&mut self, class_id: crate::value::ClassId, slots: Vec<Value>) -> Value {
         let idx = if let Some(free_idx) = self.instance_free.pop() {
             self.instances[free_idx as usize] = slots;
+            self.instance_dirty.push(free_idx);
             free_idx
         } else {
             let idx = self.instances.len() as u32;
@@ -2631,6 +2793,7 @@ impl Heap {
                     self.hash_tables[ht_idx].entries[j].hash = h;
                 }
                 self.hash_tables[ht_idx].rehash_existing();
+                self.hash_table_dirty.push(ht_idx as u32);
             }
         }
         for (c_idx, start) in cx_indices {
@@ -2861,18 +3024,28 @@ impl Heap {
             &marks.complexes,
             (Value::NIL, Value::NIL),
         );
+        let old_free_len = self.instance_free.len();
         stats.instances_reclaimed = sweep_plain_arena_with(
             &mut self.instances,
             &mut self.instance_free,
             &marks.instances,
             Vec::new,
         );
-        stats.hash_tables_reclaimed = sweep_plain_arena_with(
+        if self.instance_free.len() > old_free_len {
+            self.instance_dirty
+                .extend_from_slice(&self.instance_free[old_free_len..]);
+        }
+        let old_ht_free = self.hash_table_free.len();
+        stats.hash_tables_reclaimed = sweep_plain_arena_in_place(
             &mut self.hash_tables,
             &mut self.hash_table_free,
             &marks.hash_tables,
-            LispHashTable::default,
+            LispHashTable::reset_for_pool,
         );
+        if self.hash_table_free.len() > old_ht_free {
+            self.hash_table_dirty
+                .extend_from_slice(&self.hash_table_free[old_ht_free..]);
+        }
 
         stats
     }
@@ -3214,6 +3387,33 @@ fn sweep_plain_arena<T: Clone>(
     sentinel: T,
 ) -> usize {
     sweep_plain_arena_with(arena, free, marked, || sentinel.clone())
+}
+
+fn sweep_plain_arena_in_place<T>(
+    arena: &mut [T],
+    free: &mut Vec<u32>,
+    marked: &[u64],
+    mut reset_slot: impl FnMut(&mut T),
+) -> usize {
+    let len = arena.len();
+    let mut already_free = vec![false; len];
+    for &f in free.iter() {
+        if (f as usize) < len {
+            already_free[f as usize] = true;
+        }
+    }
+    let mut reclaimed = 0usize;
+    for (i, slot) in arena.iter_mut().enumerate() {
+        if already_free[i] {
+            continue;
+        }
+        if !bitset_get(marked, i) {
+            reset_slot(slot);
+            free.push(i as u32);
+            reclaimed += 1;
+        }
+    }
+    reclaimed
 }
 
 fn sweep_plain_arena_with<T>(

@@ -1,5 +1,6 @@
 use crate::native::{
-    FastBuiltinIds, JitCmp, JitCode, JitOp, JitProgram, JitRuntimeCtx, VerifiedLayout, host_op,
+    CharPredKind, FastBuiltinIds, JitCmp, JitCode, JitOp, JitProgram, JitRuntimeCtx,
+    VerifiedLayout, host_op,
 };
 use rucl_core::Value;
 use std::ffi::c_void;
@@ -20,6 +21,12 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, native_closures_len) == 216);
     assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val1) == 224);
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_descs_ptr) == 232);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, dyn_saves_ptr) == 248);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, dyn_saves_len) == 256);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, dyn_saves_cap) == 260);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, ht_dirty_buf) == 264);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val2) == 296);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val3) == 304);
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_descs_len) == 240);
     assert!(std::mem::size_of::<crate::native::JitHtDesc>() == 32);
 };
@@ -759,15 +766,6 @@ mod enc {
     }
 
     #[inline]
-    pub fn ccmp_reg(rn: u8, rm: u8, nzcv: u8, cond: Cond) -> u32 {
-        0xfa40_0000
-            | (u32::from(rm & 31) << 16)
-            | (u32::from(cond as u8) << 12)
-            | (u32::from(rn & 31) << 5)
-            | u32::from(nzcv & 0xf)
-    }
-
-    #[inline]
     pub fn cset(rd: u8, cond: Cond) -> u32 {
         0x9a9f_07e0 | (u32::from(cond.invert() as u8) << 12) | u32::from(rd & 31)
     }
@@ -941,6 +939,13 @@ mod enc {
     pub fn ldp_base_signed(rt1: u8, rt2: u8, rn: u8, byte_off: i16) -> u32 {
         let imm7 = ((byte_off >> 3) as u32) & 0x7f;
         0xa940_0000 | (imm7 << 15) | (u32::from(rt2) << 10) | (u32::from(rn) << 5) | u32::from(rt1)
+    }
+
+    #[inline]
+    pub fn stp_w_base(rt1: u8, rt2: u8, rn: u8, byte_off: u16) -> u32 {
+        debug_assert!(byte_off <= 252 && byte_off.is_multiple_of(4));
+        let imm7 = u32::from((byte_off >> 2) & 0x3f);
+        0x2900_0000 | (imm7 << 15) | (u32::from(rt2) << 10) | (u32::from(rn) << 5) | u32::from(rt1)
     }
 
     #[inline]
@@ -1714,6 +1719,24 @@ impl Arm64Assembler {
         self.emit(enc::blr_reg(15));
     }
 
+    /// Like [`emit_indirect_call_args_and_blr`], but skips `Value::UNBOUND` padding when
+    /// `w13 == w14` (`min_arity == max_arity`, preserved from `emit_indirect_bc_entry_check`).
+    fn emit_indirect_call_args_and_blr_fast(&mut self, arg_base: u16, argc: u8) {
+        self.emit_setup_args(arg_base, argc);
+        if argc < 8 {
+            self.emit(enc::cmp_w_reg(13, 14));
+            let br_fixed = self.here();
+            self.emit(0); // b.eq skip_pad
+            for pad_i in u16::from(argc)..8 {
+                self.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
+            }
+            let skip_pad = self.here();
+            self.code[br_fixed] = enc::b_cond_off(Cond::Eq, (skip_pad - br_fixed) as i32);
+        }
+        self.clear_mv_if_needed();
+        self.emit(enc::blr_reg(15));
+    }
+
     fn emit_lexical_cell_ptr_from_x10(&mut self, fallback_target: BranchTarget) {
         self.emit(enc::ldr_w_uimm(11, 28, 152)); // lexical_cells_len
         self.emit(enc::cmp_reg(10, 11));
@@ -2247,7 +2270,7 @@ impl Arm64Assembler {
         self.emit(enc::cmp_w_reg(10, 11));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
         let rd_t = self.dst_reg(dst_slot, 11);
-        self.emit(enc::movz(rd_t, Value::T.0 as u16, 0));
+        self.emit_mov_imm64(rd_t, Value::T.0);
         self.emit(enc::movk(rd_t, ((Value::T.0 >> 32) & 0xFFFF) as u16, 2));
         self.finish_slot_write(dst_slot, rd_t);
         let br_done = self.here();
@@ -2261,6 +2284,89 @@ impl Arm64Assembler {
 
         let lbl_done = self.here();
         self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+    }
+
+    fn emit_char_pred(&mut self, char_slot: u16, dst_slot: u16, pred: CharPredKind, return_pc: u32) {
+        let ra = self.load_slot(char_slot, 9);
+        let fb_kind = match pred {
+            CharPredKind::Digit => host_op::FALLBACK_CHAR_PRED_DIGIT,
+            CharPredKind::Alpha => host_op::FALLBACK_CHAR_PRED_ALPHA,
+            CharPredKind::Alphanumeric => host_op::FALLBACK_CHAR_PRED_ALNUM,
+        };
+        let fallback_target = self.push_fallback(
+            fb_kind,
+            FallbackArg::Slot(char_slot),
+            None,
+            dst_slot,
+            return_pc,
+        );
+        self.emit(enc::and_imm_0xff(15, ra));
+        self.emit(enc::cmp_imm12(15, 0x03));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::lsr_imm(11, ra, 8)); // w11 = Unicode codepoint
+
+        match pred {
+            CharPredKind::Digit => {
+                self.emit(enc::subs_imm12(12, 11, 48)); // '0'
+                self.emit(enc::cmp_imm12(12, 9));
+                let br_nil = self.here();
+                self.emit(0);
+                let rd = self.dst_reg(dst_slot, 11);
+                self.emit(enc::lsl_imm(rd, 12, 3)); // Fixnum(n)
+                self.finish_slot_write(dst_slot, rd);
+                let br_done = self.here();
+                self.emit(0);
+
+                let lbl_nil = self.here();
+                self.code[br_nil] = enc::b_cond_off(Cond::Hi, (lbl_nil - br_nil) as i32);
+                let rd_nil = self.dst_reg(dst_slot, 11);
+                self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+                self.finish_slot_write(dst_slot, rd_nil);
+
+                let lbl_done = self.here();
+                self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+            }
+            CharPredKind::Alpha | CharPredKind::Alphanumeric => {
+                self.emit(enc::cmp_imm12(11, 127));
+                self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+
+                let br_true_digit = if matches!(pred, CharPredKind::Alphanumeric) {
+                    self.emit(enc::subs_imm12(12, 11, 48));
+                    self.emit(enc::cmp_imm12(12, 9));
+                    let br = self.here();
+                    self.emit(0);
+                    Some(br)
+                } else {
+                    None
+                };
+
+                self.emit(enc::movz(14, 0x20, 0));
+                self.emit(enc::orr_reg(12, 11, 14));
+                self.emit(enc::subs_imm12(12, 12, 97));
+                self.emit(enc::cmp_imm12(12, 25));
+                let br_nil = self.here();
+                self.emit(0);
+
+                let lbl_true = self.here();
+                if let Some(br) = br_true_digit {
+                    self.code[br] = enc::b_cond_off(Cond::Ls, (lbl_true - br) as i32);
+                }
+                let rd = self.dst_reg(dst_slot, 11);
+                self.emit_mov_imm64(rd, Value::T.0);
+                self.finish_slot_write(dst_slot, rd);
+                let br_done = self.here();
+                self.emit(0);
+
+                let lbl_nil = self.here();
+                self.code[br_nil] = enc::b_cond_off(Cond::Hi, (lbl_nil - br_nil) as i32);
+                let rd_nil = self.dst_reg(dst_slot, 11);
+                self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+                self.finish_slot_write(dst_slot, rd_nil);
+
+                let lbl_done = self.here();
+                self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+            }
+        }
     }
 
     fn emit_char_case(&mut self, char_slot: u16, dst_slot: u16, up: bool, return_pc: u32) {
@@ -4890,13 +4996,17 @@ impl Arm64Assembler {
         let br_sym_ok = self.here();
         self.emit(0);
         self.emit(enc::and_imm_0xff(15, 9));
-        self.emit(enc::cmp_imm12(15, 3)); // Char?
+        self.emit(enc::cmp_imm12(15, 0x03)); // Char?
+        let br_char_ok = self.here();
+        self.emit(0);
+        self.emit(enc::cmp_imm12(15, 0x23)); // ShortStr? (matches Heap::hash_bytes for len <= 6)
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
 
         let key_ok = self.here();
         self.code[br_eq_ok] = enc::cbz_w(15, (key_ok - br_eq_ok) as i32);
         self.code[br_fix_ok] = enc::b_cond_off(Cond::Eq, (key_ok - br_fix_ok) as i32);
         self.code[br_sym_ok] = enc::b_cond_off(Cond::Eq, (key_ok - br_sym_ok) as i32);
+        self.code[br_char_ok] = enc::b_cond_off(Cond::Eq, (key_ok - br_char_ok) as i32);
 
         self.emit(enc::ldp_base(11, 12, 17, 0)); // x11 = buckets_ptr, x12 = entries_ptr
         self.emit(enc::ldr_w_uimm(13, 17, 16)); // w13 = buckets_mask
@@ -4947,10 +5057,18 @@ impl Arm64Assembler {
         self.emit(enc::add_lsl(16, 12, 16, 3)); // &entries[e_idx] (24 bytes each)
         self.emit(enc::ldp_base(7, 6, 16, 0)); // x7 = entry.hash, x6 = entry.key
         self.emit(enc::cmp_reg(7, 14));
-        self.emit(enc::ccmp_reg(6, 9, 0, Cond::Eq));
+        let br_hash_ne = self.here();
+        self.emit(0); // b.ne next_slot
+        self.emit(enc::cmp_reg(6, 9));
         let br_hit = self.here();
         self.emit(0); // b.eq hit
+        // Exact hash match with different raw key: if entry.key is a Vector (tag 4), it may be
+        // an EQUAL mutable heap string with len <= 6 -> fall back to Rust for exact comparison.
+        self.emit(enc::and_imm_0xf(7, 6));
+        self.emit(enc::cmp_imm12(7, 4));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
         let next_slot = self.here();
+        self.code[br_hash_ne] = enc::b_cond_off(Cond::Ne, (next_slot - br_hash_ne) as i32);
         self.code[br_tomb] = enc::b_cond_off(Cond::Eq, (next_slot - br_tomb) as i32);
         self.emit(enc::add_w_imm12(10, 10, 1));
         self.emit(enc::and_w_reg(10, 10, 13));
@@ -5023,9 +5141,17 @@ impl Arm64Assembler {
         self.emit(enc::add_lsl(16, 12, 16, 3));
         self.emit(enc::ldp_base(7, 6, 16, 0));
         self.emit(enc::cmp_reg(7, 14));
-        self.emit(enc::ccmp_reg(6, 9, 0, Cond::Eq));
+        let br_set_hash_ne = self.here();
+        self.emit(0); // b.ne next_slot
+        self.emit(enc::cmp_reg(6, 9));
         let br_hit = self.here();
         self.emit(0); // b.eq overwrite
+        self.emit(enc::and_imm_0xf(7, 6));
+        self.emit(enc::cmp_imm12(7, 4));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        let set_next_slot = self.here();
+        self.code[br_set_hash_ne] =
+            enc::b_cond_off(Cond::Ne, (set_next_slot - br_set_hash_ne) as i32);
         self.emit(enc::add_w_imm12(10, 10, 1));
         self.emit(enc::and_w_reg(10, 10, 13));
         self.emit(enc::b_off(probe.wrapping_sub(self.here()) as i32));
@@ -5044,6 +5170,37 @@ impl Arm64Assembler {
         self.emit(enc::add_w_imm12(7, 7, 1)); // new_len = e_idx + 1
         self.emit(enc::str_w_uimm(7, 17, 20)); // desc.entries_len = new_len
         self.emit(enc::str_w_reg_lsl2(7, 11, 10)); // buckets[slot] = e_idx + 1
+        // Record `ht_idx` in `ctx.ht_dirty_buf[0..8]` (count in `ctx.ht_dirty`, `u32::MAX` on overflow).
+        self.emit(enc::ldr_uimm(14, 28, 232)); // ctx.ht_descs_ptr
+        self.emit(enc::sub_reg(14, 17, 14));
+        self.emit(enc::lsr_imm(14, 14, 5)); // w14 = ht_idx
+        self.emit(enc::ldr_w_uimm(15, 28, 244)); // w15 = count (0..=8 or u32::MAX)
+        self.emit(enc::cmp_w_imm12(15, 8));
+        let br_overflow = self.here();
+        self.emit(0); // b.hs overflow_or_already_overflowed
+        let br_empty = self.here();
+        self.emit(0); // cbz w15, push_it
+        self.emit(enc::sub_w_imm12(16, 15, 1)); // w16 = count - 1
+        self.emit(enc::add_lsl(16, 28, 16, 2)); // x16 = x28 + (count - 1)*4
+        self.emit(enc::ldr_w_uimm(16, 16, 264)); // w16 = ht_dirty_buf[count - 1]
+        self.emit(enc::cmp_w_reg(16, 14));
+        let br_same = self.here();
+        self.emit(0); // b.eq store_dirty_done
+        let push_it = self.here();
+        self.code[br_empty] = enc::cbz_w(15, (push_it - br_empty) as i32);
+        self.emit(enc::add_lsl(16, 28, 15, 2)); // x16 = x28 + count*4
+        self.emit(enc::str_w_uimm(14, 16, 264)); // ht_dirty_buf[count] = ht_idx
+        self.emit(enc::add_w_imm12(15, 15, 1));
+        self.emit(enc::str_w_uimm(15, 28, 244)); // count += 1
+        let br_dirty_done = self.here();
+        self.emit(0); // b store_dirty_done
+        let lbl_overflow = self.here();
+        self.code[br_overflow] = enc::b_cond_off(Cond::Hs, (lbl_overflow - br_overflow) as i32);
+        self.emit(enc::movn(14, 0, 0)); // low 32 bits = u32::MAX
+        self.emit(enc::str_w_uimm(14, 28, 244));
+        let store_dirty_done = self.here();
+        self.code[br_same] = enc::b_cond_off(Cond::Eq, (store_dirty_done - br_same) as i32);
+        self.code[br_dirty_done] = enc::b_off((store_dirty_done - br_dirty_done) as i32);
         self.store_slot(dst_slot, r_val_ins);
         let br_done = self.here();
         self.emit(0);
@@ -5140,6 +5297,7 @@ impl Arm64Assembler {
             | JitOp::GetUpval(_)
             | JitOp::AddConstUpval { .. }
             | JitOp::ClearMV
+            | JitOp::UnbindDynamic(_)
             | JitOp::BindMV1 => {}
             JitOp::Dup
             | JitOp::SetLocal(_)
@@ -5147,6 +5305,7 @@ impl Arm64Assembler {
             | JitOp::SetCellLocal(_)
             | JitOp::SetUpval(_)
             | JitOp::SetGlobal(_)
+            | JitOp::BindDynamic(_)
             | JitOp::JumpIfNil(_)
             | JitOp::JumpIfTruthy(_)
             | JitOp::Zerop
@@ -5165,6 +5324,7 @@ impl Arm64Assembler {
             | JitOp::CharCode
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
+            | JitOp::CharPred(_)
             | JitOp::Nreverse
             | JitOp::InstanceSlotGet(_)
             | JitOp::ClosSlotRead { .. }
@@ -5507,6 +5667,7 @@ fn compute_slot_allocation(
             | JitOp::CharCode
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
+            | JitOp::CharPred(_)
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
@@ -5684,7 +5845,8 @@ fn compute_slot_allocation(
             | JitOp::JumpIfTruthy(_)
             | JitOp::Return
             | JitOp::SetUpval(_)
-            | JitOp::SetGlobal(_) => {
+            | JitOp::SetGlobal(_)
+            | JitOp::BindDynamic(_) => {
                 set_bit(&mut uses, pc, d - 1);
             }
             JitOp::Not
@@ -5701,6 +5863,7 @@ fn compute_slot_allocation(
             | JitOp::CharCode
             | JitOp::CodeChar
             | JitOp::CharCase { .. }
+            | JitOp::CharPred(_)
             | JitOp::Zerop
             | JitOp::Minusp
             | JitOp::Plusp
@@ -5801,7 +5964,7 @@ fn compute_slot_allocation(
                     set_bit(&mut defs, pc, d - a);
                 }
             }
-            JitOp::Jump(_) | JitOp::Truncate(_) | JitOp::ClearMV => {}
+            JitOp::Jump(_) | JitOp::Truncate(_) | JitOp::ClearMV | JitOp::UnbindDynamic(_) => {}
         }
     }
 
@@ -8493,7 +8656,7 @@ pub(crate) fn compile_arm64(
                 // Kind 2: stateless bytecode function.
                 asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
                 asm.emit_indirect_bc_entry_check(9, argc, BranchTarget::Cold(miss_cold));
-                asm.emit_indirect_call_args_and_blr(arg_base, argc);
+                asm.emit_indirect_call_args_and_blr_fast(arg_base, argc);
                 let br_kind2_done = asm.here();
                 asm.emit(0);
 
@@ -8528,7 +8691,9 @@ pub(crate) fn compile_arm64(
                     ]
                     .iter()
                     .any(|&id| id != u32::MAX);
-                let has_fast_builtins = argc == 0 || has_fast_builtins1 || has_fast_builtins2;
+                let has_fast_builtins3 = argc == 3 && builtins.subseq_id != u32::MAX;
+                let has_fast_builtins =
+                    argc == 0 || has_fast_builtins1 || has_fast_builtins2 || has_fast_builtins3;
 
                 // Kind 0: capturing closure (`closure_bcs[c_idx]` + save/restore `ctx.cur_closure_idx`).
                 let try_closure = asm.here();
@@ -8576,8 +8741,12 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::ldr_w_uimm(10, 28, 80));
                 asm.emit(enc::ldr_w_uimm(11, 28, 200));
                 asm.emit(enc::ldr_uimm(14, 28, 192));
-                asm.emit(enc::str_w_uimm(10, 31, asm.host_out_off));
-                asm.emit(enc::str_w_uimm(11, 31, asm.host_out_off + 4));
+                if asm.host_out_off <= 252 && asm.host_out_off.is_multiple_of(4) {
+                    asm.emit(enc::stp_w_base(10, 11, 31, asm.host_out_off));
+                } else {
+                    asm.emit(enc::str_w_uimm(10, 31, asm.host_out_off));
+                    asm.emit(enc::str_w_uimm(11, 31, asm.host_out_off + 4));
+                }
                 asm.emit(enc::str_uimm(14, 31, asm.host_out_off + 8));
 
                 // Install callee's (cur_closure_idx, cur_upvals_len, cur_upvals_ptr).
@@ -8586,8 +8755,12 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::str_uimm(13, 28, 192));
                 asm.emit_indirect_call_args_and_blr(arg_base, argc);
                 // Unconditionally restore caller's closure context before normal return, deopt, or error unwind.
-                asm.emit(enc::ldr_w_uimm(10, 31, asm.host_out_off));
-                asm.emit(enc::ldr_w_uimm(11, 31, asm.host_out_off + 4));
+                if asm.host_out_off <= 252 && asm.host_out_off.is_multiple_of(4) {
+                    asm.emit(enc::ldp_w_base(10, 11, 31, asm.host_out_off));
+                } else {
+                    asm.emit(enc::ldr_w_uimm(10, 31, asm.host_out_off));
+                    asm.emit(enc::ldr_w_uimm(11, 31, asm.host_out_off + 4));
+                }
                 asm.emit(enc::ldr_uimm(14, 31, asm.host_out_off + 8));
                 asm.emit(enc::str_w_uimm(10, 28, 80));
                 asm.emit(enc::str_w_uimm(11, 28, 200));
@@ -8635,6 +8808,26 @@ pub(crate) fn compile_arm64(
                             &mut asm, lhs_reg, rhs_reg, 15, builtins, miss_cold,
                         );
                         asm.store_slot(fn_slot, 15);
+                        asm.clear_mv_if_needed();
+                    } else if argc == 3 {
+                        // Kind 1: 3-arg `SUBSEQ` -> route straight to `host_op::SUBSEQ` (`ConsAndFloats` refresh, not `Full`).
+                        let try_builtin3 = asm.here();
+                        asm.code[br_not_closure] =
+                            enc::b_cond_off(Cond::Ne, (try_builtin3 - br_not_closure) as i32);
+                        asm.emit(enc::cmp_imm12(10, 0x105));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                        asm.emit(enc::lsr_32(9, fn_reg)); // w9 = builtin_idx
+                        asm.emit_mov_imm64(10, u64::from(builtins.subseq_id));
+                        asm.emit(enc::cmp_w_reg(9, 10));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                        asm.emit_host_call_raw(
+                            host_op::SUBSEQ,
+                            0,
+                            None,
+                            None,
+                            Some((arg_base, 3)),
+                        );
+                        asm.store_slot(fn_slot, 0);
                         asm.clear_mv_if_needed();
                     } else {
                         // Kind 1: 1-arg BuiltinFn (`0x105` + `builtin_idx` in upper 32 bits).
@@ -8889,6 +9082,181 @@ pub(crate) fn compile_arm64(
                         arg_base,
                         BranchTarget::Cold(cold_id),
                     );
+                } else if u32::from(kind) == host_op::GET_GLOBAL_FN && argc == 0 && pushes == 1 {
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::GET_GLOBAL_FN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: None,
+                        dst_slot: Some(arg_base),
+                        branch_after: None,
+                        return_pc: next_pc,
+                    });
+                    asm.emit_mov_imm64(9, arg);
+                    asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
+                    asm.emit(enc::cmp_w_reg(9, 10));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
+                    asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw] (64 bytes each)
+                    let rd = asm.dst_reg(arg_base, 14);
+                    asm.emit(enc::ldr_uimm(rd, 11, 8)); // symbols[sym_raw].function (offset 8)
+                    asm.emit(enc::cmp_imm12(rd, Value::UNBOUND.0 as u16));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
+                    asm.store_slot(arg_base, rd);
+                } else if u32::from(kind) == host_op::CALL_BUILTIN
+                    && argc == 1
+                    && pushes == 1
+                    && builtins.simple_string_p_id != u32::MAX
+                    && arg == u64::from(builtins.simple_string_p_id)
+                {
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::CALL_BUILTIN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: Some((arg_base, 1)),
+                        dst_slot: Some(arg_base),
+                        branch_after: None,
+                        return_pc: next_pc,
+                    });
+                    let rv = asm.load_slot(arg_base, 9);
+                    asm.emit(enc::and_imm_0xff(10, rv));
+                    asm.emit(enc::cmp_imm12(10, 0x23)); // inline ShortStr (0..=6 bytes)
+                    let br_is_str_short = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::and_imm_0xffff(10, rv));
+                    asm.emit(enc::cmp_imm12(10, 0x0104)); // heap String vector (subtype=1, TAG_VECTOR=4)
+                    let br_not_str = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::lsr_32(11, rv)); // w11 = vec_idx
+                    asm.emit(enc::ldr_w_uimm(12, 28, 108)); // vec_fps_len
+                    asm.emit(enc::cmp_w_reg(11, 12));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::ldr_uimm(12, 28, 112)); // vec_fps_ptr
+                    asm.emit(enc::add_lsl(12, 12, 11, 2)); // &vec_fps[idx] (i32)
+                    asm.emit(enc::ldr_w_uimm(12, 12, 0));
+                    asm.emit(enc::cmn_w_imm1(12)); // -1 => no fill pointer (simple!)
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+                    let lbl_true = asm.here();
+                    asm.code[br_is_str_short] =
+                        enc::b_cond_off(Cond::Eq, (lbl_true - br_is_str_short) as i32);
+                    let rd_t = asm.dst_reg(arg_base, 14);
+                    asm.emit_mov_imm64(rd_t, Value::T.0);
+                    asm.store_slot(arg_base, rd_t);
+                    let br_done = asm.here();
+                    asm.emit(0);
+                    let lbl_false = asm.here();
+                    asm.code[br_not_str] =
+                        enc::b_cond_off(Cond::Ne, (lbl_false - br_not_str) as i32);
+                    let rd_f = asm.dst_reg(arg_base, 14);
+                    asm.emit_mov_imm64(rd_f, Value::NIL.0);
+                    asm.store_slot(arg_base, rd_f);
+                    let lbl_done = asm.here();
+                    asm.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+                } else if u32::from(kind) == host_op::VALUES
+                    && (2..=4).contains(&argc)
+                    && pushes == 1
+                {
+                    let v1_reg = asm.load_slot(arg_base + 1, 10);
+                    asm.emit(enc::str_uimm(v1_reg, 28, 224)); // ctx.mv_val1 = v1
+                    if argc >= 3 {
+                        let v2_reg = asm.load_slot(arg_base + 2, 10);
+                        asm.emit(enc::str_uimm(v2_reg, 28, 296)); // ctx.mv_val2 = v2
+                    }
+                    if argc >= 4 {
+                        let v3_reg = asm.load_slot(arg_base + 3, 10);
+                        asm.emit(enc::str_uimm(v3_reg, 28, 304)); // ctx.mv_val3 = v3
+                    }
+                    asm.emit(enc::movz(11, u16::from(argc), 0));
+                    asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = argc
+                } else if u32::from(kind) == host_op::BIND_MV_STASH
+                    && argc == 1
+                    && pushes == 1
+                    && {
+                        let mut n_slots: u64 = 1;
+                        while n_slots < 4
+                            && matches!(
+                                program.ops.get(pc + n_slots as usize),
+                                Some(JitOp::HostCall {
+                                    kind: k2,
+                                    argc: 0,
+                                    pushes: 1,
+                                    arg: a2,
+                                }) if u32::from(*k2) == host_op::BIND_MV_SLOT && *a2 == n_slots
+                            )
+                            && !program
+                                .ops
+                                .iter()
+                                .any(|op| op.branch_target() == Some((pc + n_slots as usize) as u32))
+                        {
+                            n_slots += 1;
+                        }
+                        n_slots >= 2
+                    }
+                {
+                    let mut n_slots: usize = 1;
+                    while n_slots < 4
+                        && matches!(
+                            program.ops.get(pc + n_slots),
+                            Some(JitOp::HostCall {
+                                kind: k2,
+                                argc: 0,
+                                pushes: 1,
+                                arg: a2,
+                            }) if u32::from(*k2) == host_op::BIND_MV_SLOT && *a2 == n_slots as u64
+                        )
+                        && !program
+                            .ops
+                            .iter()
+                            .any(|op| op.branch_target() == Some((pc + n_slots) as u32))
+                    {
+                        n_slots += 1;
+                    }
+                    let slot_v0 = arg_base;
+                    asm.emit(enc::ldr_w_uimm(9, 28, 76)); // w9 = ctx.mv_active
+                    asm.emit(enc::cmp_w_imm12(9, 1));
+                    let br_slow = asm.here();
+                    asm.emit(0); // b.eq slow_path
+                    // Fast path: mv_active is 0, 2, 3, or 4 (v_k = ctx.mv_val_k if mv_active > k else NIL)
+                    asm.emit_mov_imm64(11, Value::NIL.0); // x11 = NIL
+                    for k in 1..n_slots {
+                        let ctx_off: u16 = match k {
+                            1 => 224,
+                            2 => 296,
+                            _ => 304,
+                        };
+                        asm.emit(enc::ldr_uimm(10, 28, ctx_off));
+                        asm.emit(enc::cmp_w_imm12(9, (k + 1) as u16));
+                        asm.emit(enc::csel(10, 10, 11, Cond::Hs));
+                        asm.store_slot(slot_v0 + k as u16, 10);
+                    }
+                    asm.emit(enc::str_w_uimm(31, 28, 76)); // ctx.mv_active = 0
+                    let br_done = asm.here();
+                    asm.emit(0); // b done
+                    let lbl_slow = asm.here();
+                    asm.code[br_slow] = enc::b_cond_off(Cond::Eq, (lbl_slow - br_slow) as i32);
+                    asm.emit_host_call_raw(
+                        host_op::BIND_MV_STASH,
+                        0,
+                        None,
+                        None,
+                        Some((slot_v0, 1)),
+                    );
+                    asm.store_slot(slot_v0, 0);
+                    for k in 1..n_slots {
+                        asm.emit_host_call_raw(
+                            host_op::BIND_MV_SLOT,
+                            k as u64,
+                            None,
+                            None,
+                            Some((slot_v0 + k as u16, 0)),
+                        );
+                        asm.store_slot(slot_v0 + k as u16, 0);
+                    }
+                    let lbl_done = asm.here();
+                    asm.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+                    skip_remaining = n_slots - 1;
                 } else {
                     asm.emit_host_call_raw(u32::from(kind), arg, None, None, Some((arg_base, argc)));
                     if pushes == 1 {
@@ -9376,6 +9744,66 @@ pub(crate) fn compile_arm64(
                 let val_reg = asm.load_slot(val_slot, 14);
                 asm.emit(enc::str_uimm(val_reg, 11, 0));
             }
+            JitOp::BindDynamic(sym_raw) => {
+                let val_slot = d - 1;
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::BIND_DYNAMIC,
+                    op_arg: u64::from(sym_raw),
+                    arg0: Some(FallbackArg::Slot(val_slot)),
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: None,
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit(enc::ldr_w_uimm(14, 28, 256)); // w14 = dyn_saves_len
+                asm.emit(enc::ldr_w_uimm(15, 28, 260)); // w15 = dyn_saves_cap
+                asm.emit(enc::cmp_w_reg(14, 15));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                asm.emit_mov_imm64(9, u64::from(sym_raw));
+                asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
+                asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw]
+                asm.emit(enc::ldr_uimm(12, 11, 0)); // old_val
+                asm.emit(enc::ldr_uimm(13, 28, 248)); // dyn_saves_ptr
+                asm.emit(enc::add_lsl(13, 13, 14, 4)); // &dyn_saves[len] (16 bytes each)
+                asm.emit(enc::str_w_uimm(9, 13, 0)); // save.sym = sym_raw
+                asm.emit(enc::str_uimm(12, 13, 8)); // save.val = old_val
+                asm.emit(enc::add_w_imm12(14, 14, 1));
+                asm.emit(enc::str_w_uimm(14, 28, 256)); // dyn_saves_len += 1
+                let val_reg = asm.load_slot(val_slot, 15);
+                asm.emit(enc::str_uimm(val_reg, 11, 0)); // symbols[sym_raw].value = new_val
+            }
+            JitOp::UnbindDynamic(n) => {
+                if n > 0 {
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::UNBIND_DYNAMIC,
+                        op_arg: u64::from(n),
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: None,
+                        dst_slot: None,
+                        branch_after: None,
+                        return_pc: next_pc,
+                    });
+                    asm.emit(enc::ldr_w_uimm(14, 28, 256)); // w14 = dyn_saves_len
+                    asm.emit(enc::cmp_w_imm12(14, n));
+                    asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::ldr_uimm(13, 28, 248)); // x13 = dyn_saves_ptr
+                    asm.emit(enc::ldr_uimm(11, 28, 184)); // x11 = symbols_ptr
+                    for _ in 0..n {
+                        asm.emit(enc::sub_w_imm12(14, 14, 1));
+                        asm.emit(enc::add_lsl(15, 13, 14, 4)); // &dyn_saves[len]
+                        asm.emit(enc::ldr_w_uimm(9, 15, 0)); // sym
+                        asm.emit(enc::ldr_uimm(12, 15, 8)); // old_val
+                        asm.emit(enc::add_lsl(10, 11, 9, 6)); // &symbols[sym]
+                        asm.emit(enc::str_uimm(12, 10, 0)); // symbols[sym].value = old_val
+                    }
+                    asm.emit(enc::str_w_uimm(14, 28, 256)); // dyn_saves_len -= n
+                }
+            }
             JitOp::Length => {
                 asm.emit_length(d - 1, next_pc);
                 asm.clear_mv_if_needed();
@@ -9386,6 +9814,10 @@ pub(crate) fn compile_arm64(
             }
             JitOp::CharCase { up } => {
                 asm.emit_char_case(d - 1, d - 1, up, next_pc);
+                asm.clear_mv_if_needed();
+            }
+            JitOp::CharPred(pred) => {
+                asm.emit_char_pred(d - 1, d - 1, pred, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::Position2 => {

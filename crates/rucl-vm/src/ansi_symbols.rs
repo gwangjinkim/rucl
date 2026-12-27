@@ -2026,6 +2026,7 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
             };
             vm.heap.hash_tables[ht_id].clear();
+            vm.heap.hash_table_dirty.push(ht_id as u32);
             Ok(args[0])
         });
         self.def_builtin("SXHASH", |vm, args| {
@@ -6127,6 +6128,7 @@ impl Vm {
                 Ok(eof_value)
             }
         });
+        self.parse_integer_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("PARSE-INTEGER", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error(
@@ -6135,13 +6137,22 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            vm.validate_keyword_args(&args[1..], &["START", "END", "RADIX", "JUNK-ALLOWED"])?;
             let mut start: Option<usize> = None;
             let mut end_arg: Option<Option<usize>> = None;
             let mut radix: Option<u32> = None;
             let mut junk_allowed: Option<bool> = None;
+            let mut needs_kw_validate = false;
             for pair in args[1..].as_chunks::<2>().0 {
-                match vm.designator_str(pair[0]).as_str() {
+                let Some(sr) = pair[0].as_symbol_raw() else {
+                    needs_kw_validate = true;
+                    break;
+                };
+                let sym = SymbolId(sr);
+                if !vm.heap.symbols.is_keyword(sym) {
+                    needs_kw_validate = true;
+                    break;
+                }
+                match vm.heap.symbols.name(sym) {
                     "START" => {
                         if start.is_none() {
                             start = Some(pair[1].as_fixnum().unwrap_or(0).max(0) as usize);
@@ -6166,20 +6177,26 @@ impl Vm {
                             junk_allowed = Some(!pair[1].is_nil());
                         }
                     }
-                    _ => {}
+                    _ => {
+                        needs_kw_validate = true;
+                    }
                 }
+            }
+            if needs_kw_validate {
+                vm.validate_keyword_args(&args[1..], &["START", "END", "RADIX", "JUNK-ALLOWED"])?;
             }
             let start = start.unwrap_or(0);
             let end_arg = end_arg.flatten();
             let radix = radix.unwrap_or(10);
             let junk_allowed = junk_allowed.unwrap_or(false);
 
-            let not_displaced = args[0].as_vector().is_none_or(|(_, idx)| {
-                vm.heap
-                    .vector_meta
-                    .get(&idx)
-                    .is_none_or(|m| m.displaced_to.is_none())
-            });
+            let not_displaced = vm.heap.vector_meta.is_empty()
+                || args[0].as_vector().is_none_or(|(_, idx)| {
+                    vm.heap
+                        .vector_meta
+                        .get(&idx)
+                        .is_none_or(|m| m.displaced_to.is_none())
+                });
             if not_displaced
                 && let Some(ascii_res) =
                     vm.heap
@@ -6205,24 +6222,44 @@ impl Vm {
                             let digit_start = idx;
                             let mut acc: i128 = 0;
                             let mut fits_i64 = true;
-                            while idx < end {
-                                let Some(d) = (b[idx] as char).to_digit(radix) else {
-                                    break;
-                                };
-                                if fits_i64 {
-                                    if let Some(next) = acc
-                                        .checked_mul(i128::from(radix))
-                                        .and_then(|v| v.checked_add(i128::from(d)))
-                                        && next
-                                            <= i128::from(Value::MOST_POSITIVE_FIXNUM)
-                                                + i128::from(neg)
-                                    {
-                                        acc = next;
-                                    } else {
-                                        fits_i64 = false;
+                            if radix == 10 {
+                                let max_mag = Value::MOST_POSITIVE_FIXNUM + i64::from(neg);
+                                let mut acc64: i64 = 0;
+                                while idx < end {
+                                    let d = b[idx].wrapping_sub(b'0');
+                                    if d >= 10 {
+                                        break;
                                     }
+                                    if fits_i64 {
+                                        if acc64 <= (max_mag - i64::from(d)) / 10 {
+                                            acc64 = acc64 * 10 + i64::from(d);
+                                        } else {
+                                            fits_i64 = false;
+                                        }
+                                    }
+                                    idx += 1;
                                 }
-                                idx += 1;
+                                acc = i128::from(acc64);
+                            } else {
+                                while idx < end {
+                                    let Some(d) = (b[idx] as char).to_digit(radix) else {
+                                        break;
+                                    };
+                                    if fits_i64 {
+                                        if let Some(next) = acc
+                                            .checked_mul(i128::from(radix))
+                                            .and_then(|v| v.checked_add(i128::from(d)))
+                                            && next
+                                                <= i128::from(Value::MOST_POSITIVE_FIXNUM)
+                                                    + i128::from(neg)
+                                        {
+                                            acc = next;
+                                        } else {
+                                            fits_i64 = false;
+                                        }
+                                    }
+                                    idx += 1;
+                                }
                             }
                             let had_digits = idx > digit_start;
                             let mut after = idx;

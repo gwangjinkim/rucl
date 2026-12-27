@@ -80,3 +80,11 @@ Every milestone is developed on its own focused Git branch following TDD (`make 
   - Non-shadowing package isolation (`is_protected_intrinsic`) so loaded Lisp source code never clobbers fast native intrinsics.
   - Full ANSI/library condition compliance (`PARSE-ERROR`, `TYPE-ERROR`) and multi-value returns.
 
+## Phase 31 (Planned): Beat SBCL on Real-World Quicklisp & GC
+- Detailed plan: [docs/realworld-perf-strategy.md](file:///Users/josephus/projects/antigravity/rucl/docs/realworld-perf-strategy.md)
+- [ ] **Branch `feat/perf-host-call-profiler`:** Add `RUCL_PROFILE_HOST_CALLS=1` + JIT coverage report.
+- [ ] **Branch `perf/ppcre-hot-ops-and-slice-fusion`:** Eliminate top hot `host_call`s and fuse `subseq` → `string=` / `parse-integer`.
+- [ ] **Branch `perf/jit-closure-ic-and-mv-abi`:** Monomorphic inline caching for closure calls + register multiple-value ABI.
+- [ ] **Branch `perf/bump-string-arena-and-safepoint-gc`:** In-loop GC safepoints, byte-bump string/vector nursery, zero-copy string slices, and GC scratch reuse.
+- [ ] **Branch `perf/small-equal-hash-tables`:** Compact small-table fast path + FxHash byte-slice `:test #'equal` specialization.
+

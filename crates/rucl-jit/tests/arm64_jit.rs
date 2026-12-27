@@ -1310,7 +1310,7 @@ fn jit_inline_instance_slot_and_predicate() {
         ],
     ];
     let mut descs: Vec<JitInstDesc> = Vec::new();
-    sync_jit_inst_descs(&mut descs, &mut instances);
+    sync_jit_inst_descs(&mut descs, &mut instances, &mut Vec::new());
 
     let mut ctx = JitRuntimeCtx::new_empty(None);
     ctx.set_inst_descs(&descs);

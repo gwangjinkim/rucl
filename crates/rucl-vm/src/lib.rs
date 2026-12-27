@@ -985,6 +985,155 @@ pub(crate) struct CompileFileStatus {
     pub failure: bool,
 }
 
+/// Opt-in runtime profiler for Tier-2 JIT `host_call`s and Tier-1 VM coverage
+/// (enabled via `RUCL_PROFILE_HOST_CALLS=1`). Zero overhead when disabled.
+#[derive(Clone, Default, Debug)]
+pub struct HostCallProfile {
+    /// `op_kind -> (call_count, total_nanos)`
+    pub host_ops: HashMap<u32, (u64, u64)>,
+    /// `bc_idx -> count` of Tier-1 bytecode VM entries
+    pub vm_bc_calls: HashMap<u32, u64>,
+    /// `builtin_idx -> count` of `CALL_BUILTIN` host calls
+    pub builtin_calls: HashMap<u32, u64>,
+    /// `callee_raw -> count` of `CALL_INDIRECT` host-call misses
+    pub indirect_misses: HashMap<u64, u64>,
+    /// Total Tier-2 native JIT entries
+    pub jit_entries: u64,
+}
+
+impl HostCallProfile {
+    #[inline]
+    pub fn record_host_op(&mut self, op_kind: u32, elapsed_ns: u64) {
+        let entry = self.host_ops.entry(op_kind).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(elapsed_ns);
+    }
+
+    #[inline]
+    pub fn record_vm_bc(&mut self, bc_idx: u32) {
+        *self.vm_bc_calls.entry(bc_idx).or_insert(0) += 1;
+    }
+
+    #[inline]
+    pub fn record_jit_entry(&mut self) {
+        self.jit_entries += 1;
+    }
+
+    pub fn format_report(&self, vm: &Vm) -> String {
+        use std::fmt::Write as _;
+        let total_host: u64 = self.host_ops.values().map(|&(c, _)| c).sum();
+        let total_host_ns: u64 = self.host_ops.values().map(|&(_, ns)| ns).sum();
+        let total_vm: u64 = self.vm_bc_calls.values().sum();
+        let total_calls = self.jit_entries + total_vm;
+        let native_pct = if total_calls == 0 {
+            0.0
+        } else {
+            (self.jit_entries as f64 * 100.0) / total_calls as f64
+        };
+        let mut out = String::new();
+        let _ = writeln!(out, "\n=== RUCL_PROFILE_HOST_CALLS Report ===");
+        let _ = writeln!(
+            out,
+            "Calls: {} JIT, {} VM ({:.1}% native) | host_calls: {} ({:.3} ms total)",
+            self.jit_entries,
+            total_vm,
+            native_pct,
+            total_host,
+            total_host_ns as f64 / 1_000_000.0
+        );
+        if !self.host_ops.is_empty() {
+            let mut ops: Vec<(u32, u64, u64)> = self
+                .host_ops
+                .iter()
+                .map(|(&k, &(c, ns))| (k, c, ns))
+                .collect();
+            ops.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+            let _ = writeln!(out, "Top host_call ops (by time):");
+            for (k, c, ns) in ops.into_iter().take(15) {
+                let avg = if c == 0 { 0.0 } else { ns as f64 / c as f64 };
+                let _ = writeln!(
+                    out,
+                    "  {:28} {:>9} calls  {:>8.3} ms  ({:>6.0} ns/call)",
+                    rucl_jit::host_op::name(k),
+                    c,
+                    ns as f64 / 1_000_000.0,
+                    avg
+                );
+            }
+        }
+        if !self.vm_bc_calls.is_empty() {
+            let mut bcs: Vec<(u32, u64)> = self.vm_bc_calls.iter().map(|(&k, &c)| (k, c)).collect();
+            bcs.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let _ = writeln!(out, "Top VM (non-JIT) bytecode chunks:");
+            for (bc_idx, c) in bcs.into_iter().take(15) {
+                let name = vm
+                    .bytecode_chunks
+                    .get(bc_idx as usize)
+                    .and_then(|ch| ch.name)
+                    .map_or("<anon>", |s| vm.heap.symbols.name(s));
+                let _ = writeln!(out, "  bc#{:<5} {:28} {:>9} calls", bc_idx, name, c);
+            }
+        }
+        if !self.builtin_calls.is_empty() {
+            let mut bis: Vec<(u32, u64)> = self.builtin_calls.iter().map(|(&k, &c)| (k, c)).collect();
+            bis.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let _ = writeln!(out, "Top CALL_BUILTIN misses:");
+            for (b_idx, c) in bis.into_iter().take(12) {
+                let name = vm
+                    .builtins
+                    .get(b_idx as usize)
+                    .map_or("?", |&(n, _)| n);
+                let _ = writeln!(out, "  b#{:<4} {:28} {:>9} calls", b_idx, name, c);
+            }
+        }
+        if !self.indirect_misses.is_empty() {
+            let mut ins: Vec<(u64, u64)> = self.indirect_misses.iter().map(|(&k, &c)| (k, c)).collect();
+            ins.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let _ = writeln!(out, "Top CALL_INDIRECT misses:");
+            for (raw, c) in ins.into_iter().take(12) {
+                let v = Value(raw);
+                let desc = if let Some((k, idx)) = v.as_function() {
+                    match k {
+                        0 => {
+                            let nm = vm.closures.get(idx as usize).and_then(|cl| cl.compiled_bc).and_then(|bc| vm.bytecode_chunks.get(bc as usize)).and_then(|ch| ch.name).map_or("<anon>", |s| vm.heap.symbols.name(s));
+                            format!("closure#{idx}({nm})")
+                        }
+                        1 => {
+                            let nm = vm.builtins.get(idx as usize).map_or("?", |&(n, _)| n);
+                            format!("builtin#{idx}({nm})")
+                        }
+                        2 => {
+                            let nm = vm.bytecode_chunks.get(idx as usize).and_then(|ch| ch.name).map_or("<anon>", |s| vm.heap.symbols.name(s));
+                            format!("bc#{idx}({nm})")
+                        }
+                        _ => format!("fn(kind={k},idx={idx})"),
+                    }
+                } else if let Some(s) = v.as_symbol_raw() {
+                    format!("sym({})", vm.heap.symbols.name(SymbolId(s)))
+                } else {
+                    format!("raw(0x{raw:x})")
+                };
+                let _ = writeln!(out, "  {:38} {:>9} calls", desc, c);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if let Some(prof) = self.host_call_profile.take() {
+            let has_data = prof.jit_entries > 0
+                || !prof.host_ops.is_empty()
+                || !prof.vm_bc_calls.is_empty();
+            if has_data {
+                let report = prof.format_report(self);
+                eprint!("{report}");
+            }
+        }
+    }
+}
+
 /// The RUCL Virtual Machine & Compiler Environment.
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -1139,7 +1288,7 @@ pub struct Vm {
     /// Deduplication map from `Rc::as_ptr` to `Vm::lexical_cells` index.
     pub(crate) rc_to_cell_id: HashMap<usize, u32>,
     /// Active `(sym, saved_val)` stack for dynamic bindings inside Tier-2 JIT frames.
-    pub(crate) jit_dyn_saves: Vec<(SymbolId, Value)>,
+    pub(crate) jit_dyn_saves: Vec<rucl_jit::JitDynSave>,
     /// Pending `ControlSignal` recorded by a failing `JitHost::host_call`.
     pub(crate) jit_last_signal: Option<ControlSignal>,
     /// Short-lived MV stash bridging `BIND_MV_STASH` -> `BIND_MV_SLOT` inside a JIT frame.
@@ -1189,6 +1338,8 @@ pub struct Vm {
     pub finalizers: Vec<(Value, Value)>,
     /// Builtin index of `SB-EXT:GC` so Tier-1 VM and Tier-0 eval root live stacks/envs on GC.
     pub(crate) gc_builtin_idx: u32,
+    pub(crate) make_array_builtin_idx: u32,
+    pub(crate) parse_integer_builtin_idx: u32,
     /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
     pub(crate) active_bc_stacks: Vec<Vec<Value>>,
     /// Live Tier-0 lexical binding cells rooted during `SB-EXT:GC`.
@@ -1197,6 +1348,8 @@ pub struct Vm {
     pub(crate) tier0_root_vals: Vec<Value>,
     /// Active native Tier-2 JIT call nesting depth.
     pub(crate) in_jit_depth: u32,
+    /// Optional opt-in JIT/host_call profiler enabled by `RUCL_PROFILE_HOST_CALLS=1`.
+    pub host_call_profile: Option<Box<HostCallProfile>>,
     /// Adaptive old-gen cons watermark for automatic Major GC at top-level safe points.
     pub(crate) next_major_gc_threshold: usize,
     /// Bitmask of active debugger hooks (`DEBUG_FLAG_*`); zero on hot paths for zero overhead.
@@ -1439,10 +1592,15 @@ impl Vm {
             weak_pointer_cid: rucl_core::ClassId(0),
             finalizers: Vec::new(),
             gc_builtin_idx: u32::MAX,
+            make_array_builtin_idx: u32::MAX,
+            parse_integer_builtin_idx: u32::MAX,
             active_bc_stacks: Vec::new(),
             tier0_root_cells: Vec::new(),
             tier0_root_vals: Vec::new(),
             in_jit_depth: 0,
+            host_call_profile: std::env::var_os("RUCL_PROFILE_HOST_CALLS")
+                .is_some_and(|v| v != "0")
+                .then(|| Box::new(HostCallProfile::default())),
             next_major_gc_threshold: 65_536,
             debug_flags: 0,
             debugger_frontend: None,
@@ -1939,11 +2097,13 @@ impl Vm {
         let is_top = self.eval_depth == 0;
         if is_top {
             self.debug_unwinding = false;
-            if self.heap.conses.nursery_is_full() {
-                self.collect_minor_gc_with_extra(&mut [&mut raw_form]);
-            }
-            if self.heap.conses.old_len() >= self.next_major_gc_threshold {
-                let _ = self.collect_major_gc_with_extra(&mut [&mut raw_form]);
+            if self.in_jit_depth == 0 {
+                if self.heap.conses.nursery_is_full() {
+                    self.collect_minor_gc_with_extra(&mut [&mut raw_form]);
+                }
+                if self.heap.conses.old_len() >= self.next_major_gc_threshold {
+                    let _ = self.collect_major_gc_with_extra(&mut [&mut raw_form]);
+                }
             }
         }
         let saved_root_vals = self.tier0_root_vals.len();
@@ -9862,7 +10022,8 @@ impl Vm {
             .and_then(Value::as_fixnum)
             .map(|n| n.max(0) as usize);
         if let Some(sub) = self.heap.alloc_subseq_str(seq, start, end_opt) {
-            if let Some((_, src_idx)) = seq.as_vector()
+            if !self.base_char_arrays.is_empty()
+                && let Some((_, src_idx)) = seq.as_vector()
                 && self.base_char_arrays.contains(&src_idx)
                 && let Some((_, dst_idx)) = sub.as_vector()
             {
@@ -21220,12 +21381,13 @@ impl Vm {
         args: &[Value],
         func: Value,
     ) -> Result<CachedDispatch, ControlSignal> {
-        let (max_spec, has_eql, method_comb, gf_has_keys) = {
+        let (max_spec, has_eql, method_comb, gf_has_keys, key_args_ok) = {
             let gf = &self.generics[gf_idx as usize];
             let has_keys = gf
                 .lambda_list
                 .as_ref()
                 .is_some_and(|ll| ll.has_keys || !ll.keys.is_empty());
+            let mut key_args_ok = !has_keys;
             if let Some(ref ll) = gf.lambda_list {
                 let min_a = ll.required.len();
                 let max_a = if ll.rest.is_none()
@@ -21244,15 +21406,30 @@ impl Vm {
                         func,
                     ));
                 }
+                if has_keys {
+                    let key_start = min_a + ll.optional.len();
+                    if args.len() <= key_start {
+                        key_args_ok = true;
+                    } else {
+                        let rest = &args[key_start..];
+                        key_args_ok = rest.len().is_multiple_of(2)
+                            && rest.as_chunks::<2>().0.iter().all(|pair| {
+                                pair[0].as_symbol_raw().is_some_and(|sr| {
+                                    ll.keys.iter().any(|kp| kp.keyword == SymbolId(sr))
+                                })
+                            });
+                    }
+                }
             }
             (
                 gf.max_spec_len,
                 gf.has_eql_specializers,
                 gf.method_combination,
                 has_keys,
+                key_args_ok,
             )
         };
-        let cacheable = !has_eql && !gf_has_keys && max_spec <= 4;
+        let cacheable = !has_eql && key_args_ok && max_spec <= 4;
         let mut cache_key = [u32::MAX; 4];
         let mut key_len = 0u8;
         if cacheable {
@@ -25395,17 +25572,18 @@ impl Vm {
         item: Value,
         seq: Value,
     ) -> Result<Value, ControlSignal> {
-        let not_displaced = seq.as_vector().is_none_or(|(_, idx)| {
-            self.heap
-                .vector_meta
-                .get(&idx)
-                .is_none_or(|m| m.displaced_to.is_none())
-        });
+        let not_displaced = self.heap.vector_meta.is_empty()
+            || seq.as_vector().is_none_or(|(_, idx)| {
+                self.heap
+                    .vector_meta
+                    .get(&idx)
+                    .is_none_or(|m| m.displaced_to.is_none())
+            });
         if not_displaced
             && let Some(found) = self.heap.with_str(seq, |s| {
                 let ch = item.as_char()?;
                 if s.is_ascii() && ch.is_ascii() {
-                    s.as_bytes().iter().position(|&b| b == ch as u8)
+                    memchr::memchr(ch as u8, s.as_bytes())
                 } else {
                     s.chars().position(|c| c == ch)
                 }
@@ -26328,12 +26506,13 @@ impl Vm {
                 return Err(vm.make_error("PROGRAM-ERROR", "SIMPLE-STRING-P requires 1 argument", Value::NIL));
             }
             let v = args[0];
-            let not_displaced = v.as_vector().is_none_or(|(_, idx)| {
-                vm.heap
-                    .vector_meta
-                    .get(&idx)
-                    .is_none_or(|m| m.displaced_to.is_none())
-            });
+            let not_displaced = vm.heap.vector_meta.is_empty()
+                || v.as_vector().is_none_or(|(_, idx)| {
+                    vm.heap
+                        .vector_meta
+                        .get(&idx)
+                        .is_none_or(|m| m.displaced_to.is_none())
+                });
             Ok(
                 if vm.is_real_str(v)
                     && vm.heap.vector_dimensions(v).is_none_or(|d| d.len() == 1)
@@ -28776,7 +28955,69 @@ impl Vm {
             vm.write_str_to_stream(None, &asm);
             Ok(Value::NIL)
         });
+        self.make_array_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("MAKE-ARRAY", |vm, args| {
+            if args.len() == 1
+                && let Some(n) = args[0].as_fixnum()
+                && n >= 0
+            {
+                return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
+            }
+            if args.len() == 3
+                && let Some(n) = args[0].as_fixnum()
+                && n >= 0
+                && let Some(kw_raw) = args[1].as_symbol_raw()
+                && vm.heap.symbols.is_keyword(SymbolId(kw_raw))
+            {
+                match vm.heap.symbols.name(SymbolId(kw_raw)) {
+                    "INITIAL-ELEMENT" => {
+                        return Ok(vm.heap.alloc_vector_filled(n as usize, args[2]));
+                    }
+                    "ELEMENT-TYPE" => {
+                        if args[2] == Value::T {
+                            return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
+                        }
+                        if let Some(ty_raw) = args[2].as_symbol_raw()
+                            && matches!(
+                                vm.heap.symbols.name(SymbolId(ty_raw)),
+                                "T" | "FIXNUM" | "INTEGER"
+                            )
+                        {
+                            return Ok(vm.heap.alloc_vector_filled(n as usize, Value::NIL));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if args.len() == 5
+                && let Some(n) = args[0].as_fixnum()
+                && n >= 0
+                && let Some(k1) = args[1].as_symbol_raw()
+                && let Some(k2) = args[3].as_symbol_raw()
+                && vm.heap.symbols.is_keyword(SymbolId(k1))
+                && vm.heap.symbols.is_keyword(SymbolId(k2))
+            {
+                let s1 = vm.heap.symbols.name(SymbolId(k1));
+                let s2 = vm.heap.symbols.name(SymbolId(k2));
+                let (ty_val, fill_val) = if s1 == "ELEMENT-TYPE" && s2 == "INITIAL-ELEMENT" {
+                    (Some(args[2]), args[4])
+                } else if s1 == "INITIAL-ELEMENT" && s2 == "ELEMENT-TYPE" {
+                    (Some(args[4]), args[2])
+                } else {
+                    (None, Value::NIL)
+                };
+                if let Some(ty) = ty_val
+                    && (ty == Value::T
+                        || ty.as_symbol_raw().is_some_and(|tr| {
+                            matches!(
+                                vm.heap.symbols.name(SymbolId(tr)),
+                                "T" | "FIXNUM" | "INTEGER"
+                            )
+                        }))
+                {
+                    return Ok(vm.heap.alloc_vector_filled(n as usize, fill_val));
+                }
+            }
             let dim_arg = args.first().copied().unwrap_or(Value::from_fixnum(0));
             let mut dims_vec: Option<Vec<usize>> = None;
             let total_len = if let Some(n) = dim_arg.as_fixnum() {
@@ -29914,7 +30155,7 @@ impl Vm {
         });
 
         // Vector & FFI Array Primitives
-        self.def_builtin("VECTOR", |vm, args| Ok(vm.heap.alloc_vector(args.to_vec())));
+        self.def_builtin("VECTOR", |vm, args| Ok(vm.heap.alloc_vector_slice(args)));
         self.def_builtin("MAKE-F64-ARRAY", |vm, args| {
             let mut elems = Vec::with_capacity(args.len());
             for &a in args {
@@ -31732,28 +31973,47 @@ impl Vm {
                 }
             }
             let mut env = LexicalEnv::new();
-            let mut cur = args[1];
-            while let Some(cid) = cur.as_cons() {
+            let base_rv = vm.tier0_root_vals.len();
+            vm.tier0_root_vals.push(item);
+            vm.tier0_root_vals.push(args[1]);
+            while let Some(cid) = vm.tier0_root_vals[base_rv + 1].as_cons() {
                 let raw_el = vm.heap.conses.car(cid);
                 let target = if let Some(kf) = key_fn {
-                    vm.apply_function(kf, &[raw_el], &mut env)?
+                    match vm.apply_function(kf, &[raw_el], &mut env) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vm.tier0_root_vals.truncate(base_rv);
+                            return Err(e);
+                        }
+                    }
                 } else {
                     raw_el
                 };
+                let cur_item = vm.tier0_root_vals[base_rv];
                 let matched = if let Some((tf, inv)) = test_fn {
-                    let r = vm
-                        .apply_function(tf, &[item, target], &mut env)?
-                        .is_truthy();
+                    let r = match vm.apply_function(tf, &[cur_item, target], &mut env) {
+                        Ok(v) => v.is_truthy(),
+                        Err(e) => {
+                            vm.tier0_root_vals.truncate(base_rv);
+                            return Err(e);
+                        }
+                    };
                     if inv { !r } else { r }
                 } else {
-                    vm.values_eql(item, target)
+                    vm.values_eql(cur_item, target)
                 };
+                let cur_val = vm.tier0_root_vals[base_rv + 1];
                 if matched {
+                    vm.tier0_root_vals.truncate(base_rv);
                     vm.clear_stale_mv();
-                    return Ok(cur);
+                    return Ok(cur_val);
                 }
-                cur = vm.heap.conses.cdr(cid);
+                let next = cur_val
+                    .as_cons()
+                    .map_or(Value::NIL, |c| vm.heap.conses.cdr(c));
+                vm.tier0_root_vals[base_rv + 1] = next;
             }
+            vm.tier0_root_vals.truncate(base_rv);
             vm.clear_stale_mv();
             Ok(Value::NIL)
         });
