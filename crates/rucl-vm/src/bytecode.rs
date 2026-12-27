@@ -2177,7 +2177,7 @@ fn chunk_mutated_upval_mask(chunks: &[BytecodeChunk], bc_idx: usize) -> (u64, bo
     (mask, any_ge64)
 }
 
-fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usize) {
+pub(crate) fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usize) {
     let mut mut_locals = std::collections::HashSet::<u16>::new();
     let mut mut_up_mask = 0_u64;
     let mut mut_up_any = false;
@@ -10658,6 +10658,79 @@ impl JitHost for Vm {
                 ctx.set_vec_fps(&self.jit_vec_fps);
                 ctx.mv_active = 0;
                 return Some(val);
+            }
+        }
+        // Ultra-fast path for `(parse-integer s)` and `(parse-integer s :start a :end b)`:
+        // pure ASCII decimal scan, zero heap mutation, skips all container syncs.
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.parse_integer_builtin_idx
+            && !args.is_empty()
+            && (args.len() == 1 || args.len() == 5)
+        {
+            let range = if args.len() == 1 {
+                Some((0_usize, None))
+            } else if let (Some(k1), Some(s), Some(k2), Some(e)) = (
+                args[1].as_symbol_raw(),
+                args[2].as_fixnum(),
+                args[3].as_symbol_raw(),
+                args[4].as_fixnum(),
+            ) && self.heap.symbols.get(SymbolId(k1)).name == "START"
+                && self.heap.symbols.get(SymbolId(k2)).name == "END"
+                && s >= 0
+                && e >= s
+            {
+                Some((s as usize, Some(e as usize)))
+            } else {
+                None
+            };
+            if let Some((start, end_opt)) = range {
+                let parsed = self.heap.with_str(args[0], |s| {
+                    let bytes = s.as_bytes();
+                    let end = end_opt.unwrap_or(bytes.len());
+                    if end > bytes.len() || start >= end {
+                        return None;
+                    }
+                    let mut i = start;
+                    while i < end && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                        i += 1;
+                    }
+                    let mut neg = false;
+                    if i < end {
+                        if bytes[i] == b'-' {
+                            neg = true;
+                            i += 1;
+                        } else if bytes[i] == b'+' {
+                            i += 1;
+                        }
+                    }
+                    let digit_start = i;
+                    let mut acc: i64 = 0;
+                    while i < end {
+                        let b = bytes[i];
+                        if b.is_ascii_digit() {
+                            acc = acc.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if i == digit_start {
+                        return None;
+                    }
+                    while i < end && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                        i += 1;
+                    }
+                    if i != end {
+                        return None;
+                    }
+                    let val = if neg { acc.checked_neg()? } else { acc };
+                    Some((val, i))
+                });
+                if let Some(Some((val, end_pos))) = parsed {
+                    ctx.mv_active = 2;
+                    ctx.mv_val1 = Value::from_fixnum(end_pos as i64).0;
+                    return Some(Value::from_fixnum(val));
+                }
             }
         }
         {

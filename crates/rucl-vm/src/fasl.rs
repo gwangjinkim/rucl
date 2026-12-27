@@ -1155,6 +1155,15 @@ fn encode_chunk(
 }
 
 fn decode_chunk(vm: &mut Vm, syms: &[SymbolId], fc: &FaslChunk) -> Result<u32, String> {
+    decode_chunk_inner(vm, syms, fc, true)
+}
+
+fn decode_chunk_inner(
+    vm: &mut Vm,
+    syms: &[SymbolId],
+    fc: &FaslChunk,
+    is_root: bool,
+) -> Result<u32, String> {
     let get_sym = |idx: u32| -> Result<SymbolId, String> {
         syms.get(idx as usize)
             .copied()
@@ -1162,7 +1171,7 @@ fn decode_chunk(vm: &mut Vm, syms: &[SymbolId], fc: &FaslChunk) -> Result<u32, S
     };
     let mut child_bc_indices = Vec::with_capacity(fc.child_chunks.len());
     for child in &fc.child_chunks {
-        child_bc_indices.push(decode_chunk(vm, syms, child)?);
+        child_bc_indices.push(decode_chunk_inner(vm, syms, child, false)?);
     }
     let mut closure_protos = Vec::with_capacity(fc.closure_protos.len());
     for cp in &fc.closure_protos {
@@ -1216,6 +1225,7 @@ fn decode_chunk(vm: &mut Vm, syms: &[SymbolId], fc: &FaslChunk) -> Result<u32, S
     for c in &mut consts {
         *c = vm.heap.conses.promote_subtree_to_old(*c);
     }
+    let has_protos = !closure_protos.is_empty();
     let chunk = BytecodeChunk {
         name: fc.name.map(get_sym).transpose()?,
         arity: fc.arity,
@@ -1234,6 +1244,9 @@ fn decode_chunk(vm: &mut Vm, syms: &[SymbolId], fc: &FaslChunk) -> Result<u32, S
     };
     let idx = vm.bytecode_chunks.len() as u32;
     vm.bytecode_chunks.push(chunk);
+    if is_root && has_protos {
+        crate::bytecode::compute_flat_upvals_tree(&mut vm.bytecode_chunks, idx as usize);
+    }
     Ok(idx)
 }
 
