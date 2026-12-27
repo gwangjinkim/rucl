@@ -458,6 +458,10 @@ pub struct BytecodeChunk {
     pub jit_callees: Vec<(SymbolId, Value)>,
     /// Generic function epochs `(gf_idx, gf_epoch)` depended on by `jit_code` (`CallGeneric1`).
     pub jit_gfs: Vec<(u32, u64)>,
+    /// Optional closure index owning a partially-evaluated (PE) specialization of `jit_code`.
+    pub jit_pe_owner: Option<u32>,
+    /// Captured cell guards `(cell_id, expected_val)` baked into `jit_code` via PE.
+    pub jit_upval_guards: Vec<(u32, Value)>,
     /// True if `jit_code` (or an inlined/external callee) may allocate `Cons` cells in nursery.
     pub jit_uses_cons: bool,
     /// True if `jit_code` (or a callee) may allocate `DoubleFloat` values in `heap.floats`.
@@ -9378,6 +9382,9 @@ impl Vm {
                     .get(gf_idx as usize)
                     .is_some_and(|gf| gf.gf_epoch == expected_epoch)
             })
+            && chunk.jit_upval_guards.iter().all(|&(cid, expected)| {
+                self.lexical_cells.get(cid as usize).copied() == Some(expected)
+            })
     }
 
     fn invalidate_jit_idx(&mut self, bc_idx: u32) {
@@ -9386,6 +9393,8 @@ impl Vm {
         chunk.jit_attempted = false;
         chunk.jit_callees.clear();
         chunk.jit_gfs.clear();
+        chunk.jit_pe_owner = None;
+        chunk.jit_upval_guards.clear();
         chunk.jit_uses_cons = false;
         chunk.jit_uses_floats = false;
         if (bc_idx as usize) < self.jit_entries.len() {
@@ -9420,8 +9429,15 @@ impl Vm {
             self.jit_entries.resize(self.bytecode_chunks.len(), 0);
         }
         if self.bytecode_chunks[bc_idx as usize].jit_code.is_some()
+            && self.bytecode_chunks[bc_idx as usize].jit_pe_owner.is_some()
+            && self.bytecode_chunks[bc_idx as usize].jit_pe_owner != closure_idx
+        {
+            return None;
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some()
             && !(self.bytecode_chunks[bc_idx as usize].jit_callees.is_empty()
-                && self.bytecode_chunks[bc_idx as usize].jit_gfs.is_empty())
+                && self.bytecode_chunks[bc_idx as usize].jit_gfs.is_empty()
+                && self.bytecode_chunks[bc_idx as usize].jit_upval_guards.is_empty())
             && !self.is_jit_valid(bc_idx)
         {
             self.invalidate_jit_idx(bc_idx);
@@ -9433,7 +9449,9 @@ impl Vm {
             let threshold = if is_compile_mode { 2 } else { 128 };
             if chunk.has_loop || chunk.exec_count >= threshold {
                 let mut visiting = Vec::with_capacity(8);
+                self.jit_pe_candidate = closure_idx;
                 self.try_compile_chunk_jit_idx(bc_idx, &mut visiting);
+                self.jit_pe_candidate = None;
             }
         }
         let chunk = &self.bytecode_chunks[bc_idx as usize];
@@ -14716,7 +14734,48 @@ impl crate::Vm {
             return false;
         }
         self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
-        let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let mut chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let pe_owner = self.jit_pe_candidate.take().filter(|&ci| {
+            self.closures.get(ci as usize).and_then(|c| c.compiled_bc) == Some(bc_idx)
+        });
+        let mut pe_guards: Vec<(u32, Value)> = Vec::new();
+        if let Some(c_idx) = pe_owner {
+            let upvals = self.closures[c_idx as usize].upval_cells.as_slice().to_vec();
+            let mut mutated_upvals = Vec::new();
+            for op in &chunk.code {
+                if let Op::SetUpval(u) = *op {
+                    mutated_upvals.push(u);
+                }
+            }
+            let mut folds: Vec<(u16, Value)> = Vec::new();
+            for (u_i, &cid) in upvals.iter().enumerate() {
+                let u = u_i as u16;
+                if mutated_upvals.contains(&u) {
+                    continue;
+                }
+                if let Some(&val) = self.lexical_cells.get(cid as usize)
+                    && (val.is_nil()
+                        || val == Value::T
+                        || val.as_fixnum().is_some()
+                        || val.as_char().is_some()
+                        || val.is_symbol()
+                        || val.as_short_str_bytes().is_some())
+                {
+                    folds.push((u, val));
+                    pe_guards.push((cid, val));
+                }
+            }
+            if !folds.is_empty() {
+                for i in 0..chunk.code.len() {
+                    if let Op::GetUpval(u) = chunk.code[i]
+                        && let Some(&(_, val)) = folds.iter().find(|&&(fu, _)| fu == u)
+                    {
+                        let ci = chunk.add_const(val);
+                        chunk.code[i] = Op::Const(ci);
+                    }
+                }
+            }
+        }
         let Some(abi) = jit_chunk_abi(&chunk) else {
             return false;
         };
@@ -14797,6 +14856,11 @@ impl crate::Vm {
         let slot = &mut self.bytecode_chunks[bc_idx as usize];
         slot.jit_callees = lowered.callees;
         slot.jit_gfs = lowered.gfs;
+        if !pe_guards.is_empty() {
+            slot.jit_pe_owner = pe_owner;
+            slot.jit_upval_guards = pe_guards;
+            self.jit_entries[bc_idx as usize] = 0;
+        }
         slot.jit_uses_cons = lowered.uses_cons;
         slot.jit_uses_floats = lowered.uses_floats;
         slot.jit_code = Some(jit);
@@ -17160,5 +17224,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "\"cde\"");
+    }
+
+    #[test]
+    fn closure_graph_pe_folds_immutable_upvals_and_guards_mutation() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(let ((make-adder (lambda (k) (lambda (x) (+ x k)))))
+                   (let ((add10 (funcall make-adder 10))
+                         (add25 (funcall make-adder 25))
+                         (sum1 0)
+                         (sum2 0))
+                     (dotimes (i 200)
+                       (incf sum1 (funcall add10 i))
+                       (incf sum2 (funcall add25 i)))
+                     (list sum1 sum2)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(21900 24900)");
     }
 }
