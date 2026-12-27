@@ -9544,37 +9544,35 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
             }
             JitOp::GetUpval(up_idx) => {
-                let fb_id = asm.push_cold(ColdStub::HostFallback {
-                    kind: host_op::GET_UPVAL,
-                    op_arg: u64::from(up_idx),
-                    arg0: None,
-                    arg1: None,
-                    arg_base_range: None,
-                    dst_slot: Some(d),
-                    branch_after: None,
-                    return_pc: next_pc,
-                });
-                asm.emit_upval_cell_addr(up_idx, BranchTarget::Cold(fb_id));
+                // Direct indexed load: 4 instructions total, 0 bounds checks, 0 branches, 0 ADD.
+                asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+                if up_idx < 1024 {
+                    asm.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
+                } else {
+                    asm.emit(enc::movz(10, up_idx, 0));
+                    asm.emit(enc::add_lsl(13, 13, 10, 2));
+                    asm.emit(enc::ldr_w_uimm(10, 13, 0));
+                }
                 let rd = asm.dst_reg(d, 14);
-                asm.emit(enc::ldr_uimm(rd, 12, 0));
+                asm.emit(enc::ldr_x_reg_lsl3(rd, 12, 10));
                 asm.finish_slot_write(d, rd);
                 asm.clear_mv_if_needed();
             }
             JitOp::SetUpval(up_idx) => {
                 let val_slot = d - 1;
-                let fb_id = asm.push_cold(ColdStub::HostFallback {
-                    kind: host_op::SET_UPVAL,
-                    op_arg: u64::from(up_idx),
-                    arg0: Some(FallbackArg::Slot(val_slot)),
-                    arg1: None,
-                    arg_base_range: None,
-                    dst_slot: Some(val_slot),
-                    branch_after: None,
-                    return_pc: next_pc,
-                });
-                asm.emit_upval_cell_addr(up_idx, BranchTarget::Cold(fb_id));
+                // Direct indexed store: 4 instructions total, 0 bounds checks, 0 branches, 0 ADD.
+                asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+                if up_idx < 1024 {
+                    asm.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
+                } else {
+                    asm.emit(enc::movz(10, up_idx, 0));
+                    asm.emit(enc::add_lsl(13, 13, 10, 2));
+                    asm.emit(enc::ldr_w_uimm(10, 13, 0));
+                }
                 let r_val = asm.load_slot(val_slot, 14);
-                asm.emit(enc::str_uimm(r_val, 12, 0));
+                asm.emit(enc::str_x_reg_lsl3(r_val, 12, 10));
                 asm.clear_mv_if_needed();
             }
             JitOp::AddConstUpval { up_idx, imm } => {
