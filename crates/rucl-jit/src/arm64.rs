@@ -27,8 +27,11 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_dirty_buf) == 264);
     assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val2) == 296);
     assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val3) == 304);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, closure_descs_ptr) == 312);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, closure_descs_len) == 320);
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_descs_len) == 240);
     assert!(std::mem::size_of::<crate::native::JitHtDesc>() == 32);
+    assert!(std::mem::size_of::<crate::native::JitClosureDesc>() == 32);
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -8824,32 +8827,24 @@ pub(crate) fn compile_arm64(
                 };
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
-                asm.emit(enc::ldr_w_uimm(10, 28, 132)); // closure_bcs_len
+                // Single-cache-line flat JitClosureDesc lookup (SBCL-style):
+                // Replaces 6 dependent table loads & 4 bounds checks with 1 bounds check + 2 LDP loads.
+                asm.emit(enc::ldr_w_uimm(10, 28, 320)); // closure_descs_len
                 asm.emit(enc::cmp_w_reg(9, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
-                asm.emit(enc::ldr_uimm(11, 28, 136)); // closure_bcs_ptr
-                asm.emit(enc::add_lsl(11, 11, 9, 2));
-                asm.emit(enc::ldr_w_uimm(11, 11, 0)); // w11 = bc_idx
-                asm.emit(enc::cmn_w_imm1(11));
+                asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
+                asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
+                asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
+                asm.emit(enc::ldp_w_base(10, 12, 11, 16)); // w10 = arity_packed, w12 = upvals_len
+                asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
-                asm.emit_indirect_bc_entry_check(11, argc, BranchTarget::Cold(miss_cold));
-
-                asm.emit(enc::movz(12, 0, 0));
-                asm.emit(enc::movz(13, 0, 0));
-                asm.emit(enc::ldr_w_uimm(10, 28, 156)); // closure_upvals_meta_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                let br_no_upvals = asm.here();
-                asm.emit(0);
-                asm.emit(enc::ldr_uimm(11, 28, 160)); // closure_upvals_meta_ptr
-                asm.emit(enc::add_lsl(11, 11, 9, 3));
-                asm.emit(enc::ldr_uimm(11, 11, 0)); // (offset << 32) | len
-                asm.emit(enc::mov_w_reg(12, 11)); // w12 = len
-                asm.emit(enc::lsr_32(11, 11)); // x11 = offset
-                asm.emit(enc::ldr_uimm(13, 28, 168)); // closure_upvals_data_ptr
-                asm.emit(enc::add_lsl(13, 13, 11, 2)); // x13 = cur_upvals_ptr
-                let done_upvals = asm.here();
-                asm.code[br_no_upvals] =
-                    enc::b_cond_off(Cond::Hs, (done_upvals - br_no_upvals) as i32);
+                asm.emit(enc::and_imm_0xffff(14, 10)); // min_arity
+                asm.emit(enc::lsr_imm(10, 10, 16)); // max_arity
+                asm.emit(enc::movz(11, u16::from(argc), 0));
+                asm.emit(enc::cmp_w_reg(11, 14));
+                asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(miss_cold));
+                asm.emit(enc::cmp_w_reg(11, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hi), BranchTarget::Cold(miss_cold));
 
                 // Save caller's (cur_closure_idx, cur_upvals_len, cur_upvals_ptr) in `[sp, #host_out_off..+16]`.
                 asm.emit(enc::ldr_w_uimm(10, 28, 80));

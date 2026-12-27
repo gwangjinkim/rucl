@@ -1357,6 +1357,8 @@ pub struct Vm {
     pub(crate) jit_arities: Vec<u32>,
     /// Flat `Closure -> Option<bc_idx>` (`u32::MAX` if None) map for native ARM64 `CallIndirect`.
     pub(crate) jit_closure_bcs: Vec<u32>,
+    pub(crate) jit_closure_descs: Vec<rucl_jit::JitClosureDesc>,
+    pub(crate) jit_closure_descs_dirty: bool,
     /// Packed `(offset << 32) | len` per closure into `jit_closure_upval_data`.
     pub(crate) jit_closure_upval_meta: Vec<u64>,
     /// Concatenated `Closure::upval_cells` indices exposed to native ARM64 `GetUpval`/`SetUpval`.
@@ -1642,6 +1644,8 @@ impl Vm {
             jit_entries: Vec::new(),
             jit_arities: Vec::new(),
             jit_closure_bcs: Vec::new(),
+            jit_closure_descs: Vec::new(),
+            jit_closure_descs_dirty: true,
             jit_closure_upval_meta: Vec::new(),
             jit_closure_upval_data: Vec::new(),
             lexical_cells: Vec::new(),

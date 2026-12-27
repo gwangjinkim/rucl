@@ -2001,6 +2001,33 @@ pub struct JitRuntimeCtx {
     pub ht_dirty_buf: [u32; 8],
     pub mv_val2: u64,
     pub mv_val3: u64,
+    pub closure_descs_ptr: *const JitClosureDesc,
+    pub closure_descs_len: u32,
+    pub closure_descs_pad: u32,
+}
+
+/// Flat 32-byte per-closure direct-call descriptor inspired by SBCL's `(LDR LR, [LEXENV, #-3]; BLR LR)`.
+/// Replaces 6 dependent table loads & 4 bounds checks in `JitOp::CallIndirect` with a single cache-line load.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct JitClosureDesc {
+    pub entry_addr: usize,
+    pub upvals_ptr: *const u32,
+    pub arity_packed: u32,
+    pub upvals_len: u32,
+    pub pad: u64,
+}
+
+impl Default for JitClosureDesc {
+    fn default() -> Self {
+        Self {
+            entry_addr: 0,
+            upvals_ptr: std::ptr::null(),
+            arity_packed: 0,
+            upvals_len: 0,
+            pad: 0,
+        }
+    }
 }
 
 /// Flat 32-byte open-addressed hash table descriptor for zero-FFI inline ARM64 `GETHASH` / `SET_GETHASH`.
@@ -2181,6 +2208,9 @@ impl JitRuntimeCtx {
             ht_dirty_buf: [0; 8],
             mv_val2: 0,
             mv_val3: 0,
+            closure_descs_ptr: std::ptr::null(),
+            closure_descs_len: 0,
+            closure_descs_pad: 0,
         }
     }
 
@@ -2241,6 +2271,13 @@ impl JitRuntimeCtx {
     pub fn set_closure_bcs(&mut self, bcs: &[u32]) {
         self.closure_bcs_len = bcs.len().min(u32::MAX as usize) as u32;
         self.closure_bcs_ptr = bcs.as_ptr();
+    }
+
+    /// Expose flat 32-byte `JitClosureDesc` slice for single-cache-line ARM64 `CallIndirect`.
+    #[inline]
+    pub fn set_closure_descs(&mut self, descs: &[JitClosureDesc]) {
+        self.closure_descs_len = descs.len().min(u32::MAX as usize) as u32;
+        self.closure_descs_ptr = descs.as_ptr();
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).

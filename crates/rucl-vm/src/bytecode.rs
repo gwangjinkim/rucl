@@ -9394,6 +9394,7 @@ impl Vm {
         if (bc_idx as usize) < self.jit_arities.len() {
             self.jit_arities[bc_idx as usize] = 0;
         }
+        self.jit_closure_descs_dirty = true;
     }
 
     #[inline]
@@ -9779,6 +9780,7 @@ impl Vm {
                 if self.jit_closure_bcs.len() == c_idx as usize {
                     self.jit_closure_bcs.push(proto_bc_idx);
                     ctx.set_closure_bcs(&self.jit_closure_bcs);
+                    self.jit_closure_descs_dirty = true;
                 }
                 if self.jit_closure_upval_meta.len() == c_idx as usize {
                     let off = self.jit_closure_upval_data.len() as u64;
@@ -10688,8 +10690,47 @@ impl Vm {
                     .extend_from_slice(&c.upval_cells);
                 self.jit_closure_upval_meta.push((off << 32) | len);
             }
+            self.jit_closure_descs_dirty = true;
         }
         ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
+        if self.jit_closure_descs_dirty || self.jit_closure_descs.len() != self.jit_closure_bcs.len()
+        {
+            self.jit_closure_descs.clear();
+            let n = self.jit_closure_bcs.len();
+            self.jit_closure_descs.reserve(n);
+            for i in 0..n {
+                let bc = self.jit_closure_bcs[i];
+                let (entry_addr, arity_packed) = if bc != u32::MAX {
+                    (
+                        self.jit_entries.get(bc as usize).copied().unwrap_or(0),
+                        self.jit_arities.get(bc as usize).copied().unwrap_or(0),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let (upvals_ptr, upvals_len) =
+                    if let Some(&meta) = self.jit_closure_upval_meta.get(i) {
+                        let len = (meta & 0xFFFF_FFFF) as u32;
+                        let off = (meta >> 32) as usize;
+                        if len > 0 && off + (len as usize) <= self.jit_closure_upval_data.len() {
+                            (self.jit_closure_upval_data[off..].as_ptr(), len)
+                        } else {
+                            (std::ptr::null(), 0)
+                        }
+                    } else {
+                        (std::ptr::null(), 0)
+                    };
+                self.jit_closure_descs.push(rucl_jit::JitClosureDesc {
+                    entry_addr,
+                    upvals_ptr,
+                    arity_packed,
+                    upvals_len,
+                    pad: 0,
+                });
+            }
+            self.jit_closure_descs_dirty = false;
+        }
+        ctx.set_closure_descs(&self.jit_closure_descs);
         if self.in_jit_depth == 0 {
             self.sync_bridges_to_cells();
         }
@@ -14830,6 +14871,7 @@ impl crate::Vm {
         };
         self.jit_entries[bc_idx as usize] = entry_addr;
         self.jit_arities[bc_idx as usize] = packed_arity;
+        self.jit_closure_descs_dirty = true;
         let slot = &mut self.bytecode_chunks[bc_idx as usize];
         slot.jit_callees = lowered.callees;
         slot.jit_gfs = lowered.gfs;
