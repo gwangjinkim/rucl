@@ -2654,6 +2654,8 @@ pub struct FastBuiltinIds {
     pub eql_id: u32,
     pub subseq_id: u32,
     pub simple_string_p_id: u32,
+    pub equalp_id: u32,
+    pub parse_integer_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -2683,6 +2685,8 @@ impl Default for FastBuiltinIds {
             eql_id: u32::MAX,
             subseq_id: u32::MAX,
             simple_string_p_id: u32::MAX,
+            equalp_id: u32::MAX,
+            parse_integer_id: u32::MAX,
         }
     }
 }

@@ -32409,24 +32409,32 @@ impl Vm {
                 ));
             }
             let fn_val = vm.resolve_callable(args[0])?;
-            let mut env = LexicalEnv::new();
             if args.len() == 2 {
                 let mut cur = args[1];
-                let mut out = Vec::new();
+                let mut head = Value::NIL;
+                let mut tail = Value::NIL;
                 while let Some(cid) = cur.as_cons() {
                     let item = vm.heap.conses.car(cid);
                     let next = vm.heap.conses.cdr(cid);
-                    let res = vm.apply_function(fn_val, &[item], &mut env)?;
+                    let res = vm.call_function_fast(fn_val, &[item])?;
                     if COLLECT {
-                        out.push(res);
+                        let cell = vm.heap.cons(res, Value::NIL);
+                        if head.is_nil() {
+                            head = cell;
+                            tail = cell;
+                        } else if let Some(tcid) = tail.as_cons() {
+                            vm.heap.conses.set_cdr(tcid, cell);
+                            tail = cell;
+                        }
                     }
                     cur = next;
                 }
                 if !cur.is_nil() {
                     return Err(vm.make_error("TYPE-ERROR", "Expected proper list", args[1]));
                 }
-                return Ok(if COLLECT { vm.heap.list(&out) } else { args[1] });
+                return Ok(if COLLECT { head } else { args[1] });
             }
+            let mut env = LexicalEnv::new();
             let mut cursors: Vec<Value> = args[1..].to_vec();
             let mut out = Vec::new();
             let mut row = Vec::with_capacity(cursors.len());

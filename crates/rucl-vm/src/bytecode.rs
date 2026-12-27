@@ -14153,6 +14153,8 @@ impl crate::Vm {
             eql_id: cl_builtin_idx("EQL"),
             subseq_id: cl_builtin_idx("SUBSEQ"),
             simple_string_p_id: cl_builtin_idx("SIMPLE-STRING-P"),
+            equalp_id: cl_builtin_idx("EQUALP"),
+            parse_integer_id: cl_builtin_idx("PARSE-INTEGER"),
         };
         let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
             &JitProgram {
@@ -16363,5 +16365,50 @@ mod tests {
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "(8 17 35 17)");
         assert!(vm.eval_str("(gf-k 5 :bogus 99)").is_err());
+    }
+
+    #[test]
+    fn call_indirect_eql_and_equalp_fast_paths() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun run-pred (f a b) (funcall f a b))
+                   (list (run-pred #'eql 42 42)
+                         (run-pred #'eql 42 43)
+                         (run-pred #'eql :a :a)
+                         (run-pred #'eql :a :b)
+                         (run-pred #'eql #\\a #\\a)
+                         (run-pred #'eql #\\a #\\b)
+                         (run-pred #'equalp 7 7)
+                         (run-pred #'equalp 7 8)
+                         (run-pred #'equalp :x :x)
+                         (run-pred #'equalp :x :y)
+                         (run-pred #'equalp #\\a #\\A)
+                         (run-pred #'equalp \"hi\" \"HI\")))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(T NIL T NIL T NIL T NIL T NIL T T)");
+    }
+
+    #[test]
+    fn inline_parse_integer_1arg_ascii_and_fallbacks() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun pi1 (s) (parse-integer s))
+                   (defun pi1-mv (s) (multiple-value-bind (n p) (parse-integer s) (+ (* n 100) p)))
+                   (dotimes (i 150) (pi1 \"200\") (pi1 \"1234567890\") (pi1 \" -42 \"))
+                   (list (pi1 \"0\")
+                         (pi1 \"200\")
+                         (pi1 \"1234567890\")
+                         (pi1 \" -42 \")
+                         (pi1 \"+7\")
+                         (pi1-mv \"1024\")
+                         (pi1-mv \"1234567\")))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(0 200 1234567890 -42 7 102404 123456707)");
     }
 }
