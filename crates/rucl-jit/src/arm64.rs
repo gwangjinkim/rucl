@@ -9200,9 +9200,6 @@ pub(crate) fn compile_arm64(
                         return_pc: next_pc,
                     });
                     asm.emit_mov_imm64(9, arg);
-                    asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
-                    asm.emit(enc::cmp_w_reg(9, 10));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                     asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
                     asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw] (64 bytes each)
                     let rd = asm.dst_reg(arg_base, 14);
@@ -9919,9 +9916,6 @@ pub(crate) fn compile_arm64(
                     return_pc: next_pc,
                 });
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                 asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
                 asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw] (64 bytes each)
                 let rd = asm.dst_reg(d, 14);
@@ -9932,20 +9926,7 @@ pub(crate) fn compile_arm64(
             }
             JitOp::SetGlobal(sym_raw) => {
                 let val_slot = d - 1;
-                let fb_id = asm.push_cold(ColdStub::HostFallback {
-                    kind: host_op::SET_GLOBAL,
-                    op_arg: u64::from(sym_raw),
-                    arg0: Some(FallbackArg::Slot(val_slot)),
-                    arg1: None,
-                    arg_base_range: None,
-                    dst_slot: Some(val_slot),
-                    branch_after: None,
-                    return_pc: next_pc,
-                });
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                 asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
                 asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw]
                 let val_reg = asm.load_slot(val_slot, 14);
@@ -9968,9 +9949,6 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_w_reg(14, 15));
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_w_uimm(10, 28, 180)); // symbols_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                 asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
                 asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw]
                 asm.emit(enc::ldr_uimm(12, 11, 0)); // old_val
