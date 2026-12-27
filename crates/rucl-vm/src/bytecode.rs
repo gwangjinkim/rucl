@@ -1594,6 +1594,130 @@ impl<'a> CaptureScan<'a> {
     }
 }
 
+/// Match `(make-array N)` or `(make-array N :initial-element expr)` where `1 <= N <= 8`.
+fn match_small_make_array_init(expr: Value, heap: &Heap) -> Option<(usize, Value)> {
+    let items = heap.list_to_vec(expr).ok()?;
+    if items.len() != 2 && items.len() != 4 {
+        return None;
+    }
+    let h = items[0].as_symbol_raw()?;
+    if heap.symbols.name(SymbolId(h)) != "MAKE-ARRAY" {
+        return None;
+    }
+    let n = items[1].as_fixnum()?;
+    if !(1..=8).contains(&n) {
+        return None;
+    }
+    let init_expr = if items.len() == 4 {
+        let kw = items[2].as_symbol_raw()?;
+        if !heap.symbols.is_keyword(SymbolId(kw))
+            || heap.symbols.name(SymbolId(kw)) != "INITIAL-ELEMENT"
+        {
+            return None;
+        }
+        items[3]
+    } else {
+        Value::NIL
+    };
+    Some((n as usize, init_expr))
+}
+
+/// Conservatively check that `target_sym` is only ever used inside `(aref v K)` / `(svref v K)`
+/// or `(setf (aref v K) val)` / `(setf (svref v K) val)` with literal fixnum `0 <= K < n`.
+/// If so, rewrite the `LET` into `n` scalar local bindings inside a `LET*` + `PROGN`.
+fn try_sra_rewrite_const_arefs(
+    target_sym: SymbolId,
+    n: usize,
+    init_expr: Value,
+    body_forms: &[Value],
+    heap: &mut Heap,
+) -> Option<Value> {
+    if body_forms.is_empty() {
+        return None;
+    }
+    let mut sra_syms: Vec<SymbolId> = Vec::with_capacity(n);
+    for k in 0..n {
+        let s = heap.symbols.make_uninterned(&format!("SRA-V{k}-"));
+        sra_syms.push(SymbolId(s.as_symbol_raw()?));
+    }
+    fn rewrite_expr(
+        expr: Value,
+        target: SymbolId,
+        n: usize,
+        sra_syms: &[SymbolId],
+        heap: &mut Heap,
+    ) -> Option<Value> {
+        if let Some(sr) = expr.as_symbol_raw() {
+            return (sr != target.0).then_some(expr);
+        }
+        let Some(cid) = expr.as_cons() else {
+            return Some(expr);
+        };
+        let head = heap.conses.car(cid);
+        if let Some(hr) = head.as_symbol_raw() {
+            let hname = heap.symbols.name(SymbolId(hr));
+            if hname == "QUOTE" || hname == "FUNCTION" {
+                return Some(expr);
+            }
+            if matches!(hname, "AREF" | "SVREF") {
+                let parts = heap.list_to_vec(expr).ok()?;
+                if parts.len() == 3
+                    && parts[1].as_symbol_raw() == Some(target.0)
+                    && let Some(k) = parts[2].as_fixnum()
+                    && (0..n as i64).contains(&k)
+                {
+                    return Some(Value::from_symbol_raw(sra_syms[k as usize].0));
+                }
+            }
+            if hname == "SETF" {
+                let parts = heap.list_to_vec(expr).ok()?;
+                if parts.len() == 3
+                    && let Ok(place) = heap.list_to_vec(parts[1])
+                    && place.len() == 3
+                    && let Some(pr) = place[0].as_symbol_raw()
+                    && matches!(heap.symbols.name(SymbolId(pr)), "AREF" | "SVREF")
+                    && place[1].as_symbol_raw() == Some(target.0)
+                    && let Some(k) = place[2].as_fixnum()
+                    && (0..n as i64).contains(&k)
+                {
+                    let new_rhs = rewrite_expr(parts[2], target, n, sra_syms, heap)?;
+                    let setq_sym = heap.symbols.intern_cl("SETQ");
+                    let var_val = Value::from_symbol_raw(sra_syms[k as usize].0);
+                    return Some(heap.list(&[setq_sym, var_val, new_rhs]));
+                }
+            }
+            // Don't cross closures that could capture or shadow `target`.
+            if matches!(hname, "LAMBDA" | "FLET" | "LABELS" | "LET" | "LET*") {
+                return None;
+            }
+        }
+        let parts = heap.list_to_vec(expr).ok()?;
+        let mut new_parts = Vec::with_capacity(parts.len());
+        for p in parts {
+            new_parts.push(rewrite_expr(p, target, n, sra_syms, heap)?);
+        }
+        Some(heap.list(&new_parts))
+    }
+
+    let mut new_body = Vec::with_capacity(body_forms.len());
+    for &f in body_forms {
+        new_body.push(rewrite_expr(f, target_sym, n, &sra_syms, heap)?);
+    }
+    let init_tmp = heap.symbols.make_uninterned("SRA-INIT-");
+    let mut bindings = Vec::with_capacity(n + 1);
+    bindings.push(heap.list(&[init_tmp, init_expr]));
+    for &sv in &sra_syms {
+        bindings.push(heap.list(&[Value::from_symbol_raw(sv.0), init_tmp]));
+    }
+    let let_star_sym = heap.symbols.intern_cl("LET*");
+    let bind_list = heap.list(&bindings);
+    let mut full = Vec::with_capacity(2 + new_body.len());
+    full.push(let_star_sym);
+    full.push(bind_list);
+    full.extend(new_body);
+    Some(heap.list(&full))
+}
+
 fn collect_declared_ignores(forms: &[Value], heap: &Heap) -> Vec<SymbolId> {
     let mut out = Vec::new();
     for &f in forms {
@@ -5333,6 +5457,27 @@ impl Vm {
                         }
                         let body_specials = self.collect_declared_specials(&items[2..]);
                         let ignored_vars = collect_declared_ignores(&items[2..], &self.heap);
+                        // Prototype: scalar replacement (SRA) for non-escaping fixed-size
+                        // `(make-array N :initial-element init)` locals (`1 <= N <= 8`) whose only
+                        // uses are `(aref v K)` / `(svref v K)` / `(setf (aref v K) val)` with
+                        // constant indices `0 <= K < N`. Eliminates heap allocation completely.
+                        if !is_star
+                            && parsed.len() == 1
+                            && !self.heap.symbols.get(parsed[0].0).is_special
+                            && !body_specials.contains(&parsed[0].0)
+                            && let Some((n, init_val_expr)) =
+                                match_small_make_array_init(parsed[0].1, &self.heap)
+                            && let Some(rewritten_body) = try_sra_rewrite_const_arefs(
+                                parsed[0].0,
+                                n,
+                                init_val_expr,
+                                &items[2..],
+                                &mut self.heap,
+                            )
+                        {
+                            self.compile_expr(rewritten_body, chunk, scope, macro_env)?;
+                            return Ok(());
+                        }
                         for &f in &items[2..] {
                             let _ = self.check_elidable_declare(f)?;
                         }
@@ -17160,5 +17305,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "\"cde\"");
+    }
+
+    #[test]
+    fn trace_escape_analysis_scalar_replaces_small_array() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (defun sra-sum (x y)
+                     (let ((buf (make-array 3 :initial-element 0)))
+                       (setf (aref buf 0) x)
+                       (setf (aref buf 1) y)
+                       (setf (aref buf 2) (+ (aref buf 0) (aref buf 1)))
+                       (+ (aref buf 0) (aref buf 1) (aref buf 2))))
+                   (defun escaping-vec (x)
+                     (let ((buf (make-array 3 :initial-element x)))
+                       buf))
+                   (list (sra-sum 10 25) (aref (escaping-vec 7) 1)))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(70 7)");
     }
 }
