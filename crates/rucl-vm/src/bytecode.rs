@@ -10473,6 +10473,42 @@ impl JitHost for Vm {
         op_arg: u64,
         args: &[Value],
     ) -> Option<Value> {
+        // Ultra-fast path for common small `(make-array n)` and
+        // `(make-array n :initial-element x)`: skips cons/float/ht/dyn/mv sync
+        // and builtin table dispatch completely (hot in `cl-ppcre:scan`).
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.make_array_builtin_idx
+            && let Some(n) = args.first().and_then(|v| v.as_fixnum())
+            && (0..=32).contains(&n)
+        {
+            let fill = if args.len() == 1 {
+                Some(Value::NIL)
+            } else if args.len() == 3 && args[1].as_symbol_raw() == Some(self.make_array_syms[0]) {
+                Some(args[2])
+            } else {
+                None
+            };
+            if let Some(fill_val) = fill {
+                let val = self.heap.alloc_vector_filled(n as usize, fill_val);
+                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                if self.jit_vec_descs.len() != items.len()
+                    || self.jit_vec_fps.len() != items.len()
+                    || !dirty.is_empty()
+                {
+                    sync_jit_vec_descs(
+                        &mut self.jit_vec_descs,
+                        &mut self.jit_vec_fps,
+                        items,
+                        dirty,
+                        &self.heap.vector_meta,
+                    );
+                }
+                ctx.set_vec_descs(&self.jit_vec_descs);
+                ctx.set_vec_fps(&self.jit_vec_fps);
+                ctx.mv_active = 0;
+                return Some(val);
+            }
+        }
         {
             let (nursery, _, total_alloc) = self.heap.conses.jit_buffers_mut(0);
             ctx.sync_to_vecs(nursery, total_alloc, &mut self.heap.floats);
