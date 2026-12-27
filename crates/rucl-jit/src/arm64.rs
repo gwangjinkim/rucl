@@ -6440,70 +6440,116 @@ fn emit_inline_builtin2_sym_to_reg(
         asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
     }
 
-    if builtins.eql_id != u32::MAX || builtins.equalp_id != u32::MAX {
-        if builtins.eql_id != u32::MAX && builtins.equalp_id != u32::MAX {
-            emit_cmp_w9_u32(asm, builtins.eql_id);
-            let br_hit = asm.here();
-            asm.emit(0);
-            emit_cmp_w9_u32(asm, builtins.equalp_id);
-            let br_next = asm.here();
-            asm.emit(0);
-            let lbl_hit = asm.here();
-            asm.code[br_hit] = enc::b_cond_off(Cond::Eq, (lbl_hit - br_hit) as i32);
-            asm.emit(enc::cmp_reg(lhs_reg, rhs_reg));
-            let br_same = asm.here();
-            asm.emit(0);
-            // Different bits: fast NIL when both are Fixnum (tag 0) or Symbol (tag 2).
-            asm.emit(enc::and_imm_0xff(11, lhs_reg));
-            asm.emit(enc::and_imm_0xff(12, rhs_reg));
-            // Check `(lhs & 7) == 0 || (lhs & 7) == 2` via `((lhs & 5) == 0)` (matches 0 and 2 only!).
-            asm.emit(enc::movz(13, 5, 0));
-            asm.emit(enc::and_reg(11, lhs_reg, 13));
-            asm.emit(enc::and_reg(12, rhs_reg, 13));
-            asm.emit(enc::orr_reg(11, 11, 12));
-            asm.emit(enc::cmp_imm12(11, 0));
-            asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
-            asm.emit(enc::movz(dst_reg, 2, 0)); // Value::NIL
-            done_branches.push(asm.here());
-            asm.emit(0);
-            let same = asm.here();
-            asm.code[br_same] = enc::b_cond_off(Cond::Eq, (same - br_same) as i32);
-            asm.emit(enc::movz(dst_reg, 2, 0));
-            asm.emit(enc::movk(dst_reg, 1, 2)); // Value::T
-            done_branches.push(asm.here());
-            asm.emit(0);
-            let next_chk = asm.here();
-            asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-        } else {
-            let only_id = if builtins.eql_id != u32::MAX {
-                builtins.eql_id
-            } else {
-                builtins.equalp_id
-            };
-            emit_cmp_w9_u32(asm, only_id);
-            let br_next = asm.here();
-            asm.emit(0);
-            asm.emit(enc::cmp_reg(lhs_reg, rhs_reg));
-            let br_same = asm.here();
-            asm.emit(0);
-            asm.emit(enc::movz(13, 5, 0));
-            asm.emit(enc::and_reg(11, lhs_reg, 13));
-            asm.emit(enc::and_reg(12, rhs_reg, 13));
-            asm.emit(enc::orr_reg(11, 11, 12));
-            asm.emit(enc::cmp_imm12(11, 0));
-            asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
-            asm.emit(enc::movz(dst_reg, 2, 0)); // Value::NIL
-            done_branches.push(asm.here());
-            asm.emit(0);
-            let same = asm.here();
-            asm.code[br_same] = enc::b_cond_off(Cond::Eq, (same - br_same) as i32);
-            asm.emit(enc::movz(dst_reg, 2, 0));
-            asm.emit(enc::movk(dst_reg, 1, 2)); // Value::T
-            done_branches.push(asm.here());
-            asm.emit(0);
-            let next_chk = asm.here();
-            asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
-        }
+    if builtins.eql_id != u32::MAX {
+        emit_cmp_w9_u32(asm, builtins.eql_id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_reg(lhs_reg, rhs_reg));
+        let br_same = asm.here();
+        asm.emit(0);
+        // Different bits: fast NIL when both are Fixnum (tag 0), Symbol (tag 2),
+        // or Character (low byte 0x03).
+        asm.emit(enc::movz(13, 5, 0));
+        asm.emit(enc::and_reg(11, lhs_reg, 13));
+        asm.emit(enc::and_reg(12, rhs_reg, 13));
+        asm.emit(enc::orr_reg(11, 11, 12));
+        asm.emit(enc::cmp_imm12(11, 0));
+        let br_nil_symfix = asm.here();
+        asm.emit(0);
+        asm.emit(enc::and_imm_0xff(11, lhs_reg));
+        asm.emit(enc::and_imm_0xff(12, rhs_reg));
+        asm.emit(enc::cmp_imm12(11, 0x03));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::cmp_imm12(12, 0x03));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        let lbl_nil = asm.here();
+        asm.code[br_nil_symfix] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_symfix) as i32);
+        asm.emit(enc::movz(dst_reg, 2, 0)); // Value::NIL
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let same = asm.here();
+        asm.code[br_same] = enc::b_cond_off(Cond::Eq, (same - br_same) as i32);
+        asm.emit(enc::movz(dst_reg, 2, 0));
+        asm.emit(enc::movk(dst_reg, 1, 2)); // Value::T
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
+    }
+
+    if builtins.equalp_id != u32::MAX {
+        emit_cmp_w9_u32(asm, builtins.equalp_id);
+        let br_next = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_reg(lhs_reg, rhs_reg));
+        let br_same = asm.here();
+        asm.emit(0);
+        // Fast NIL when both are Fixnum (tag 0) or Symbol (tag 2).
+        asm.emit(enc::movz(13, 5, 0));
+        asm.emit(enc::and_reg(11, lhs_reg, 13));
+        asm.emit(enc::and_reg(12, rhs_reg, 13));
+        asm.emit(enc::orr_reg(11, 11, 12));
+        asm.emit(enc::cmp_imm12(11, 0));
+        let br_nil_symfix = asm.here();
+        asm.emit(0);
+        // Fast path for two ASCII Characters (low byte 0x03, bits >= 15 zero):
+        // case-insensitive match iff `(lhs ^ rhs) == 0x2000` and lowercased byte is 'a'..='z'.
+        asm.emit(enc::and_imm_0xff(11, lhs_reg));
+        asm.emit(enc::and_imm_0xff(12, rhs_reg));
+        asm.emit(enc::cmp_imm12(11, 0x03));
+        let br_not_char = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(12, 0x03));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::orr_reg(13, lhs_reg, rhs_reg));
+        asm.emit(enc::lsr_imm(13, 13, 15));
+        asm.emit(enc::cmp_imm12(13, 0));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::eor_reg(13, lhs_reg, rhs_reg));
+        asm.emit(enc::lsr_imm(13, 13, 8));
+        asm.emit(enc::cmp_imm12(13, 0x20));
+        let br_nil_char_diff = asm.here();
+        asm.emit(0);
+        asm.emit(enc::lsr_imm(13, lhs_reg, 8));
+        asm.emit(enc::movz(11, 0x20, 0));
+        asm.emit(enc::orr_reg(13, 13, 11));
+        asm.emit(enc::sub_w_imm12(13, 13, b'a' as u16));
+        asm.emit(enc::cmp_w_imm12(13, 25));
+        let br_char_t = asm.here();
+        asm.emit(0);
+        let br_char_nil = asm.here();
+        asm.emit(0);
+        // Fast NIL for two ShortStr values (low byte 0x23) with different lengths (bits 8..16).
+        let lbl_not_char = asm.here();
+        asm.code[br_not_char] = enc::b_cond_off(Cond::Ne, (lbl_not_char - br_not_char) as i32);
+        asm.emit(enc::cmp_imm12(11, 0x23));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::cmp_imm12(12, 0x23));
+        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::eor_reg(13, lhs_reg, rhs_reg));
+        asm.emit(enc::lsr_imm(13, 13, 8));
+        asm.emit(enc::and_imm_0xff(13, 13));
+        asm.emit(enc::cmp_imm12(13, 0));
+        asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+        // Emit NIL
+        let lbl_nil = asm.here();
+        asm.code[br_nil_symfix] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_symfix) as i32);
+        asm.code[br_nil_char_diff] =
+            enc::b_cond_off(Cond::Ne, (lbl_nil - br_nil_char_diff) as i32);
+        asm.code[br_char_nil] = enc::b_off((lbl_nil - br_char_nil) as i32);
+        asm.emit(enc::movz(dst_reg, 2, 0)); // Value::NIL
+        done_branches.push(asm.here());
+        asm.emit(0);
+        // Emit T
+        let same = asm.here();
+        asm.code[br_same] = enc::b_cond_off(Cond::Eq, (same - br_same) as i32);
+        asm.code[br_char_t] = enc::b_cond_off(Cond::Ls, (same - br_char_t) as i32);
+        asm.emit(enc::movz(dst_reg, 2, 0));
+        asm.emit(enc::movk(dst_reg, 1, 2)); // Value::T
+        done_branches.push(asm.here());
+        asm.emit(0);
+        let next_chk = asm.here();
+        asm.code[br_next] = enc::b_cond_off(Cond::Ne, (next_chk - br_next) as i32);
     }
 
     asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
