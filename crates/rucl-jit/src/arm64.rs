@@ -989,6 +989,11 @@ mod enc {
     }
 
     #[inline]
+    pub fn br_reg(rn: u8) -> u32 {
+        0xd61f_0000 | (u32::from(rn) << 5)
+    }
+
+    #[inline]
     pub fn b_off(diff: i32) -> u32 {
         0x1400_0000 | ((diff as u32) & 0x03ff_ffff)
     }
@@ -1717,6 +1722,7 @@ impl Arm64Assembler {
         self.emit_branch(BranchKind::Cond(Cond::Eq), miss_target);
     }
 
+    #[allow(dead_code)]
     fn emit_indirect_call_args_and_blr(&mut self, arg_base: u16, argc: u8) {
         self.emit_setup_args(arg_base, argc);
         for pad_i in u16::from(argc)..8 {
@@ -8808,23 +8814,58 @@ pub(crate) fn compile_arm64(
                 asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::cmp_w_reg(11, 10));
                 asm.emit_branch(BranchKind::Cond(Cond::Hi), BranchTarget::Cold(miss_cold));
+                for pad_i in u16::from(argc)..8 {
+                    asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
+                }
+                let next_pc_usize = next_pc as usize;
+                let is_tail_closure_call = argc <= 8
+                    && next_pc_usize < program.ops.len()
+                    && matches!(program.ops[next_pc_usize], JitOp::Return)
+                    && !branch_targets[next_pc_usize];
                 let lbl_arity_ok = asm.here();
                 asm.code[br_arity_ok] =
                     enc::b_cond_off(Cond::Eq, (lbl_arity_ok - br_arity_ok) as i32);
 
-                // Save caller's (cur_closure_idx, cur_upvals_ptr) with a single paired STP.
-                asm.emit(enc::ldr_w_uimm(10, 28, 80));
-                asm.emit(enc::ldr_uimm(14, 28, 192));
-                asm.emit(enc::stp_base(10, 14, 31, asm.host_out_off));
+                if is_tail_closure_call {
+                    // True indirect tail-call (`BR x15`): skips caller (cur_closure_idx, cur_upvals_ptr)
+                    // save/restore, skips `Value::UNBOUND` padding for fixed-arity calls, reuses frame,
+                    // and returns directly to the outer caller (which restores its own closure context).
+                    asm.emit(enc::str_w_uimm(9, 28, 80));
+                    asm.emit(enc::str_uimm(13, 28, 192));
+                    asm.emit_setup_args(arg_base, argc);
+                    asm.clear_mv_if_needed();
+                    for p in 0..d_save_pairs {
+                        let d1 = 8 + (p * 2) as u8;
+                        let d2 = d1 + 1;
+                        asm.emit(enc::ldp_d_sp(d1, d2, d_save_base + p * 16));
+                    }
+                    for p in 0..save_pairs {
+                        let r1 = 19 + (p * 2) as u8;
+                        let r2 = r1 + 1;
+                        asm.emit(enc::ldp_sp(r1, r2, 16 + p * 16));
+                    }
+                    asm.emit(enc::ldp_base(29, 30, 31, 0));
+                    asm.emit(enc::add_x_imm12(31, 31, frame_bytes as u16));
+                    asm.emit(enc::br_reg(15));
+                    // Fallthrough target for variadic / non-closure paths below:
+                } else {
+                    // Save caller's (cur_closure_idx, cur_upvals_ptr) with a single paired STP.
+                    asm.emit(enc::ldr_w_uimm(10, 28, 80));
+                    asm.emit(enc::ldr_uimm(14, 28, 192));
+                    asm.emit(enc::stp_base(10, 14, 31, asm.host_out_off));
 
-                // Install callee's (cur_closure_idx, cur_upvals_ptr).
-                asm.emit(enc::str_w_uimm(9, 28, 80));
-                asm.emit(enc::str_uimm(13, 28, 192));
-                asm.emit_indirect_call_args_and_blr(arg_base, argc);
-                // Unconditionally restore caller's closure context with a single paired LDP.
-                asm.emit(enc::ldp_base(10, 14, 31, asm.host_out_off));
-                asm.emit(enc::str_w_uimm(10, 28, 80));
-                asm.emit(enc::str_uimm(14, 28, 192));
+                    // Install callee's (cur_closure_idx, cur_upvals_ptr).
+                    asm.emit(enc::str_w_uimm(9, 28, 80));
+                    asm.emit(enc::str_uimm(13, 28, 192));
+                    // Exact fixed-arity fast path: skip `Value::UNBOUND` padding on x{argc}..x7!
+                    asm.emit_setup_args(arg_base, argc);
+                    asm.clear_mv_if_needed();
+                    asm.emit(enc::blr_reg(15));
+                    // Unconditionally restore caller's closure context with a single paired LDP.
+                    asm.emit(enc::ldp_base(10, 14, 31, asm.host_out_off));
+                    asm.emit(enc::str_w_uimm(10, 28, 80));
+                    asm.emit(enc::str_uimm(14, 28, 192));
+                }
 
                 let check_ret = asm.here();
                 asm.emit_call_return_check(fn_slot, Some(BranchTarget::Cold(miss_cold)));
