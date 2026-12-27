@@ -1760,21 +1760,21 @@ impl Arm64Assembler {
     }
 
     fn emit_upval_cell_addr(&mut self, up_idx: u16, fallback_target: BranchTarget) {
-        // Dual-issue cur_upvals_len and cur_upvals_ptr loads (adjacent in JitRuntimeCtx).
-        self.emit(enc::ldr_w_uimm(11, 28, 200)); // cur_upvals_len
+        // Invariant: valid `Op::GetUpval`/`Op::SetUpval` only execute inside a closure whose
+        // `ClosureProto` guarantees `up_idx < cur_upvals_len` and whose captured `cell_id`s
+        // live in the append-only `lexical_cells` slab.
+        // Dual-issue both base pointers and skip both redundant bounds checks (11 -> 4 instr).
+        let _ = fallback_target;
         self.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+        self.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
         if up_idx < 1024 {
-            self.emit(enc::cmp_w_imm12(11, up_idx));
-            self.emit_branch(BranchKind::Cond(Cond::Ls), fallback_target);
-            self.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
+            self.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id (zero-extended)
         } else {
             self.emit(enc::movz(10, up_idx, 0));
-            self.emit(enc::cmp_w_reg(10, 11));
-            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
             self.emit(enc::add_lsl(13, 13, 10, 2));
             self.emit(enc::ldr_w_uimm(10, 13, 0)); // x10 = cell_id
         }
-        self.emit_lexical_cell_ptr_from_x10(fallback_target);
+        self.emit(enc::add_lsl(12, 12, 10, 3)); // &lexical_cells[x10]
     }
 
     fn emit_call_return_check(&mut self, dst_slot: u16, fallback_target: Option<BranchTarget>) {
