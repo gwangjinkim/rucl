@@ -8766,66 +8766,12 @@ pub(crate) fn compile_arm64(
                 let fn_reg = asm.load_slot(fn_slot, 9);
                 asm.emit_mov_imm64(10, 0xFFF);
                 asm.emit(enc::and_reg(10, fn_reg, 10));
-                asm.emit(enc::cmp_imm12(10, 0x205));
-                let br_not_kind2 = asm.here();
-                asm.emit(0);
 
-                // Kind 2: stateless bytecode function.
-                asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
-                asm.emit_indirect_bc_entry_check(9, argc, BranchTarget::Cold(miss_cold));
-                asm.emit_indirect_call_args_and_blr_fast(arg_base, argc);
-                let br_kind2_done = asm.here();
-                asm.emit(0);
-
-                let has_fast_builtins1 = argc == 1
-                    && [
-                        builtins.evenp,
-                        builtins.oddp,
-                        builtins.plusp,
-                        builtins.minusp,
-                        builtins.zerop,
-                        builtins.null_id,
-                        builtins.not_id,
-                        builtins.inc1,
-                        builtins.dec1,
-                        builtins.identity_id,
-                        builtins.consp_id,
-                        builtins.atom_id,
-                        builtins.listp_id,
-                        builtins.symbolp_id,
-                        builtins.abs_id,
-                        builtins.car_id,
-                        builtins.cdr_id,
-                    ]
-                    .iter()
-                    .any(|&id| id != u32::MAX);
-                let has_fast_builtins2 = argc == 2
-                    && [
-                        builtins.add_id,
-                        builtins.sub_id,
-                        builtins.eq_id,
-                        builtins.eql_id,
-                        builtins.equalp_id,
-                    ]
-                    .iter()
-                    .any(|&id| id != u32::MAX);
-                let has_fast_builtins3 = argc == 3 && builtins.subseq_id != u32::MAX;
-                let has_fast_builtins =
-                    argc == 0 || has_fast_builtins1 || has_fast_builtins2 || has_fast_builtins3;
-
-                // Kind 0: capturing closure (`closure_bcs[c_idx]` + save/restore `ctx.cur_closure_idx`).
-                let try_closure = asm.here();
-                asm.code[br_not_kind2] =
-                    enc::b_cond_off(Cond::Ne, (try_closure - br_not_kind2) as i32);
+                // Kind 0 (0x005) capturing closures FIRST for zero-taken-branch hops in
+                // higher-order code & `cl-ppcre` scanner chains!
                 asm.emit(enc::cmp_imm12(10, 0x005));
-                let br_not_closure = if has_fast_builtins {
-                    let pos = asm.here();
-                    asm.emit(0);
-                    Some(pos)
-                } else {
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
-                    None
-                };
+                let br_not_closure = asm.here();
+                asm.emit(0);
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
                 // Single-cache-line flat JitClosureDesc lookup (SBCL-style):
@@ -8865,13 +8811,67 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::str_uimm(14, 28, 192));
 
                 let check_ret = asm.here();
-                asm.code[br_kind2_done] = enc::b_off((check_ret - br_kind2_done) as i32);
                 asm.emit_call_return_check(fn_slot, Some(BranchTarget::Cold(miss_cold)));
+                let br_call_done = asm.here();
+                asm.emit(0);
 
-                let mut fast_done_branches: Vec<usize> = Vec::new();
-                if let Some(br_not_closure) = br_not_closure {
-                    let br_call_done = asm.here();
+                let has_fast_builtins1 = argc == 1
+                    && [
+                        builtins.evenp,
+                        builtins.oddp,
+                        builtins.plusp,
+                        builtins.minusp,
+                        builtins.zerop,
+                        builtins.null_id,
+                        builtins.not_id,
+                        builtins.inc1,
+                        builtins.dec1,
+                        builtins.identity_id,
+                        builtins.consp_id,
+                        builtins.atom_id,
+                        builtins.listp_id,
+                        builtins.symbolp_id,
+                        builtins.abs_id,
+                        builtins.car_id,
+                        builtins.cdr_id,
+                    ]
+                    .iter()
+                    .any(|&id| id != u32::MAX);
+                let has_fast_builtins2 = argc == 2
+                    && [
+                        builtins.add_id,
+                        builtins.sub_id,
+                        builtins.eq_id,
+                        builtins.eql_id,
+                        builtins.equalp_id,
+                    ]
+                    .iter()
+                    .any(|&id| id != u32::MAX);
+                let has_fast_builtins3 = argc == 3 && builtins.subseq_id != u32::MAX;
+                let has_fast_builtins =
+                    argc == 0 || has_fast_builtins1 || has_fast_builtins2 || has_fast_builtins3;
+
+                // Kind 2 (0x205): stateless bytecode function.
+                let try_kind2 = asm.here();
+                asm.code[br_not_closure] =
+                    enc::b_cond_off(Cond::Ne, (try_kind2 - br_not_closure) as i32);
+                asm.emit(enc::cmp_imm12(10, 0x205));
+                let br_not_kind2 = if has_fast_builtins {
+                    let pos = asm.here();
                     asm.emit(0);
+                    Some(pos)
+                } else {
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                    None
+                };
+                asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
+                asm.emit_indirect_bc_entry_check(9, argc, BranchTarget::Cold(miss_cold));
+                asm.emit_indirect_call_args_and_blr_fast(arg_base, argc);
+                let br_kind2_back = asm.here();
+                asm.emit(enc::b_off((check_ret as i32) - (br_kind2_back as i32)));
+
+                let mut fast_done_branches: Vec<usize> = vec![br_call_done];
+                if let Some(br_not_closure) = br_not_kind2 {
 
                     if argc == 0 {
                         // Kind 4 (`0x405`) Constantly (`kind == 6`): return `a` (`x13`).
