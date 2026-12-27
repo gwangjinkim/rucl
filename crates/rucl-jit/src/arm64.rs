@@ -8714,17 +8714,34 @@ pub(crate) fn compile_arm64(
                 });
                 asm.emit_setup_args(arg_base, argc);
                 asm.emit(enc::movz(9, callee_idx, 0));
-                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
-                asm.emit(enc::add_lsl(15, 15, 9, 3));
-                asm.emit(enc::ldr_uimm(15, 15, 0));
+                asm.emit(enc::ldr_x_reg_lsl3(15, 15, 9));
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
                 asm.clear_mv_if_needed();
-                asm.emit(enc::blr_reg(15));
-                asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));
+                let next_pc_usize = next_pc as usize;
+                let is_tail_extern = argc <= 8
+                    && next_pc_usize < program.ops.len()
+                    && matches!(program.ops[next_pc_usize], JitOp::Return)
+                    && !branch_targets[next_pc_usize];
+                if is_tail_extern {
+                    for p in 0..d_save_pairs {
+                        let d1 = 8 + (p * 2) as u8;
+                        let d2 = d1 + 1;
+                        asm.emit(enc::ldp_d_sp(d1, d2, d_save_base + p * 16));
+                    }
+                    for p in 0..save_pairs {
+                        let r1 = 19 + (p * 2) as u8;
+                        let r2 = r1 + 1;
+                        asm.emit(enc::ldp_sp(r1, r2, 16 + p * 16));
+                    }
+                    asm.emit(enc::ldp_base(29, 30, 31, 0));
+                    asm.emit(enc::add_x_imm12(31, 31, frame_bytes as u16));
+                    asm.emit(enc::br_reg(15));
+                } else {
+                    asm.emit(enc::blr_reg(15));
+                    asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));
+                }
             }
             JitOp::CallExternPadded {
                 callee_idx,
@@ -8747,12 +8764,8 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
                 }
                 asm.emit(enc::movz(9, callee_idx, 0));
-                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
-                asm.emit(enc::add_lsl(15, 15, 9, 3));
-                asm.emit(enc::ldr_uimm(15, 15, 0));
+                asm.emit(enc::ldr_x_reg_lsl3(15, 15, 9));
                 asm.emit(enc::cmp_imm12(15, 0));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
                 asm.clear_mv_if_needed();
