@@ -15226,7 +15226,7 @@ impl crate::Vm {
         } else {
             0
         };
-        let packed_arity = if !abi.needs_prep && abi.frame_param_slots <= 8 {
+        let packed_arity = if entry_addr != 0 && !abi.needs_prep && abi.frame_param_slots <= 8 {
             u32::from(abi.min_arity) | (u32::from(abi.max_call_arity) << 16)
         } else {
             0

@@ -8805,11 +8805,12 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
                 asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
                 asm.emit(enc::ldr_w_uimm(10, 11, 16)); // w10 = arity_packed
-                asm.emit(enc::cmp_imm12(15, 0));
-                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
-                // Fast exact fixed-arity check: compare w10 directly against `(argc | (argc << 16))`.
-                // Independent movz/movk dual-issue with the loads above; cuts 7 instr / 2 branches -> 3-4 instr / 1 branch.
+                // Invariant: `packed_arity != 0` implies `entry_addr != 0` (bytecode.rs).
+                // For `argc >= 1`, exact match against `(argc | (argc << 16))` proves `entry_addr != 0`
+                // with zero extra `cmp x15, #0; b.eq` on the hot path.
                 if argc == 0 {
+                    asm.emit(enc::cmp_imm12(15, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
                     asm.emit(enc::cmp_w_imm12(10, 0));
                 } else {
                     let a = u16::from(argc);
@@ -8820,6 +8821,10 @@ pub(crate) fn compile_arm64(
                 let br_arity_ok = asm.here();
                 asm.emit(0);
                 // Variadic fallback range check (only executed when min_arity != max_arity).
+                if argc > 0 {
+                    asm.emit(enc::cmp_imm12(15, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+                }
                 asm.emit(enc::and_imm_0xffff(14, 10)); // min_arity
                 asm.emit(enc::lsr_imm(10, 10, 16)); // max_arity
                 asm.emit(enc::movz(11, u16::from(argc), 0));
@@ -8936,9 +8941,37 @@ pub(crate) fn compile_arm64(
                 };
                 asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
                 asm.emit_indirect_bc_entry_check(9, argc, BranchTarget::Cold(miss_cold));
-                asm.emit_indirect_call_args_and_blr_fast(arg_base, argc);
-                let br_kind2_back = asm.here();
-                asm.emit(enc::b_off((check_ret as i32) - (br_kind2_back as i32)));
+                if is_tail_closure_call {
+                    asm.emit_setup_args(arg_base, argc);
+                    if argc < 8 {
+                        asm.emit(enc::cmp_w_reg(13, 14));
+                        let br_fixed = asm.here();
+                        asm.emit(0);
+                        for pad_i in u16::from(argc)..8 {
+                            asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
+                        }
+                        let skip_pad = asm.here();
+                        asm.code[br_fixed] = enc::b_cond_off(Cond::Eq, (skip_pad - br_fixed) as i32);
+                    }
+                    asm.clear_mv_if_needed();
+                    for p in 0..d_save_pairs {
+                        let d1 = 8 + (p * 2) as u8;
+                        let d2 = d1 + 1;
+                        asm.emit(enc::ldp_d_sp(d1, d2, d_save_base + p * 16));
+                    }
+                    for p in 0..save_pairs {
+                        let r1 = 19 + (p * 2) as u8;
+                        let r2 = r1 + 1;
+                        asm.emit(enc::ldp_sp(r1, r2, 16 + p * 16));
+                    }
+                    asm.emit(enc::ldp_base(29, 30, 31, 0));
+                    asm.emit(enc::add_x_imm12(31, 31, frame_bytes as u16));
+                    asm.emit(enc::br_reg(15));
+                } else {
+                    asm.emit_indirect_call_args_and_blr_fast(arg_base, argc);
+                    let br_kind2_back = asm.here();
+                    asm.emit(enc::b_off((check_ret as i32) - (br_kind2_back as i32)));
+                }
 
                 let mut fast_done_branches: Vec<usize> = vec![br_call_done];
                 if let Some(br_not_closure) = br_not_kind2 {
