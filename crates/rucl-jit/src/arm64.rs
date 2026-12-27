@@ -1685,16 +1685,23 @@ impl Arm64Assembler {
 
     /// Validate `bc_reg` (`w9` or `w11`) against `jit_entries`/`jit_arities`, check `argc`, and load entry into `x15`.
     fn emit_indirect_bc_entry_check(&mut self, bc_reg: u8, argc: u8, miss_target: BranchTarget) {
+        // Load both table lengths and do a single merged bounds check against min(len_e, len_a).
+        // NOTE: `bc_reg` may be `x11` (from `try_closure`), so use `x10`/`x12` here!
         self.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
-        self.emit(enc::cmp_w_reg(bc_reg, 10));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), miss_target);
-        self.emit(enc::ldr_w_uimm(10, 28, 128)); // jit_arities_len
+        self.emit(enc::ldr_w_uimm(12, 28, 128)); // jit_arities_len
+        self.emit(enc::cmp_w_reg(10, 12));
+        self.emit(enc::csel(10, 10, 12, Cond::Ls));
         self.emit(enc::cmp_w_reg(bc_reg, 10));
         self.emit_branch(BranchKind::Cond(Cond::Hs), miss_target);
 
+        // Issue arities_ptr and entries_ptr loads back-to-back (dual-issue on Apple Silicon).
         self.emit(enc::ldr_uimm(12, 28, 120)); // jit_arities_ptr
+        self.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
         self.emit(enc::add_lsl(12, 12, bc_reg, 2));
+        self.emit(enc::add_lsl(15, 15, bc_reg, 3));
         self.emit(enc::ldr_w_uimm(12, 12, 0));
+        self.emit(enc::ldr_uimm(15, 15, 0));
+
         self.emit(enc::and_imm_0xffff(13, 12)); // min_arity
         self.emit(enc::lsr_imm(14, 12, 16)); // max_arity
         self.emit(enc::movz(10, u16::from(argc), 0));
@@ -1702,10 +1709,6 @@ impl Arm64Assembler {
         self.emit_branch(BranchKind::Cond(Cond::Lo), miss_target);
         self.emit(enc::cmp_w_reg(10, 14));
         self.emit_branch(BranchKind::Cond(Cond::Hi), miss_target);
-
-        self.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
-        self.emit(enc::add_lsl(15, 15, bc_reg, 3));
-        self.emit(enc::ldr_uimm(15, 15, 0));
         self.emit(enc::cmp_imm12(15, 0));
         self.emit_branch(BranchKind::Cond(Cond::Eq), miss_target);
     }
