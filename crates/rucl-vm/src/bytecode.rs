@@ -9085,8 +9085,7 @@ impl Vm {
         self.finish_jit_ctx(&mut ctx, dyn_mark);
         match outcome {
             JitHostCallResult::Value(val) => {
-                ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
-        if ctx.mv_active == 0 {
+                if ctx.mv_active == 0 {
             self.multiple_values.clear();
         } else if (2..=4).contains(&ctx.mv_active) {
             self.multiple_values.clear();
@@ -9330,6 +9329,118 @@ impl Vm {
         None
     }
 
+    /// Reuse the caller's live `JitRuntimeCtx` when calling a compiled bytecode chunk
+    /// from `host_op::CALL_GLOBAL` (including `SinglePrimary` generic function methods like
+    /// `cl-ppcre:scan`), skipping `JitRuntimeCtx::new_empty`, entry `refresh_jit_ctx`, and
+    /// exit `finish_jit_ctx`.
+    fn try_call_bc_reusing_ctx(
+        &mut self,
+        bc_idx: u32,
+        args: &[Value],
+        ctx: &mut JitRuntimeCtx,
+    ) -> Option<Result<Value, ControlSignal>> {
+        if self.fuel_remaining.is_some() || self.debug_flags != 0 {
+            return None;
+        }
+        let chunk_meta = self.bytecode_chunks.get(bc_idx as usize)?;
+        let abi = jit_chunk_abi(chunk_meta)?;
+        if !abi.needs_prep
+            && (args.len() < usize::from(abi.min_arity)
+                || args.len() > usize::from(abi.max_call_arity))
+        {
+            return None;
+        }
+        if chunk_meta.jit_code.is_some()
+            && !(chunk_meta.jit_callees.is_empty() && chunk_meta.jit_gfs.is_empty())
+            && !self.is_jit_valid(bc_idx)
+        {
+            self.invalidate_jit_idx(bc_idx);
+        }
+        let chunk = &mut self.bytecode_chunks[bc_idx as usize];
+        chunk.exec_count = chunk.exec_count.saturating_add(1);
+        let jit = chunk.jit_code.as_ref()?.clone();
+        let uses_cons = chunk.jit_uses_cons;
+        let uses_floats = chunk.jit_uses_floats;
+        let has_loop = chunk.has_loop;
+        let min_spare = if uses_cons {
+            if has_loop { 65_536 } else { 16 }
+        } else {
+            0
+        };
+        if min_spare > 0 && ctx.nursery_cap.saturating_sub(ctx.nursery_len) < min_spare {
+            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(min_spare as usize);
+            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
+        }
+        if uses_floats && ctx.floats_cap.saturating_sub(ctx.floats_len) < 64 {
+            self.heap.floats.reserve(1024);
+            let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
+            ctx.refresh_from_vecs(nursery, old, &mut self.heap.floats, &self.jit_entries);
+        }
+
+        let mut prep_buf = [Value::UNBOUND; 16];
+        let call_args: &[Value] = if abi.needs_prep {
+            let eff = abi.frame_param_slots as usize;
+            if eff > 16 {
+                return None;
+            }
+            if let Err(sig) = self.prepare_chunk_slots(args, &mut prep_buf[..eff], bc_idx, Value::NIL)
+            {
+                return Some(Err(sig));
+            }
+            &prep_buf[..eff]
+        } else {
+            args
+        };
+
+        let saved_closure_idx = ctx.cur_closure_idx;
+        let saved_upvals_len = ctx.cur_upvals_len;
+        let saved_upvals_ptr = ctx.cur_upvals_ptr;
+        ctx.cur_closure_idx = u32::MAX;
+        ctx.cur_upvals_len = 0;
+        ctx.cur_upvals_ptr = std::ptr::null();
+        let dyn_mark = self.jit_dyn_saves.len();
+
+        if let Some(prof) = self.host_call_profile.as_deref_mut() {
+            prof.record_jit_entry();
+        }
+        self.in_jit_depth += 1;
+        let outcome = jit.call_with_ctx(call_args, ctx, self);
+        self.in_jit_depth -= 1;
+
+        ctx.cur_closure_idx = saved_closure_idx;
+        ctx.cur_upvals_len = saved_upvals_len;
+        ctx.cur_upvals_ptr = saved_upvals_ptr;
+        ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
+        while self.jit_dyn_saves.len() > dyn_mark {
+            let save = self.jit_dyn_saves.pop().unwrap();
+            self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
+        }
+
+        match outcome {
+            JitHostCallResult::Value(val) => {
+                if ctx.mv_active == 0 {
+                    self.multiple_values.clear();
+                } else if (2..=4).contains(&ctx.mv_active) {
+                    self.multiple_values.clear();
+                    self.multiple_values.push(val);
+                    self.multiple_values.push(Value(ctx.mv_val1));
+                    if ctx.mv_active >= 3 {
+                        self.multiple_values.push(Value(ctx.mv_val2));
+                    }
+                    if ctx.mv_active >= 4 {
+                        self.multiple_values.push(Value(ctx.mv_val3));
+                    }
+                }
+                Some(Ok(val))
+            }
+            JitHostCallResult::Deopt => {
+                self.multiple_values.clear();
+                None
+            }
+            JitHostCallResult::HostError => Some(Err(self.jit_host_error_signal())),
+        }
+    }
+
     fn jit_host_dispatch(
         &mut self,
         ctx: &mut JitRuntimeCtx,
@@ -9397,7 +9508,38 @@ impl Vm {
                         Value::from_symbol_raw(sym.0),
                     ));
                 }
-                self.call_function_fast(fn_val, args)
+                match fn_val.as_function() {
+                    Some((2, bc_idx)) => {
+                        if let Some(res) = self.try_call_bc_reusing_ctx(bc_idx, args, ctx) {
+                            return res;
+                        }
+                        self.exec_bytecode_idx(bc_idx, args)
+                    }
+                    Some((3, gf_idx)) => match self.resolve_gf_dispatch(gf_idx, args, fn_val)? {
+                        crate::CachedDispatch::SinglePrimary(m_fn) => match m_fn.as_function() {
+                            Some((2, bc_idx)) => {
+                                if let Some(res) = self.try_call_bc_reusing_ctx(bc_idx, args, ctx) {
+                                    return res;
+                                }
+                                self.exec_bytecode_idx(bc_idx, args)
+                            }
+                            Some((1, idx)) => {
+                                self.clear_stale_mv();
+                                self.invoke_builtin(idx, args)
+                            }
+                            Some((0, idx)) => self.call_closure_fast(idx, args),
+                            _ => {
+                                let mut env = LexicalEnv::new();
+                                self.apply_function(m_fn, args, &mut env)
+                            }
+                        },
+                        crate::CachedDispatch::Steps(steps) => {
+                            let mut env = LexicalEnv::new();
+                            self.exec_next_method_chain(args, &steps, &mut env, fn_val)
+                        }
+                    },
+                    _ => self.call_function_fast(fn_val, args),
+                }
             }
             host_op::CALL_BUILTIN => {
                 if let Some(prof) = self.host_call_profile.as_deref_mut() {
