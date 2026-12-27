@@ -884,6 +884,120 @@ impl Vm {
             }
         });
 
+        // Independent, non-shadowing native safe-Rust regex package (`RUCL-REGEX`).
+        // Remains untouched even when Quicklisp's `cl-ppcre` system is loaded.
+        self.def_builtin_in_pkg("RUCL-REGEX", "COMPILE", |vm, args| {
+            let Some(&first) = args.first() else {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RUCL-REGEX:COMPILE requires a pattern string",
+                    Value::NIL,
+                ));
+            };
+            let pat = vm.heap.get_str(first).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected pattern string", first)
+            })?;
+            let ci = lookup_kw(vm, &args[1..], "CASE-INSENSITIVE").is_some_and(Value::is_truthy);
+            let final_pat = if ci && !pat.starts_with("(?i)") {
+                format!("(?i){pat}")
+            } else {
+                pat
+            };
+            compile_cached_regex(&final_pat)
+                .map_err(|m| vm.make_error("SIMPLE-ERROR", &m, first))?;
+            Ok(if ci {
+                vm.heap.alloc_str(&final_pat)
+            } else {
+                first
+            })
+        });
+
+        self.def_builtin_in_pkg("RUCL-REGEX", "MATCH-P", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RUCL-REGEX:MATCH-P requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let CompiledOrFn::Regex(regex) = resolve_scanner(vm, args[0])? else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected regex pattern", args[0]));
+            };
+            let matched = with_str_arg(vm, args[1], |target| {
+                if target.is_ascii() {
+                    let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                    let mut caps = [(None, None); 16];
+                    let n = regex.num_captures.min(16);
+                    Ok(regex
+                        .find_into_slice(&AsciiSlice(target.as_bytes()), start, end, &mut caps[..n])
+                        .is_some())
+                } else {
+                    let chars: Vec<char> = target.chars().collect();
+                    let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                    let mut caps = [(None, None); 16];
+                    let n = regex.num_captures.min(16);
+                    Ok(regex
+                        .find_into_slice(&CharSlice(&chars), start, end, &mut caps[..n])
+                        .is_some())
+                }
+            })??;
+            Ok(if matched { Value::T } else { Value::NIL })
+        });
+
+        self.def_builtin_in_pkg("RUCL-REGEX", "SCAN", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RUCL-REGEX:SCAN requires (regex target)",
+                    Value::NIL,
+                ));
+            }
+            let CompiledOrFn::Regex(regex) = resolve_scanner(vm, args[0])? else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected regex pattern", args[0]));
+            };
+            if regex.num_captures <= 16 {
+                let res = with_str_arg(vm, args[1], |target| {
+                    let mut caps = [(None, None); 16];
+                    let n = regex.num_captures;
+                    let hit = if target.is_ascii() {
+                        let (start, end) = parse_start_end(vm, &args[2..], target.len())?;
+                        regex.find_into_slice(
+                            &AsciiSlice(target.as_bytes()),
+                            start,
+                            end,
+                            &mut caps[..n],
+                        )
+                    } else {
+                        let chars: Vec<char> = target.chars().collect();
+                        let (start, end) = parse_start_end(vm, &args[2..], chars.len())?;
+                        regex.find_into_slice(&CharSlice(&chars), start, end, &mut caps[..n])
+                    };
+                    Ok(hit.map(|(ms, me)| (ms, me, caps, n)))
+                })??;
+                Ok(emit_scan_mv(
+                    vm,
+                    res.as_ref()
+                        .map(|(ms, me, caps, n)| (*ms, *me, &caps[..*n])),
+                ))
+            } else {
+                let found = with_str_arg(vm, args[1], |target| {
+                    let char_len = if target.is_ascii() {
+                        target.len()
+                    } else {
+                        target.chars().count()
+                    };
+                    let (start, end) = parse_start_end(vm, &args[2..], char_len)?;
+                    Ok(regex.find_in(target, start, end))
+                })??;
+                Ok(emit_scan_mv(
+                    vm,
+                    found
+                        .as_ref()
+                        .map(|m| (m.start, m.end, m.captures.as_slice())),
+                ))
+            }
+        });
+
         self.def_builtin_in_pkg("CL-PPCRE", "SCAN-TO-STRINGS", |vm, args| {
             if args.len() < 2 {
                 return Err(vm.make_error(

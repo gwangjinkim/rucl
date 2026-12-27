@@ -17224,6 +17224,22 @@ mod tests {
     }
 
     #[test]
+    fn rucl_regex_package_works_independently() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(let* ((rx (rucl-regex:compile \"(\\\\w+)=([0-9]+)\"))
+                        (hit (rucl-regex:match-p rx \"/api?id=42\"))
+                        (miss (rucl-regex:match-p rx \"/static/app.js\"))
+                        (ci (rucl-regex:match-p (rucl-regex:compile \"^hello$\" :case-insensitive t) \"HELLO\")))
+                   (multiple-value-bind (s e rs re) (rucl-regex:scan rx \"/api?id=42\")
+                     (list hit miss ci s e (aref rs 0) (aref re 0) (aref rs 1) (aref re 1))))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(T NIL T 5 10 5 7 8 10)");
+    }
+
+    #[test]
     fn ignored_pure_subseq_bindings_eliminated() {
         let mut vm = Vm::new();
         let res = vm
