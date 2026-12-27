@@ -9947,6 +9947,11 @@ impl JitHost for Vm {
                         } else {
                             self.refresh_jit_ctx(ctx, 0);
                         }
+                    } else if op_kind == host_op::CALL_INDIRECT
+                        && args.first().and_then(|v| v.as_function())
+                            == Some((1, self.equalp_builtin_idx))
+                    {
+                        // EQUALP is a pure predicate; it never allocates/mutates heap containers.
                     } else {
                         self.refresh_jit_ctx(ctx, 0);
                     }

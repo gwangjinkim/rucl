@@ -7298,6 +7298,7 @@ impl Vm {
         self.def_builtin("FTRUNCATE", |vm, args| vm.eval_float_round(args, 1));
         self.def_builtin("FCEILING", |vm, args| vm.eval_float_round(args, 2));
         self.def_builtin("FROUND", |vm, args| vm.eval_float_round(args, 3));
+        self.equalp_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("EQUALP", |vm, args| {
             if args.len() != 2 {
                 return Err(vm.make_error("PROGRAM-ERROR", "EQUALP requires 2 arguments", Value::NIL));
@@ -7310,11 +7311,15 @@ impl Vm {
                     return equalp_vals(vm, vm.heap.conses.car(ca), vm.heap.conses.car(cb))
                         && equalp_vals(vm, vm.heap.conses.cdr(ca), vm.heap.conses.cdr(cb));
                 }
-                if vm.is_real_str(a)
-                    && vm.is_real_str(b)
-                    && let (Some(sa), Some(sb)) = (vm.heap.get_str(a), vm.heap.get_str(b))
-                {
-                    return sa.eq_ignore_ascii_case(&sb);
+                if vm.is_real_str(a) && vm.is_real_str(b) {
+                    return vm
+                        .heap
+                        .with_str(a, |sa| {
+                            vm.heap
+                                .with_str(b, |sb| sa.eq_ignore_ascii_case(sb))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
                 }
                 if let (Some(ca), Some(cb)) = (a.as_char(), b.as_char()) {
                     return ca.eq_ignore_ascii_case(&cb);

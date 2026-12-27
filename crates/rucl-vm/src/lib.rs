@@ -1339,6 +1339,7 @@ pub struct Vm {
     /// Builtin index of `SB-EXT:GC` so Tier-1 VM and Tier-0 eval root live stacks/envs on GC.
     pub(crate) gc_builtin_idx: u32,
     pub(crate) make_array_builtin_idx: u32,
+    pub(crate) equalp_builtin_idx: u32,
     pub(crate) make_array_syms: [u32; 5],
     pub(crate) empty_closure_body: Rc<Vec<Value>>,
     pub(crate) parse_integer_builtin_idx: u32,
@@ -1596,6 +1597,7 @@ impl Vm {
             finalizers: Vec::new(),
             gc_builtin_idx: u32::MAX,
             make_array_builtin_idx: u32::MAX,
+            equalp_builtin_idx: u32::MAX,
             make_array_syms: [u32::MAX; 5],
             empty_closure_body: Rc::new(Vec::new()),
             parse_integer_builtin_idx: u32::MAX,
