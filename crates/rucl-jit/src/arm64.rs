@@ -9098,32 +9098,40 @@ pub(crate) fn compile_arm64(
                     return_pc: next_pc,
                 });
                 let arg_reg = asm.load_slot(arg_base, 9);
-                asm.emit(enc::mov_w_reg(9, arg_reg));
-                asm.emit_mov_imm64(10, (u64::from(expected_cid0) << 8) | 0x06);
-                asm.emit(enc::cmp_reg(9, 10));
-                if expected_cid1 == u32::MAX {
+                if expected_cid0 == 0x8000_0005 {
+                    // Built-in `FUNCTION` specializer: 2-instruction Tag::Function (5) check.
+                    asm.emit(enc::and_imm_0x7(9, arg_reg));
+                    asm.emit(enc::cmp_imm12(9, 5));
                     asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
                     asm.emit(enc::movz(9, callee_bc0, 0));
                 } else {
-                    let br_hit0 = asm.here();
-                    asm.emit(0); // b.eq hit0
-                    asm.emit_mov_imm64(10, (u64::from(expected_cid1) << 8) | 0x06);
+                    asm.emit(enc::mov_w_reg(9, arg_reg));
+                    asm.emit_mov_imm64(10, (u64::from(expected_cid0) << 8) | 0x06);
                     asm.emit(enc::cmp_reg(9, 10));
-                    let br_hit1 = asm.here();
-                    asm.emit(0); // b.eq hit1
-                    asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+                    if expected_cid1 == u32::MAX {
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
+                        asm.emit(enc::movz(9, callee_bc0, 0));
+                    } else {
+                        let br_hit0 = asm.here();
+                        asm.emit(0); // b.eq hit0
+                        asm.emit_mov_imm64(10, (u64::from(expected_cid1) << 8) | 0x06);
+                        asm.emit(enc::cmp_reg(9, 10));
+                        let br_hit1 = asm.here();
+                        asm.emit(0); // b.eq hit1
+                        asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
 
-                    let hit1_lbl = asm.here();
-                    asm.code[br_hit1] = enc::b_cond_off(Cond::Eq, (hit1_lbl - br_hit1) as i32);
-                    asm.emit(enc::movz(9, callee_bc1, 0));
-                    let br_call1 = asm.here();
-                    asm.emit(0); // b dispatch_ok
+                        let hit1_lbl = asm.here();
+                        asm.code[br_hit1] = enc::b_cond_off(Cond::Eq, (hit1_lbl - br_hit1) as i32);
+                        asm.emit(enc::movz(9, callee_bc1, 0));
+                        let br_call1 = asm.here();
+                        asm.emit(0); // b dispatch_ok
 
-                    let hit0_lbl = asm.here();
-                    asm.code[br_hit0] = enc::b_cond_off(Cond::Eq, (hit0_lbl - br_hit0) as i32);
-                    asm.emit(enc::movz(9, callee_bc0, 0));
-                    let dispatch_ok = asm.here();
-                    asm.code[br_call1] = enc::b_off((dispatch_ok - br_call1) as i32);
+                        let hit0_lbl = asm.here();
+                        asm.code[br_hit0] = enc::b_cond_off(Cond::Eq, (hit0_lbl - br_hit0) as i32);
+                        asm.emit(enc::movz(9, callee_bc0, 0));
+                        let dispatch_ok = asm.here();
+                        asm.code[br_call1] = enc::b_off((dispatch_ok - br_call1) as i32);
+                    }
                 }
 
                 asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len

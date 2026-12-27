@@ -14785,6 +14785,19 @@ impl crate::Vm {
         if count == 0 {
             None
         } else {
+            // Map built-in FUNCTION class specializer to the ARM64 Tag::Function sentinel
+            // (`0x8000_0005`) so `JitOp::CallGeneric` uses a 2-instruction tag check instead of
+            // falling back to `host_op::CALL_GLOBAL`.
+            if count == 1
+                && cfg!(target_arch = "aarch64")
+                && let Some(fn_sym) = self
+                    .heap
+                    .symbols
+                    .find_in(self.heap.symbols.cl_pkg, "FUNCTION")
+                && self.class_by_name.get(&fn_sym).copied().map(|c| c.0) == Some(resolved[0].0)
+            {
+                resolved[0].0 = 0x8000_0005;
+            }
             Some(GfTargets {
                 pairs: resolved,
                 count,
