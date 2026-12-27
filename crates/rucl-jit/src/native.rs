@@ -1787,6 +1787,10 @@ impl JitVecDesc {
     pub const KIND_U8: u32 = 3;
     pub const KIND_I32: u32 = 4;
     pub const KIND_F64: u32 = 5;
+    /// Read-only ASCII string slice (`SpecializedVector::StringSlice`). Read paths accept
+    /// both `KIND_ASCII_STR` (2) and `KIND_ASCII_STR_RO` (6); write paths (`emit_set_elem`)
+    /// require `KIND_ASCII_STR` (2) so mutations fall back to `host_op::SET_ELEM` -> CoW.
+    pub const KIND_ASCII_STR_RO: u32 = 6;
 
     #[inline]
     pub fn from_sv(sv: &mut SpecializedVector) -> Self {
@@ -1809,9 +1813,22 @@ impl JitVecDesc {
                     Self::default()
                 }
             }
-            // Shared CoW slices must not be mutated through a raw JIT pointer;
-            // returning KIND_INELIGIBLE forces writes through `host_op::SET_ELEM` -> CoW materialization.
-            SpecializedVector::StringSlice { .. } => Self::default(),
+            SpecializedVector::StringSlice { base, start, len } => {
+                let st = *start as usize;
+                let ln = *len as usize;
+                let slice = &base[st..st + ln];
+                if slice.is_ascii() {
+                    // Shared CoW slices are strictly read-only in JIT; `emit_set_elem`
+                    // still requires KIND_ASCII_STR (2) so writes trigger CoW materialization.
+                    Self {
+                        ptr: slice.as_ptr().cast_mut(),
+                        len: *len,
+                        kind: Self::KIND_ASCII_STR_RO,
+                    }
+                } else {
+                    Self::default()
+                }
+            }
             SpecializedVector::U8(vec) => Self {
                 ptr: vec.as_mut_ptr(),
                 len: vec.len().min(u32::MAX as usize) as u32,

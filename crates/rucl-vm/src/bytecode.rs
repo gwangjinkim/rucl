@@ -16421,4 +16421,25 @@ mod tests {
             .unwrap();
         assert_eq!(vm.heap.prin1(res), "(0 200 1234567890 -42 7 102404 123456707)");
     }
+
+    #[test]
+    fn cow_string_slices_preserve_ansi_mutability_semantics() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(let* ((parent (copy-seq \"abcdefghijklmnopqrstuvwxyz0123456789\"))
+                        (s1 (subseq parent 0 10))
+                        (s2 (subseq s1 2 7))
+                        (u (copy-seq \"café naïve résumé — UTF-8 pipeline\"))
+                        (us (subseq u 5 10)))
+                   (setf (char s1 0) #\\A)
+                   (setf (char parent 2) #\\Z)
+                   (list (subseq parent 0 4) s1 s2 us (string= s2 \"cdefg\")))",
+            )
+            .unwrap();
+        assert_eq!(
+            vm.heap.prin1(res),
+            "(\"abZd\" \"Abcdefghij\" \"cdefg\" \"naïve\" T)"
+        );
+    }
 }

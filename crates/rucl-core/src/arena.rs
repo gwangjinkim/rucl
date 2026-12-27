@@ -1082,8 +1082,9 @@ impl Heap {
         Some(self.alloc_owned_str(owned))
     }
 
-    /// Slice a string `Value` by character indices `[char_start..char_end]` in a single lookup,
-    /// returning a fresh mutable string with zero intermediate buffer copy or UTF-8 re-validation.
+    /// Slice a string `Value` by character indices `[char_start..char_end]` using zero-copy
+    /// Copy-on-Write `StringSlice` views when the parent is a heap string (`>= 24` bytes) or
+    /// already a `StringSlice`, preserving full ANSI mutability semantics on write.
     pub fn alloc_subseq_str(
         &mut self,
         val: Value,
@@ -1109,6 +1110,48 @@ impl Heap {
                     }
                 }
                 (st, en.max(st))
+            }
+        }
+
+        if let Some((1, idx)) = val.as_vector() {
+            let i = idx as usize;
+            // Fast path: slicing an existing StringSlice is O(1) with zero byte copy.
+            if let Some(SpecializedVector::StringSlice { base, start, len }) =
+                self.vectors.items.get(i)
+            {
+                let st = *start as usize;
+                let en = st + (*len as usize);
+                let (b_start, b_end) = slice_bounds(&base[st..en], char_start, char_end);
+                let new_slice = SpecializedVector::StringSlice {
+                    base: std::sync::Arc::clone(base),
+                    start: (st + b_start) as u32,
+                    len: (b_end - b_start) as u32,
+                };
+                let new_idx = self.vectors.alloc(new_slice);
+                return Some(Value::from_vector(1, new_idx));
+            }
+            // Promote larger heap strings (`>= 24` bytes) once to shared Arc<str> so repeated
+            // slices (e.g. regex captures, parsers) perform zero byte copies or String allocs.
+            if let Some(SpecializedVector::String(s)) = self.vectors.items.get(i)
+                && s.len() >= 24
+                && u32::try_from(s.len()).is_ok()
+            {
+                let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                let base: std::sync::Arc<str> = std::sync::Arc::from(s.as_str());
+                let parent_len = s.len() as u32;
+                let child = SpecializedVector::StringSlice {
+                    base: std::sync::Arc::clone(&base),
+                    start: b_start as u32,
+                    len: (b_end - b_start) as u32,
+                };
+                self.vectors.items[i] = SpecializedVector::StringSlice {
+                    base,
+                    start: 0,
+                    len: parent_len,
+                };
+                self.vectors.mark_dirty(idx);
+                let new_idx = self.vectors.alloc(child);
+                return Some(Value::from_vector(1, new_idx));
             }
         }
 

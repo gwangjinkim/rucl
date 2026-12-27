@@ -2464,12 +2464,18 @@ impl Arm64Assembler {
         self.emit(0);
         self.code[br_short_back] = enc::b_off((lbl_short_loop as i32) - (br_short_back as i32));
 
-        // Heap KIND_ASCII_STR fast path
+        // Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6) fast path
         let chk_heap = self.here();
         self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
         self.emit_load_vec_desc(rb, fallback_target);
         self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
+        let br_pos_str_ok = self.here();
+        self.emit(0);
+        self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        let lbl_pos_str_ok = self.here();
+        self.code[br_pos_str_ok] =
+            enc::b_cond_off(Cond::Eq, (lbl_pos_str_ok - br_pos_str_ok) as i32);
         self.emit(enc::movz(12, 0, 0));
 
         let lbl_heap_loop = self.here();
@@ -2555,12 +2561,18 @@ impl Arm64Assembler {
         let br_short_ready = self.here();
         self.emit(0);
 
-        // Path B: Heap KIND_ASCII_STR
+        // Path B: Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6)
         let chk_heap = self.here();
         self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
         self.emit_load_vec_desc(ra, fallback_target);
         self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
+        let br_sub_str_ok = self.here();
+        self.emit(0);
+        self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        let lbl_sub_str_ok = self.here();
+        self.code[br_sub_str_ok] =
+            enc::b_cond_off(Cond::Eq, (lbl_sub_str_ok - br_sub_str_ok) as i32);
         self.emit(enc::movz(9, 0, 0));
 
         // Clamp start/end against len (x11) and require sub_len <= 6.
@@ -4043,7 +4055,12 @@ impl Arm64Assembler {
         let mut done_branches = vec![br_done_short];
         if !allow_general_and_u8 {
             self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
+            let br_schar_ok = self.here();
+            self.emit(0);
+            self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            let lbl_schar_ok = self.here();
+            self.code[br_schar_ok] = enc::b_cond_off(Cond::Eq, (lbl_schar_ok - br_schar_ok) as i32);
             self.emit(enc::ldrb_reg(14, 13, 10));
             let rd = self.dst_reg(dst_slot, 14);
             self.emit(enc::lsl_imm(14, 14, 8));
@@ -4060,12 +4077,17 @@ impl Arm64Assembler {
             done_branches.push(self.here());
             self.emit(0);
 
-            // Check KIND_ASCII_STR (2)
+            // Check KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6)
             let chk_str = self.here();
             self.code[br_not_gen] = enc::b_cond_off(Cond::Ne, (chk_str - br_not_gen) as i32);
             self.emit(enc::cmp_w_imm12(12, 2));
+            let br_str_ok = self.here();
+            self.emit(0);
+            self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
             let br_not_str = self.here();
             self.emit(0);
+            let lbl_str_ok = self.here();
+            self.code[br_str_ok] = enc::b_cond_off(Cond::Eq, (lbl_str_ok - br_str_ok) as i32);
             self.emit(enc::ldrb_reg(14, 13, 10));
             let rd_str = self.dst_reg(dst_slot, 14);
             self.emit(enc::lsl_imm(14, 14, 8));
@@ -9213,7 +9235,13 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::add_lsl(11, 11, 10, 4)); // &vec_descs[vec_idx]
                     asm.emit(enc::ldr_w_uimm(10, 11, 12)); // kind
                     asm.emit(enc::cmp_w_imm12(10, 2)); // KIND_ASCII_STR
+                    let br_pi_str_ok = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::cmp_w_imm12(10, 6)); // KIND_ASCII_STR_RO
                     asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+                    let lbl_pi_str_ok = asm.here();
+                    asm.code[br_pi_str_ok] =
+                        enc::b_cond_off(Cond::Eq, (lbl_pi_str_ok - br_pi_str_ok) as i32);
                     asm.emit(enc::ldr_w_uimm(12, 11, 8)); // w12 = len
                     asm.emit(enc::cmp_w_imm12(12, 1));
                     asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(fb_id));
