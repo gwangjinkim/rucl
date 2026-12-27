@@ -16442,4 +16442,60 @@ mod tests {
             "(\"abZd\" \"Abcdefghij\" \"cdefg\" \"naïve\" T)"
         );
     }
+
+    #[test]
+    fn cow_slices_toggle_global_and_dynamic_local() {
+        let mut vm = Vm::new();
+        // Default is enabled (T).
+        let is_default_on = vm.eval_str("rucl:*cow-slices*").unwrap();
+        assert_eq!(is_default_on, Value::T);
+
+        // Enabled slice produces SpecializedVector::StringSlice.
+        let s_cow = vm
+            .eval_str("(subseq \"abcdefghijklmnopqrstuvwxyz0123456789\" 0 12)")
+            .unwrap();
+        let (_, cow_idx) = s_cow.as_vector().unwrap();
+        assert!(matches!(
+            vm.heap.vectors[cow_idx as usize],
+            rucl_core::SpecializedVector::StringSlice { .. }
+        ));
+
+        // Dynamic local binding to NIL produces eager owned SpecializedVector::String
+        // without changing outer binding or breaking reads/CoW writes of escaped slices.
+        let eager_pair = vm
+            .eval_str(
+                "(let ((outer-slice (subseq \"abcdefghijklmnopqrstuvwxyz0123456789\" 0 12)))
+                   (let ((rucl:*cow-slices* nil))
+                     (let ((eager (subseq \"abcdefghijklmnopqrstuvwxyz0123456789\" 0 12)))
+                       (setf (char outer-slice 0) #\\X)
+                       (list eager outer-slice rucl:*cow-slices*))))",
+            )
+            .unwrap();
+        let items = vm.heap.list_to_vec(eager_pair).unwrap();
+        let (_, eager_idx) = items[0].as_vector().unwrap();
+        assert!(matches!(
+            vm.heap.vectors[eager_idx as usize],
+            rucl_core::SpecializedVector::String(_)
+        ));
+        assert_eq!(vm.heap.prin1(items[1]), "\"Xbcdefghijkl\"");
+        assert_eq!(items[2], Value::NIL);
+
+        // Outer dynamic scope restored to T.
+        assert_eq!(vm.eval_str("rucl:*cow-slices*").unwrap(), Value::T);
+
+        // Global toggle works cleanly.
+        vm.eval_str("(setf rucl:*cow-slices* nil)").unwrap();
+        assert!(!vm.heap.cow_slices_enabled());
+        let s_global_off = vm
+            .eval_str("(subseq \"abcdefghijklmnopqrstuvwxyz0123456789\" 0 12)")
+            .unwrap();
+        let (_, global_off_idx) = s_global_off.as_vector().unwrap();
+        assert!(matches!(
+            vm.heap.vectors[global_off_idx as usize],
+            rucl_core::SpecializedVector::String(_)
+        ));
+
+        vm.eval_str("(setf rucl:*cow-slices* t)").unwrap();
+        assert!(vm.heap.cow_slices_enabled());
+    }
 }

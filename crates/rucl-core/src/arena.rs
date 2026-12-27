@@ -765,6 +765,10 @@ pub struct Heap {
     /// Weak pointer slots (`Some(target)` while target is alive, `None` once cleared by Major GC).
     pub weak_pointers: Vec<Option<Value>>,
     pub weak_pointer_free: Vec<u32>,
+    /// Optional `SymbolId` backing `RUCL:*COW-SLICES*`. When `None`, CoW slices default to enabled.
+    /// Checking the dynamic symbol value directly at slice-creation time keeps global `setf` and
+    /// dynamic `(let ((rucl:*cow-slices* ...)) ...)` always in sync with zero hooks on hot paths.
+    pub cow_slices_sym: Option<u32>,
 }
 
 /// Equality predicate used by a Common Lisp `HASH-TABLE`.
@@ -1082,9 +1086,18 @@ impl Heap {
         Some(self.alloc_owned_str(owned))
     }
 
+    /// Returns `true` when zero-copy CoW string slicing is enabled (controlled by `RUCL:*COW-SLICES*`).
+    #[inline(always)]
+    pub fn cow_slices_enabled(&self) -> bool {
+        match self.cow_slices_sym {
+            Some(sym_id) => !self.symbols.get(SymbolId(sym_id)).value.is_nil(),
+            None => true,
+        }
+    }
+
     /// Slice a string `Value` by character indices `[char_start..char_end]` using zero-copy
-    /// Copy-on-Write `StringSlice` views when the parent is a heap string (`>= 24` bytes) or
-    /// already a `StringSlice`, preserving full ANSI mutability semantics on write.
+    /// Copy-on-Write `StringSlice` views when `RUCL:*COW-SLICES*` is non-NIL and the parent is
+    /// a heap string (`>= 24` bytes) or already a `StringSlice`, preserving full ANSI mutability semantics.
     pub fn alloc_subseq_str(
         &mut self,
         val: Value,
@@ -1113,7 +1126,9 @@ impl Heap {
             }
         }
 
-        if let Some((1, idx)) = val.as_vector() {
+        if self.cow_slices_enabled()
+            && let Some((1, idx)) = val.as_vector()
+        {
             let i = idx as usize;
             // Fast path: slicing an existing StringSlice is O(1) with zero byte copy.
             if let Some(SpecializedVector::StringSlice { base, start, len }) =

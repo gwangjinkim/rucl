@@ -30148,6 +30148,21 @@ impl Vm {
             vm.write_array_elem(arr, rm_idx, new_val, arr)?;
             Ok(new_val)
         });
+        // Export `RUCL:*COW-SLICES*` special variable (default T) to allow global and
+        // dynamic local control over zero-copy Copy-on-Write string slicing.
+        {
+            let rucl_pkg = self
+                .heap
+                .symbols
+                .find_package("RUCL")
+                .unwrap_or_else(|| self.heap.symbols.make_package("RUCL", &[], &[]));
+            let cow_sym = self.heap.symbols.intern_in(rucl_pkg, "*COW-SLICES*");
+            self.heap.symbols.export(rucl_pkg, cow_sym);
+            let entry = self.heap.symbols.get_mut(cow_sym);
+            entry.is_special = true;
+            entry.value = Value::T;
+            self.heap.cow_slices_sym = Some(cow_sym.0);
+        }
         self.def_builtin_in_pkg("RUCL", "LAST-COMPILE-WARNINGS", |vm, _args| {
             let items: Vec<Value> = vm
                 .compile_warnings

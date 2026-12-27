@@ -52,7 +52,27 @@ Adding `JitVecDesc::KIND_ASCII_STR_RO = 6` in `crates/rucl-jit/src/native.rs` an
 | Real-world geomean | `1.28×` | `0.74×` | **`1.27×`** | — | 4/4 checksums match |
 | Steady-state geomean (8/8 wins) | `2.97×` | `3.04×` | **`3.03×`** | — | 8/8 checksums match |
 
+## Global & Dynamic Local Control (`RUCL:*COW-SLICES*`)
+Zero-copy CoW string slicing can be toggled at runtime globally or dynamically without adding any checks to hot read/write loops (`schar`, `char`, `aref`, `length`, `position`, `set-elem`):
+
+- **Default:** `rucl:*cow-slices*` is `T` (CoW enabled for heap strings `>= 24` bytes).
+- **Global toggle:**
+  ```lisp
+  (setf rucl:*cow-slices* nil) ; emit eager owned String copies
+  (setf rucl:*cow-slices* t)   ; resume zero-copy CoW StringSlice views
+  ```
+- **Dynamic local toggle:**
+  ```lisp
+  (let ((rucl:*cow-slices* nil))
+    ;; Slices created in this dynamic extent are eager owned Strings.
+    ;; Existing StringSlices that enter/leave this extent remain valid and CoW-safe.
+    (subseq big-str 0 12))
+  ```
+- **Implementation:** `Heap::cow_slices_sym: Option<u32>` stores the `SymbolId` of `RUCL:*COW-SLICES*`. `Heap::cow_slices_enabled()` reads the symbol's current value directly in `alloc_subseq_str` (single L1 array load, only on slice allocation). Because `unbind-dynamic`, `unwind-protect`, condition restarts, and `setf` all update that symbol value directly, the toggle can never go out of sync and requires zero hooks on symbol-write or read paths.
+- **Mixing safety:** Because each string carries its own representation tag (`KIND_ASCII_STR` vs `KIND_ASCII_STR_RO`), CoW slices created when `*cow-slices*` is `T` can freely escape into regions where `*cow-slices*` is `NIL` (and vice versa). Reads remain inline in ARM64; writes still CoW-materialize via `host_op::SET_ELEM`.
+
 ## Commit Plan (Rerollable)
 1. `docs: add CoW string slice design spec` (`f6ec137`)
 2. `feat(core,jit,vm): add SpecializedVector::StringSlice variant and CoW helpers` (`5e20f4f`)
-3. `perf(arena,jit): emit zero-copy CoW StringSlice in alloc_subseq_str with KIND_ASCII_STR_RO`
+3. `perf(arena,jit): emit zero-copy CoW StringSlice in alloc_subseq_str with KIND_ASCII_STR_RO` (`e7e5d2d`)
+4. `feat(core,vm): add global and dynamic local RUCL:*COW-SLICES* toggle`
