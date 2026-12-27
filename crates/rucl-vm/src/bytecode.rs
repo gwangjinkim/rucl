@@ -6860,6 +6860,15 @@ impl Vm {
                                     chunk.emit(Op::CallIndirect(argc));
                                 }
                                 Ok(None) => {
+                                    if self.try_compile_maphash_collect(
+                                        sym,
+                                        &items[1..],
+                                        chunk,
+                                        scope,
+                                        macro_env,
+                                    )? {
+                                        return Ok(());
+                                    }
                                     if self.try_compile_global_inline_call(
                                         sym,
                                         &items[1..],
@@ -7022,6 +7031,281 @@ impl Vm {
             }
         }
         false
+    }
+
+    /// General compile-time fusion for hash-table collector patterns:
+    /// 1. `(maphash (lambda (k v) (declare ...) (push k|v acc)) table)`
+    /// 2. `(maphash (lambda (k v) (declare ...) (setq acc (cons k|v acc))) table)`
+    /// 3. `(<inline-wrapper> (lambda (x) (declare ...) (push x acc)) table)`
+    ///    where `<inline-wrapper>` is `(declaim (inline ...))` with a single-form body
+    ///    `(maphash (lambda (k v) (declare ...) (funcall fn k|v)) table)`.
+    ///
+    /// Eliminates nested closure allocation, boxed cell allocation, and `MAPHASH`
+    /// trampoline overhead while preserving exact ANSI `MAPHASH` order and return value (`NIL`).
+    fn try_compile_maphash_collect(
+        &mut self,
+        sym: SymbolId,
+        arg_forms: &[Value],
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        if arg_forms.len() != 2
+            || scope.is_notinline(sym)
+            || self.inline_hints.get(&sym) == Some(&false)
+        {
+            return Ok(false);
+        }
+        let Some(cl_maphash) = self.heap.symbols.find_in(self.heap.symbols.cl_pkg, "MAPHASH")
+        else {
+            return Ok(false);
+        };
+        if self.maphash_collect_keys_idx == u32::MAX || self.maphash_collect_vals_idx == u32::MAX {
+            return Ok(false);
+        }
+
+        // Helper: strip leading `(DECLARE ...)` forms from a body slice.
+        let strip_decls = |forms: &[Value], heap: &Heap| -> Option<Value> {
+            let mut idx = 0;
+            while idx < forms.len() {
+                let Some(c) = forms[idx].as_cons() else {
+                    break;
+                };
+                let h = heap.conses.car(c);
+                if let Some(hs) = h.as_symbol_raw()
+                    && heap.symbols.name(SymbolId(hs)) == "DECLARE"
+                {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            if forms.len() - idx == 1 {
+                Some(forms[idx])
+            } else {
+                None
+            }
+        };
+
+        // Helper: extract `(lambda (<params>...) <body>)` -> (param_syms, single_body_form).
+        let parse_simple_lambda = |val: Value, expected_arity: usize, heap: &Heap| -> Option<(Vec<SymbolId>, Value)> {
+            let items = heap.list_to_vec(val).ok()?;
+            if items.len() < 3 {
+                return None;
+            }
+            let h = items[0].as_symbol_raw()?;
+            if heap.symbols.name(SymbolId(h)) != "LAMBDA" {
+                return None;
+            }
+            let params = heap.list_to_vec(items[1]).ok()?;
+            if params.len() != expected_arity {
+                return None;
+            }
+            let mut psyms = Vec::with_capacity(expected_arity);
+            for p in params {
+                let ps = p.as_symbol_raw()?;
+                psyms.push(SymbolId(ps));
+            }
+            let body = strip_decls(&items[2..], heap)?;
+            Some((psyms, body))
+        };
+
+        // Helper: match `(push <item_sym> <acc_sym>)` or `(setq <acc_sym> (cons <item_sym> <acc_sym>))`.
+        let match_push_acc = |form: Value, heap: &Heap| -> Option<(SymbolId, SymbolId)> {
+            let parts = heap.list_to_vec(form).ok()?;
+            let head_raw = parts.first()?.as_symbol_raw()?;
+            let head_name = heap.symbols.name(SymbolId(head_raw));
+            if head_name == "PUSH" && parts.len() == 3 {
+                let item = SymbolId(parts[1].as_symbol_raw()?);
+                let acc = SymbolId(parts[2].as_symbol_raw()?);
+                return Some((item, acc));
+            }
+            if head_name == "SETQ" && parts.len() == 3 {
+                let acc = SymbolId(parts[1].as_symbol_raw()?);
+                let rhs = heap.list_to_vec(parts[2]).ok()?;
+                if rhs.len() == 3
+                    && let Some(ch) = rhs[0].as_symbol_raw()
+                    && heap.symbols.name(SymbolId(ch)) == "CONS"
+                    && let Some(item_r) = rhs[1].as_symbol_raw()
+                    && rhs[2].as_symbol_raw() == Some(acc.0)
+                {
+                    return Some((SymbolId(item_r), acc));
+                }
+            }
+            None
+        };
+
+        let collect_mode: Option<(bool, SymbolId)> = if sym == cl_maphash {
+            // Direct `(maphash (lambda (k v) (push k|v acc)) table)`
+            let Some((psyms, body)) = parse_simple_lambda(arg_forms[0], 2, &self.heap) else {
+                return Ok(false);
+            };
+            let k_sym = psyms[0];
+            let v_sym = psyms[1];
+            let Some((item_sym, acc_sym)) = match_push_acc(body, &self.heap) else {
+                return Ok(false);
+            };
+            if acc_sym == k_sym || acc_sym == v_sym {
+                return Ok(false);
+            }
+            if item_sym == k_sym {
+                Some((true, acc_sym))
+            } else if item_sym == v_sym {
+                Some((false, acc_sym))
+            } else {
+                None
+            }
+        } else if self.inline_hints.get(&sym) == Some(&true) {
+            // Inline 2-arg wrapper like `maphash-keys` / `maphash-values`:
+            // `(defun f (fn tbl) (maphash (lambda (k v) (declare ...) (funcall fn k|v)) tbl))`
+            let Some(&c_idx) = self.inline_source_closures.get(&sym) else {
+                return Ok(false);
+            };
+            let cur_fn = self.heap.symbols.get(sym).function;
+            let matches_source = cur_fn == Value::from_function(0, c_idx)
+                || matches!(
+                    cur_fn.as_function(),
+                    Some((2, bc)) if self.closures.get(c_idx as usize).and_then(|c| c.compiled_bc) == Some(bc)
+                );
+            if !matches_source {
+                return Ok(false);
+            }
+            let Some(cl) = self.closures.get(c_idx as usize) else {
+                return Ok(false);
+            };
+            if !cl.upval_cells.is_empty()
+                || !cl.env.is_empty()
+                || !cl.params.optional.is_empty()
+                || cl.params.rest.is_some()
+                || cl.params.has_keys
+                || !cl.params.keys.is_empty()
+                || !cl.params.aux.is_empty()
+                || cl.params.required.len() != 2
+            {
+                return Ok(false);
+            }
+            let (ParamPattern::Symbol(fn_param), ParamPattern::Symbol(tbl_param)) =
+                (&cl.params.required[0], &cl.params.required[1])
+            else {
+                return Ok(false);
+            };
+            let Some(wrap_body) = strip_decls(&cl.body, &self.heap) else {
+                return Ok(false);
+            };
+            let Ok(call_parts) = self.heap.list_to_vec(wrap_body) else {
+                return Ok(false);
+            };
+            if call_parts.len() != 3
+                || call_parts[0].as_symbol_raw() != Some(cl_maphash.0)
+                || call_parts[2].as_symbol_raw() != Some(tbl_param.0)
+            {
+                return Ok(false);
+            }
+            let Some((w_params, w_body)) = parse_simple_lambda(call_parts[1], 2, &self.heap) else {
+                return Ok(false);
+            };
+            let Ok(fc_parts) = self.heap.list_to_vec(w_body) else {
+                return Ok(false);
+            };
+            if fc_parts.len() != 3
+                || fc_parts[0].as_symbol_raw().is_none_or(|sr| self.heap.symbols.name(SymbolId(sr)) != "FUNCALL")
+                || fc_parts[1].as_symbol_raw() != Some(fn_param.0)
+            {
+                return Ok(false);
+            }
+            let Some(sel_raw) = fc_parts[2].as_symbol_raw() else {
+                return Ok(false);
+            };
+            let is_keys = if sel_raw == w_params[0].0 {
+                true
+            } else if sel_raw == w_params[1].0 {
+                false
+            } else {
+                return Ok(false);
+            };
+            // Now match user callback `(lambda (x) (declare ...) (push x acc))`.
+            let Some((cb_params, cb_body)) = parse_simple_lambda(arg_forms[0], 1, &self.heap) else {
+                return Ok(false);
+            };
+            let Some((item_sym, acc_sym)) = match_push_acc(cb_body, &self.heap) else {
+                return Ok(false);
+            };
+            if item_sym != cb_params[0] || acc_sym == cb_params[0] {
+                return Ok(false);
+            }
+            Some((is_keys, acc_sym))
+        } else {
+            None
+        };
+
+        let Some((is_keys, acc_sym)) = collect_mode else {
+            return Ok(false);
+        };
+        let rucl_pkg = self
+            .heap
+            .symbols
+            .find_package("RUCL")
+            .unwrap_or_else(|| self.heap.symbols.make_package("RUCL", &[], &[]));
+        let helper_name = if is_keys {
+            "%MAPHASH-COLLECT-KEYS"
+        } else {
+            "%MAPHASH-COLLECT-VALUES"
+        };
+        let Some(helper_sym) = self.heap.symbols.find_in(rucl_pkg, helper_name) else {
+            return Ok(false);
+        };
+        let acc_is_special = scope.is_special(self, acc_sym);
+        let acc_loc = if acc_is_special {
+            None
+        } else {
+            match scope.resolve_or_capture(acc_sym, false) {
+                Ok(loc) => loc,
+                Err(()) => return Ok(false),
+            }
+        };
+
+        // Compile `table` and current `acc`, call helper, store back into `acc`, return `NIL`.
+        self.compile_expr(arg_forms[1], chunk, scope, macro_env)?;
+        match acc_loc {
+            Some(VarLoc::Local { slot, boxed }) => {
+                chunk.emit(if boxed {
+                    Op::GetCellLocal(slot)
+                } else {
+                    Op::GetLocal(slot)
+                });
+            }
+            Some(VarLoc::Upval(up_idx)) => {
+                chunk.emit(Op::GetUpval(up_idx));
+            }
+            None => {
+                chunk.emit(Op::GetGlobal(acc_sym));
+            }
+        }
+        scope.stack_depth += 1;
+        chunk.emit(Op::CallGlobal {
+            sym: helper_sym,
+            argc: 2,
+        });
+        scope.stack_depth -= 1; // pops 2, pushes 1
+        match acc_loc {
+            Some(VarLoc::Local { slot, boxed }) => {
+                chunk.emit(if boxed {
+                    Op::SetCellLocal(slot)
+                } else {
+                    Op::SetLocal(slot)
+                });
+            }
+            Some(VarLoc::Upval(up_idx)) => {
+                chunk.emit(Op::SetUpval(up_idx));
+            }
+            None => {
+                chunk.emit(Op::SetGlobal(acc_sym));
+            }
+        }
+        chunk.emit(Op::Pop);
+        let nil_idx = chunk.add_const(Value::NIL);
+        chunk.emit(Op::Const(nil_idx));
+        Ok(true)
     }
 
     fn try_compile_global_inline_call(
@@ -9920,7 +10204,10 @@ impl JitHost for Vm {
                         let b_idx = op_arg as u32;
                         if b_idx == self.parse_integer_builtin_idx {
                             // PARSE-INTEGER never allocates/mutates heap containers.
-                        } else if b_idx == self.flatten_builtin_idx {
+                        } else if b_idx == self.flatten_builtin_idx
+                            || b_idx == self.maphash_collect_keys_idx
+                            || b_idx == self.maphash_collect_vals_idx
+                        {
                             let (nursery, old, _) = self.heap.conses.jit_buffers_mut(0);
                             ctx.refresh_from_vecs(
                                 nursery,
@@ -16502,5 +16789,41 @@ mod tests {
 
         vm.eval_str("(setf rucl:*cow-slices* t)").unwrap();
         assert!(vm.heap.cow_slices_enabled());
+    }
+
+    #[test]
+    fn maphash_collect_fusion_direct_and_inline_wrapper() {
+        let mut vm = Vm::new();
+        let res = vm
+            .eval_str(
+                "(progn
+                   (declaim (inline test-mh-vals test-mh-keys))
+                   (defun test-mh-vals (fn tbl)
+                     \"Collect values.\"
+                     (maphash (lambda (k v) (declare (ignore k)) (funcall fn v)) tbl))
+                   (defun test-mh-keys (fn tbl)
+                     (maphash (lambda (k v) (declare (ignore v)) (funcall fn k)) tbl))
+                   (defun direct-vals (tbl)
+                     (let ((acc nil))
+                       (maphash (lambda (k v) (declare (ignore k)) (push v acc)) tbl)
+                       acc))
+                   (defun wrapped-vals (tbl)
+                     (let ((acc nil))
+                       (test-mh-vals (lambda (v) (push v acc)) tbl)
+                       acc))
+                   (defun wrapped-keys (tbl)
+                     (let ((acc nil))
+                       (test-mh-keys (lambda (k) (push k acc)) tbl)
+                       acc))
+                   (let ((ht (make-hash-table)))
+                     (setf (gethash :a ht) 10 (gethash :b ht) 20)
+                     (list (length (direct-vals ht))
+                           (apply #'+ (direct-vals ht))
+                           (apply #'+ (wrapped-vals ht))
+                           (length (wrapped-keys ht))
+                           (null (maphash (lambda (k v) (declare (ignore k v))) ht)))))",
+            )
+            .unwrap();
+        assert_eq!(vm.heap.prin1(res), "(2 30 30 2 T)");
     }
 }

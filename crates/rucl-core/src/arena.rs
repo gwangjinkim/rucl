@@ -863,6 +863,16 @@ impl LispHashTable {
         self.entries.iter().map(|e| (e.key, e.val))
     }
 
+    #[inline(always)]
+    pub fn entry_key(&self, idx: usize) -> Value {
+        self.entries[idx].key
+    }
+
+    #[inline(always)]
+    pub fn entry_val(&self, idx: usize) -> Value {
+        self.entries[idx].val
+    }
+
     #[inline]
     pub fn entries_mut(&mut self) -> &mut [HtEntry] {
         &mut self.entries

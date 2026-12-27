@@ -1420,6 +1420,8 @@ pub struct Vm {
     pub(crate) gc_builtin_idx: u32,
     pub(crate) make_array_builtin_idx: u32,
     pub(crate) equalp_builtin_idx: u32,
+    pub(crate) maphash_collect_keys_idx: u32,
+    pub(crate) maphash_collect_vals_idx: u32,
     pub(crate) make_array_syms: [u32; 5],
     pub(crate) empty_closure_body: Rc<Vec<Value>>,
     pub(crate) parse_integer_builtin_idx: u32,
@@ -1678,6 +1680,8 @@ impl Vm {
             gc_builtin_idx: u32::MAX,
             make_array_builtin_idx: u32::MAX,
             equalp_builtin_idx: u32::MAX,
+            maphash_collect_keys_idx: u32::MAX,
+            maphash_collect_vals_idx: u32::MAX,
             make_array_syms: [u32::MAX; 5],
             empty_closure_body: Rc::new(Vec::new()),
             parse_integer_builtin_idx: u32::MAX,
@@ -30256,6 +30260,50 @@ impl Vm {
             entry.value = Value::T;
             self.heap.cow_slices_sym = Some(cow_sym.0);
         }
+        self.maphash_collect_keys_idx = self.builtins.len() as u32;
+        self.def_builtin_in_pkg("RUCL", "%MAPHASH-COLLECT-KEYS", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "%MAPHASH-COLLECT-KEYS requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            };
+            let mut acc = args[1];
+            let n = vm.heap.hash_tables[ht_id].len();
+            if n > 0 {
+                for i in 0..n {
+                    let k = vm.heap.hash_tables[ht_id].entry_key(i);
+                    acc = vm.heap.conses.cons(k, acc);
+                }
+            }
+            Ok(acc)
+        });
+        self.maphash_collect_vals_idx = self.builtins.len() as u32;
+        self.def_builtin_in_pkg("RUCL", "%MAPHASH-COLLECT-VALUES", |vm, args| {
+            if args.len() != 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "%MAPHASH-COLLECT-VALUES requires 2 arguments",
+                    Value::NIL,
+                ));
+            }
+            let Some(ht_id) = vm.heap.hash_table_id(args[0]) else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected HASH-TABLE", args[0]));
+            };
+            let mut acc = args[1];
+            let n = vm.heap.hash_tables[ht_id].len();
+            if n > 0 {
+                for i in 0..n {
+                    let v = vm.heap.hash_tables[ht_id].entry_val(i);
+                    acc = vm.heap.conses.cons(v, acc);
+                }
+            }
+            Ok(acc)
+        });
         self.def_builtin_in_pkg("RUCL", "LAST-COMPILE-WARNINGS", |vm, _args| {
             let items: Vec<Value> = vm
                 .compile_warnings
