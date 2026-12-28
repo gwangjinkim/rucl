@@ -10896,8 +10896,10 @@ impl JitHost for Vm {
                 host_op::RefreshKind::Full => {
                     if op_kind == host_op::CALL_BUILTIN {
                         let b_idx = op_arg as u32;
-                        if b_idx == self.parse_integer_builtin_idx {
-                            // PARSE-INTEGER never allocates/mutates heap containers.
+                        if b_idx == self.parse_integer_builtin_idx
+                            || b_idx == self.rucl_regex_match_p_builtin_idx
+                        {
+                            // Never allocates/mutates heap containers.
                         } else if b_idx == self.flatten_builtin_idx
                             || b_idx == self.maphash_collect_keys_idx
                             || b_idx == self.maphash_collect_vals_idx

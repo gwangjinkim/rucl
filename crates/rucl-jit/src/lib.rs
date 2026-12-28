@@ -803,6 +803,7 @@ impl PolyglotFfi {
 #[cfg(target_arch = "aarch64")]
 mod arm64;
 pub mod native;
+pub mod regex_arm64;
 pub mod x86_64;
 pub use native::*;
 

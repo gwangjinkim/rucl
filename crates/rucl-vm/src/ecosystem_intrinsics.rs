@@ -913,6 +913,7 @@ impl Vm {
             })
         });
 
+        self.rucl_regex_match_p_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("RUCL-REGEX", "MATCH-P", |vm, args| {
             if args.len() < 2 {
                 return Err(vm.make_error(
@@ -3042,9 +3043,152 @@ fn exec_ascii_prog(
     }
 }
 
+fn compile_regex_jit_seq(
+    seq: &[RegexNode],
+    ci: bool,
+    at_regex_end: bool,
+    out: &mut Vec<rucl_jit::regex_arm64::RegexJitOp>,
+) -> bool {
+    use rucl_jit::regex_arm64::RegexJitOp;
+    for (i, node) in seq.iter().enumerate() {
+        let rest_all_end = at_regex_end
+            && seq[i + 1..]
+                .iter()
+                .all(|n| matches!(n, RegexNode::CaptureEnd(_) | RegexNode::EndAnchor));
+        match node {
+            RegexNode::Literal(ch) => {
+                if (*ch as u32) >= 128 {
+                    return false;
+                }
+                let b = *ch as u8;
+                if ci && b.is_ascii_alphabetic() {
+                    let mut m = [0_u64; 2];
+                    mask_set_byte(&mut m, b.to_ascii_lowercase());
+                    mask_set_byte(&mut m, b.to_ascii_uppercase());
+                    out.push(RegexJitOp::Mask(m));
+                } else {
+                    out.push(RegexJitOp::Byte(b));
+                }
+            }
+            RegexNode::Any => {
+                let mut m = [u64::MAX; 2];
+                m[0] &= !(1_u64 << b'\n');
+                out.push(RegexJitOp::Mask(m));
+            }
+            RegexNode::StartAnchor => out.push(RegexJitOp::StartAnchor),
+            RegexNode::EndAnchor => out.push(RegexJitOp::EndAnchor),
+            RegexNode::CaptureStart(c) => {
+                if *c >= 16 {
+                    return false;
+                }
+                out.push(RegexJitOp::CaptureStart(*c as u8));
+            }
+            RegexNode::CaptureEnd(c) => {
+                if *c >= 16 {
+                    return false;
+                }
+                out.push(RegexJitOp::CaptureEnd(*c as u8));
+            }
+            RegexNode::Digit(_)
+            | RegexNode::Space(_)
+            | RegexNode::Word(_)
+            | RegexNode::Class(_) => {
+                let Some((m, false)) = node_ascii_mask(node, ci) else {
+                    return false;
+                };
+                out.push(RegexJitOp::Mask(m));
+            }
+            RegexNode::Seq(inner) => {
+                if !compile_regex_jit_seq(inner, ci, rest_all_end, out) {
+                    return false;
+                }
+            }
+            RegexNode::Repeat {
+                inner,
+                min,
+                max: None,
+                greedy: true,
+            } => {
+                let Some((atom_m, false)) = node_ascii_mask(inner, ci) else {
+                    return false;
+                };
+                let is_disjoint = next_mandatory_ascii_mask(&seq[i + 1..], &[], ci)
+                    .is_some_and(|(next_m, has_non_ascii)| {
+                        !has_non_ascii && masks_disjoint(atom_m, next_m)
+                    })
+                    || rest_all_end;
+                if !is_disjoint || *min > usize::from(u16::MAX) {
+                    return false;
+                }
+                out.push(RegexJitOp::RepeatMaskDisjoint {
+                    mask: atom_m,
+                    min: *min as u16,
+                });
+            }
+            RegexNode::Alt(branches) if branches.len() == 2 => {
+                // Fast deterministic 2-branch literal alternation with disjoint first bytes
+                // (e.g. `(GET|POST)`): no backtracking past the branch is ever needed!
+                let br_lits = |b: &[RegexNode]| -> Option<Vec<char>> {
+                    b.iter()
+                        .map(|n| match n {
+                            RegexNode::Literal(c) if (*c as u32) < 128 => Some(*c),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let (Some(b0), Some(b1)) = (br_lits(&branches[0]), br_lits(&branches[1])) else {
+                    return false;
+                };
+                if b0.is_empty() || b1.is_empty() {
+                    return false;
+                }
+                let first_eq = if ci {
+                    b0[0].eq_ignore_ascii_case(&b1[0])
+                } else {
+                    b0[0] == b1[0]
+                };
+                if first_eq {
+                    return false;
+                }
+                out.push(RegexJitOp::SavePos);
+                let set_fail_idx = out.len();
+                out.push(RegexJitOp::SetFailOp(0));
+                if !compile_regex_jit_seq(&branches[0], ci, false, out) {
+                    return false;
+                }
+                out.push(RegexJitOp::ClearFail);
+                let jump_end_idx = out.len();
+                out.push(RegexJitOp::JumpOp(0));
+                let br1_start = out.len() as u32;
+                out[set_fail_idx] = RegexJitOp::SetFailOp(br1_start);
+                out.push(RegexJitOp::RestorePos);
+                if !compile_regex_jit_seq(&branches[1], ci, false, out) {
+                    return false;
+                }
+                let end_idx = out.len() as u32;
+                out[jump_end_idx] = RegexJitOp::JumpOp(end_idx);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn compile_native_regex(
+    nodes: &[RegexNode],
+    ci: bool,
+) -> Option<std::sync::Arc<rucl_jit::regex_arm64::CompiledRegexJit>> {
+    let mut ops = Vec::with_capacity(nodes.len() * 2);
+    if !compile_regex_jit_seq(nodes, ci, true, &mut ops) {
+        return None;
+    }
+    rucl_jit::regex_arm64::compile_regex_arm64(&ops)
+}
+
 struct CompiledRegex {
     nodes: Vec<RegexNode>,
     ascii_prog: Option<Vec<AsciiOp>>,
+    native_jit: Option<std::sync::Arc<rucl_jit::regex_arm64::CompiledRegexJit>>,
     num_captures: usize,
     case_insensitive: bool,
     anchored_start: bool,
@@ -3135,7 +3279,7 @@ fn node_ascii_mask(node: &RegexNode, ci: bool) -> Option<([u64; 2], bool)> {
             }
         }
         RegexNode::Class(cls) => {
-            Some((if ci { cls.lut_ci } else { cls.lut_cs }, cls.has_non_ascii))
+            Some((if ci { cls.lut_ci } else { cls.lut_cs }, false))
         }
         _ => None,
     }
@@ -3340,9 +3484,11 @@ impl RegexParser {
         let nodes = self.parse_alt(false)?;
         let hints = compute_regex_hints(&nodes, self.case_insensitive);
         let ascii_prog = compile_ascii_prog(&nodes, self.case_insensitive);
+        let native_jit = compile_native_regex(&nodes, self.case_insensitive);
         Ok(CompiledRegex {
             nodes,
             ascii_prog,
+            native_jit,
             num_captures: self.num_captures,
             case_insensitive: self.case_insensitive,
             anchored_start: hints.anchored_start,
@@ -3630,15 +3776,32 @@ impl CompiledRegex {
                         try_pos = pivot + 1;
                         continue;
                     }
-                    captures.fill((None, None));
-                    if let Some(ref prog) = self.ascii_prog {
+                    if let Some(ref jit) = self.native_jit {
+                        let mut raw_caps = [-1_i64; 16 * 2];
+                        let n = captures.len().min(16);
+                        if let Some(m_end) = jit.exec(bytes, s, end, &mut raw_caps[..n * 2]) {
+                            for i in 0..n {
+                                let cs = raw_caps[i * 2];
+                                let ce = raw_caps[i * 2 + 1];
+                                captures[i] = (
+                                    (cs >= 0).then_some(cs as usize),
+                                    (ce >= 0).then_some(ce as usize),
+                                );
+                            }
+                            return Some((s, m_end));
+                        }
+                    } else if let Some(ref prog) = self.ascii_prog {
+                        captures.fill((None, None));
                         if let Some(m_end) = exec_ascii_prog(prog, bytes, s, end, captures) {
                             return Some((s, m_end));
                         }
-                    } else if let Some(m_end) =
-                        self.match_seq(&self.nodes, &[], text, s, end, captures)
-                    {
-                        return Some((s, m_end));
+                    } else {
+                        captures.fill((None, None));
+                        if let Some(m_end) =
+                            self.match_seq(&self.nodes, &[], text, s, end, captures)
+                        {
+                            return Some((s, m_end));
+                        }
                     }
                     try_pos = pivot + 1;
                     continue;
@@ -3662,15 +3825,32 @@ impl CompiledRegex {
                         continue;
                     }
                 }
-                captures.fill((None, None));
-                if let Some(ref prog) = self.ascii_prog {
+                if let Some(ref jit) = self.native_jit {
+                    let mut raw_caps = [-1_i64; 16 * 2];
+                    let n = captures.len().min(16);
+                    if let Some(m_end) = jit.exec(bytes, try_pos, end, &mut raw_caps[..n * 2]) {
+                        for i in 0..n {
+                            let cs = raw_caps[i * 2];
+                            let ce = raw_caps[i * 2 + 1];
+                            captures[i] = (
+                                (cs >= 0).then_some(cs as usize),
+                                (ce >= 0).then_some(ce as usize),
+                            );
+                        }
+                        return Some((try_pos, m_end));
+                    }
+                } else if let Some(ref prog) = self.ascii_prog {
+                    captures.fill((None, None));
                     if let Some(m_end) = exec_ascii_prog(prog, bytes, try_pos, end, captures) {
                         return Some((try_pos, m_end));
                     }
-                } else if let Some(m_end) =
-                    self.match_seq(&self.nodes, &[], text, try_pos, end, captures)
-                {
-                    return Some((try_pos, m_end));
+                } else {
+                    captures.fill((None, None));
+                    if let Some(m_end) =
+                        self.match_seq(&self.nodes, &[], text, try_pos, end, captures)
+                    {
+                        return Some((try_pos, m_end));
+                    }
                 }
                 try_pos += 1;
             }
