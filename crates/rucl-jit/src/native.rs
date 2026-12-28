@@ -2486,7 +2486,7 @@ impl JitRuntimeCtx {
     }
 }
 
-pub(crate) unsafe extern "C" fn jit_host_trampoline(
+unsafe extern "C" fn jit_host_trampoline(
     ctx: *mut JitRuntimeCtx,
     op_kind: u32,
     op_arg: u64,

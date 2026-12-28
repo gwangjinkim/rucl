@@ -67,6 +67,7 @@
 - Lowered core fixnum/bitwise/char/comparison/branch/loop `JitOp`s plus `GetFlatUpval`, `GetGlobal`, `SetGlobal`, inline `vec_descs_ptr` **`Schar`/`Aref`** (with `jit_host_trampoline` fallback), `CallIndirect`, and `HostCall`.
 - Forwarded optional `tier3-cranelift` feature through `crates/rucl-vm/Cargo.toml` and `crates/rucl-cli/Cargo.toml`.
 - Verified `cargo test --offline -p rucl-jit --features tier3-cranelift tier3_cranelift`: **4/4 passed, 0 warnings** (`tier3_cranelift_matches_tier2_sum_loop`, `tier3_cranelift_flat_upval_and_global_with_ctx`, `tier3_cranelift_schar_and_call_indirect_via_host`, `tier3_cranelift_inline_vec_desc_schar_and_aref`).
+- **Status:** **Reverted** (`8d71006`..`fa74fba`) to keep the branch strictly at peak `38a4909` with zero extra `Cargo.lock` bloat, since `tier3-cranelift` did not improve performance over Tier-2 ARM64.
 - **Release head-to-head benchmark (`tier3_cranelift_bench_vs_tier2_schar_scan`, 20K scans of a 94-byte log line):**
   - `tier2_arm64`: **`2.83 ms`**
   - `tier3_cranelift` (`opt_level = "speed"`): **`2.83 ms`** (**`1.00×`**)

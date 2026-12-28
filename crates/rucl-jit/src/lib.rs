@@ -803,8 +803,6 @@ impl PolyglotFfi {
 #[cfg(target_arch = "aarch64")]
 mod arm64;
 pub mod native;
-#[cfg(feature = "tier3-cranelift")]
-pub mod tier3_cranelift;
 pub mod x86_64;
 pub use native::*;
 

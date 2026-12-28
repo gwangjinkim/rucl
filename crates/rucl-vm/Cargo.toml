@@ -10,10 +10,6 @@ rucl-reader = { path = "../rucl-reader" }
 rucl-jit = { path = "../rucl-jit" }
 memchr = "2.8.3"
 
-[features]
-default = []
-tier3-cranelift = ["rucl-jit/tier3-cranelift"]
-
 [lints]
 workspace = true
 
