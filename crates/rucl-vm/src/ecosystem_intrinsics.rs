@@ -2888,9 +2888,36 @@ fn exec_ascii_prog(
     end: usize,
     captures: &mut [(Option<usize>, Option<usize>)],
 ) -> Option<usize> {
+    const INLINE_BT: usize = 16;
     let mut pc: usize = 0;
     let mut pos: usize = start;
-    let mut bt: Vec<BtFrame> = Vec::new();
+    let mut bt_inline = [BtFrame::Pc { pc: 0, pos: 0 }; INLINE_BT];
+    let mut bt_len: usize = 0;
+    let mut bt_spill: Vec<BtFrame> = Vec::new();
+    let push_bt = |frame: BtFrame,
+                   bt_inline: &mut [BtFrame; INLINE_BT],
+                   bt_len: &mut usize,
+                   bt_spill: &mut Vec<BtFrame>| {
+        if *bt_len < INLINE_BT {
+            bt_inline[*bt_len] = frame;
+            *bt_len += 1;
+        } else {
+            bt_spill.push(frame);
+        }
+    };
+    let pop_bt = |bt_inline: &[BtFrame; INLINE_BT],
+                  bt_len: &mut usize,
+                  bt_spill: &mut Vec<BtFrame>|
+     -> Option<BtFrame> {
+        if let Some(f) = bt_spill.pop() {
+            return Some(f);
+        }
+        if *bt_len > 0 {
+            *bt_len -= 1;
+            return Some(bt_inline[*bt_len]);
+        }
+        None
+    };
     loop {
         match ops[pc] {
             AsciiOp::Byte(b) => {
@@ -2925,7 +2952,7 @@ fn exec_ascii_prog(
                 if pos - s >= min {
                     let next_pc = (pc + 1) as u32;
                     for p in (s + min)..pos {
-                        bt.push(BtFrame::Pc { pc: next_pc, pos: p });
+                        push_bt(BtFrame::Pc { pc: next_pc, pos: p }, &mut bt_inline, &mut bt_len, &mut bt_spill);
                     }
                     pc += 1;
                     continue;
@@ -2945,11 +2972,16 @@ fn exec_ascii_prog(
             }
             AsciiOp::CaptureStart(i) => {
                 let slot = &mut captures[i as usize];
-                if !bt.is_empty() {
-                    bt.push(BtFrame::UndoCapStart {
-                        idx: i,
-                        prev: slot.0,
-                    });
+                if bt_len > 0 || !bt_spill.is_empty() {
+                    push_bt(
+                        BtFrame::UndoCapStart {
+                            idx: i,
+                            prev: slot.0,
+                        },
+                        &mut bt_inline,
+                        &mut bt_len,
+                        &mut bt_spill,
+                    );
                 }
                 slot.0 = Some(pos);
                 pc += 1;
@@ -2957,11 +2989,16 @@ fn exec_ascii_prog(
             }
             AsciiOp::CaptureEnd(i) => {
                 let slot = &mut captures[i as usize];
-                if !bt.is_empty() {
-                    bt.push(BtFrame::UndoCapEnd {
-                        idx: i,
-                        prev: slot.1,
-                    });
+                if bt_len > 0 || !bt_spill.is_empty() {
+                    push_bt(
+                        BtFrame::UndoCapEnd {
+                            idx: i,
+                            prev: slot.1,
+                        },
+                        &mut bt_inline,
+                        &mut bt_len,
+                        &mut bt_spill,
+                    );
                 }
                 slot.1 = Some(pos);
                 pc += 1;
@@ -2972,7 +3009,12 @@ fn exec_ascii_prog(
                 continue;
             }
             AsciiOp::Split(a, b) => {
-                bt.push(BtFrame::Pc { pc: b, pos });
+                push_bt(
+                    BtFrame::Pc { pc: b, pos },
+                    &mut bt_inline,
+                    &mut bt_len,
+                    &mut bt_spill,
+                );
                 pc = a as usize;
                 continue;
             }
@@ -2980,7 +3022,7 @@ fn exec_ascii_prog(
         }
         // Backtrack on mismatch.
         loop {
-            match bt.pop()? {
+            match pop_bt(&bt_inline, &mut bt_len, &mut bt_spill)? {
                 BtFrame::Pc {
                     pc: bpc,
                     pos: bpos,
@@ -3233,10 +3275,33 @@ thread_local! {
     static REGEX_CACHE: RefCell<HashMap<String, Rc<CompiledRegex>>> = RefCell::new(HashMap::new());
 }
 
+type RegexMruEntry = Option<(String, Rc<CompiledRegex>)>;
+
+thread_local! {
+    static REGEX_MRU: std::cell::RefCell<[RegexMruEntry; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
 fn compile_cached_regex(pattern: &str) -> Result<Rc<CompiledRegex>, String> {
-    REGEX_CACHE.with(|cell| {
+    if let Some(hit) = REGEX_MRU.with(|mru| {
+        let slots = mru.borrow();
+        if let Some((ref k, ref v)) = slots[0]
+            && k == pattern
+        {
+            return Some(Rc::clone(v));
+        }
+        if let Some((ref k, ref v)) = slots[1]
+            && k == pattern
+        {
+            return Some(Rc::clone(v));
+        }
+        None
+    }) {
+        return Ok(hit);
+    }
+    let compiled: Rc<CompiledRegex> = REGEX_CACHE.with(|cell| {
         if let Some(hit) = cell.borrow().get(pattern) {
-            return Ok(Rc::clone(hit));
+            return Ok::<_, String>(Rc::clone(hit));
         }
         let compiled = Rc::new(RegexParser::new(pattern).parse()?);
         let mut map = cell.borrow_mut();
@@ -3245,7 +3310,13 @@ fn compile_cached_regex(pattern: &str) -> Result<Rc<CompiledRegex>, String> {
         }
         map.insert(pattern.to_string(), Rc::clone(&compiled));
         Ok(compiled)
-    })
+    })?;
+    REGEX_MRU.with(|mru| {
+        let mut slots = mru.borrow_mut();
+        slots[1] = slots[0].take();
+        slots[0] = Some((pattern.to_string(), Rc::clone(&compiled)));
+    });
+    Ok(compiled)
 }
 
 struct RegexParser {

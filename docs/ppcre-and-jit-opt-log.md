@@ -84,8 +84,8 @@
   1. NEON-vectorized **`memchr::memchr`** literal-byte jump for `disjoint_prefix` regexes whose `next_m` matches a single byte (`<atom>+ <literal>`).
   2. Narrowed **`vec_descs`-only post-call refresh** for `RUCL-REGEX:SCAN` (`rucl_regex_scan_builtin_idx` in `bytecode.rs`).
   3. **Flat `AsciiOp` bytecode VM** (`compile_ascii_prog` / `exec_ascii_prog`) replacing recursive AST `match_seq` for ASCII regexes (`Byte`, `Mask`, `RepeatMaskDisjoint`, `RepeatMaskGreedy`, `StartAnchor`, `EndAnchor`, `CaptureStart`/`CaptureEnd`, `Split`/`Jump`).
-- **Result:** `17.11 ms` → `16.60–16.81 ms` (`0b16436`) → **`14.02–14.03 ms`** (**−3.08 ms / −18.1%**, **beats SBCL 2.6.9 `cl-ppcre` `14.12 ms`!**, **2.6× faster** than unmodified `cl-ppcre` on RUCL, exact checksum `4345000`).
-- **Next optional step for `RUCL-REGEX`:** Replace `HashMap` lookup + per-call `build_reg_vecs` allocation with a compiled integer regex handle and reusable capture buffer (likely pushes `RUCL-REGEX` well under `10 ms`).
+  4. **Inline stack `[BtFrame; 16]` backtracking + 2-slot `REGEX_MRU` cache** (eliminating per-match heap `bt` allocations and `HashMap` hashing on alternating patterns).
+- **Result:** `17.11 ms` → `16.60–16.81 ms` (`0b16436`) → `14.02–14.03 ms` (`28ca927`) → **`13.00–13.41 ms`** (**−4.11 ms / −24.0%**, **`1.05×–1.09×` faster than SBCL 2.6.9 `cl-ppcre` `14.12 ms`!**, **2.8× faster** than unmodified `cl-ppcre` on RUCL, exact checksum `4345000`).
 
 ---
 
