@@ -2179,25 +2179,13 @@ fn chunk_mutated_upval_mask(chunks: &[BytecodeChunk], bc_idx: usize) -> (u64, bo
 
 pub(crate) fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usize) {
     let mut mut_locals = std::collections::HashSet::<u16>::new();
-    let mut mut_up_mask = 0_u64;
-    let mut mut_up_any = false;
     for &op in &chunks[bc_idx].code {
-        match op {
-            Op::SetCellLocal(s) => {
-                mut_locals.insert(s);
-            }
-            Op::SetUpval(u) => {
-                if u < 64 {
-                    mut_up_mask |= 1_u64 << u;
-                } else {
-                    mut_up_any = true;
-                }
-            }
-            _ => {}
+        if let Op::SetCellLocal(s) = op {
+            mut_locals.insert(s);
         }
     }
     let protos = chunks[bc_idx].closure_protos.clone();
-    // Propagate child mutations into parent's mutated locals / upvals first.
+    // Propagate child mutations into parent's mutated locals first.
     for proto in &protos {
         let (cmask, cany) = chunk_mutated_upval_mask(chunks, proto.bc_idx as usize);
         if cmask == 0 && !cany {
@@ -2205,20 +2193,8 @@ pub(crate) fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usi
         }
         for (cu, &cap) in proto.captures.iter().enumerate() {
             let child_mut = cany || (cu < 64 && (cmask & (1_u64 << cu)) != 0);
-            if !child_mut {
-                continue;
-            }
-            match cap {
-                CaptureSrc::LocalCell(s) => {
-                    mut_locals.insert(s);
-                }
-                CaptureSrc::OuterUpval(pu) => {
-                    if pu < 64 {
-                        mut_up_mask |= 1_u64 << pu;
-                    } else {
-                        mut_up_any = true;
-                    }
-                }
+            if child_mut && let CaptureSrc::LocalCell(s) = cap {
+                mut_locals.insert(s);
             }
         }
     }
@@ -2231,9 +2207,7 @@ pub(crate) fn compute_flat_upvals_tree(chunks: &mut [BytecodeChunk], bc_idx: usi
             && !proto.captures.is_empty()
             && proto.captures.iter().all(|cap| match *cap {
                 CaptureSrc::LocalCell(s) => !mut_locals.contains(&s),
-                CaptureSrc::OuterUpval(pu) => {
-                    parent_is_flat || (!mut_up_any && pu < 64 && (mut_up_mask & (1_u64 << pu)) == 0)
-                }
+                CaptureSrc::OuterUpval(_) => parent_is_flat,
             });
         // Only mark true if not yet JIT-compiled; never flip a chunk that might have mutable callers.
         if captures_all_immutable && chunks[child_bc].jit_code.is_none() {
