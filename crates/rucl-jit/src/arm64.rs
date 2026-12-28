@@ -9661,9 +9661,17 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
             }
             JitOp::GetUpval(up_idx) => {
-                // Direct indexed load: 4 instructions total, 0 bounds checks, 0 branches, 0 ADD.
-                asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
-                asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+                // Direct indexed load: 4 instructions (2 on back-to-back upval reads!), 0 bounds checks, 0 branches.
+                let prev_is_upval = pc > 0
+                    && !branch_targets[pc]
+                    && matches!(
+                        program.ops[pc - 1],
+                        JitOp::GetUpval(p) if p < 1024
+                    );
+                if !prev_is_upval {
+                    asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                    asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+                }
                 if up_idx < 1024 {
                     asm.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
                 } else {
@@ -9677,8 +9685,13 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
             }
             JitOp::GetFlatUpval(up_idx) => {
-                // Step A1 flat inline immutable capture: 2 instructions, 1 load, 0 indirection.
-                asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr (as *const Value)
+                // Step A1 flat inline immutable capture: 1 load (skips [x28, #192] reload on back-to-back reads!).
+                let prev_is_flat = pc > 0
+                    && !branch_targets[pc]
+                    && matches!(program.ops[pc - 1], JitOp::GetFlatUpval(_));
+                if !prev_is_flat {
+                    asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr (as *const Value)
+                }
                 let rd = asm.dst_reg(d, 14);
                 if up_idx < 1024 {
                     asm.emit(enc::ldr_uimm(rd, 13, up_idx * 8));
