@@ -63,8 +63,10 @@
 ## 3b. Opt-In Tier-3 SSA Compiler (`tier3-cranelift`)
 
 - Added optional `--features tier3-cranelift` dependency in `crates/rucl-jit/Cargo.toml` (using locally cached `cranelift-* 0.110.3`; **zero** impact on default builds, compile time, or `19×–49×` faster cold ASDF compile+load).
-- Implemented `crates/rucl-jit/src/tier3_cranelift.rs` lowering core fixnum/comparison/branch/loop `JitOp`s into Cranelift SSA (`opt_level = "speed"`), with seamless `None` fallback to Tier-2 ARM64 for unsupported ops.
-- Verified `cargo test --offline -p rucl-jit --features tier3-cranelift tier3_cranelift` passes bit-for-bit against Tier-2 ARM64 (`tier3_cranelift_matches_tier2_sum_loop`).
+- Implemented `crates/rucl-jit/src/tier3_cranelift.rs` sharing Tier-2's exact C-ABI entry (`extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64`, `Value::UNBOUND` deopt sentinel) with `compile_tier3_cranelift_with_min_arity` and `call_with_ctx`.
+- Lowered core fixnum/bitwise/char/comparison/branch/loop `JitOp`s plus `GetFlatUpval`, `GetGlobal`, `SetGlobal`, `Schar`, `Aref`, `CallIndirect`, and `HostCall` (using `jit_host_trampoline` fallback where inline paths are not yet emitted).
+- Verified `cargo test --offline -p rucl-jit --features tier3-cranelift tier3_cranelift`: **3/3 passed, 0 warnings** (`tier3_cranelift_matches_tier2_sum_loop`, `tier3_cranelift_flat_upval_and_global_with_ctx`, `tier3_cranelift_schar_and_call_indirect_via_host`).
+- Next step to benchmark Tier-3 on `PPCRE-LOGS-10K`: emit inline `vec_descs_ptr` (`Schar`/`Aref`) and `closure_descs_ptr` (`CallIndirect`) fast paths in `tier3_cranelift.rs`, then wire hot-function promotion (`exec_count >= 500`) in `rucl-vm` behind `--features tier3-cranelift`.
 
 ---
 

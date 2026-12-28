@@ -1,86 +1,132 @@
 //! Opt-in Tier-3 SSA optimizing compiler backed by Cranelift (`--features tier3-cranelift`).
 //!
-//! Designed strictly as a hot-function promotion tier alongside the hand-rolled ARM64 Tier-2 JIT:
-//! - Default builds have zero Cranelift dependency, preserving 19x–49x faster cold ASDF compile+load.
-//! - Any `JitOp` not yet lowered returns `None`, falling back seamlessly to Tier-2 ARM64.
+//! Shares Tier-2's exact C-ABI entry signature:
+//!   `extern "C" fn(args_ptr: *const u64, ctx: *mut JitRuntimeCtx) -> u64`
+//! returning `Value::UNBOUND` on deopt, so Tier-3 functions can be invoked transparently from the
+//! VM with the same `JitRuntimeCtx` and `JitHost` trampoline while keeping default builds 100%
+//! Cranelift-free (preserving 19x–49x faster cold ASDF compile+load).
 
-use crate::native::{JitCmp, JitOp, JitProgram, verify_layout};
+use crate::native::{
+    JitCmp, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx, host_op,
+    jit_host_trampoline, verify_layout,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, StackSlotData, StackSlotKind, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use rucl_core::Value;
+use std::ffi::c_void;
 
-/// Compiled Tier-3 Cranelift machine code for a `JitProgram`.
-///
-/// Owns the underlying `JITModule` so executable memory stays valid for the lifetime of this value.
+const OFF_HOST_FN: i32 = std::mem::offset_of!(JitRuntimeCtx, host_fn) as i32;
+const OFF_SYMBOLS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_len) as i32;
+const OFF_SYMBOLS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_ptr) as i32;
+const OFF_CUR_UPVALS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, cur_upvals_ptr) as i32;
+
+/// Compiled Tier-3 Cranelift machine code sharing Tier-2's `JitCode::entry` C-ABI.
 pub struct Tier3Code {
     _module: JITModule,
-    code_ptr: *const u8,
-    arity: u16,
+    entry: unsafe extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64,
+    min_arity: u16,
+    max_arity: u16,
 }
 
-// SAFETY: Compiled Cranelift code is immutable once finalized and performs no unsynchronized
-// interior mutation of module state.
+// SAFETY: Compiled Cranelift code is immutable once finalized and stateless across invocations.
 unsafe impl Send for Tier3Code {}
 unsafe impl Sync for Tier3Code {}
 
 impl Tier3Code {
-    /// Invoke the compiled function with up to 4 tagged `Value` arguments.
+    /// Execute with an empty `JitRuntimeCtx` (for pure self-contained tests).
     #[must_use]
     pub fn call(&self, args: &[Value]) -> Option<Value> {
-        if args.len() != usize::from(self.arity) {
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        self.call_raw(args, &mut ctx)
+    }
+
+    /// Execute with a live `JitRuntimeCtx` and `JitHost` matching `JitCode::call_with_ctx`.
+    pub fn call_with_ctx(
+        &self,
+        args: &[Value],
+        ctx: &mut JitRuntimeCtx,
+        mut host: &mut dyn JitHost,
+    ) -> JitHostCallResult {
+        if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
+            return JitHostCallResult::Deopt;
+        }
+        let host_fat_ptr: *mut &mut dyn JitHost = &raw mut host;
+        ctx.host_ptr = host_fat_ptr.cast::<c_void>();
+        ctx.host_fn = jit_host_trampoline as *const () as usize;
+        ctx.host_status = 0;
+        let res = self.call_raw(args, ctx);
+        ctx.host_ptr = std::ptr::null_mut();
+        if ctx.host_status != 0 {
+            JitHostCallResult::HostError
+        } else if let Some(val) = res {
+            JitHostCallResult::Value(val)
+        } else {
+            JitHostCallResult::Deopt
+        }
+    }
+
+    #[inline(always)]
+    fn call_raw(&self, args: &[Value], ctx: &mut JitRuntimeCtx) -> Option<Value> {
+        if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return None;
         }
-        let raw = unsafe {
-            match self.arity {
-                0 => {
-                    let f: extern "C" fn() -> u64 = std::mem::transmute(self.code_ptr);
-                    f()
-                }
-                1 => {
-                    let f: extern "C" fn(u64) -> u64 = std::mem::transmute(self.code_ptr);
-                    f(args[0].0)
-                }
-                2 => {
-                    let f: extern "C" fn(u64, u64) -> u64 = std::mem::transmute(self.code_ptr);
-                    f(args[0].0, args[1].0)
-                }
-                3 => {
-                    let f: extern "C" fn(u64, u64, u64) -> u64 = std::mem::transmute(self.code_ptr);
-                    f(args[0].0, args[1].0, args[2].0)
-                }
-                4 => {
-                    let f: extern "C" fn(u64, u64, u64, u64) -> u64 =
-                        std::mem::transmute(self.code_ptr);
-                    f(args[0].0, args[1].0, args[2].0, args[3].0)
-                }
-                _ => return None,
-            }
+        let mut padded = [Value::UNBOUND; 8];
+        let args_ptr = if args.len() == usize::from(self.max_arity) {
+            args.as_ptr()
+        } else {
+            padded[..args.len()].copy_from_slice(args);
+            padded.as_ptr()
         };
-        Some(Value(raw))
+        let raw = unsafe { (self.entry)(args_ptr.cast::<u64>(), ctx) };
+        let val = Value(raw);
+        if val == Value::UNBOUND {
+            None
+        } else {
+            Some(val)
+        }
     }
 }
 
-/// Compile a pure fixnum/control-flow `JitProgram` via Cranelift SSA (`opt_level = "speed"`).
+/// Compile a `JitProgram` via Cranelift SSA (`opt_level = "speed"`).
 ///
-/// Returns `None` if the program contains any opcode not yet lowered by Tier-3 or if target setup
-/// fails.
+/// Supports fixnum/char/logic/control-flow ops plus `GetFlatUpval`, `GetGlobal`, `SetGlobal`,
+/// `Schar`, `Aref`, `CallIndirect`, and `HostCall`. Returns `None` on any unsupported opcode so
+/// callers fall back cleanly to Tier-2 ARM64.
 #[must_use]
 pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
-    if program.arity > 4 || program.ops.is_empty() {
+    compile_tier3_cranelift_with_min_arity(program, program.arity)
+}
+
+/// Compile a `JitProgram` with an explicit `min_arity` via Cranelift SSA.
+#[must_use]
+pub fn compile_tier3_cranelift_with_min_arity(
+    program: &JitProgram,
+    min_arity: u16,
+) -> Option<Tier3Code> {
+    if program.arity > 64 || min_arity > program.arity || program.ops.is_empty() {
         return None;
     }
-    // Pre-check that every reachable opcode is supported before initializing JITModule.
     let layout = verify_layout(program)?;
+    let mut max_host_argc: usize = 2;
     for (pc, &op) in program.ops.iter().enumerate() {
         if layout.depths[pc].is_none() {
             continue;
         }
         if !is_supported_tier3_op(op) {
             return None;
+        }
+        match op {
+            JitOp::HostCall { argc, .. } => {
+                max_host_argc = max_host_argc.max(usize::from(argc));
+            }
+            JitOp::CallIndirect(argc) => {
+                max_host_argc = max_host_argc.max(usize::from(argc) + 1);
+            }
+            _ => {}
         }
     }
 
@@ -95,19 +141,36 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
     let mut module = JITModule::new(builder);
     let mut ctx = module.make_context();
 
-    for _ in 0..program.arity {
-        ctx.func.signature.params.push(AbiParam::new(types::I64));
-    }
+    // Signature: extern "C" fn(args_ptr: *const u64, ctx: *mut JitRuntimeCtx) -> u64
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
 
+    // Signature for `jit_host_trampoline(ctx, op_kind, op_arg, args_ptr, argc, out_val) -> u32`.
+    let mut host_sig = module.make_signature();
+    host_sig.params.push(AbiParam::new(types::I64)); // ctx
+    host_sig.params.push(AbiParam::new(types::I32)); // op_kind
+    host_sig.params.push(AbiParam::new(types::I64)); // op_arg
+    host_sig.params.push(AbiParam::new(types::I64)); // args_ptr
+    host_sig.params.push(AbiParam::new(types::I32)); // argc
+    host_sig.params.push(AbiParam::new(types::I64)); // out_val
+    host_sig.returns.push(AbiParam::new(types::I32));
+
     let func_id = module
-        .declare_function("rucl_tier3_fn", Linkage::Export, &ctx.func.signature)
+        .declare_function("rucl_tier3_entry", Linkage::Export, &ctx.func.signature)
         .ok()?;
 
     let mut fbx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbx);
+    let host_sig_ref = fb.import_signature(host_sig);
 
-    // One Cranelift Variable per stack/local slot so SSA construction handles loops & merges.
+    let args_slot = fb.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (max_host_argc * 8) as u32,
+        3,
+    ));
+    let out_slot = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+
     let num_slots = usize::from(layout.max_slots);
     let mut vars = Vec::with_capacity(num_slots);
     for s in 0..num_slots {
@@ -116,7 +179,6 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
         vars.push(v);
     }
 
-    // Collect basic-block leader PCs: pc 0 and every branch target (plus fallthrough after jumps).
     let n = program.ops.len();
     let mut is_leader = vec![false; n];
     is_leader[0] = true;
@@ -145,20 +207,63 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
         }
     }
 
+    let deopt_block = fb.create_block();
     let entry = blocks[0]?;
     fb.append_block_params_for_function_params(entry);
     fb.switch_to_block(entry);
 
+    let args_ptr = fb.block_params(entry)[0];
+    let rt_ctx = fb.block_params(entry)[1];
     let nil_val = fb.ins().iconst(types::I64, Value::NIL.0 as i64);
     let true_val = fb.ins().iconst(types::I64, Value::T.0 as i64);
+    let unbound_val = fb.ins().iconst(types::I64, Value::UNBOUND.0 as i64);
+
     for (i, &var) in vars.iter().enumerate() {
         let init = if i < usize::from(program.arity) {
-            fb.block_params(entry)[i]
+            fb.ins()
+                .load(types::I64, MemFlags::trusted(), args_ptr, (i * 8) as i32)
         } else {
             nil_val
         };
         fb.def_var(var, init);
     }
+
+    let emit_host_call = |fb: &mut FunctionBuilder<'_>,
+                          vars: &[Variable],
+                          op_kind: u32,
+                          op_arg: u64,
+                          arg_base: usize,
+                          argc: usize,
+                          deopt_blk: cranelift_codegen::ir::Block,
+                          cont_blk: cranelift_codegen::ir::Block|
+     -> cranelift_codegen::ir::Value {
+        for a in 0..argc {
+            let av = fb.use_var(vars[arg_base + a]);
+            fb.ins().stack_store(av, args_slot, (a * 8) as i32);
+        }
+        let host_fn = fb
+            .ins()
+            .load(types::I64, MemFlags::trusted(), rt_ctx, OFF_HOST_FN);
+        let zero64 = fb.ins().iconst(types::I64, 0);
+        let has_host = fb.ins().icmp(IntCC::NotEqual, host_fn, zero64);
+        let call_blk = fb.create_block();
+        fb.ins().brif(has_host, call_blk, &[], deopt_blk, &[]);
+        fb.switch_to_block(call_blk);
+        let k = fb.ins().iconst(types::I32, op_kind as i64);
+        let oa = fb.ins().iconst(types::I64, op_arg as i64);
+        let ap = fb.ins().stack_addr(types::I64, args_slot, 0);
+        let ac = fb.ins().iconst(types::I32, argc as i64);
+        let op_ptr = fb.ins().stack_addr(types::I64, out_slot, 0);
+        let rc = fb
+            .ins()
+            .call_indirect(host_sig_ref, host_fn, &[rt_ctx, k, oa, ap, ac, op_ptr]);
+        let status = fb.inst_results(rc)[0];
+        let zero32 = fb.ins().iconst(types::I32, 0);
+        let ok = fb.ins().icmp(IntCC::Equal, status, zero32);
+        fb.ins().brif(ok, cont_blk, &[], deopt_blk, &[]);
+        fb.switch_to_block(cont_blk);
+        fb.ins().stack_load(types::I64, out_slot, 0)
+    };
 
     let mut cur_terminated = false;
     for (pc, &op) in program.ops.iter().enumerate() {
@@ -189,18 +294,124 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
                 let v = fb.use_var(vars[d - 1]);
                 fb.def_var(vars[d], v);
             }
-            JitOp::Pop => {}
+            JitOp::Pop | JitOp::ClearMV => {}
+            JitOp::TrimLocals(keep) => {
+                let top = fb.use_var(vars[d - 1]);
+                fb.def_var(vars[usize::from(keep)], top);
+            }
             JitOp::GetLocal(s) => {
                 let v = fb.use_var(vars[usize::from(s)]);
                 fb.def_var(vars[d], v);
             }
-            JitOp::SetLocal(s) => {
+            JitOp::SetLocal(s) | JitOp::PopSetLocal(s) => {
                 let v = fb.use_var(vars[d - 1]);
                 fb.def_var(vars[usize::from(s)], v);
             }
-            JitOp::PopSetLocal(s) => {
-                let v = fb.use_var(vars[d - 1]);
-                fb.def_var(vars[usize::from(s)], v);
+            JitOp::GetFlatUpval(up_idx) => {
+                let up_ptr =
+                    fb.ins()
+                        .load(types::I64, MemFlags::trusted(), rt_ctx, OFF_CUR_UPVALS_PTR);
+                let val = fb.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    up_ptr,
+                    i32::from(up_idx) * 8,
+                );
+                fb.def_var(vars[d], val);
+            }
+            JitOp::GetGlobal(sym_raw) => {
+                let sym_len =
+                    fb.ins()
+                        .load(types::I32, MemFlags::trusted(), rt_ctx, OFF_SYMBOLS_LEN);
+                let sym_id = fb.ins().iconst(types::I32, i64::from(sym_raw));
+                let in_bounds = fb.ins().icmp(IntCC::UnsignedLessThan, sym_id, sym_len);
+                let load_blk = fb.create_block();
+                let cont_blk = fb.create_block();
+                fb.ins().brif(in_bounds, load_blk, &[], deopt_block, &[]);
+                fb.switch_to_block(load_blk);
+                let syms_ptr =
+                    fb.ins()
+                        .load(types::I64, MemFlags::trusted(), rt_ctx, OFF_SYMBOLS_PTR);
+                let val = fb.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    syms_ptr,
+                    (u64::from(sym_raw) * 64) as i32,
+                );
+                let is_bound = fb.ins().icmp(IntCC::NotEqual, val, unbound_val);
+                fb.ins().brif(is_bound, cont_blk, &[], deopt_block, &[]);
+                fb.switch_to_block(cont_blk);
+                fb.def_var(vars[d], val);
+            }
+            JitOp::SetGlobal(sym_raw) => {
+                let val = fb.use_var(vars[d - 1]);
+                let syms_ptr =
+                    fb.ins()
+                        .load(types::I64, MemFlags::trusted(), rt_ctx, OFF_SYMBOLS_PTR);
+                fb.ins().store(
+                    MemFlags::trusted(),
+                    val,
+                    syms_ptr,
+                    (u64::from(sym_raw) * 64) as i32,
+                );
+            }
+            JitOp::Schar | JitOp::Aref => {
+                let kind = if op == JitOp::Schar {
+                    host_op::FALLBACK_SCHAR
+                } else {
+                    host_op::AREF
+                };
+                let cont_blk = fb.create_block();
+                let res = emit_host_call(
+                    &mut fb,
+                    &vars,
+                    kind,
+                    0,
+                    d - 2,
+                    2,
+                    deopt_block,
+                    cont_blk,
+                );
+                fb.def_var(vars[d - 2], res);
+            }
+            JitOp::CallIndirect(argc) => {
+                let au = usize::from(argc);
+                let fn_slot = d - 1 - au;
+                let cont_blk = fb.create_block();
+                let res = emit_host_call(
+                    &mut fb,
+                    &vars,
+                    host_op::CALL_INDIRECT,
+                    0,
+                    fn_slot,
+                    au + 1,
+                    deopt_block,
+                    cont_blk,
+                );
+                fb.def_var(vars[fn_slot], res);
+            }
+            JitOp::HostCall {
+                kind,
+                argc,
+                pushes,
+                arg,
+            } => {
+                let au = usize::from(argc);
+                let arg_base = d - au;
+                let cont_blk = fb.create_block();
+                let res = emit_host_call(
+                    &mut fb,
+                    &vars,
+                    u32::from(kind),
+                    arg,
+                    arg_base,
+                    au,
+                    deopt_block,
+                    cont_blk,
+                );
+                if pushes != 0 {
+                    fb.def_var(vars[arg_base], res);
+                }
             }
             JitOp::Add2 => {
                 let a = fb.use_var(vars[d - 2]);
@@ -222,6 +433,65 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
                 let prod = fb.ins().imul(ua, ub);
                 let r = fb.ins().ishl_imm(prod, 3);
                 fb.def_var(vars[d - 2], r);
+            }
+            JitOp::Logand2 => {
+                let a = fb.use_var(vars[d - 2]);
+                let b = fb.use_var(vars[d - 1]);
+                let r = fb.ins().band(a, b);
+                fb.def_var(vars[d - 2], r);
+            }
+            JitOp::Logior2 => {
+                let a = fb.use_var(vars[d - 2]);
+                let b = fb.use_var(vars[d - 1]);
+                let r = fb.ins().bor(a, b);
+                fb.def_var(vars[d - 2], r);
+            }
+            JitOp::Logxor2 => {
+                let a = fb.use_var(vars[d - 2]);
+                let b = fb.use_var(vars[d - 1]);
+                let r = fb.ins().bxor(a, b);
+                fb.def_var(vars[d - 2], r);
+            }
+            JitOp::CharCode => {
+                let a = fb.use_var(vars[d - 1]);
+                let code = fb.ins().ushr_imm(a, 8);
+                let r = fb.ins().ishl_imm(code, 3);
+                fb.def_var(vars[d - 1], r);
+            }
+            JitOp::CodeChar => {
+                let a = fb.use_var(vars[d - 1]);
+                let code = fb.ins().ushr_imm(a, 3);
+                let shifted = fb.ins().ishl_imm(code, 8);
+                let r = fb.ins().iadd_imm(shifted, 0x03);
+                fb.def_var(vars[d - 1], r);
+            }
+            JitOp::CharEq2 => {
+                let a = fb.use_var(vars[d - 2]);
+                let b = fb.use_var(vars[d - 1]);
+                let cmp = fb.ins().icmp(IntCC::Equal, a, b);
+                let r = fb.ins().select(cmp, true_val, nil_val);
+                fb.def_var(vars[d - 2], r);
+            }
+            JitOp::Zerop => {
+                let a = fb.use_var(vars[d - 1]);
+                let zero = fb.ins().iconst(types::I64, 0);
+                let cmp = fb.ins().icmp(IntCC::Equal, a, zero);
+                let r = fb.ins().select(cmp, true_val, nil_val);
+                fb.def_var(vars[d - 1], r);
+            }
+            JitOp::Minusp => {
+                let a = fb.use_var(vars[d - 1]);
+                let zero = fb.ins().iconst(types::I64, 0);
+                let cmp = fb.ins().icmp(IntCC::SignedLessThan, a, zero);
+                let r = fb.ins().select(cmp, true_val, nil_val);
+                fb.def_var(vars[d - 1], r);
+            }
+            JitOp::Plusp => {
+                let a = fb.use_var(vars[d - 1]);
+                let zero = fb.ins().iconst(types::I64, 0);
+                let cmp = fb.ins().icmp(IntCC::SignedGreaterThan, a, zero);
+                let r = fb.ins().select(cmp, true_val, nil_val);
+                fb.def_var(vars[d - 1], r);
             }
             JitOp::AddLocalConst { slot, imm } => {
                 let a = fb.use_var(vars[usize::from(slot)]);
@@ -364,6 +634,9 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
         }
     }
 
+    fb.switch_to_block(deopt_block);
+    fb.ins().return_(&[unbound_val]);
+
     fb.seal_all_blocks();
     fb.finalize();
 
@@ -371,10 +644,13 @@ pub fn compile_tier3_cranelift(program: &JitProgram) -> Option<Tier3Code> {
     module.clear_context(&mut ctx);
     module.finalize_definitions().ok()?;
     let code_ptr = module.get_finalized_function(func_id);
+    let entry: unsafe extern "C" fn(*const u64, *mut JitRuntimeCtx) -> u64 =
+        unsafe { std::mem::transmute(code_ptr) };
     Some(Tier3Code {
         _module: module,
-        code_ptr,
-        arity: program.arity,
+        entry,
+        min_arity,
+        max_arity: program.arity,
     })
 }
 
@@ -386,12 +662,30 @@ const fn is_supported_tier3_op(op: JitOp) -> bool {
             | JitOp::True
             | JitOp::Dup
             | JitOp::Pop
+            | JitOp::ClearMV
+            | JitOp::TrimLocals(_)
             | JitOp::GetLocal(_)
             | JitOp::SetLocal(_)
             | JitOp::PopSetLocal(_)
+            | JitOp::GetFlatUpval(_)
+            | JitOp::GetGlobal(_)
+            | JitOp::SetGlobal(_)
+            | JitOp::Schar
+            | JitOp::Aref
+            | JitOp::CallIndirect(_)
+            | JitOp::HostCall { .. }
             | JitOp::Add2
             | JitOp::Sub2
             | JitOp::Mul2
+            | JitOp::Logand2
+            | JitOp::Logior2
+            | JitOp::Logxor2
+            | JitOp::CharCode
+            | JitOp::CodeChar
+            | JitOp::CharEq2
+            | JitOp::Zerop
+            | JitOp::Minusp
+            | JitOp::Plusp
             | JitOp::AddLocalConst { .. }
             | JitOp::SubLocalConst { .. }
             | JitOp::AddLocalLocal { .. }
@@ -418,13 +712,11 @@ mod tests {
 
     #[test]
     fn tier3_cranelift_matches_tier2_sum_loop() {
-        // (defun sum-to (n) (let ((i 0) (acc 0)) (loop while (<= i n) do (incf acc i) (incf i)) acc))
         let prog = JitProgram {
             arity: 1,
             ops: vec![
                 JitOp::Const(Value::from_fixnum(0)), // slot 1: i = 0
                 JitOp::Const(Value::from_fixnum(0)), // slot 2: acc = 0
-                // pc 2: header
                 JitOp::JumpIfNotCmpLocal {
                     cmp: JitCmp::Le,
                     lhs: 1,
@@ -437,7 +729,6 @@ mod tests {
                     imm: Value::from_fixnum(1),
                 },
                 JitOp::Jump(2),
-                // pc 6: exit
                 JitOp::GetLocal(2),
                 JitOp::Return,
             ],
@@ -450,6 +741,83 @@ mod tests {
             let r3 = t3.call(&[arg]).unwrap();
             assert_eq!(r2, r3, "mismatch for n={n}");
             assert_eq!(r3.as_fixnum(), Some(n * (n + 1) / 2));
+        }
+    }
+
+    #[test]
+    fn tier3_cranelift_flat_upval_and_global_with_ctx() {
+        let mut sym_tab = rucl_core::SymbolTable::new();
+        let sym_val = sym_tab.intern("TIER3-TEST-SYM");
+        let sym_raw = sym_val.as_symbol_raw().unwrap();
+        let sym = rucl_core::SymbolId(sym_raw);
+        sym_tab.get_mut(sym).value = Value::from_fixnum(30);
+        let prog = JitProgram {
+            arity: 1,
+            ops: vec![
+                JitOp::GetFlatUpval(0),
+                JitOp::GetGlobal(sym_raw),
+                JitOp::Add2,
+                JitOp::Add2,
+                JitOp::Return,
+            ],
+        };
+        let t3 = compile_tier3_cranelift(&prog).expect("tier-3 cranelift");
+        let upvals = [Value::from_fixnum(10), Value::from_fixnum(99)];
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        ctx.cur_upvals_ptr = upvals.as_ptr().cast::<u32>();
+        ctx.cur_upvals_len = upvals.len() as u32;
+        ctx.set_symbols(sym_tab.entries_slice_mut());
+
+        let r = t3.call_raw(&[Value::from_fixnum(2)], &mut ctx).unwrap();
+        assert_eq!(r.as_fixnum(), Some(42));
+    }
+
+    #[test]
+    fn tier3_cranelift_schar_and_call_indirect_via_host() {
+        struct MockHost;
+        impl JitHost for MockHost {
+            fn host_call(
+                &mut self,
+                _ctx: &mut JitRuntimeCtx,
+                op_kind: u32,
+                _op_arg: u64,
+                args: &[Value],
+            ) -> Option<Value> {
+                match op_kind {
+                    host_op::FALLBACK_SCHAR => {
+                        let idx = args[1].as_fixnum()? as usize;
+                        Some(Value::from_char((b'a' + idx as u8) as char))
+                    }
+                    host_op::CALL_INDIRECT => {
+                        // Pretend the callee returns `arg0 + 1`.
+                        Some(Value::from_fixnum(args[1].as_fixnum()? + 1))
+                    }
+                    _ => None,
+                }
+            }
+        }
+        let prog = JitProgram {
+            arity: 2,
+            ops: vec![
+                JitOp::GetLocal(0),
+                JitOp::GetLocal(0),
+                JitOp::GetLocal(1),
+                JitOp::Schar,
+                JitOp::CharCode,
+                JitOp::CallIndirect(1), // calls slot 0 (mock) with char-code
+                JitOp::Return,
+            ],
+        };
+        let t3 = compile_tier3_cranelift(&prog).expect("tier-3 cranelift");
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        let mut host = MockHost;
+        match t3.call_with_ctx(
+            &[Value::NIL, Value::from_fixnum(2)],
+            &mut ctx,
+            &mut host,
+        ) {
+            JitHostCallResult::Value(v) => assert_eq!(v.as_fixnum(), Some(i64::from(b'c') + 1)),
+            other => panic!("unexpected result: {other:?}"),
         }
     }
 }
