@@ -1384,11 +1384,63 @@ struct DataflowResult {
     preheader_fixnum_guards: Vec<u64>,
 }
 
+/// Infer entry-guarded fixnum parameters from direct vector/string indexing ops
+/// (`Schar`, `Aref`, `Subseq`). Non-fixnum calls deopt seamlessly to Tier-1.
+fn infer_fixnum_index_params(program: &JitProgram, min_arity: u16) -> u64 {
+    let limit = min_arity.min(64);
+    if limit == 0 {
+        return 0;
+    }
+    let mut mask = 0_u64;
+    let mut modified = 0_u64;
+    let ops = &program.ops;
+    for (pc, &op) in ops.iter().enumerate() {
+        match op {
+            JitOp::SetLocal(s)
+            | JitOp::PopSetLocal(s)
+            | JitOp::AddConstAssignLocal { dst: s, .. }
+            | JitOp::SubConstAssignLocal { dst: s, .. }
+            | JitOp::AddAssignLocal { dst: s, .. }
+                if s < limit =>
+            {
+                modified |= 1_u64 << s;
+            }
+            JitOp::Schar | JitOp::Aref | JitOp::Subseq { has_end: false } if pc > 0 => {
+                if let JitOp::GetLocal(s) = ops[pc - 1]
+                    && s < limit
+                    && (modified & (1_u64 << s)) == 0
+                {
+                    mask |= 1_u64 << s;
+                }
+            }
+            JitOp::Subseq { has_end: true } if pc >= 2 => {
+                if let JitOp::GetLocal(s) = ops[pc - 1]
+                    && s < limit
+                    && (modified & (1_u64 << s)) == 0
+                {
+                    mask |= 1_u64 << s;
+                }
+                if let JitOp::GetLocal(s) = ops[pc - 2]
+                    && s < limit
+                    && (modified & (1_u64 << s)) == 0
+                {
+                    mask |= 1_u64 << s;
+                }
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
 fn analyze_dataflow(
     program: &JitProgram,
     depths: &[Option<u16>],
     declared_fixnum_params: u64,
+    min_arity: u16,
 ) -> DataflowResult {
+    let declared_fixnum_params =
+        declared_fixnum_params | infer_fixnum_index_params(program, min_arity);
     let len = program.ops.len();
     let mut branch_targets = vec![false; len];
     for (src, &op) in program.ops.iter().enumerate() {
@@ -1761,7 +1813,7 @@ pub fn verify_layout_with_declared(
     if max_slots > 450 {
         return None;
     }
-    let df = analyze_dataflow(program, &depths, declared_fixnum_params);
+    let df = analyze_dataflow(program, &depths, declared_fixnum_params, min_arity);
     Some(VerifiedLayout {
         depths,
         max_slots,
