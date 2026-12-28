@@ -2006,6 +2006,45 @@ pub fn sync_jit_inst_descs(
     }
 }
 
+/// Pre-allocated small general vector slot (`SpecializedVector::General(vec![NIL; len])`)
+/// for zero-`host_call` inline ARM64 `MAKE-ARRAY`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct JitVecPoolSlot {
+    pub data_ptr: *mut u8,
+    pub vec_idx: u32,
+    pub pad: u32,
+}
+
+impl Default for JitVecPoolSlot {
+    fn default() -> Self {
+        Self {
+            data_ptr: std::ptr::null_mut(),
+            vec_idx: 0,
+            pad: 0,
+        }
+    }
+}
+
+/// Exact-length bucket header for the 16-bucket (`len = 0..=15`) inline ARM64 `MAKE-ARRAY` pool.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct JitVecPoolBucket {
+    pub ptr: *const JitVecPoolSlot,
+    pub len: u32,
+    pub pad: u32,
+}
+
+impl Default for JitVecPoolBucket {
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            len: 0,
+            pad: 0,
+        }
+    }
+}
+
 #[repr(C)]
 pub struct JitRuntimeCtx {
     pub nursery_ptr: *mut Cons,
@@ -2060,6 +2099,9 @@ pub struct JitRuntimeCtx {
     pub closure_descs_ptr: *const JitClosureDesc,
     pub closure_descs_len: u32,
     pub closure_descs_pad: u32,
+    pub vec_pool_buckets_ptr: *mut JitVecPoolBucket,
+    pub vec_pool_buckets_len: u32,
+    pub vec_pool_buckets_pad: u32,
 }
 
 /// Flat 32-byte per-closure direct-call descriptor inspired by SBCL's `(LDR LR, [LEXENV, #-3]; BLR LR)`.
@@ -2267,6 +2309,9 @@ impl JitRuntimeCtx {
             closure_descs_ptr: std::ptr::null(),
             closure_descs_len: 0,
             closure_descs_pad: 0,
+            vec_pool_buckets_ptr: std::ptr::null_mut(),
+            vec_pool_buckets_len: 0,
+            vec_pool_buckets_pad: 0,
         }
     }
 
@@ -2334,6 +2379,13 @@ impl JitRuntimeCtx {
     pub fn set_closure_descs(&mut self, descs: &[JitClosureDesc]) {
         self.closure_descs_len = descs.len().min(u32::MAX as usize) as u32;
         self.closure_descs_ptr = descs.as_ptr();
+    }
+
+    /// Expose 16 exact-length buckets for zero-`host_call` ARM64 `MAKE-ARRAY`.
+    #[inline]
+    pub fn set_vec_pool_buckets(&mut self, buckets: &mut [JitVecPoolBucket; 16]) {
+        self.vec_pool_buckets_len = 16;
+        self.vec_pool_buckets_ptr = buckets.as_mut_ptr();
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).
@@ -2769,6 +2821,8 @@ pub struct FastBuiltinIds {
     pub simple_string_p_id: u32,
     pub equalp_id: u32,
     pub parse_integer_id: u32,
+    pub make_array_id: u32,
+    pub kw_init_elem_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -2800,6 +2854,8 @@ impl Default for FastBuiltinIds {
             simple_string_p_id: u32::MAX,
             equalp_id: u32::MAX,
             parse_integer_id: u32::MAX,
+            make_array_id: u32::MAX,
+            kw_init_elem_id: u32::MAX,
         }
     }
 }

@@ -1182,6 +1182,10 @@ impl Vm {
         }
         self.finalizers = surviving_finalizers;
 
+        for i in 0..16 {
+            self.jit_vec_pools[i].clear();
+            self.jit_vec_pool_buckets[i] = rucl_jit::JitVecPoolBucket::default();
+        }
         let stats = self.heap.sweep_unmarked(&marks);
         self.source_table
             .cons_spans

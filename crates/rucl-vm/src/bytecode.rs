@@ -10649,6 +10649,52 @@ impl JitHost for Vm {
                     ctx.set_vec_descs(&self.jit_vec_descs);
                     ctx.set_vec_fps(&self.jit_vec_fps);
                 }
+                // Refill exact-length bucket (0..16) with a small batch of 8 slots on miss.
+                if (0..16).contains(&n) && args.len() == 3 {
+                    let b = n as usize;
+                    let live_len = self.jit_vec_pool_buckets[b].len as usize;
+                    if live_len < self.jit_vec_pools[b].len() {
+                        self.jit_vec_pools[b].truncate(live_len);
+                    }
+                    if self.jit_vec_pools[b].is_empty() {
+                        self.jit_vec_pools[b].reserve(8);
+                        for _ in 0..8 {
+                            let pv = self.heap.alloc_vector_filled(b, Value::NIL);
+                            if let Some((_, pidx)) = pv.as_vector() {
+                                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                                let desc = rucl_jit::JitVecDesc::from_sv(&mut items[pidx as usize]);
+                                if self.jit_vec_descs.len() == pidx as usize
+                                    && self.jit_vec_fps.len() == pidx as usize
+                                    && dirty.is_empty()
+                                {
+                                    self.jit_vec_fps.push(-1);
+                                    self.jit_vec_descs.push(desc);
+                                } else {
+                                    sync_jit_vec_descs(
+                                        &mut self.jit_vec_descs,
+                                        &mut self.jit_vec_fps,
+                                        items,
+                                        dirty,
+                                        &self.heap.vector_meta,
+                                    );
+                                }
+                                self.jit_vec_pools[b].push(rucl_jit::JitVecPoolSlot {
+                                    data_ptr: desc.ptr,
+                                    vec_idx: pidx,
+                                    pad: 0,
+                                });
+                            }
+                        }
+                        self.jit_vec_pool_buckets[b] = rucl_jit::JitVecPoolBucket {
+                            ptr: self.jit_vec_pools[b].as_ptr(),
+                            len: self.jit_vec_pools[b].len() as u32,
+                            pad: 0,
+                        };
+                        ctx.set_vec_descs(&self.jit_vec_descs);
+                        ctx.set_vec_fps(&self.jit_vec_fps);
+                        ctx.set_vec_pool_buckets(&mut self.jit_vec_pool_buckets);
+                    }
+                }
                 ctx.mv_active = 0;
                 return Some(val);
             }
@@ -10948,6 +10994,7 @@ impl Vm {
         }
         ctx.set_vec_descs(&self.jit_vec_descs);
         ctx.set_vec_fps(&self.jit_vec_fps);
+        ctx.set_vec_pool_buckets(&mut self.jit_vec_pool_buckets);
         if self.jit_inst_descs.len() != self.heap.instances.len()
             || !self.heap.instance_dirty.is_empty()
         {
@@ -15186,6 +15233,8 @@ impl crate::Vm {
             simple_string_p_id: cl_builtin_idx("SIMPLE-STRING-P"),
             equalp_id: cl_builtin_idx("EQUALP"),
             parse_integer_id: cl_builtin_idx("PARSE-INTEGER"),
+            make_array_id: self.make_array_builtin_idx,
+            kw_init_elem_id: self.make_array_syms[0],
         };
         let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
             &JitProgram {

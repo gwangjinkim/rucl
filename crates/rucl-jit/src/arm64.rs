@@ -29,6 +29,10 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, mv_val3) == 304);
     assert!(std::mem::offset_of!(JitRuntimeCtx, closure_descs_ptr) == 312);
     assert!(std::mem::offset_of!(JitRuntimeCtx, closure_descs_len) == 320);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_pool_buckets_ptr) == 328);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, vec_pool_buckets_len) == 336);
+    assert!(std::mem::size_of::<crate::native::JitVecPoolSlot>() == 16);
+    assert!(std::mem::size_of::<crate::native::JitVecPoolBucket>() == 16);
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_descs_len) == 240);
     assert!(std::mem::size_of::<crate::native::JitHtDesc>() == 32);
     assert!(std::mem::size_of::<crate::native::JitClosureDesc>() == 32);
@@ -9341,6 +9345,76 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::cmp_imm12(rd, Value::UNBOUND.0 as u16));
                     asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                     asm.store_slot(arg_base, rd);
+                } else if u32::from(kind) == host_op::CALL_BUILTIN
+                    && argc == 3
+                    && pushes == 1
+                    && builtins.make_array_id != u32::MAX
+                    && arg == u64::from(builtins.make_array_id)
+                    && builtins.kw_init_elem_id != u32::MAX
+                {
+                    // Multi-bucket exact-length inline ARM64 `(make-array n :initial-element fill)`
+                    // for `0 <= n < 16`: zero `host_call` on hit, no alternating-length thrashing.
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::CALL_BUILTIN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: Some((arg_base, 3)),
+                        dst_slot: Some(arg_base),
+                        branch_after: None,
+                        return_pc: next_pc,
+                    });
+                    let r_n = asm.load_slot(arg_base, 9);
+                    asm.guard_fixnum1(r_n, BranchTarget::Cold(fb_id));
+                    asm.emit(enc::asr_imm(9, r_n, 3)); // untagged n
+                    asm.emit(enc::cmp_imm12(9, 16));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                    let r_kw = asm.load_slot(arg_base + 1, 10);
+                    asm.emit_mov_imm64(11, Value::from_symbol_raw(builtins.kw_init_elem_id).0);
+                    asm.emit(enc::cmp_reg(r_kw, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+
+                    asm.emit(enc::ldr_w_uimm(11, 28, 336)); // vec_pool_buckets_len
+                    asm.emit(enc::cmp_w_reg(9, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::ldr_uimm(12, 28, 328)); // vec_pool_buckets_ptr
+                    asm.emit(enc::add_lsl(12, 12, 9, 4)); // &buckets[n] (16 bytes each)
+                    asm.emit(enc::ldr_w_uimm(11, 12, 8)); // bucket.len
+                    asm.emit(enc::cmp_w_imm12(11, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::sub_w_imm12(11, 11, 1));
+                    asm.emit(enc::ldr_uimm(13, 12, 0)); // bucket.ptr
+                    asm.emit(enc::add_lsl(13, 13, 11, 4)); // &slots[len - 1] (16 bytes each)
+                    asm.emit(enc::ldr_uimm(14, 13, 0)); // data_ptr
+                    asm.emit(enc::ldr_w_uimm(15, 13, 8)); // vec_idx
+                    asm.emit(enc::str_w_uimm(11, 12, 8)); // bucket.len -= 1
+
+                    // Slots are pre-filled with Value::NIL; only loop when fill != NIL.
+                    let r_fill = asm.load_slot(arg_base + 2, 10);
+                    asm.emit(enc::cmp_imm12(r_fill, Value::NIL.0 as u16));
+                    let br_fill_done = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::cmp_w_imm12(9, 0));
+                    let br_fill_zero = asm.here();
+                    asm.emit(0);
+                    let lbl_fill = asm.here();
+                    asm.emit(enc::str_uimm(r_fill, 14, 0));
+                    asm.emit(enc::add_x_imm12(14, 14, 8));
+                    asm.emit(enc::sub_w_imm12(9, 9, 1));
+                    asm.emit(enc::cmp_w_imm12(9, 0));
+                    asm.emit(enc::b_cond_off(Cond::Ne, (lbl_fill as i32) - (asm.here() as i32)));
+                    let lbl_fill_done = asm.here();
+                    asm.code[br_fill_done] =
+                        enc::b_cond_off(Cond::Eq, (lbl_fill_done - br_fill_done) as i32);
+                    asm.code[br_fill_zero] =
+                        enc::b_cond_off(Cond::Eq, (lbl_fill_done - br_fill_zero) as i32);
+
+                    // Assemble Value::from_vector(0, vec_idx) = (vec_idx << 32) | 4.
+                    asm.emit(enc::lsl_imm(15, 15, 32));
+                    asm.emit(enc::movz(14, Value::from_vector(0, 0).0 as u16, 0));
+                    asm.emit(enc::orr_reg(15, 15, 14));
+                    asm.store_slot(arg_base, 15);
+                    asm.clear_mv_if_needed();
                 } else if u32::from(kind) == host_op::CALL_BUILTIN
                     && argc == 1
                     && pushes == 1
