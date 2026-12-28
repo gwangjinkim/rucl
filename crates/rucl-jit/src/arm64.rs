@@ -8836,7 +8836,21 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
                 }
                 let next_pc_usize = next_pc as usize;
-                let is_tail_closure_call = argc <= 8
+                let caller_is_closure = program.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        JitOp::GetUpval(_)
+                            | JitOp::GetFlatUpval(_)
+                            | JitOp::SetUpval(_)
+                            | JitOp::AddConstUpval { .. }
+                    )
+                });
+                let is_tail_closure_call = caller_is_closure
+                    && argc <= 8
+                    && next_pc_usize < program.ops.len()
+                    && matches!(program.ops[next_pc_usize], JitOp::Return)
+                    && !branch_targets[next_pc_usize];
+                let is_tail_kind2_call = argc <= 8
                     && next_pc_usize < program.ops.len()
                     && matches!(program.ops[next_pc_usize], JitOp::Return)
                     && !branch_targets[next_pc_usize];
@@ -8941,7 +8955,7 @@ pub(crate) fn compile_arm64(
                 };
                 asm.emit(enc::lsr_32(9, fn_reg)); // x9 = bc_idx
                 asm.emit_indirect_bc_entry_check(9, argc, BranchTarget::Cold(miss_cold));
-                if is_tail_closure_call {
+                if is_tail_kind2_call {
                     asm.emit_setup_args(arg_base, argc);
                     if argc < 8 {
                         asm.emit(enc::cmp_w_reg(13, 14));
