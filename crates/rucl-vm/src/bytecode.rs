@@ -10624,6 +10624,17 @@ impl JitHost for Vm {
                     self.jit_vec_fps.push(-1);
                     self.jit_vec_descs
                         .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx]));
+                    ctx.set_vec_descs(&self.jit_vec_descs);
+                    ctx.set_vec_fps(&self.jit_vec_fps);
+                } else if dirty.len() == 1
+                    && self.jit_vec_descs.len() == items.len()
+                    && self.jit_vec_fps.len() == items.len()
+                {
+                    let idx = dirty.pop().unwrap() as usize;
+                    if idx < items.len() {
+                        self.jit_vec_fps[idx] = -1;
+                        self.jit_vec_descs[idx] = rucl_jit::JitVecDesc::from_sv(&mut items[idx]);
+                    }
                 } else if self.jit_vec_descs.len() != items.len()
                     || self.jit_vec_fps.len() != items.len()
                     || !dirty.is_empty()
@@ -10635,9 +10646,9 @@ impl JitHost for Vm {
                         dirty,
                         &self.heap.vector_meta,
                     );
+                    ctx.set_vec_descs(&self.jit_vec_descs);
+                    ctx.set_vec_fps(&self.jit_vec_fps);
                 }
-                ctx.set_vec_descs(&self.jit_vec_descs);
-                ctx.set_vec_fps(&self.jit_vec_fps);
                 ctx.mv_active = 0;
                 return Some(val);
             }
