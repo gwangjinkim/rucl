@@ -87,7 +87,13 @@
   4. **Inline stack `[BtFrame; 16]` backtracking + 2-slot `REGEX_MRU` cache** (`8b1f685`, eliminating per-match heap `bt` allocations and `HashMap` hashing on alternating patterns).
   5. **Range-fusion transform** (`096a91f`): `(parse-integer (subseq s a [b]))` → `(parse-integer s :start a [:end b])` in `bytecode.rs`. Pushed unmodified `PPCRE-LOGS-10K` to **`35.82 ms`** (`2.52×`, first time under 36 ms, `1.56×` geomean).
   6. **Native ARM64 Regex JIT (`11634ed`, `crates/rucl-jit/src/regex_arm64.rs`) + `node_ascii_mask` negated-class fix + zero-sync `RUCL-REGEX:MATCH-P`:** Compiles deterministic ASCII regexes (`Byte`, `Mask`, `RepeatMaskDisjoint`, `StartAnchor`, `EndAnchor`, `CaptureStart`/`CaptureEnd`, prefix-disjoint 2-branch literal `Alt`) directly into executable ARM64 machine code with zero `unsafe` in `rucl-vm`.
-- **Result:** `17.11 ms` → `16.60–16.81 ms` (`0b16436`) → `14.02–14.03 ms` (`28ca927`) → `13.00–13.41 ms` (`8b1f685`) → **`6.29–6.68 ms`** (`11634ed`, **−63.2% vs baseline, `2.13×–2.26×` faster than SBCL 2.6.9 `cl-ppcre` `14.20 ms`!, `5.7×` faster than unmodified `cl-ppcre` on RUCL**, exact checksum `4345000`).
+- **Result:** `17.11 ms` → `16.60–16.81 ms` (`0b16436`) → `14.02–14.03 ms` (`28ca927`) → `13.00–13.41 ms` (`8b1f685`) → `6.29–6.68 ms` (`11634ed`) → **`4.03–4.22 ms`** (with `rest: &[&[RegexNode]]` fix unlocking **100% native ARM64 JIT** for `rx-line` — **−76.4% vs baseline, `3.36×–3.52×` faster than SBCL 2.6.9 `cl-ppcre` `14.20 ms`!, `8.9×` faster than unmodified `cl-ppcre` on RUCL**, exact checksum `4345000`).
+- **Parallel batch matcher (`RUCL-REGEX:COUNT-MATCHES-PAR`, zero-copy newline-partitioned `&[u8]` slices across `std::thread::scope`, 1M HTTP logs / 86.3 MB):**
+  - `1` thread: **`75.13 ms`** (`1.15 GB/s`, `13.3M lines/s`)
+  - `2` threads: **`37.85 ms`** (**`1.98×`** scaling, `2.28 GB/s`)
+  - `4` threads: **`19.21 ms`** (**`3.91×`** scaling, `4.49 GB/s`)
+  - `8` threads: **`9.74 ms`** (**`7.71×`** scaling, **`8.86 GB/s`**, **`102.7M lines/s`**)
+- **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
   - **Dynamic Trace JIT across `CallIndirect` hops:** Full LuaJIT/PyPy-style trace recording with side-exit register snapshotting is a multi-week subsystem beyond an isolated patch.

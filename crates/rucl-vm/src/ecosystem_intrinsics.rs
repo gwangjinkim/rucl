@@ -946,6 +946,213 @@ impl Vm {
             Ok(if matched { Value::T } else { Value::NIL })
         });
 
+        // Parallel multi-core regex match counter using `Send + Sync` `CompiledRegexJit`.
+        // Splits immutable byte slices across OS threads via `std::thread::scope` (zero locks).
+        self.def_builtin_in_pkg("RUCL-REGEX", "COUNT-MATCHES-PAR", |vm, args| {
+            if args.len() < 2 {
+                return Err(vm.make_error(
+                    "PROGRAM-ERROR",
+                    "RUCL-REGEX:COUNT-MATCHES-PAR requires (regex lines-vector-or-string &optional threads)",
+                    Value::NIL,
+                ));
+            }
+            let CompiledOrFn::Regex(regex) = resolve_scanner(vm, args[0])? else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected regex pattern", args[0]));
+            };
+            let max_threads =
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            let requested = args
+                .get(2)
+                .and_then(|v| v.as_fixnum())
+                .map_or(max_threads, |n| n.max(1) as usize);
+
+            // Zero-copy path: if `args[1]` is a single newline-delimited ASCII string, split
+            // `&[u8]` slices directly across threads with zero String cloning!
+            if vm.heap.is_str(args[1]) {
+                let Some(ref jit) = regex.native_jit else {
+                    let total = with_str_arg(vm, args[1], |buf| {
+                        let mut caps = [(None, None); 16];
+                        let ncap = regex.num_captures.min(16);
+                        buf.lines()
+                            .filter(|line| {
+                                if line.is_ascii() {
+                                    regex
+                                        .find_into_slice(
+                                            &AsciiSlice(line.as_bytes()),
+                                            0,
+                                            line.len(),
+                                            &mut caps[..ncap],
+                                        )
+                                        .is_some()
+                                } else {
+                                    let chars: Vec<char> = line.chars().collect();
+                                    regex
+                                        .find_into_slice(
+                                            &CharSlice(&chars),
+                                            0,
+                                            chars.len(),
+                                            &mut caps[..ncap],
+                                        )
+                                        .is_some()
+                                }
+                            })
+                            .count() as i64
+                    })?;
+                    return Ok(Value::from_fixnum(total));
+                };
+                let n_threads = requested.clamp(1, max_threads.max(1));
+                let ncap = regex.num_captures.min(16) * 2;
+                let total = with_str_arg(vm, args[1], |buf| {
+                    let bytes = buf.as_bytes();
+                    if n_threads <= 1 || bytes.len() < 4096 {
+                        let mut raw_caps = [-1_i64; 16 * 2];
+                        let mut count = 0_i64;
+                        for line in bytes.split(|&b| b == b'\n') {
+                            if !line.is_empty()
+                                && line.is_ascii()
+                                && jit
+                                    .exec(line, 0, line.len(), &mut raw_caps[..ncap])
+                                    .is_some()
+                            {
+                                count += 1;
+                            }
+                        }
+                        return count;
+                    }
+                    // Partition on newline boundaries so zero lines are split mid-line.
+                    let mut cuts = Vec::with_capacity(n_threads + 1);
+                    cuts.push(0_usize);
+                    for t in 1..n_threads {
+                        let approx = (bytes.len() * t) / n_threads;
+                        let prev = *cuts.last().unwrap();
+                        let start = approx.max(prev);
+                        if start < bytes.len() {
+                            if let Some(rel) = memchr::memchr(b'\n', &bytes[start..]) {
+                                cuts.push(start + rel + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    cuts.push(bytes.len());
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(cuts.len().saturating_sub(1));
+                        for w in cuts.windows(2) {
+                            let slice = &bytes[w[0]..w[1]];
+                            let jit_ref = std::sync::Arc::clone(jit);
+                            handles.push(scope.spawn(move || {
+                                let mut raw_caps = [-1_i64; 16 * 2];
+                                let mut count = 0_i64;
+                                for line in slice.split(|&b| b == b'\n') {
+                                    if !line.is_empty()
+                                        && line.is_ascii()
+                                        && jit_ref
+                                            .exec(line, 0, line.len(), &mut raw_caps[..ncap])
+                                            .is_some()
+                                    {
+                                        count += 1;
+                                    }
+                                }
+                                count
+                            }));
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+                    })
+                })?;
+                return Ok(Value::from_fixnum(total));
+            }
+
+            let Some((_, vec_idx)) = args[1].as_vector() else {
+                return Err(vm.make_error("TYPE-ERROR", "Expected VECTOR of strings", args[1]));
+            };
+            let len = vm.heap.vector_active_len(args[1]).ok_or_else(|| {
+                vm.make_error("TYPE-ERROR", "Expected VECTOR of strings", args[1])
+            })?;
+            let n_threads = requested.clamp(1, max_threads.max(1)).min(len.max(1));
+
+            let elems: Vec<Value> = match vm.heap.vectors.get(vec_idx as usize) {
+                Some(rucl_core::SpecializedVector::General(v)) => v[..len.min(v.len())].to_vec(),
+                _ => {
+                    return Err(vm.make_error("TYPE-ERROR", "Expected general VECTOR of strings", args[1]));
+                }
+            };
+            let Some(ref jit) = regex.native_jit else {
+                let mut total = 0_i64;
+                let mut caps = [(None, None); 16];
+                let ncap = regex.num_captures.min(16);
+                for &elem in &elems {
+                    let hit = with_str_arg(vm, elem, |s| {
+                        if s.is_ascii() {
+                            regex
+                                .find_into_slice(
+                                    &AsciiSlice(s.as_bytes()),
+                                    0,
+                                    s.len(),
+                                    &mut caps[..ncap],
+                                )
+                                .is_some()
+                        } else {
+                            let chars: Vec<char> = s.chars().collect();
+                            regex
+                                .find_into_slice(&CharSlice(&chars), 0, chars.len(), &mut caps[..ncap])
+                                .is_some()
+                        }
+                    })?;
+                    if hit {
+                        total += 1;
+                    }
+                }
+                return Ok(Value::from_fixnum(total));
+            };
+
+            let mut lines: Vec<String> = Vec::with_capacity(elems.len());
+            for &elem in &elems {
+                lines.push(with_str_arg(vm, elem, str::to_owned)?);
+            }
+            if n_threads <= 1 || len < 256 {
+                let mut raw_caps = [-1_i64; 16 * 2];
+                let ncap = regex.num_captures.min(16) * 2;
+                let mut total = 0_i64;
+                for s in &lines {
+                    if s.is_ascii()
+                        && jit
+                            .exec(s.as_bytes(), 0, s.len(), &mut raw_caps[..ncap])
+                            .is_some()
+                    {
+                        total += 1;
+                    }
+                }
+                return Ok(Value::from_fixnum(total));
+            }
+            let chunk_size = len.div_ceil(n_threads);
+            let total: i64 = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for chunk in lines.chunks(chunk_size) {
+                    let jit_ref = std::sync::Arc::clone(jit);
+                    let ncap = regex.num_captures.min(16) * 2;
+                    handles.push(scope.spawn(move || {
+                        let mut raw_caps = [-1_i64; 16 * 2];
+                        let mut count = 0_i64;
+                        for s in chunk {
+                            if s.is_ascii()
+                                && jit_ref
+                                    .exec(s.as_bytes(), 0, s.len(), &mut raw_caps[..ncap])
+                                    .is_some()
+                            {
+                                count += 1;
+                            }
+                        }
+                        count
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(0))
+                    .sum()
+            });
+            Ok(Value::from_fixnum(total))
+        });
+
         self.rucl_regex_scan_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("RUCL-REGEX", "SCAN", |vm, args| {
             if args.len() < 2 {
@@ -3045,6 +3252,7 @@ fn exec_ascii_prog(
 
 fn compile_regex_jit_seq(
     seq: &[RegexNode],
+    rest: &[&[RegexNode]],
     ci: bool,
     at_regex_end: bool,
     out: &mut Vec<rucl_jit::regex_arm64::RegexJitOp>,
@@ -3099,7 +3307,10 @@ fn compile_regex_jit_seq(
                 out.push(RegexJitOp::Mask(m));
             }
             RegexNode::Seq(inner) => {
-                if !compile_regex_jit_seq(inner, ci, rest_all_end, out) {
+                let mut next_rest = Vec::with_capacity(rest.len() + 1);
+                next_rest.push(&seq[i + 1..]);
+                next_rest.extend_from_slice(rest);
+                if !compile_regex_jit_seq(inner, &next_rest, ci, rest_all_end, out) {
                     return false;
                 }
             }
@@ -3112,7 +3323,7 @@ fn compile_regex_jit_seq(
                 let Some((atom_m, false)) = node_ascii_mask(inner, ci) else {
                     return false;
                 };
-                let is_disjoint = next_mandatory_ascii_mask(&seq[i + 1..], &[], ci)
+                let is_disjoint = next_mandatory_ascii_mask(&seq[i + 1..], rest, ci)
                     .is_some_and(|(next_m, has_non_ascii)| {
                         !has_non_ascii && masks_disjoint(atom_m, next_m)
                     })
@@ -3153,7 +3364,7 @@ fn compile_regex_jit_seq(
                 out.push(RegexJitOp::SavePos);
                 let set_fail_idx = out.len();
                 out.push(RegexJitOp::SetFailOp(0));
-                if !compile_regex_jit_seq(&branches[0], ci, false, out) {
+                if !compile_regex_jit_seq(&branches[0], &[], ci, false, out) {
                     return false;
                 }
                 out.push(RegexJitOp::ClearFail);
@@ -3162,7 +3373,7 @@ fn compile_regex_jit_seq(
                 let br1_start = out.len() as u32;
                 out[set_fail_idx] = RegexJitOp::SetFailOp(br1_start);
                 out.push(RegexJitOp::RestorePos);
-                if !compile_regex_jit_seq(&branches[1], ci, false, out) {
+                if !compile_regex_jit_seq(&branches[1], &[], ci, false, out) {
                     return false;
                 }
                 let end_idx = out.len() as u32;
@@ -3179,7 +3390,7 @@ fn compile_native_regex(
     ci: bool,
 ) -> Option<std::sync::Arc<rucl_jit::regex_arm64::CompiledRegexJit>> {
     let mut ops = Vec::with_capacity(nodes.len() * 2);
-    if !compile_regex_jit_seq(nodes, ci, true, &mut ops) {
+    if !compile_regex_jit_seq(nodes, &[], ci, true, &mut ops) {
         return None;
     }
     rucl_jit::regex_arm64::compile_regex_arm64(&ops)
