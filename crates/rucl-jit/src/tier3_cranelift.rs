@@ -7,7 +7,7 @@
 //! Cranelift-free (preserving 19x–49x faster cold ASDF compile+load).
 
 use crate::native::{
-    JitCmp, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx, host_op,
+    JitCmp, JitHost, JitHostCallResult, JitOp, JitProgram, JitRuntimeCtx, JitVecDesc, host_op,
     jit_host_trampoline, verify_layout,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -20,9 +20,18 @@ use rucl_core::Value;
 use std::ffi::c_void;
 
 const OFF_HOST_FN: i32 = std::mem::offset_of!(JitRuntimeCtx, host_fn) as i32;
+const OFF_VEC_DESCS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, vec_descs_len) as i32;
+const OFF_VEC_DESCS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, vec_descs_ptr) as i32;
 const OFF_SYMBOLS_LEN: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_len) as i32;
 const OFF_SYMBOLS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, symbols_ptr) as i32;
 const OFF_CUR_UPVALS_PTR: i32 = std::mem::offset_of!(JitRuntimeCtx, cur_upvals_ptr) as i32;
+
+const _: () = {
+    assert!(std::mem::size_of::<JitVecDesc>() == 16);
+    assert!(std::mem::offset_of!(JitVecDesc, ptr) == 0);
+    assert!(std::mem::offset_of!(JitVecDesc, len) == 8);
+    assert!(std::mem::offset_of!(JitVecDesc, kind) == 12);
+};
 
 /// Compiled Tier-3 Cranelift machine code sharing Tier-2's `JitCode::entry` C-ABI.
 pub struct Tier3Code {
@@ -356,22 +365,114 @@ pub fn compile_tier3_cranelift_with_min_arity(
                 );
             }
             JitOp::Schar | JitOp::Aref => {
-                let kind = if op == JitOp::Schar {
-                    host_op::FALLBACK_SCHAR
-                } else {
+                let is_aref = op == JitOp::Aref;
+                let kind_op = if is_aref {
                     host_op::AREF
+                } else {
+                    host_op::FALLBACK_SCHAR
                 };
+                let seq = fb.use_var(vars[d - 2]);
+                let idx = fb.use_var(vars[d - 1]);
+
+                let fb_blk = fb.create_block();
+                let desc_blk = fb.create_block();
+                let bounds_blk = fb.create_block();
+                let load_blk = fb.create_block();
                 let cont_blk = fb.create_block();
-                let res = emit_host_call(
+                fb.append_block_param(cont_blk, types::I64);
+
+                // Check heap vector tag (`(seq & 0xF) == 4`) and fixnum index (`(idx & 7) == 0`).
+                let tag = fb.ins().band_imm(seq, 0xF);
+                let is_vec = fb.ins().icmp_imm(IntCC::Equal, tag, 4);
+                let itag = fb.ins().band_imm(idx, 7);
+                let is_fix = fb.ins().icmp_imm(IntCC::Equal, itag, 0);
+                let ok_tags = fb.ins().band(is_vec, is_fix);
+                fb.ins().brif(ok_tags, desc_blk, &[], fb_blk, &[]);
+
+                // Check `v_idx < vec_descs_len` and load `JitVecDesc`.
+                fb.switch_to_block(desc_blk);
+                let v_idx64 = fb.ins().ushr_imm(seq, 32);
+                let v_idx = fb.ins().ireduce(types::I32, v_idx64);
+                let descs_len =
+                    fb.ins()
+                        .load(types::I32, MemFlags::trusted(), rt_ctx, OFF_VEC_DESCS_LEN);
+                let v_ok = fb
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, v_idx, descs_len);
+                fb.ins().brif(v_ok, bounds_blk, &[], fb_blk, &[]);
+
+                fb.switch_to_block(bounds_blk);
+                let descs_ptr =
+                    fb.ins()
+                        .load(types::I64, MemFlags::trusted(), rt_ctx, OFF_VEC_DESCS_PTR);
+                let desc_off = fb.ins().ishl_imm(v_idx64, 4);
+                let desc_ptr = fb.ins().iadd(descs_ptr, desc_off);
+                let data_ptr = fb.ins().load(types::I64, MemFlags::trusted(), desc_ptr, 0);
+                let len32 = fb.ins().load(types::I32, MemFlags::trusted(), desc_ptr, 8);
+                let vkind = fb.ins().load(types::I32, MemFlags::trusted(), desc_ptr, 12);
+                let u_idx64 = fb.ins().sshr_imm(idx, 3);
+                let len64 = fb.ins().uextend(types::I64, len32);
+                let in_b = fb.ins().icmp(IntCC::UnsignedLessThan, u_idx64, len64);
+                fb.ins().brif(in_b, load_blk, &[], fb_blk, &[]);
+
+                fb.switch_to_block(load_blk);
+                if is_aref {
+                    let is_gen = fb.ins().icmp_imm(IntCC::Equal, vkind, 1);
+                    let gen_blk = fb.create_block();
+                    let str_chk_blk = fb.create_block();
+                    fb.ins().brif(is_gen, gen_blk, &[], str_chk_blk, &[]);
+
+                    fb.switch_to_block(gen_blk);
+                    let eoff = fb.ins().ishl_imm(u_idx64, 3);
+                    let eptr = fb.ins().iadd(data_ptr, eoff);
+                    let elem = fb.ins().load(types::I64, MemFlags::trusted(), eptr, 0);
+                    fb.ins().jump(cont_blk, &[elem]);
+
+                    fb.switch_to_block(str_chk_blk);
+                    let is_s2 = fb.ins().icmp_imm(IntCC::Equal, vkind, 2);
+                    let is_s6 = fb.ins().icmp_imm(IntCC::Equal, vkind, 6);
+                    let is_str = fb.ins().bor(is_s2, is_s6);
+                    let str_blk = fb.create_block();
+                    fb.ins().brif(is_str, str_blk, &[], fb_blk, &[]);
+
+                    fb.switch_to_block(str_blk);
+                    let bptr = fb.ins().iadd(data_ptr, u_idx64);
+                    let byte = fb.ins().uload8(types::I64, MemFlags::trusted(), bptr, 0);
+                    let sh = fb.ins().ishl_imm(byte, 8);
+                    let ch = fb.ins().iadd_imm(sh, 0x03);
+                    fb.ins().jump(cont_blk, &[ch]);
+                } else {
+                    let is_s2 = fb.ins().icmp_imm(IntCC::Equal, vkind, 2);
+                    let is_s6 = fb.ins().icmp_imm(IntCC::Equal, vkind, 6);
+                    let is_str = fb.ins().bor(is_s2, is_s6);
+                    let str_blk = fb.create_block();
+                    fb.ins().brif(is_str, str_blk, &[], fb_blk, &[]);
+
+                    fb.switch_to_block(str_blk);
+                    let bptr = fb.ins().iadd(data_ptr, u_idx64);
+                    let byte = fb.ins().uload8(types::I64, MemFlags::trusted(), bptr, 0);
+                    let sh = fb.ins().ishl_imm(byte, 8);
+                    let ch = fb.ins().iadd_imm(sh, 0x03);
+                    fb.ins().jump(cont_blk, &[ch]);
+                }
+
+                // Cold host fallback for ShortStr / non-ASCII / displaced / out-of-bounds.
+                fb.switch_to_block(fb_blk);
+                let fb_done = fb.create_block();
+                let fb_res = emit_host_call(
                     &mut fb,
                     &vars,
-                    kind,
+                    kind_op,
                     0,
                     d - 2,
                     2,
                     deopt_block,
-                    cont_blk,
+                    fb_done,
                 );
+                fb.ins().jump(cont_blk, &[fb_res]);
+
+                fb.switch_to_block(cont_blk);
+                let res = fb.block_params(cont_blk)[0];
                 fb.def_var(vars[d - 2], res);
             }
             JitOp::CallIndirect(argc) => {
@@ -818,6 +919,181 @@ mod tests {
         ) {
             JitHostCallResult::Value(v) => assert_eq!(v.as_fixnum(), Some(i64::from(b'c') + 1)),
             other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier3_cranelift_inline_vec_desc_schar_and_aref() {
+        let mut bytes = b"hello world".to_vec();
+        let mut elems = [Value::from_fixnum(10), Value::from_fixnum(42)];
+        let descs = [
+            JitVecDesc {
+                ptr: bytes.as_mut_ptr(),
+                len: bytes.len() as u32,
+                kind: JitVecDesc::KIND_ASCII_STR,
+            },
+            JitVecDesc {
+                ptr: elems.as_mut_ptr().cast::<u8>(),
+                len: elems.len() as u32,
+                kind: JitVecDesc::KIND_GENERAL,
+            },
+        ];
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        ctx.set_vec_descs(&descs);
+
+        let schar_prog = JitProgram {
+            arity: 2,
+            ops: vec![JitOp::GetLocal(0), JitOp::GetLocal(1), JitOp::Schar, JitOp::Return],
+        };
+        let t3_schar = compile_tier3_cranelift(&schar_prog).expect("tier-3 schar");
+        let s_val = Value((0_u64 << 32) | 4);
+        assert_eq!(
+            t3_schar.call_raw(&[s_val, Value::from_fixnum(6)], &mut ctx),
+            Some(Value::from_char('w'))
+        );
+
+        let aref_prog = JitProgram {
+            arity: 2,
+            ops: vec![JitOp::GetLocal(0), JitOp::GetLocal(1), JitOp::Aref, JitOp::Return],
+        };
+        let t3_aref = compile_tier3_cranelift(&aref_prog).expect("tier-3 aref");
+        let v_val = Value((1_u64 << 32) | 4);
+        assert_eq!(
+            t3_aref.call_raw(&[v_val, Value::from_fixnum(1)], &mut ctx),
+            Some(Value::from_fixnum(42))
+        );
+    }
+
+    #[test]
+    fn tier3_cranelift_bench_vs_tier2_schar_scan() {
+        let mut bytes = b"192.168.1.42 - alice [18/Dec/2026:12:00:01 +0000] GET /api/v1/items?id=42&n=7 HTTP/1.1 200 1024".to_vec();
+        let descs = [JitVecDesc {
+            ptr: bytes.as_mut_ptr(),
+            len: bytes.len() as u32,
+            kind: JitVecDesc::KIND_ASCII_STR,
+        }];
+        let mut ctx = JitRuntimeCtx::new_empty(None);
+        ctx.set_vec_descs(&descs);
+        let s_val = Value((0_u64 << 32) | 4);
+        let n_val = Value::from_fixnum(bytes.len() as i64);
+
+        // Sum char-codes over string `s` for indices `[0, n)`.
+        let prog = JitProgram {
+            arity: 2,
+            ops: vec![
+                JitOp::Const(Value::from_fixnum(0)), // slot 2: i
+                JitOp::Const(Value::from_fixnum(0)), // slot 3: acc
+                // pc 2: header
+                JitOp::JumpIfNotCmpLocal {
+                    cmp: JitCmp::Lt,
+                    lhs: 2,
+                    rhs: 1,
+                    target: 9,
+                },
+                JitOp::GetLocal(0),
+                JitOp::GetLocal(2),
+                JitOp::Schar,
+                JitOp::CharCode,
+                JitOp::AddAssignLocal { dst: 3, rhs: 4 },
+                JitOp::AddConstAssignLocal {
+                    dst: 2,
+                    imm: Value::from_fixnum(1),
+                },
+                JitOp::Pop,
+                JitOp::Jump(2),
+                // exit (wait: jump target 9 -> 11)
+                JitOp::GetLocal(3),
+                JitOp::Return,
+            ],
+        };
+        let mut prog_fixed = prog;
+        prog_fixed.ops[2] = JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Lt,
+            lhs: 2,
+            rhs: 1,
+            target: 11,
+        };
+        // Avoid `AddAssignLocal` reading past stack top: use explicit Add2 + PopSetLocal(3).
+        prog_fixed.ops = vec![
+            JitOp::Const(Value::from_fixnum(0)), // slot 2: i
+            JitOp::Const(Value::from_fixnum(0)), // slot 3: acc
+            JitOp::JumpIfNotCmpLocal {
+                cmp: JitCmp::Lt,
+                lhs: 2,
+                rhs: 1,
+                target: 10,
+            },
+            JitOp::GetLocal(3),
+            JitOp::GetLocal(0),
+            JitOp::GetLocal(2),
+            JitOp::Schar,
+            JitOp::CharCode,
+            JitOp::Add2,
+            JitOp::PopSetLocal(3),
+            JitOp::AddConstAssignLocal {
+                dst: 2,
+                imm: Value::from_fixnum(1),
+            },
+            JitOp::Jump(2),
+            JitOp::GetLocal(3),
+            JitOp::Return,
+        ];
+        prog_fixed.ops[2] = JitOp::JumpIfNotCmpLocal {
+            cmp: JitCmp::Lt,
+            lhs: 2,
+            rhs: 1,
+            target: 12,
+        };
+
+        let t2 = compile_jit(&prog_fixed).expect("tier-2 arm64");
+        let t3 = compile_tier3_cranelift(&prog_fixed).expect("tier-3 cranelift");
+
+        let iters = 20_000_usize;
+        let t0 = std::time::Instant::now();
+        let mut sum2 = 0_i64;
+        for _ in 0..iters {
+            if let JitHostCallResult::Value(v) =
+                t2.call_with_ctx(&[s_val, n_val], &mut ctx, &mut NoopHost)
+            {
+                sum2 += v.as_fixnum().unwrap();
+            } else {
+                panic!("tier2 failed");
+            }
+        }
+        let d2 = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut sum3 = 0_i64;
+        for _ in 0..iters {
+            if let JitHostCallResult::Value(v) =
+                t3.call_with_ctx(&[s_val, n_val], &mut ctx, &mut NoopHost)
+            {
+                sum3 += v.as_fixnum().unwrap();
+            } else {
+                panic!("tier3 failed");
+            }
+        }
+        let d3 = t1.elapsed();
+
+        assert_eq!(sum2, sum3);
+        eprintln!(
+            "[TIER3-BENCH] 20K schar-sum scans: tier2_arm64={:.2} ms  tier3_cranelift={:.2} ms  speedup={:.2}x",
+            d2.as_secs_f64() * 1000.0,
+            d3.as_secs_f64() * 1000.0,
+            d2.as_secs_f64() / d3.as_secs_f64()
+        );
+    }
+
+    struct NoopHost;
+    impl JitHost for NoopHost {
+        fn host_call(
+            &mut self,
+            _ctx: &mut JitRuntimeCtx,
+            _op_kind: u32,
+            _op_arg: u64,
+            _args: &[Value],
+        ) -> Option<Value> {
+            None
         }
     }
 }

@@ -19,5 +19,9 @@ rucl-jit = { path = "../rucl-jit" }
 rucl-repl = { path = "../rucl-repl" }
 mimalloc = "0.1.52"
 
+[features]
+default = []
+tier3-cranelift = ["rucl-jit/tier3-cranelift", "rucl-vm/tier3-cranelift"]
+
 [lints]
 workspace = true
