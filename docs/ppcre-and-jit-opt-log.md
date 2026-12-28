@@ -1,0 +1,76 @@
+# RUCL Real-World & `cl-ppcre` JIT Optimization Log
+
+**Branch:** `feat/sbcl-parity-closures-and-regex`
+**Verified Peak State:** `547256a` (code identical to `604295c`)
+**Oracle:** SBCL 2.6.9 (median of 3 runs, verified checksums: `PPCRE-LOGS-10K = 4345000`, `FLEXI-UTF8-5K = 728750`, `ALEXANDRIA-CSV-5K = 266700`, `JSON-PARSE-2K = 108000`)
+
+---
+
+## 1. Current Verified Peak vs SBCL 2.6.9 (`604295c` / `547256a`)
+
+| Workload | Start (`85.25 ms` baseline) | Peak (`604295c` / `547256a`) | SBCL 2.6.9 | Ratio vs SBCL |
+| :--- | ---: | ---: | ---: | ---: |
+| `PPCRE-LOGS-10K` | `85.25 ms` | **`36.52–36.66 ms`** | `14.52 ms` | **`2.52×` slower** (−57.2%) |
+| `FLEXI-UTF8-5K` | — | **`0.97–0.98 ms`** | `11.36 ms` | **`11.62×–11.88×` faster** |
+| `ALEXANDRIA-CSV-5K` | `4.17 ms` | **`2.87–2.88 ms`** | `3.02–3.05 ms` | **`1.05×–1.06×` faster** |
+| `JSON-PARSE-2K` | `3.25 ms` | **`2.64–2.70 ms`** | `3.10–3.16 ms` | **`1.17×–1.18×` faster** |
+| **Real-world geomean** | — | **`1.54×–1.57×`** | — | **3/4 wins** |
+| **Cold ASDF (5 libs)** | — | **`19×–48×` faster** | — | **5/5 wins** |
+
+---
+
+## 2. What Clearly Helped (Kept on Branch)
+
+| Commit | Change | File(s) | Measured Impact |
+| :--- | :--- | :--- | :--- |
+| `1fb32f5` | Reorder `JitOp::CallIndirect` to check **`0x005` capturing closures first** (zero taken branch) | `arm64.rs` | `PPCRE-LOGS-10K`: `41.13 ms` → **`39.69 ms`** (−1.44 ms, first time under 40 ms) |
+| `7cdda96` | Elide redundant `symbols_len` bounds checks in `GET_GLOBAL_FN`, `GetGlobal`, `SetGlobal`, `BindDynamic` (append-only `SymbolTable`) | `arm64.rs` | `ALEXANDRIA-CSV-5K`: **`2.86 ms`** (1.04×), `JSON-PARSE-2K`: **`3.04 ms`** (1.07×), geomean `1.42×` → **`1.47×`** |
+| `ce56fc1` | **Step A1 — Flat Inline Immutable Captures:** `JitOp::GetFlatUpval` (2 instr, 1 load, zero `lexical_cells` indirection) via bottom-up/top-down `compute_flat_upvals_tree` | `native.rs`, `arm64.rs`, `lib.rs`, `bytecode.rs` | `PPCRE-LOGS-10K`: **`39.67 ms`** (−0.48 ms) |
+| `272932d` | `PARSE-INTEGER` (`1`-arg & `:start`/`:end`) zero-sync `host_call` fast path + recover `flat_upvals` for top-level chunks loaded from `.fasl` | `bytecode.rs`, `fasl.rs` | `JSON-PARSE-2K`: `3.18 ms` → **`2.89 ms`** (**−9.1%**, `1.09×` faster), geomean `1.42×` → **`1.47×`** |
+| `89b0ce1` | Remove heap `String` allocation (`to_ascii_uppercase()`) in `MAKE-HASH-TABLE` + zero-sync `host_call` fast path + O(1) fresh vector desc push in `MAKE-ARRAY` | `lib.rs`, `bytecode.rs` | `PPCRE-LOGS-10K`: `39.92 ms` → **`38.84 ms`** (−1.08 ms), `JSON-PARSE-2K`: `2.89 ms` → **`2.69 ms`** (**`1.16×` faster**), geomean **`1.50×`** |
+| `035642f` | Exact packed-arity check (`w10 == (argc \| (argc << 16))`, 7 instr / 2 branches → 3–4 instr / 1 branch) + paired `STP`/`LDP` closure context save/restore in `CallIndirect` | `arm64.rs` | `PPCRE-LOGS-10K`: `38.84 ms` → **`38.40 ms`** (−0.44 ms), `JSON-PARSE-2K`: **`2.65 ms`** (`1.17×` faster) |
+| `96a8438` | Narrow `host_call` refresh for `SPLIT-SEQUENCE` (conses/floats + vec descs only) and `ALIST-HASH-TABLE` (ht descs only) | `lib.rs`, `ecosystem_intrinsics.rs`, `bytecode.rs` | `ALEXANDRIA-CSV-5K`: `3.21 ms` → **`2.98 ms`** (`1.02×` faster), `PPCRE-LOGS-10K`: **`38.25 ms`**, geomean **`1.51×`** |
+| `5f38dc7` | **`TailCallIndirect` (`BR x15`)** for `0x005` closures followed by un-targeted `Return` + skip `Value::UNBOUND` padding on exact fixed-arity closure calls | `arm64.rs` | `PPCRE-LOGS-10K`: `38.25 ms` → **`36.22 ms`** (**−2.03 ms / −5.3%**, single biggest cut in this series!), geomean **`1.53×`** |
+| `e6fdada` | Drop redundant `jit_entries_len` bounds check, use indexed `ldr_x_reg_lsl3`, and add `TailCallExtern` (`BR x15`) in `CallExtern`/`CallExternPadded` | `arm64.rs` | `JSON-PARSE-2K`: `2.76 ms` → **`2.67 ms`** (`1.17×` faster), geomean **`1.53×`** |
+| `838f4ae` | Enforce `packed_arity != 0 ⇒ entry_addr != 0`, drop redundant `cbz entry_addr` on `argc >= 1` `CallIndirect` hot path, add `Kind 2` (`0x205`) tail call | `bytecode.rs`, `arm64.rs` | `ALEXANDRIA-CSV-5K`: **`2.85 ms`** (`1.07×` faster), `FLEXI-UTF8-5K`: **`0.96 ms`** (`11.92×` faster), geomean **`1.56×`** |
+| `2df4d2b` | Drop redundant `jit_entries_len` bounds check, use indexed `ldr_x_reg_lsl3`, and add `TailCallGeneric` (`BR x15`) in `CallGeneric` | `arm64.rs` | `PPCRE-LOGS-10K`: `37.08 ms` → **`36.85 ms`**, `JSON-PARSE-2K`: **`2.68 ms`** (**`1.20×` faster**), geomean **`1.57×`** (highest geomean) |
+| `604295c` | Infer entry-guarded fixnum index parameters (`infer_fixnum_index_params` from direct `Schar`/`Aref`/`Subseq`) across both source and `.fasl`-loaded chunks | `native.rs` | `PPCRE-LOGS-10K`: **`36.66 ms`**, `ALEXANDRIA-CSV-5K`: **`2.87 ms`**, `JSON-PARSE-2K`: **`2.64 ms`** (fastest JSON) |
+
+*(Also on this branch: `81d276a` vectorized `CL:FILL` with `slice::fill`, and `9b5ec44` added standalone safe-Rust `RUCL-REGEX` at **`16.69 ms`** on 10K logs — 2.2× faster than unmodified `cl-ppcre` on RUCL without shadowing `cl-ppcre`.)*
+
+---
+
+## 3. What Did NOT Help (Reverted or Skipped)
+
+| Experiment | Outcome | Why It Didn't Help |
+| :--- | :--- | :--- |
+| **Single-length `JitVecPoolSlot` inline ARM64 `MAKE-ARRAY` pool** (`refill_count = 32`) | **Reverted** (`PPCRE-LOGS-10K`: `36.66 ms` → **`60.16 ms`**) | `rx-line` (`len = 7`) and `rx-kv` (`len = 2`) alternate on every log line. A single-length pool repeatedly missed, thrashed `last_len`, and over-allocated 32 vectors per refill — exploding GC sweep work. |
+| **`general_pool` capacity rounding `next_power_of_two().max(8)`** | **Reverted** (`PPCRE-LOGS-10K`: `36.52 ms` → `37.50 ms`, geomean `1.54×` → `1.48×`) | Slightly worse cache footprint with no measurable win over existing `VectorSlab::general_pool`. |
+| **Global pinned `x27 = LEXENV` register ABI** (`9 → 8` callee-saved regs) | **Reverted** (`JSON-PARSE-2K`: `2.70 ms` → `2.97 ms` (+10%), `PPCRE-LOGS-10K`: `36.52 ms` → `37.45 ms`, geomean `1.54×` → `1.51×`) | Stealing `x27` globally forced **non-closure** functions like `json-parse-val` and 9+-local `cl-ppcre` helpers to spill a hot variable to the stack. Apple Silicon's OoO engine already hid the L1 load from `[x28, #192]`. |
+| **Dual-issue `vec_descs_len`/`ptr` + `ldp` `desc.len`/`kind`** (`f8a3ad6`) | **Reverted in `5e904b1`** (`PPCRE-LOGS-10K`: `36.66 ms` → `36.82 ms`, geomean `1.56×` → `1.54×`) | Within noise / slight regression on 3 of 4 workloads (`PPCRE`, `ALEXANDRIA`, `JSON`). |
+| **Local `x13`/`x12` reuse across back-to-back `GetUpval`/`GetFlatUpval`** (`5a03419`) | **Reverted in `547256a`** (`PPCRE-LOGS-10K`: `36.52 ms` → `37.01 ms`, `JSON`: `2.70 ms` → `2.75 ms`) | Did not beat `604295c`/`5e904b1`; L1 load latency was already hidden on M-series OoO. |
+| **`SymbolEntry.jit_entry` in free padding (offset `56..64`)** | **Skipped (not implemented)** | Hot global calls already lower directly to `JitOp::CallExtern` or `JitOp::CallGeneric` at JIT compile time, so it wouldn't fire on `PPCRE-LOGS-10K`. |
+| **Earlier `perf/closure-graph-pe` (`753b815`)** | Kept on separate branch (`PPCRE-LOGS-10K`: `205.75 ms`) | Cleared `jit_entries[bc_idx] = 0` on shared closure chunks, forcing indirect callers back to `host_call`. Needs **cloned `bc_idx`** per specialized closure. |
+
+---
+
+## 4. Key Engineering Lessons
+
+1. **Profile before optimizing.** `RUCL_PROFILE_HOST_CALLS=1` immediately exposed that:
+   - `PPCRE-LOGS-10K` has **zero I/O** — 100% CPU inside `cl-ppcre`'s scanner closure chain.
+   - `ALEXANDRIA-CSV-5K` spent 100% of `host_call` time in just 4 builtins (`SPLIT-SEQUENCE`, `%MAPHASH-COLLECT-VALUES`, `ALIST-HASH-TABLE`, `FLATTEN`).
+   - `JSON-PARSE-2K`'s bottleneck was `PARSE-INTEGER :start :end` and `MAKE-HASH-TABLE` taking full `host_call` syncs (fixing both flipped it to **`2.64–2.70 ms`, `1.17×–1.18×` faster than SBCL**).
+2. **Stale `.fasl` files can silently hide compiler wins.** Always check `find /tmp/rucl-eval/quicklisp-src -name "*.fasl"` after compiler passes, and ensure optimizations are either serialized or recomputed on `.fasl` load (`fasl.rs`).
+3. **Keep all 9 callee-saved registers (`x19..x27`) in the register allocator.** On Apple Silicon M-series, 1-instruction L1-load peepholes are largely absorbed by the wide OoO core, whereas losing even 1 callee-saved register causes real stack-spill regressions.
+4. **Control-flow & boundary cuts beat instruction peepholes.** The biggest wins in this series came from:
+   - Removing `Value::UNBOUND` padding + **`TailCallIndirect` (`BR x15`)**: **`−2.03 ms`**
+   - Checking `0x005` capturing closures first in `CallIndirect`: **`−1.44 ms`**
+   - Removing `host_call` syncs on `MAKE-HASH-TABLE`, `PARSE-INTEGER :start :end`, `SPLIT-SEQUENCE`, `ALIST-HASH-TABLE`: **`−0.5 to −1.1 ms`** each.
+
+---
+
+## 5. Worthwhile Next Structural Ideas (Not Micro-Peepholes)
+
+1. **Cloned-chunk closure-chain inlining** (fixed version of `perf/closure-graph-pe`): clone a dedicated `bc_idx` per specialized closure (never clear `jit_entries[shared_bc_idx]`) and fold captured closure callees (`(funcall next-fn pos)` → direct `bl`/`br` or inlined body).
+2. **Multi-length inline `MAKE-ARRAY` pool:** bucket by exact `len` (`0..=16`) with small lazy refills (`4–8`) so `len = 7` (`rx-line`) and `len = 2` (`rx-kv`) never evict each other.
+3. **Inline small-vector storage / `cache_vec` hoisting:** hoist `(data_ptr, len, kind)` of loop-invariant vectors (`lines`, `*string*`, `*reg-starts*`, `*reg-ends*`) across loops (idea from `~/projects/claude/rucl` `codegen.rs:630, 1500`).
