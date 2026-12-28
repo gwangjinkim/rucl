@@ -2714,8 +2714,295 @@ impl CaptureSave {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+enum AsciiOp {
+    Byte(u8),
+    Mask(AsciiMask),
+    RepeatMaskGreedy { mask: AsciiMask, min: usize },
+    RepeatMaskDisjoint { mask: AsciiMask, min: usize },
+    StartAnchor,
+    EndAnchor,
+    CaptureStart(u8),
+    CaptureEnd(u8),
+    Jump(u32),
+    Split(u32, u32),
+    Match,
+}
+
+fn compile_ascii_node(
+    node: &RegexNode,
+    ci: bool,
+    disjoint_next: bool,
+    out: &mut Vec<AsciiOp>,
+) -> bool {
+    match node {
+        RegexNode::Literal(ch) => {
+            if (*ch as u32) >= 128 {
+                return false;
+            }
+            let b = *ch as u8;
+            if ci && b.is_ascii_alphabetic() {
+                let mut m = [0u64; 2];
+                mask_set_byte(&mut m, b.to_ascii_lowercase());
+                mask_set_byte(&mut m, b.to_ascii_uppercase());
+                out.push(AsciiOp::Mask(m));
+            } else {
+                out.push(AsciiOp::Byte(b));
+            }
+            true
+        }
+        RegexNode::Any => {
+            let mut m = [u64::MAX; 2];
+            m[0] &= !(1u64 << b'\n');
+            out.push(AsciiOp::Mask(m));
+            true
+        }
+        RegexNode::StartAnchor => {
+            out.push(AsciiOp::StartAnchor);
+            true
+        }
+        RegexNode::EndAnchor => {
+            out.push(AsciiOp::EndAnchor);
+            true
+        }
+        RegexNode::CaptureStart(i) => {
+            if *i >= 16 {
+                return false;
+            }
+            out.push(AsciiOp::CaptureStart(*i as u8));
+            true
+        }
+        RegexNode::CaptureEnd(i) => {
+            if *i >= 16 {
+                return false;
+            }
+            out.push(AsciiOp::CaptureEnd(*i as u8));
+            true
+        }
+        RegexNode::Digit(_) | RegexNode::Space(_) | RegexNode::Word(_) | RegexNode::Class(_) => {
+            let Some((m, false)) = node_ascii_mask(node, ci) else {
+                return false;
+            };
+            out.push(AsciiOp::Mask(m));
+            true
+        }
+        RegexNode::Seq(inner) => compile_ascii_seq(inner, ci, out),
+        RegexNode::Alt(branches) => {
+            if branches.is_empty() {
+                return false;
+            }
+            let mut end_jumps = Vec::with_capacity(branches.len());
+            for (bi, br) in branches.iter().enumerate() {
+                let is_last = bi + 1 == branches.len();
+                let split_pc = if is_last {
+                    None
+                } else {
+                    let pc = out.len();
+                    out.push(AsciiOp::Split((pc + 1) as u32, 0));
+                    Some(pc)
+                };
+                if !compile_ascii_seq(br, ci, out) {
+                    return false;
+                }
+                if !is_last {
+                    let jpc = out.len();
+                    out.push(AsciiOp::Jump(0));
+                    end_jumps.push(jpc);
+                }
+                if let Some(spc) = split_pc {
+                    let next = out.len() as u32;
+                    out[spc] = AsciiOp::Split((spc + 1) as u32, next);
+                }
+            }
+            let end_pc = out.len() as u32;
+            for jpc in end_jumps {
+                out[jpc] = AsciiOp::Jump(end_pc);
+            }
+            true
+        }
+        RegexNode::Repeat {
+            inner,
+            min,
+            max: None,
+            greedy: true,
+        } => {
+            if let Some((m, false)) = node_ascii_mask(inner, ci) {
+                if disjoint_next {
+                    out.push(AsciiOp::RepeatMaskDisjoint { mask: m, min: *min });
+                } else {
+                    out.push(AsciiOp::RepeatMaskGreedy { mask: m, min: *min });
+                }
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn compile_ascii_seq(seq: &[RegexNode], ci: bool, out: &mut Vec<AsciiOp>) -> bool {
+    for (i, node) in seq.iter().enumerate() {
+        let disjoint_next = if let RegexNode::Repeat {
+            inner,
+            max: None,
+            greedy: true,
+            ..
+        } = node
+            && let Some((atom_m, false)) = node_ascii_mask(inner, ci)
+        {
+            next_mandatory_ascii_mask(&seq[i + 1..], &[], ci)
+                .is_some_and(|(next_m, has_non_ascii)| {
+                    !has_non_ascii && masks_disjoint(atom_m, next_m)
+                })
+        } else {
+            false
+        };
+        if !compile_ascii_node(node, ci, disjoint_next, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compile_ascii_prog(nodes: &[RegexNode], ci: bool) -> Option<Vec<AsciiOp>> {
+    let mut ops = Vec::with_capacity(nodes.len() * 2 + 1);
+    if !compile_ascii_seq(nodes, ci, &mut ops) {
+        return None;
+    }
+    ops.push(AsciiOp::Match);
+    Some(ops)
+}
+
+#[derive(Copy, Clone)]
+enum BtFrame {
+    Pc { pc: u32, pos: usize },
+    UndoCapStart { idx: u8, prev: Option<usize> },
+    UndoCapEnd { idx: u8, prev: Option<usize> },
+}
+
+#[inline]
+fn exec_ascii_prog(
+    ops: &[AsciiOp],
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    captures: &mut [(Option<usize>, Option<usize>)],
+) -> Option<usize> {
+    let mut pc: usize = 0;
+    let mut pos: usize = start;
+    let mut bt: Vec<BtFrame> = Vec::new();
+    loop {
+        match ops[pc] {
+            AsciiOp::Byte(b) => {
+                if pos < end && bytes[pos] == b {
+                    pos += 1;
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::Mask(m) => {
+                if pos < end && mask_has_byte(m, bytes[pos]) {
+                    pos += 1;
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::RepeatMaskDisjoint { mask, min } => {
+                let s = pos;
+                while pos < end && mask_has_byte(mask, bytes[pos]) {
+                    pos += 1;
+                }
+                if pos - s >= min {
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::RepeatMaskGreedy { mask, min } => {
+                let s = pos;
+                while pos < end && mask_has_byte(mask, bytes[pos]) {
+                    pos += 1;
+                }
+                if pos - s >= min {
+                    let next_pc = (pc + 1) as u32;
+                    for p in (s + min)..pos {
+                        bt.push(BtFrame::Pc { pc: next_pc, pos: p });
+                    }
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::StartAnchor => {
+                if pos == 0 {
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::EndAnchor => {
+                if pos == end {
+                    pc += 1;
+                    continue;
+                }
+            }
+            AsciiOp::CaptureStart(i) => {
+                let slot = &mut captures[i as usize];
+                if !bt.is_empty() {
+                    bt.push(BtFrame::UndoCapStart {
+                        idx: i,
+                        prev: slot.0,
+                    });
+                }
+                slot.0 = Some(pos);
+                pc += 1;
+                continue;
+            }
+            AsciiOp::CaptureEnd(i) => {
+                let slot = &mut captures[i as usize];
+                if !bt.is_empty() {
+                    bt.push(BtFrame::UndoCapEnd {
+                        idx: i,
+                        prev: slot.1,
+                    });
+                }
+                slot.1 = Some(pos);
+                pc += 1;
+                continue;
+            }
+            AsciiOp::Jump(t) => {
+                pc = t as usize;
+                continue;
+            }
+            AsciiOp::Split(a, b) => {
+                bt.push(BtFrame::Pc { pc: b, pos });
+                pc = a as usize;
+                continue;
+            }
+            AsciiOp::Match => return Some(pos),
+        }
+        // Backtrack on mismatch.
+        loop {
+            match bt.pop()? {
+                BtFrame::Pc {
+                    pc: bpc,
+                    pos: bpos,
+                } => {
+                    pc = bpc as usize;
+                    pos = bpos;
+                    break;
+                }
+                BtFrame::UndoCapStart { idx, prev } => {
+                    captures[idx as usize].0 = prev;
+                }
+                BtFrame::UndoCapEnd { idx, prev } => {
+                    captures[idx as usize].1 = prev;
+                }
+            }
+        }
+    }
+}
+
 struct CompiledRegex {
     nodes: Vec<RegexNode>,
+    ascii_prog: Option<Vec<AsciiOp>>,
     num_captures: usize,
     case_insensitive: bool,
     anchored_start: bool,
@@ -2981,8 +3268,10 @@ impl RegexParser {
     fn parse(mut self) -> Result<CompiledRegex, String> {
         let nodes = self.parse_alt(false)?;
         let hints = compute_regex_hints(&nodes, self.case_insensitive);
+        let ascii_prog = compile_ascii_prog(&nodes, self.case_insensitive);
         Ok(CompiledRegex {
             nodes,
+            ascii_prog,
             num_captures: self.num_captures,
             case_insensitive: self.case_insensitive,
             anchored_start: hints.anchored_start,
@@ -3271,7 +3560,11 @@ impl CompiledRegex {
                         continue;
                     }
                     captures.fill((None, None));
-                    if let Some(m_end) =
+                    if let Some(ref prog) = self.ascii_prog {
+                        if let Some(m_end) = exec_ascii_prog(prog, bytes, s, end, captures) {
+                            return Some((s, m_end));
+                        }
+                    } else if let Some(m_end) =
                         self.match_seq(&self.nodes, &[], text, s, end, captures)
                     {
                         return Some((s, m_end));
@@ -3299,7 +3592,12 @@ impl CompiledRegex {
                     }
                 }
                 captures.fill((None, None));
-                if let Some(m_end) = self.match_seq(&self.nodes, &[], text, try_pos, end, captures)
+                if let Some(ref prog) = self.ascii_prog {
+                    if let Some(m_end) = exec_ascii_prog(prog, bytes, try_pos, end, captures) {
+                        return Some((try_pos, m_end));
+                    }
+                } else if let Some(m_end) =
+                    self.match_seq(&self.nodes, &[], text, try_pos, end, captures)
                 {
                     return Some((try_pos, m_end));
                 }
