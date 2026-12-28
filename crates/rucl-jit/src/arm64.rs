@@ -8718,6 +8718,9 @@ pub(crate) fn compile_arm64(
                 });
                 asm.emit_setup_args(arg_base, argc);
                 asm.emit(enc::movz(9, callee_idx, 0));
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
                 asm.emit(enc::ldr_x_reg_lsl3(15, 15, 9));
                 asm.emit(enc::cmp_imm12(15, 0));
@@ -8768,6 +8771,9 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::movz(pad_i as u8, Value::UNBOUND.0 as u16, 0));
                 }
                 asm.emit(enc::movz(9, callee_idx, 0));
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
                 asm.emit(enc::ldr_x_reg_lsl3(15, 15, 9));
                 asm.emit(enc::cmp_imm12(15, 0));
@@ -8801,9 +8807,11 @@ pub(crate) fn compile_arm64(
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
                 // Single-cache-line flat JitClosureDesc lookup (SBCL-style):
-                // Valid `0x005` closures always have an initialized entry in `closure_descs_ptr`
-                // (synced on entry and by `MAKE_CLOSURE`), matching `jit_entries` / `symbols`.
+                // Dual-issue closure_descs_len and closure_descs_ptr (adjacent in JitRuntimeCtx).
+                asm.emit(enc::ldr_w_uimm(10, 28, 320)); // closure_descs_len
                 asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
                 asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
                 asm.emit(enc::ldr_w_uimm(10, 11, 16)); // w10 = arity_packed
@@ -9178,10 +9186,12 @@ pub(crate) fn compile_arm64(
                     }
 
                     let after_fast = asm.here();
-                    asm.code[br_call_done] = enc::b_off((after_fast - br_call_done) as i32);
                     for br in fast_done_branches {
                         asm.code[br] = enc::b_off((after_fast - br) as i32);
                     }
+                } else {
+                    let after_fast = asm.here();
+                    asm.code[br_call_done] = enc::b_off((after_fast - br_call_done) as i32);
                 }
             }
             JitOp::CallGeneric {
@@ -9240,6 +9250,9 @@ pub(crate) fn compile_arm64(
                     }
                 }
 
+                asm.emit(enc::ldr_w_uimm(10, 28, 28)); // jit_entries_len
+                asm.emit(enc::cmp_w_reg(9, 10));
+                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::ldr_uimm(15, 28, 32)); // jit_entries_ptr
                 asm.emit(enc::ldr_x_reg_lsl3(15, 15, 9));
                 asm.emit(enc::cmp_imm12(15, 0));
@@ -9747,7 +9760,19 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
             }
             JitOp::GetUpval(up_idx) => {
-                // Direct indexed load: 4 instructions total, 0 bounds checks, 0 branches, 0 ADD.
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::GET_UPVAL,
+                    op_arg: u64::from(up_idx),
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: Some(d),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit(enc::ldr_w_uimm(15, 28, 152)); // lexical_cells_len
+                asm.emit(enc::cmp_w_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                 asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
                 asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
                 if up_idx < 1024 {
@@ -9777,7 +9802,19 @@ pub(crate) fn compile_arm64(
             }
             JitOp::SetUpval(up_idx) => {
                 let val_slot = d - 1;
-                // Direct indexed store: 4 instructions total, 0 bounds checks, 0 branches, 0 ADD.
+                let fb_id = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::SET_UPVAL,
+                    op_arg: u64::from(up_idx),
+                    arg0: Some(FallbackArg::Slot(val_slot)),
+                    arg1: None,
+                    arg_base_range: None,
+                    dst_slot: None,
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit(enc::ldr_w_uimm(15, 28, 152)); // lexical_cells_len
+                asm.emit(enc::cmp_w_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                 asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
                 asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
                 if up_idx < 1024 {

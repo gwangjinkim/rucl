@@ -2500,6 +2500,23 @@ use rucl_core::Value;
     ctx.refresh_from_vecs(&mut nursery, &[], &mut floats, &entries);
     ctx.set_jit_arities(&arities);
     ctx.set_closure_bcs(&closure_bcs);
+    let descs: Vec<rucl_jit::JitClosureDesc> = closure_bcs
+        .iter()
+        .map(|&bc| {
+            if bc == u32::MAX {
+                rucl_jit::JitClosureDesc::default()
+            } else {
+                rucl_jit::JitClosureDesc {
+                    entry_addr: entries[bc as usize],
+                    upvals_ptr: std::ptr::null(),
+                    arity_packed: arities[bc as usize],
+                    upvals_len: 0,
+                    pad: 0,
+                }
+            }
+        })
+        .collect();
+    ctx.set_closure_descs(&descs);
 
     let mut host = ClosureHost { calls: Vec::new() };
     let clo0 = Value::from_function(0, 0);
