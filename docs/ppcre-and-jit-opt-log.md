@@ -76,6 +76,18 @@
 
 ---
 
+## 3c. Standalone Safe-Rust `RUCL-REGEX` Optimization (Zero `cl-ppcre` Shadowing)
+
+- **Baseline (compiled `defun`, 10K HTTP logs, exact checksum `4345000`):** `17.11 ms` (`16.83–17.29 ms`) vs unmodified Quicklisp `cl-ppcre` `36.31 ms` on RUCL and `14.12 ms` on SBCL 2.6.9.
+- **Profile split (`SCAN-ONLY` without `subseq`/`parse-integer`):** **`16.02–16.38 ms`** (**95.3%** of total runtime is inside `RUCL-REGEX:SCAN` itself: `HashMap` cache lookup + 2 fresh `reg_starts`/`reg_ends` vector allocations per call + recursive AST `match_seq`).
+- **Kept improvements (100% general, safe Rust, `150/150` ANSI tests, 0 warnings):**
+  1. NEON-vectorized **`memchr::memchr`** literal-byte jump for `disjoint_prefix` regexes whose `next_m` matches a single byte (`<atom>+ <literal>`).
+  2. Narrowed **`vec_descs`-only post-call refresh** for `RUCL-REGEX:SCAN` (`rucl_regex_scan_builtin_idx` in `bytecode.rs`).
+- **Result:** `17.11 ms` → **`16.60–16.81 ms`** (**−0.30 to −0.51 ms**, exact checksum `4345000`).
+- **Real next step to beat SBCL `14.12 ms` with `RUCL-REGEX`:** Replace `RUCL-REGEX`'s recursive AST `match_seq` + `HashMap` lookup + per-call `build_reg_vecs` allocation with a compiled integer regex handle + flat bytecode VM / DFA.
+
+---
+
 ## 4. Key Engineering Lessons
 
 1. **Profile before optimizing.** `RUCL_PROFILE_HOST_CALLS=1` immediately exposed that:

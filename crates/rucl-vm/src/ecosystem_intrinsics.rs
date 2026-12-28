@@ -945,6 +945,7 @@ impl Vm {
             Ok(if matched { Value::T } else { Value::NIL })
         });
 
+        self.rucl_regex_scan_builtin_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("RUCL-REGEX", "SCAN", |vm, args| {
             if args.len() < 2 {
                 return Err(vm.make_error(
@@ -2720,12 +2721,23 @@ struct CompiledRegex {
     anchored_start: bool,
     start_mask: Option<AsciiMask>,
     disjoint_prefix: Option<(usize, AsciiMask, AsciiMask)>,
+    disjoint_next_byte: Option<u8>,
 }
 
 struct RegexHints {
     anchored_start: bool,
     start_mask: Option<AsciiMask>,
     disjoint_prefix: Option<(usize, AsciiMask, AsciiMask)>,
+    disjoint_next_byte: Option<u8>,
+}
+
+#[inline]
+const fn mask_single_byte(mask: AsciiMask) -> Option<u8> {
+    match (mask[0].count_ones(), mask[1].count_ones()) {
+        (1, 0) => Some(mask[0].trailing_zeros() as u8),
+        (0, 1) => Some((64 + mask[1].trailing_zeros()) as u8),
+        _ => None,
+    }
 }
 
 fn node_ascii_mask(node: &RegexNode, ci: bool) -> Option<([u64; 2], bool)> {
@@ -2915,10 +2927,12 @@ fn compute_regex_hints(nodes: &[RegexNode], ci: bool) -> RegexHints {
     } else {
         find_disjoint_prefix(nodes, &[], ci)
     };
+    let disjoint_next_byte = disjoint_prefix.and_then(|(_, _, next_m)| mask_single_byte(next_m));
     RegexHints {
         anchored_start,
         start_mask,
         disjoint_prefix,
+        disjoint_next_byte,
     }
 }
 
@@ -2974,6 +2988,7 @@ impl RegexParser {
             anchored_start: hints.anchored_start,
             start_mask: hints.start_mask,
             disjoint_prefix: hints.disjoint_prefix,
+            disjoint_next_byte: hints.disjoint_next_byte,
         })
     }
 
@@ -3236,6 +3251,34 @@ impl CompiledRegex {
         if let Some(bytes) = text.ascii_bytes() {
             let mut try_pos = start;
             while try_pos <= max_try {
+                if let (Some((min_rep, atom_m, _)), Some(needle)) =
+                    (self.disjoint_prefix, self.disjoint_next_byte)
+                {
+                    let search_from = try_pos.saturating_add(min_rep);
+                    if search_from >= end {
+                        break;
+                    }
+                    let Some(rel) = memchr::memchr(needle, &bytes[search_from..end]) else {
+                        break;
+                    };
+                    let pivot = search_from + rel;
+                    let mut s = pivot;
+                    while s > try_pos && mask_has_byte(atom_m, bytes[s - 1]) {
+                        s -= 1;
+                    }
+                    if pivot - s < min_rep || s > max_try {
+                        try_pos = pivot + 1;
+                        continue;
+                    }
+                    captures.fill((None, None));
+                    if let Some(m_end) =
+                        self.match_seq(&self.nodes, &[], text, s, end, captures)
+                    {
+                        return Some((s, m_end));
+                    }
+                    try_pos = pivot + 1;
+                    continue;
+                }
                 if let Some(sm) = self.start_mask {
                     while try_pos < end && try_pos <= max_try && !mask_has_byte(sm, bytes[try_pos])
                     {
