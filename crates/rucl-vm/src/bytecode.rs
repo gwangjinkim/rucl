@@ -7118,10 +7118,46 @@ impl Vm {
                                     )? {
                                         return Ok(());
                                     }
-                                    for &arg in &items[1..] {
-                                        self.compile_expr(arg, chunk, scope, macro_env)?;
+                                    if self.heap.symbols.name(sym) == "PARSE-INTEGER"
+                                        && items.len() == 2
+                                        && let Ok(sub_items) = self.heap.list_to_vec(items[1])
+                                        && matches!(sub_items.len(), 3 | 4)
+                                        && let Some(sub_raw) = sub_items[0].as_symbol_raw()
+                                        && self.heap.symbols.name(SymbolId(sub_raw)) == "SUBSEQ"
+                                        && let Some(kw_pkg) = self.heap.symbols.find_package("KEYWORD")
+                                    {
+                                        // Range-fusion transform:
+                                        // `(parse-integer (subseq s a b))` -> `(parse-integer s :start a :end b)`
+                                        let kw_start = Value::from_symbol_raw(
+                                            self.heap.symbols.intern_in(kw_pkg, "START").0,
+                                        );
+                                        let kw_end = Value::from_symbol_raw(
+                                            self.heap.symbols.intern_in(kw_pkg, "END").0,
+                                        );
+                                        self.compile_expr(sub_items[1], chunk, scope, macro_env)?;
+                                        let c_start = chunk.add_const(kw_start);
+                                        chunk.emit(Op::Const(c_start));
+                                        scope.stack_depth += 1;
+                                        self.compile_expr(sub_items[2], chunk, scope, macro_env)?;
+                                        let final_argc = if sub_items.len() == 4 {
+                                            let c_end = chunk.add_const(kw_end);
+                                            chunk.emit(Op::Const(c_end));
+                                            scope.stack_depth += 1;
+                                            self.compile_expr(sub_items[3], chunk, scope, macro_env)?;
+                                            5
+                                        } else {
+                                            3
+                                        };
+                                        chunk.emit(Op::CallGlobal {
+                                            sym,
+                                            argc: final_argc,
+                                        });
+                                    } else {
+                                        for &arg in &items[1..] {
+                                            self.compile_expr(arg, chunk, scope, macro_env)?;
+                                        }
+                                        chunk.emit(Op::CallGlobal { sym, argc });
                                     }
-                                    chunk.emit(Op::CallGlobal { sym, argc });
                                 }
                                 Err(()) => {
                                     return Err(self.make_error(
