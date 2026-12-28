@@ -51,6 +51,7 @@
 | **Local `x13`/`x12` reuse across back-to-back `GetUpval`/`GetFlatUpval`** (`5a03419`) | **Reverted in `547256a`** (`PPCRE-LOGS-10K`: `36.52 ms` → `37.01 ms`, `JSON`: `2.70 ms` → `2.75 ms`) | Did not beat `604295c`/`5e904b1`; L1 load latency was already hidden on M-series OoO. |
 | **`SymbolEntry.jit_entry` in free padding (offset `56..64`)** | **Skipped (not implemented)** | Hot global calls already lower directly to `JitOp::CallExtern` or `JitOp::CallGeneric` at JIT compile time, so it wouldn't fire on `PPCRE-LOGS-10K`. |
 | **Earlier `perf/closure-graph-pe` (`753b815`)** | Kept on separate branch (`PPCRE-LOGS-10K`: `205.75 ms`) | Cleared `jit_entries[bc_idx] = 0` on shared closure chunks, forcing indirect callers back to `host_call`. Needs **cloned `bc_idx`** per specialized closure. |
+| **Cloned-chunk super-closure fusion (`perf/super-closure-fusion`)** | **Reverted before commit** | `n = 1..9` passed in Tier-1 interpreter with exact checksums, but at `n = 10` (first JIT compile) `host_op::CALL_INDIRECT` hit `TYPE-ERROR: 1 is not a FUNCTION` (`args=[Fixnum(1), Fixnum(2)]` from a specialized chunk called by `bc=1020`, even after disabling `try_kind2` tail calls and `host_op::MAKE_CLOSURE` specialization). Shows `maybe_specialize_flat_closure` needs to verify cell initialization timing and stricter immutability before baking captured values into `Kind 2` `Op::Const`s. |
 
 ---
 
