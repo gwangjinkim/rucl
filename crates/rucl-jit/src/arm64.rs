@@ -2704,13 +2704,12 @@ impl Arm64Assembler {
         self.emit(0);
         self.emit(enc::lsr_32(11, ra));
         self.emit(enc::ldr_w_uimm(12, 28, 84));
+        self.emit(enc::ldr_uimm(14, 28, 88));
         self.emit(enc::cmp_reg(11, 12));
         let br_a_len = self.here();
         self.emit(0); // b.hs fallback
-        self.emit(enc::ldr_uimm(14, 28, 88));
         self.emit(enc::add_lsl(14, 14, 11, 4));
-        self.emit(enc::ldr_w_uimm(11, 14, 8));
-        self.emit(enc::ldr_w_uimm(12, 14, 12));
+        self.emit(enc::ldp_w_base(11, 12, 14, 8));
         self.emit(enc::ldr_uimm(13, 14, 0));
         self.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
         fb_branches.push(self.here());
@@ -2729,13 +2728,12 @@ impl Arm64Assembler {
         self.emit(0);
         self.emit(enc::lsr_32(11, rv_b));
         self.emit(enc::ldr_w_uimm(12, 28, 84));
+        self.emit(enc::ldr_uimm(14, 28, 88));
         self.emit(enc::cmp_reg(11, 12));
         let br_b_len = self.here();
         self.emit(0); // b.hs fallback
-        self.emit(enc::ldr_uimm(14, 28, 88));
         self.emit(enc::add_lsl(14, 14, 11, 4));
-        self.emit(enc::ldr_w_uimm(11, 14, 8));
-        self.emit(enc::ldr_w_uimm(12, 14, 12));
+        self.emit(enc::ldp_w_base(11, 12, 14, 8));
         self.emit(enc::ldr_uimm(13, 14, 0));
         self.emit(enc::cmp_w_imm12(12, 5)); // KIND_F64
         fb_branches.push(self.here());
@@ -3992,12 +3990,11 @@ impl Arm64Assembler {
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
         self.emit(enc::lsr_32(11, ra)); // x11 = v_idx
         self.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
+        self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr (dual-issue with len)
         self.emit(enc::cmp_reg(11, 12));
         self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
         self.emit(enc::add_lsl(14, 14, 11, 4)); // &descs[v_idx] (16 bytes each)
-        self.emit(enc::ldr_w_uimm(11, 14, 8)); // desc.len
-        self.emit(enc::ldr_w_uimm(12, 14, 12)); // desc.kind
+        self.emit(enc::ldp_w_base(11, 12, 14, 8)); // w11 = desc.len, w12 = desc.kind
         self.emit(enc::ldr_uimm(13, 14, 0)); // desc.ptr
     }
 
