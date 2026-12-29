@@ -156,6 +156,13 @@
   - `ALEXANDRIA-CSV-5K` standalone steady state (12-run probe): `2.81–2.96 ms` → **`2.47–2.61 ms`** (**`−0.30 ms`, `~1.20×` faster than SBCL `3.02 ms`!**)
   - `ALEXANDRIA-CSV-5K` inside `bench_realworld_libs_vs_sbcl.py`: `3.67 ms` → **`3.39 ms`** (`−0.28 ms`; remaining `~0.8 ms` is the power-of-2 `Vec::grow` spike).
   - Geomean: **`1.60×` vs SBCL** (`FLEXI` `0.96 ms` / `11.72×`, `JSON` `2.67 ms` / `1.15×`, `PPCRE` `26.71 ms` / `1.85×`).
+- **Safe-point vector major GC threshold (`crates/rucl-vm/src/lib.rs`, `gc.rs`):** Added `next_vector_gc_threshold` (`40,000`, doubling against `VectorSlab::live_len()`) checked at `eval_toplevel` and `eval_dolist` (with `cell`, `next`, `tagbody_tail` rooted in `tier0_root_cells`/`tier0_root_vals`), recycling dead `StringSlice`s via `VectorSlab::free` instead of triggering `libmalloc` `vm_allocate` zero-fill page faults:
+  - **`ALEXANDRIA-CSV-5K`:** `3.67 ms` (`1.20×` slower) → **`2.48 ms`** (**`1.23×` FASTER than SBCL `3.05 ms` — all-time record, `−1.19 ms`!**)
+  - **`JSON-PARSE-2K`:** `2.67 ms` (`1.15×` faster) → **`2.28 ms`** (**`1.39×` FASTER than SBCL `3.17 ms` — all-time record, `−0.39 ms`!**)
+  - **`FLEXI-UTF8-5K`:** **`0.94 ms`** (**`12.06×` FASTER than SBCL `11.35 ms`!**)
+  - **`PPCRE-LOGS-10K`:** `27.11 ms` (`1.87×` vs SBCL `14.53 ms`, checksum `4345000`)
+  - **Real-world geomean:** `1.60×` → **`1.82×` vs SBCL (ALL-TIME RECORD!)**
+  - **Cold ASDF:** `split-sequence` **`7.6 ms` (`49.04×`)**, `alexandria` **`9.6 ms` (`47.96×`)**, `trivial-gray-streams` **`7.2 ms` (`19.57×`)**, `flexi-streams` **`42.2 ms` (`44.24×`)**, `cl-ppcre` **`22.1 ms` (`43.14×`)**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

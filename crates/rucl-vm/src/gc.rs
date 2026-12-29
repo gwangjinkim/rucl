@@ -1206,6 +1206,7 @@ impl Vm {
         self.jit_inst_descs.clear();
         self.jit_ht_descs.clear();
         self.next_major_gc_threshold = (self.heap.conses.old_len() * 2).max(65_536);
+        self.next_vector_gc_threshold = (self.heap.vectors.live_len() * 2).max(40_000);
 
         for cb in triggered_callbacks {
             let mut env = LexicalEnv::new();

@@ -1452,6 +1452,7 @@ pub struct Vm {
     pub host_call_profile: Option<Box<HostCallProfile>>,
     /// Adaptive old-gen cons watermark for automatic Major GC at top-level safe points.
     pub(crate) next_major_gc_threshold: usize,
+    pub(crate) next_vector_gc_threshold: usize,
     /// Bitmask of active debugger hooks (`DEBUG_FLAG_*`); zero on hot paths for zero overhead.
     pub debug_flags: u32,
     /// Optional interactive debugger frontend (REPL, Slynk, test driver); cloned per level for re-entrancy.
@@ -1719,6 +1720,7 @@ impl Vm {
                 .is_some_and(|v| v != "0")
                 .then(|| Box::new(HostCallProfile::default())),
             next_major_gc_threshold: 65_536,
+            next_vector_gc_threshold: 40_000,
             debug_flags: 0,
             debugger_frontend: None,
             debug_level: 0,
@@ -2218,7 +2220,9 @@ impl Vm {
                 if self.heap.conses.nursery_is_full() {
                     self.collect_minor_gc_with_extra(&mut [&mut raw_form]);
                 }
-                if self.heap.conses.old_len() >= self.next_major_gc_threshold {
+                if self.heap.conses.old_len() >= self.next_major_gc_threshold
+                    || self.heap.vectors.live_len() >= self.next_vector_gc_threshold
+                {
                     let _ = self.collect_major_gc_with_extra(&mut [&mut raw_form]);
                 }
             }
@@ -6479,6 +6483,10 @@ impl Vm {
             sub_env.vars.push((var_sym, Rc::clone(&c)));
             Some(c)
         };
+        let root_cell_mark = self.tier0_root_cells.len();
+        if let Some(ref c) = cell {
+            self.tier0_root_cells.push(Rc::clone(c));
+        }
         let mut cur = list_val;
         while let Some(cid) = cur.as_cons() {
             let item = self.heap.conses.car(cid);
@@ -6498,18 +6506,31 @@ impl Vm {
             match res {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
+                    self.tier0_root_cells.truncate(root_cell_mark);
                     sub_env.local_specials.truncate(saved_specials_len);
                     self.restore_dynamic_vars(dynamic_restores);
                     return Ok(value);
                 }
                 Err(other) => {
+                    self.tier0_root_cells.truncate(root_cell_mark);
                     sub_env.local_specials.truncate(saved_specials_len);
                     self.restore_dynamic_vars(dynamic_restores);
                     return Err(other);
                 }
             }
-            cur = next;
+            if self.in_jit_depth == 0
+                && self.heap.vectors.live_len() >= self.next_vector_gc_threshold
+            {
+                let mut next_mut = next;
+                let mut tail_mut = tagbody_tail;
+                let _ = self.collect_major_gc_with_extra(&mut [&mut next_mut, &mut tail_mut]);
+                tagbody_tail = tail_mut;
+                cur = next_mut;
+            } else {
+                cur = next;
+            }
         }
+        self.tier0_root_cells.truncate(root_cell_mark);
         if !cur.is_nil() {
             sub_env.local_specials.truncate(saved_specials_len);
             self.restore_dynamic_vars(dynamic_restores);
