@@ -143,6 +143,8 @@
   - `full ppcre-logs 10k` (standalone): `35.69 ms` → **`22.31 ms`** (**`−13.38 ms`, `1.47×` vs SBCL `15.15 ms`!**)
   - **`PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `31.88 ms` (`2.21×`) → `26.07 ms` (`1.80×` vs SBCL `14.48 ms` — `−10.20 ms` this session!!)**
   - `FLEXI-UTF8-5K`: **`0.96 ms`** (`11.77×` faster), `JSON-PARSE-2K`: **`2.60 ms`** (`1.20×` faster), geomean **`1.60×` vs SBCL**!
+- **Reverted — `and_imm_0xfff` 1-instruction mask in `CallIndirect`:** Replaced `movz x10, #0xfff; and x10, fn_reg, x10` with `enc::and_imm_0xfff(10, fn_reg)`. Result: `PPCRE-LOGS-10K` `26.07 → 26.86 ms`, standalone `22.31 → 22.62 ms`, `kv: \w+=` `5.20 → 5.21 ms`, `ln: ip-user-ts` `6.20 → 6.25 ms` (absorbed by M-series OoO core). Reverted cleanly.
+- **Confirmed post-`288741d` steady-state profile (`RUCL_PROFILE_HOST_CALLS=1` standalone `PPCRE-LOGS-10K`):** ZERO `TYPEP_CONST`, ZERO `FALLBACK_STR_EQ2`, ZERO `BIND_DYNAMIC`, ZERO `CALL_GLOBAL`, and ZERO `CALL_INDIRECT` host calls in the hot loop; the only remaining `host_call` is `SUBSEQ` on `path` (`20,000` calls across 2 runs = `1.169 ms`, `0.58 ms`/run). Remaining sub-regex gap vs SBCL 2.6.9 is concentrated in `kv: \w+=` (`5.20 ms` vs `3.05 ms`) and `ln: ip-user-ts` (`6.20 ms` vs `3.55 ms`) non-tail closure hops.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
