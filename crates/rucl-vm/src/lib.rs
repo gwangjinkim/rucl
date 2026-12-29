@@ -25707,7 +25707,12 @@ impl Vm {
             && let Some(found) = self.heap.with_str(seq, |s| {
                 let ch = item.as_char()?;
                 if s.is_ascii() && ch.is_ascii() {
-                    memchr::memchr(ch as u8, s.as_bytes())
+                    let bytes = s.as_bytes();
+                    if bytes.len() >= 262_144 {
+                        par_find_byte(bytes, ch as u8)
+                    } else {
+                        memchr::memchr(ch as u8, bytes)
+                    }
                 } else {
                     s.chars().position(|c| c == ch)
                 }
@@ -25715,7 +25720,88 @@ impl Vm {
         {
             return Ok(found.map_or(Value::NIL, |idx| Value::from_fixnum(idx as i64)));
         }
+        if not_displaced
+            && let Some((sub, idx)) = seq.as_vector()
+            && sub == 2
+            && let Some(needle) = item.as_fixnum()
+            && (0..=255).contains(&needle)
+            && let Some(rucl_core::SpecializedVector::U8(bytes)) =
+                self.heap.vectors.get(idx as usize)
+        {
+            let len = self.heap.vector_active_len(seq).unwrap_or(bytes.len()).min(bytes.len());
+            let slice = &bytes[..len];
+            let found = if slice.len() >= 262_144 {
+                par_find_byte(slice, needle as u8)
+            } else {
+                memchr::memchr(needle as u8, slice)
+            };
+            return Ok(found.map_or(Value::NIL, |p| Value::from_fixnum(p as i64)));
+        }
         self.eval_seq_search_common::<true, false, false>(&[item, seq], false)
+    }
+
+    pub(crate) fn fast_count2(
+        &mut self,
+        item: Value,
+        seq: Value,
+    ) -> Result<Value, ControlSignal> {
+        let not_displaced = self.heap.vector_meta.is_empty()
+            || seq.as_vector().is_none_or(|(_, idx)| {
+                self.heap
+                    .vector_meta
+                    .get(&idx)
+                    .is_none_or(|m| m.displaced_to.is_none())
+            });
+        if not_displaced
+            && let Some(cnt) = self.heap.with_str(seq, |s| {
+                if let Some(ch) = item.as_char() {
+                    if s.is_ascii() && ch.is_ascii() {
+                        par_count_byte(s.as_bytes(), ch as u8)
+                    } else {
+                        s.chars().filter(|&c| c == ch).count()
+                    }
+                } else {
+                    0
+                }
+            })
+        {
+            return Ok(Value::from_fixnum(cnt as i64));
+        }
+        if not_displaced
+            && let Some((sub, idx)) = seq.as_vector()
+            && sub == 2
+            && let Some(rucl_core::SpecializedVector::U8(bytes)) =
+                self.heap.vectors.get(idx as usize)
+        {
+            let Some(needle) = item.as_fixnum() else {
+                return Ok(Value::from_fixnum(0));
+            };
+            if !(0..=255).contains(&needle) {
+                return Ok(Value::from_fixnum(0));
+            }
+            let len = self.heap.vector_active_len(seq).unwrap_or(bytes.len()).min(bytes.len());
+            return Ok(Value::from_fixnum(
+                par_count_byte(&bytes[..len], needle as u8) as i64,
+            ));
+        }
+        if not_displaced
+            && let Some((sub, idx)) = seq.as_vector()
+            && sub == 0
+            && let Some(rucl_core::SpecializedVector::General(elems)) =
+                self.heap.vectors.get(idx as usize)
+            && let Some(needle) = item.as_fixnum()
+        {
+            let len = self.heap.vector_active_len(seq).unwrap_or(elems.len()).min(elems.len());
+            let target = Value::from_fixnum(needle);
+            let slice = &elems[..len];
+            let cnt = if slice.len() >= PAR_SEQ_THRESHOLD {
+                par_count_u64(slice, target.0)
+            } else {
+                slice.iter().filter(|v| v.0 == target.0).count()
+            };
+            return Ok(Value::from_fixnum(cnt as i64));
+        }
+        self.eval_seq_search_common::<false, true, false>(&[item, seq], false)
     }
 
     fn eval_seq_fast_len(&self, seq: Value) -> Option<usize> {
@@ -32246,6 +32332,9 @@ impl Vm {
             vm.eval_seq_search_common::<true, false, false>(args, false)
         });
         self.def_builtin("COUNT", |vm, args| {
+            if args.len() == 2 {
+                return vm.fast_count2(args[0], args[1]);
+            }
             vm.eval_seq_search_common::<false, true, false>(args, false)
         });
         fn eval_quantifier<const STOP_ON_TRUTHY: bool, const INVERT: bool>(
@@ -32454,26 +32543,80 @@ impl Vm {
                 }
             }
             let mut items = vm.sequence_elements(seq)?;
-            let mut env = LexicalEnv::new();
-            for i in 1..items.len() {
-                let mut j = i;
-                while j > 0 {
-                    let a = if let Some(kf) = key_fn {
-                        vm.apply_function(kf, &[items[j]], &mut env)?
-                    } else {
-                        items[j]
+            // Fast path: built-in numeric comparison (`<`, `>`, `<=`, `>=`) with no `:KEY` on all-fixnum
+            // sequences uses O(n log n) native sort (parallel merge sort for `len >= 65_536`).
+            let fast_cmp_kind = if key_fn.is_none() && items.len() >= 2 {
+                if let Some(sym_id) = args[1].as_symbol_raw() {
+                    match vm.heap.symbols.name(SymbolId(sym_id)) {
+                        "<" if pred.as_function().is_some_and(|(k, _)| k == 1) => Some(0_u8),
+                        ">" if pred.as_function().is_some_and(|(k, _)| k == 1) => Some(1_u8),
+                        "<=" if pred.as_function().is_some_and(|(k, _)| k == 1) => Some(2_u8),
+                        ">=" if pred.as_function().is_some_and(|(k, _)| k == 1) => Some(3_u8),
+                        _ => None,
+                    }
+                } else if pred.as_function().is_some_and(|(k, _)| k == 1)
+                    && let Some(cl_pkg) = vm.heap.symbols.find_package("COMMON-LISP")
+                {
+                    let fn_for = |name: &str| {
+                        vm.heap
+                            .symbols
+                            .find_in(cl_pkg, name)
+                            .map(|s| vm.heap.symbols.get(s).function)
                     };
-                    let b = if let Some(kf) = key_fn {
-                        vm.apply_function(kf, &[items[j - 1]], &mut env)?
+                    if fn_for("<") == Some(pred) {
+                        Some(0_u8)
+                    } else if fn_for(">") == Some(pred) {
+                        Some(1_u8)
+                    } else if fn_for("<=") == Some(pred) {
+                        Some(2_u8)
+                    } else if fn_for(">=") == Some(pred) {
+                        Some(3_u8)
                     } else {
-                        items[j - 1]
-                    };
-                    let cmp = vm.apply_function(pred, &[a, b], &mut env)?;
-                    if cmp.is_truthy() {
-                        items.swap(j, j - 1);
-                        j -= 1;
-                    } else {
-                        break;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sorted_fast = if let Some(cmp_kind) = fast_cmp_kind
+                && items.iter().all(|v| v.as_fixnum().is_some())
+            {
+                let mut nums: Vec<i64> = items
+                    .iter()
+                    .map(|v| v.as_fixnum().unwrap_or(0))
+                    .collect();
+                par_sort_i64(&mut nums, cmp_kind);
+                for (dst, n) in items.iter_mut().zip(nums) {
+                    *dst = Value::from_fixnum(n);
+                }
+                true
+            } else {
+                false
+            };
+            if !sorted_fast {
+                let mut env = LexicalEnv::new();
+                for i in 1..items.len() {
+                    let mut j = i;
+                    while j > 0 {
+                        let a = if let Some(kf) = key_fn {
+                            vm.apply_function(kf, &[items[j]], &mut env)?
+                        } else {
+                            items[j]
+                        };
+                        let b = if let Some(kf) = key_fn {
+                            vm.apply_function(kf, &[items[j - 1]], &mut env)?
+                        } else {
+                            items[j - 1]
+                        };
+                        let cmp = vm.apply_function(pred, &[a, b], &mut env)?;
+                        if cmp.is_truthy() {
+                            items.swap(j, j - 1);
+                            j -= 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -33574,9 +33717,12 @@ impl Vm {
                 return Err(vm.make_error("TYPE-ERROR", "NSTRING-* expects a STRING", args[0]));
             }
             let raw = vm.string_designator_exact(args[0])?;
-            let chars: Vec<char> = raw.chars().collect();
             let mut start = 0usize;
-            let mut end = chars.len();
+            let mut end = if raw.is_ascii() {
+                raw.len()
+            } else {
+                raw.chars().count()
+            };
             let mut start_seen = false;
             let mut end_seen = false;
             for pair in args.get(1..).unwrap_or(&[]).as_chunks::<2>().0 {
@@ -33594,6 +33740,16 @@ impl Vm {
                     _ => {}
                 }
             }
+            if raw.is_ascii() && MODE <= 1 && !IN_PLACE {
+                let s = start.min(raw.len());
+                let e = end.min(raw.len()).max(s);
+                let mut bytes = raw.into_bytes();
+                par_ascii_case(&mut bytes[s..e], MODE == 0);
+                // SAFETY: ASCII case conversion preserves valid UTF-8.
+                let out = String::from_utf8(bytes).expect("ascii case preserves utf8");
+                return Ok(vm.heap.alloc_mutable_string(out));
+            }
+            let chars: Vec<char> = raw.chars().collect();
             let s = start.min(chars.len());
             let e = end.min(chars.len()).max(s);
             let mut out = String::with_capacity(raw.len());
@@ -33996,5 +34152,182 @@ pub(crate) fn concat_str_values(vm: &mut Vm, args: &[Value]) -> Result<Value, Co
     } else {
         let s = std::str::from_utf8(&stack_buf[..stack_len]).expect("valid utf8");
         Ok(vm.heap.alloc_mutable_string(s.to_owned()))
+    }
+}
+
+const PAR_SEQ_THRESHOLD: usize = 65_536;
+
+#[inline]
+fn par_num_threads(len: usize, min_chunk: usize) -> usize {
+    let max_t = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let by_len = (len / min_chunk).max(1);
+    max_t.min(by_len)
+}
+
+fn par_count_byte(bytes: &[u8], needle: u8) -> usize {
+    if bytes.len() < PAR_SEQ_THRESHOLD {
+        return memchr::memchr_iter(needle, bytes).count();
+    }
+    let n_threads = par_num_threads(bytes.len(), PAR_SEQ_THRESHOLD);
+    if n_threads <= 1 {
+        return memchr::memchr_iter(needle, bytes).count();
+    }
+    let chunk_size = bytes.len().div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for chunk in bytes.chunks(chunk_size) {
+            handles.push(scope.spawn(move || memchr::memchr_iter(needle, chunk).count()));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+    })
+}
+
+fn par_count_u64(vals: &[Value], target_raw: u64) -> usize {
+    if vals.len() < PAR_SEQ_THRESHOLD {
+        return vals.iter().filter(|v| v.0 == target_raw).count();
+    }
+    let n_threads = par_num_threads(vals.len(), PAR_SEQ_THRESHOLD);
+    if n_threads <= 1 {
+        return vals.iter().filter(|v| v.0 == target_raw).count();
+    }
+    let chunk_size = vals.len().div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for chunk in vals.chunks(chunk_size) {
+            handles.push(scope.spawn(move || chunk.iter().filter(|v| v.0 == target_raw).count()));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+    })
+}
+
+fn par_find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n_threads = par_num_threads(bytes.len(), 65_536);
+    if n_threads <= 1 {
+        return memchr::memchr(needle, bytes);
+    }
+    let chunk_size = bytes.len().div_ceil(n_threads);
+    let best = AtomicUsize::new(usize::MAX);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for (ci, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let base = ci * chunk_size;
+            let best_ref = &best;
+            handles.push(scope.spawn(move || {
+                if base >= best_ref.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(rel) = memchr::memchr(needle, chunk) {
+                    best_ref.fetch_min(base + rel, Ordering::Relaxed);
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+    let idx = best.load(Ordering::Relaxed);
+    (idx != usize::MAX).then_some(idx)
+}
+
+fn par_ascii_case(bytes: &mut [u8], upper: bool) {
+    if bytes.len() < PAR_SEQ_THRESHOLD {
+        if upper {
+            bytes.make_ascii_uppercase();
+        } else {
+            bytes.make_ascii_lowercase();
+        }
+        return;
+    }
+    let n_threads = par_num_threads(bytes.len(), PAR_SEQ_THRESHOLD);
+    if n_threads <= 1 {
+        if upper {
+            bytes.make_ascii_uppercase();
+        } else {
+            bytes.make_ascii_lowercase();
+        }
+        return;
+    }
+    let chunk_size = bytes.len().div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        for chunk in bytes.chunks_mut(chunk_size) {
+            scope.spawn(move || {
+                if upper {
+                    chunk.make_ascii_uppercase();
+                } else {
+                    chunk.make_ascii_lowercase();
+                }
+            });
+        }
+    });
+}
+
+fn par_sort_i64(nums: &mut [i64], cmp_kind: u8) {
+    // cmp_kind: 0 = `<` (asc), 1 = `>` (desc), 2 = `<=` (asc), 3 = `>=` (desc)
+    let desc = cmp_kind == 1 || cmp_kind == 3;
+    let sort_chunk = |slice: &mut [i64]| {
+        if desc {
+            slice.sort_unstable_by(|a, b| b.cmp(a));
+        } else {
+            slice.sort_unstable();
+        }
+    };
+    if nums.len() < PAR_SEQ_THRESHOLD {
+        sort_chunk(nums);
+        return;
+    }
+    let n_threads = par_num_threads(nums.len(), PAR_SEQ_THRESHOLD / 2);
+    if n_threads <= 1 {
+        sort_chunk(nums);
+        return;
+    }
+    let chunk_size = nums.len().div_ceil(n_threads);
+    let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
+    std::thread::scope(|scope| {
+        let mut start = 0_usize;
+        for chunk in nums.chunks_mut(chunk_size) {
+            let end = start + chunk.len();
+            bounds.push((start, end));
+            start = end;
+            scope.spawn(move || sort_chunk(chunk));
+        }
+    });
+    // Bottom-up pairwise merge preserving stability.
+    let mut buf = vec![0_i64; nums.len()];
+    while bounds.len() > 1 {
+        let mut next_bounds = Vec::with_capacity(bounds.len().div_ceil(2));
+        let mut bi = 0_usize;
+        while bi + 1 < bounds.len() {
+            let (s0, e0) = bounds[bi];
+            let (s1, e1) = bounds[bi + 1];
+            let (mut i, mut j, mut k) = (s0, s1, s0);
+            while i < e0 && j < e1 {
+                let take_left = if desc {
+                    nums[i] >= nums[j]
+                } else {
+                    nums[i] <= nums[j]
+                };
+                if take_left {
+                    buf[k] = nums[i];
+                    i += 1;
+                } else {
+                    buf[k] = nums[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            if i < e0 {
+                buf[k..e1].copy_from_slice(&nums[i..e0]);
+            } else if j < e1 {
+                buf[k..e1].copy_from_slice(&nums[j..e1]);
+            }
+            nums[s0..e1].copy_from_slice(&buf[s0..e1]);
+            next_bounds.push((s0, e1));
+            bi += 2;
+        }
+        if bi < bounds.len() {
+            next_bounds.push(bounds[bi]);
+        }
+        bounds = next_bounds;
     }
 }
