@@ -10693,8 +10693,9 @@ impl JitHost for Vm {
                         self.jit_vec_pools[b].truncate(live_len);
                     }
                     if self.jit_vec_pools[b].is_empty() {
-                        self.jit_vec_pools[b].reserve(8);
-                        for _ in 0..8 {
+                        const REFILL: usize = 64;
+                        self.jit_vec_pools[b].reserve(REFILL);
+                        for _ in 0..REFILL {
                             let pv = self.heap.alloc_vector_filled(b, Value::NIL);
                             if let Some((_, pidx)) = pv.as_vector() {
                                 let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
