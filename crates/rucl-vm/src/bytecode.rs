@@ -3234,6 +3234,9 @@ impl Vm {
         if !params.aux.is_empty() && fn_scope.stack_depth > total_param_slots + 1 {
             fn_chunk.emit(Op::TrimLocals(total_param_slots));
         }
+        if fn_scope.dyn_depth > 0 {
+            fn_chunk.emit(Op::UnbindDynamic(fn_scope.dyn_depth));
+        }
         fn_chunk.emit(Op::Return);
         let pre_opt_end_pc = fn_chunk.code.len() as u32;
         for lv in &mut fn_scope.debug_locals {
@@ -15692,6 +15695,7 @@ impl crate::Vm {
         let mut out_ops = Vec::with_capacity(chunk.code.len());
         let mut pc_to_out = vec![0_u32; chunk.code.len() + 1];
         let mut caller_jumps = Vec::new();
+        let mut direct_out_jumps: Vec<(usize, usize)> = Vec::new();
         let mut callees: Vec<(SymbolId, Value)> = Vec::new();
         let mut gfs: Vec<(u32, u64)> = Vec::new();
         let mut uses_cons = false;
@@ -15897,6 +15901,96 @@ impl crate::Vm {
                             },
                             sym_raw: sym.0,
                         });
+                        continue;
+                    }
+                }
+                // Static-&key single-dispatch fast path for `FUNCTION`-specialized CLOS methods
+                // (e.g., `cl-ppcre:scan`, `defmethod gf ((f function) ... &key ...)`).
+                if (1..=8).contains(&argc)
+                    && let Some((3, gf_idx)) = fn_val.as_function()
+                    && let Some(c_states) = const_states.as_ref()
+                    && let Some(fn_cid) = self
+                        .heap
+                        .symbols
+                        .find_in(self.heap.symbols.cl_pkg, "FUNCTION")
+                        .and_then(|s| self.class_by_name.get(&s).copied())
+                {
+                    let gf_key_info = {
+                        let gf = &self.generics[gf_idx as usize];
+                        let only_arg0_specialized = !gf.methods.is_empty()
+                            && gf.methods.iter().all(|m| {
+                                m.specializers.len() <= usize::from(argc)
+                                    && m.specializers
+                                        .get(1..)
+                                        .is_none_or(|rest| rest.iter().all(Option::is_none))
+                            });
+                        if !gf.has_eql_specializers
+                            && only_arg0_specialized
+                            && gf.method_combination.is_none()
+                        {
+                            let m_fn = gf
+                                .methods
+                                .iter()
+                                .find(|m| {
+                                    m.qualifier == crate::MethodQualifier::Primary
+                                        && m.specializers.first().copied().flatten() == Some(fn_cid)
+                                })
+                                .map(|m| m.closure);
+                            m_fn.map(|f| (f, gf.gf_epoch))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((m_fn, gf_epoch)) = gf_key_info
+                        && let Some(callee_bc) = self.resolve_direct_bc_idx(m_fn)
+                        && u16::try_from(callee_bc).is_ok()
+                        && let Some(c_abi) = jit_chunk_abi(&self.bytecode_chunks[callee_bc as usize])
+                        && c_abi.has_keys
+                        && c_abi.has_register_entry
+                        && usize::from(d) + usize::from(c_abi.frame_param_slots) <= 64
+                        && let base = d - u16::from(argc)
+                        && let Some(slot_src) =
+                            self.try_resolve_static_key_slots(callee_bc, argc, base, &c_states[pc])
+                        && self.compile_and_merge_jit_callee(
+                            callee_bc,
+                            visiting,
+                            &mut callees,
+                            &mut gfs,
+                            &mut uses_cons,
+                            &mut uses_floats,
+                        )
+                    {
+                        merge_callees(&mut callees, &[(sym, fn_val)]);
+                        merge_gfs(&mut gfs, &[(gf_idx, gf_epoch)]);
+                        uses_cons = true;
+                        uses_floats = true;
+                        out_ops.push(JitOp::GetLocal(base));
+                        out_ops.push(JitOp::Functionp);
+                        let j_miss = out_ops.len();
+                        out_ops.push(JitOp::JumpIfNil(0));
+                        for src in slot_src {
+                            match src {
+                                Some(s) => out_ops.push(JitOp::GetLocal(s)),
+                                None => out_ops.push(JitOp::Const(Value::UNBOUND)),
+                            }
+                        }
+                        out_ops.push(JitOp::CallExtern {
+                            callee_idx: callee_bc as u16,
+                            argc: c_abi.frame_param_slots as u8,
+                        });
+                        out_ops.push(JitOp::TrimLocals(base));
+                        let j_done = out_ops.len();
+                        out_ops.push(JitOp::Jump(0));
+                        let miss_out = out_ops.len();
+                        out_ops.push(JitOp::HostCall {
+                            kind: host_op::CALL_GLOBAL as u16,
+                            argc,
+                            pushes: 1,
+                            arg: u64::from(sym.0),
+                        });
+                        let done_out = out_ops.len();
+                        direct_out_jumps.push((j_miss, miss_out));
+                        direct_out_jumps.push((j_done, done_out));
                         continue;
                     }
                 }
@@ -16413,6 +16507,9 @@ impl crate::Vm {
             let old_t = out_ops[j].branch_target()? as usize;
             let new_t = *pc_to_out.get(old_t)?;
             remap_jit_branch_target(&mut out_ops[j], new_t);
+        }
+        for (j, target_out) in direct_out_jumps {
+            remap_jit_branch_target(&mut out_ops[j], target_out as u32);
         }
         Some(LoweredJitOps {
             ops: out_ops,

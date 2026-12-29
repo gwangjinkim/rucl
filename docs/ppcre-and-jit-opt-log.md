@@ -131,6 +131,18 @@
   - `gf1 32.5k`: `4.70 ms` (`32,700` `CALL_GLOBAL` host calls) → **`0.09 ms`** (**`0` host calls, `52.2×` faster!**)
   - `gf-plain 32.5k`: `5.17 ms` → **`0.08 ms`** (**`64.6×` faster, `2.5×` faster than SBCL `0.20 ms`!**)
   - Next blocker exposed: `gf-key+dyn 32.5k` (`4.04 ms` vs `fn-key+dyn` `0.38 ms`) — `jit_min_max_arity` rejects `&key` methods via `(!abi.needs_prep)`.
+- **Static-`&key` single-dispatch fast path for `FUNCTION`-specialized CLOS methods + `Op::UnbindDynamic` epilogue fix (`crates/rucl-vm/src/bytecode.rs`):**
+  1. Added a `JitOp::Functionp`-guarded static-`&key` lowering in `lower_chunk_to_jit_ops` (reusing `try_resolve_static_key_slots` + `CallExtern` + `gf_epoch` invalidation + `host_op::CALL_GLOBAL` fallback on miss) so calls to `cl-ppcre:scan` and `defmethod ((f function) ... &key ...)` bypass CLOS dispatch & keyword parsing.
+  2. Fixed a latent dynamic-binding leak in `compile_fn_chunk` (`bytecode.rs:3237`): functions with special lambda parameters (e.g., `cl-ppcre:scan`'s `((:real-start-pos *real-start-pos*) nil)`) emitted `Op::BindDynamic` without a matching `Op::UnbindDynamic(fn_scope.dyn_depth)` before `Op::Return` (relying on the Rust `dyn_mark` loop). Under direct JIT `CallExtern`, that leaked 1 `JitDynSave` per call (causing `169,877` `BIND_DYNAMIC` host calls / `3.53 ms` and `SIGSEGV` on `t_f4_20k`). Emitting `Op::UnbindDynamic(fn_scope.dyn_depth)` before `Op::Return` eliminated both the leak and the crash:
+  - `gf-key+dyn 32.5k`: `4.04 ms` → **`0.40 ms`** (**`10.1×` faster, `3.25×` faster than SBCL `1.30 ms`!**)
+  - `kv do-scans 10k`: `14.25 ms` → **`9.90 ms`** (**`−4.35 ms`**, `scan` wrapper down to **`+0.39 ms`**!)
+  - `kv do-reg-groups parse 10k`: `14.75 ms` → **`10.24 ms`** (**`−4.51 ms`**!)
+  - `rx-line scan 10k`: `13.55 ms` → **`10.98 ms`** (**`−2.57 ms`**, `scan` wrapper down to **`+0.22 ms`**!)
+  - `rx-kv scan 10k`: `10.32 ms` → **`7.98 ms`** (**faster than direct `funcall`!**)
+  - `t_f4_20k`: `30.55 ms` (`b76b862`) / `EXIT=139` → **`19.67–20.03 ms`** (`EXIT=0`, **`1.53×` faster!**)
+  - `full ppcre-logs 10k` (standalone): `35.69 ms` → **`22.31 ms`** (**`−13.38 ms`, `1.47×` vs SBCL `15.15 ms`!**)
+  - **`PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `31.88 ms` (`2.21×`) → `26.07 ms` (`1.80×` vs SBCL `14.48 ms` — `−10.20 ms` this session!!)**
+  - `FLEXI-UTF8-5K`: **`0.96 ms`** (`11.77×` faster), `JSON-PARSE-2K`: **`2.60 ms`** (`1.20×` faster), geomean **`1.60×` vs SBCL**!
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
