@@ -27571,11 +27571,40 @@ impl Vm {
                     Value::NIL,
                 ));
             }
-            let mut call_args = args[1..args.len() - 1].to_vec();
+            let fixed = &args[1..args.len() - 1];
+            let tail = args[args.len() - 1];
+            let mut stack_buf = [Value::NIL; 16];
+            if fixed.len() <= stack_buf.len() {
+                stack_buf[..fixed.len()].copy_from_slice(fixed);
+                let mut len = fixed.len();
+                let mut cur = tail;
+                let mut overflow = false;
+                while let Some(cid) = cur.as_cons() {
+                    if len >= stack_buf.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_buf[len] = vm.heap.conses.car(cid);
+                    len += 1;
+                    cur = vm.heap.conses.cdr(cid);
+                }
+                if !overflow {
+                    if !cur.is_nil() {
+                        return Err(vm.make_error(
+                            "TYPE-ERROR",
+                            "Proper list expected for APPLY",
+                            tail,
+                        ));
+                    }
+                    let mut env = LexicalEnv::new();
+                    return vm.apply_function(args[0], &stack_buf[..len], &mut env);
+                }
+            }
+            let mut call_args = fixed.to_vec();
             let tail_items = vm
                 .heap
-                .list_to_vec(args[args.len() - 1])
-                .map_err(|m| vm.make_error("TYPE-ERROR", &m, args[args.len() - 1]))?;
+                .list_to_vec(tail)
+                .map_err(|m| vm.make_error("TYPE-ERROR", &m, tail))?;
             call_args.extend(tail_items);
             let mut env = LexicalEnv::new();
             vm.apply_function(args[0], &call_args, &mut env)
