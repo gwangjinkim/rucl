@@ -889,6 +889,10 @@ impl Vm {
             }
         }
 
+        self.jit_closure_flat_data.clear();
+        self.jit_closure_flat_offs.clear();
+        self.jit_closure_descs_dirty = true;
+
         promoted
     }
 
