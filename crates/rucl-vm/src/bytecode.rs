@@ -9896,7 +9896,6 @@ impl Vm {
                 if self.jit_closure_bcs.len() == c_idx as usize {
                     self.jit_closure_bcs.push(proto_bc_idx);
                     ctx.set_closure_bcs(&self.jit_closure_bcs);
-                    self.jit_closure_descs_dirty = true;
                 }
                 if self.jit_closure_upval_meta.len() == c_idx as usize {
                     let off = self.jit_closure_upval_data.len() as u64;
@@ -11127,12 +11126,17 @@ impl Vm {
             self.jit_closure_descs_dirty = true;
         }
         ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
-        if self.jit_closure_descs_dirty || self.jit_closure_descs.len() != self.jit_closure_bcs.len()
+        if self.jit_closure_descs_dirty || self.jit_closure_descs.len() > self.jit_closure_bcs.len()
         {
             self.jit_closure_descs.clear();
+        }
+        if self.jit_closure_descs.len() < self.jit_closure_bcs.len()
+            || self.jit_closure_descs_dirty
+        {
+            let start = self.jit_closure_descs.len();
             let n = self.jit_closure_bcs.len();
-            self.jit_closure_descs.reserve(n);
-            for i in 0..n {
+            self.jit_closure_descs.reserve(n.saturating_sub(start));
+            for i in start..n {
                 let bc = self.jit_closure_bcs[i];
                 let (entry_addr, arity_packed) = if bc != u32::MAX {
                     (

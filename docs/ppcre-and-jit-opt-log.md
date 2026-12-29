@@ -163,6 +163,11 @@
   - **`PPCRE-LOGS-10K`:** `27.11 ms` (`1.87×` vs SBCL `14.53 ms`, checksum `4345000`)
   - **Real-world geomean:** `1.60×` → **`1.82×` vs SBCL (ALL-TIME RECORD!)**
   - **Cold ASDF:** `split-sequence` **`7.6 ms` (`49.04×`)**, `alexandria` **`9.6 ms` (`47.96×`)**, `trivial-gray-streams` **`7.2 ms` (`19.57×`)**, `flexi-streams` **`42.2 ms` (`44.24×`)**, `cl-ppcre` **`22.1 ms` (`43.14×`)**.
+- **In-place `jit_closure_flat_data` minor-GC relocation (`56c9811`, `gc.rs`) + O(1) `JitClosureDesc` append (`bytecode.rs`):**
+  - Replaced `jit_closure_flat_data.clear()` with in-place `forwarded_old_index` relocation during minor GC (`6aa625b` → `56c9811`).
+  - Removed unconditional `self.jit_closure_descs_dirty = true` on `host_op::MAKE_CLOSURE` append and made `sync_closure_descs` append from `descs.len()..n` instead of clearing & rebuilding all `N` descriptors.
+  - `create-scanner` (both regexes, warmed 100×): `6.090 ms` → **`3.464 ms`** (**`1.76×` faster!**)
+  - `ALEXANDRIA-CSV-5K`: **`2.48 ms`** (**`1.25×` faster than SBCL `3.10 ms`**), `FLEXI-UTF8-5K`: **`0.95 ms`** (`11.99×`), `JSON-PARSE-2K`: **`2.35 ms`** (`1.34×`), `PPCRE-LOGS-10K`: `27.55 ms` (`1.88×`), geomean **`1.81×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
