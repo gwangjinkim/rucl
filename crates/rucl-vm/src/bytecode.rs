@@ -10601,17 +10601,17 @@ impl Vm {
 
     fn sync_new_jit_vec(&mut self, ctx: &mut JitRuntimeCtx, val: Value) {
         if let Some((sub, idx)) = val.as_vector() {
+            let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
             if self.jit_vec_descs.len() == idx as usize
                 && self.jit_vec_fps.len() == idx as usize
                 && sub == 1
-                && self.heap.vector_meta.is_empty()
+                && dirty.is_empty()
+                && !self.heap.vector_meta.contains_key(&idx)
             {
-                let (items, _) = self.heap.vectors.items_and_dirty_mut();
                 self.jit_vec_descs
                     .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
                 self.jit_vec_fps.push(-1);
             } else {
-                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
                 sync_jit_vec_descs(
                     &mut self.jit_vec_descs,
                     &mut self.jit_vec_fps,

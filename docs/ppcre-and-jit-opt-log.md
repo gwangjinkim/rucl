@@ -123,6 +123,10 @@
   - `full ppcre-logs 10k` (standalone): `29.57 ms` → **`28.85 ms`** (**first time under `29 ms`!**)
   - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `32.95 ms` → **`32.34 ms`** (**`2.24×` vs SBCL `14.43 ms` — new all-time best!**)
   - `JSON-PARSE-2K`: **`2.62 ms`** (**`1.23×` faster than SBCL — new all-time best!**), `FLEXI-UTF8-5K`: **`0.97 ms`** (`11.66×` faster).
+- **Relaxed `sync_new_jit_vec` O(1) push guard (`crates/rucl-vm/src/bytecode.rs`):** Switched `self.heap.vector_meta.is_empty()` to `dirty.is_empty() && !self.heap.vector_meta.contains_key(&idx)` so newly allocated `StringSlice`s from `> 6`-byte `SUBSEQ` take the O(1) push path even when unrelated vectors have fill-pointers:
+  - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `32.34 ms` → **`31.88 ms`** (**`2.21×` vs SBCL `14.40 ms` — new all-time best, −4.39 ms this session!**)
+  - `JSON-PARSE-2K`: **`2.59 ms`** (**first time under `2.60 ms`**), `FLEXI-UTF8-5K`: **`0.98 ms`** (`11.43×` faster), geomean **`1.50×`**.
+  - Note: remaining `30,000` `> 6`-byte `SUBSEQ` calls still total `1.071 ms` (`36 ns/call`, dominated by the `host_call` boundary + `Arc::clone`).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
