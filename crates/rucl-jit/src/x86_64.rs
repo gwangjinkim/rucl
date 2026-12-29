@@ -768,6 +768,15 @@ pub fn emit_x86_64_bytes(
                 asm.cmovcc(Cc::E, Reg::Rax, Reg::Rdx);
                 asm.mov_mr(Reg::Rbx, slot_off(d - 1), Reg::Rax);
             }
+            JitOp::Functionp => {
+                asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(d - 1));
+                asm.and_ri(Reg::Rax, 0xF);
+                asm.cmp_ri(Reg::Rax, 5);
+                load_imm(&mut asm, Reg::Rax, Value::NIL);
+                load_imm(&mut asm, Reg::Rdx, Value::T);
+                asm.cmovcc(Cc::E, Reg::Rax, Reg::Rdx);
+                asm.mov_mr(Reg::Rbx, slot_off(d - 1), Reg::Rax);
+            }
             JitOp::Integerp => {
                 asm.mov_rm(Reg::Rax, Reg::Rbx, slot_off(d - 1));
                 asm.test_ri(Reg::Rax, 7);

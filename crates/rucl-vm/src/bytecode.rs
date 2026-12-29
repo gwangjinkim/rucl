@@ -16172,12 +16172,31 @@ impl crate::Vm {
                     pushes: 1,
                     arg: u64::from(idx),
                 }),
-                Op::TypepConst(idx) => out_ops.push(JitOp::HostCall {
-                    kind: host_op::TYPEP_CONST as u16,
-                    argc: 1,
-                    pushes: 1,
-                    arg: (u64::from(bc_idx) << 32) | u64::from(idx),
-                }),
+                Op::TypepConst(idx) => {
+                    let inline_op = chunk
+                        .consts
+                        .get(idx as usize)
+                        .and_then(|v| v.as_symbol_raw())
+                        .and_then(|s| match self.heap.symbols.name(SymbolId(s)) {
+                            "FUNCTION" => Some(JitOp::Functionp),
+                            "SYMBOL" => Some(JitOp::Symbolp),
+                            "CONS" => Some(JitOp::Consp),
+                            "LIST" => Some(JitOp::Listp),
+                            "ATOM" => Some(JitOp::Atom),
+                            "NULL" => Some(JitOp::Not),
+                            _ => None,
+                        });
+                    if let Some(op) = inline_op {
+                        out_ops.push(op);
+                    } else {
+                        out_ops.push(JitOp::HostCall {
+                            kind: host_op::TYPEP_CONST as u16,
+                            argc: 1,
+                            pushes: 1,
+                            arg: (u64::from(bc_idx) << 32) | u64::from(idx),
+                        });
+                    }
+                }
                 Op::AssertFail(idx) => {
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::ASSERT_FAIL as u16,

@@ -409,6 +409,7 @@ pub enum JitOp {
     Abs,
     Atom,
     Symbolp,
+    Functionp,
     Integerp,
     CharCode,
     CodeChar,
@@ -721,6 +722,7 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Abs
         | JitOp::Atom
         | JitOp::Symbolp
+        | JitOp::Functionp
         | JitOp::Integerp
         | JitOp::Car
         | JitOp::Cdr
@@ -1028,6 +1030,7 @@ fn run_forward_masks(
             | JitOp::Abs
             | JitOp::Atom
             | JitOp::Symbolp
+        | JitOp::Functionp
             | JitOp::Integerp
             | JitOp::Last1
             | JitOp::CharPred(_) => {
@@ -1644,6 +1647,7 @@ pub fn verify_layout_with_declared(
             | JitOp::Abs
             | JitOp::Atom
             | JitOp::Symbolp
+        | JitOp::Functionp
             | JitOp::Integerp
             | JitOp::BindMV1
             | JitOp::SetUpval(_)

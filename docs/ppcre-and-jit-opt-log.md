@@ -104,6 +104,12 @@
   - `ppcre-rx long` (10K 86-char HTTP log): `14.58 ms` → **`1.35 ms`** (**`10.8×` faster**; **`5.53×` FASTER than SBCL `7.46 ms`!**)
   - `PPCRE-LOGS-10K`: `36.27 ms` → **`35.93 ms`** (**`2.49×`**, first time under `2.50×` on `bench_realworld_libs_vs_sbcl.py`!)
   - `FLEXI-UTF8-5K`: `1.08 ms` → **`0.98 ms`** (**`11.69×` faster**), `ALEXANDRIA-CSV-5K`: **`2.89 ms`** (`1.06×` faster), `JSON-PARSE-2K`: **`2.71 ms`** (`1.17×` faster), geomean **`1.55×`**.
+- **Inline `JitOp::Functionp` + `Op::TypepConst` lowering (`crates/rucl-jit/src/native.rs`, `arm64.rs`, `x86_64.rs`, `crates/rucl-vm/src/bytecode.rs`):** `RUCL_PROFILE_HOST_CALLS=1` revealed `cl-ppcre:do-scans` / `do-register-groups` calling `(typep regex 'function)` via `host_op::TYPEP_CONST` (`RefreshKind::Full`) **60,204 times (`2.301 ms`, `38 ns/call`)**. Added `JitOp::Functionp` (2-instruction `TAG_FUNCTION == 5` check with `peek_fused_bool_branch`) and lowered `Op::TypepConst` for `FUNCTION`, `SYMBOL`, `CONS`, `LIST`, `ATOM`, `NULL` directly to inline JIT ops:
+  - `TYPEP_CONST` host calls: `60,204` (`2.301 ms`) → **`201` (`0.034 ms`, −99.7%!)**
+  - `rx-kv do-reg-groups 10k`: `16.36 ms` → **`15.18 ms`** (**`−1.18 ms`**)
+  - `full ppcre-logs 10k` (standalone): `35.69 ms` → **`33.27 ms`** (**`−2.42 ms`**)
+  - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `35.93 ms` → **`35.37 ms`** (**`2.44×` slower — new all-time best!**)
+  - `FLEXI-UTF8-5K`: **`0.97 ms`** (`11.62×` faster), `ALEXANDRIA-CSV-5K`: **`2.84 ms`** (`1.07×` faster), `JSON-PARSE-2K`: **`2.79 ms`** (`1.13×` faster), geomean **`1.55×`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
