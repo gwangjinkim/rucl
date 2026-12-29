@@ -97,6 +97,13 @@
   - `2` threads: **`37.85 ms`** (**`1.98×`** scaling, `2.28 GB/s`)
   - `4` threads: **`19.21 ms`** (**`3.91×`** scaling, `4.49 GB/s`)
   - `8` threads: **`9.74 ms`** (**`7.71×`** scaling, **`8.86 GB/s`**, **`102.7M lines/s`**)
+- **Zero-alloc SIMD `CL:SEARCH` fast path (`crates/rucl-vm/src/ansi_symbols.rs`):** Isolated component profiling of `cl-ppcre:create-scanner "hello"` discovered `*use-bmh-matchers* = NIL` in BOTH RUCL and SBCL, so `create-bmh-matcher` falls back to `(search pattern *string* :start2 start-pos :end2 *end-pos* :test #'char=)`. Previously `CL:SEARCH` heap-allocated `String`s for every keyword, converted both strings to `Vec<Value>`, cloned both `Vec<Value>` again, and called `apply_function(#'char=)` per character pair! Adding a zero-alloc `memchr::memmem::{find, rfind}` / `memchr::{memchr, memrchr, memchr2, memrchr2}` fast path for non-displaced ASCII strings with `is_keyword` + builtin test verification (`CHAR=`/`EQL`/`EQ`/`EQUAL`/`CHAR-EQUAL`/`EQUALP`):
+  - `ppcre-bmh hit` (10K `"hello"`): `2.75 ms` → **`0.90 ms`** (**`3.06×` faster**; SBCL `0.62 ms`)
+  - `ppcre-bmh miss` (10K `"world"`): `2.26 ms` → **`0.92 ms`** (**`2.46×` faster**; SBCL `0.34 ms`)
+  - `ppcre-bmh long` (10K 86-char HTTP log): `14.09 ms` → **`1.00 ms`** (**`14.1×` faster**; **`7.22×` FASTER than SBCL `7.22 ms`!**)
+  - `ppcre-rx long` (10K 86-char HTTP log): `14.58 ms` → **`1.35 ms`** (**`10.8×` faster**; **`5.53×` FASTER than SBCL `7.46 ms`!**)
+  - `PPCRE-LOGS-10K`: `36.27 ms` → **`35.93 ms`** (**`2.49×`**, first time under `2.50×` on `bench_realworld_libs_vs_sbcl.py`!)
+  - `FLEXI-UTF8-5K`: `1.08 ms` → **`0.98 ms`** (**`11.69×` faster**), `ALEXANDRIA-CSV-5K`: **`2.89 ms`** (`1.06×` faster), `JSON-PARSE-2K`: **`2.71 ms`** (`1.17×` faster), geomean **`1.55×`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

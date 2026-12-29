@@ -1793,6 +1793,199 @@ impl Vm {
                     Value::NIL,
                 ));
             }
+            // Zero-alloc SIMD fast path for non-displaced ASCII strings with default/CHAR=/CHAR-EQUAL test.
+            let try_fast_str_search = || -> Option<Option<usize>> {
+                let not_displaced = vm.heap.vector_meta.is_empty()
+                    || (args[0].as_vector().is_none_or(|(_, idx)| {
+                        vm.heap
+                            .vector_meta
+                            .get(&idx)
+                            .is_none_or(|m| m.displaced_to.is_none())
+                    }) && args[1].as_vector().is_none_or(|(_, idx)| {
+                        vm.heap
+                            .vector_meta
+                            .get(&idx)
+                            .is_none_or(|m| m.displaced_to.is_none())
+                    }));
+                if !not_displaced {
+                    return None;
+                }
+                let mut from_end: Option<bool> = None;
+                let mut start1: Option<usize> = None;
+                let mut end1: Option<Option<usize>> = None;
+                let mut start2: Option<usize> = None;
+                let mut end2: Option<Option<usize>> = None;
+                let mut ci: Option<Option<bool>> = None;
+                for pair in args[2..].as_chunks::<2>().0 {
+                    let kw_sym = rucl_core::SymbolId(pair[0].as_symbol_raw()?);
+                    if !vm.heap.symbols.is_keyword(kw_sym) {
+                        return None;
+                    }
+                    let kw = vm.heap.symbols.name(kw_sym);
+                    match kw {
+                        "FROM-END" => {
+                            if from_end.is_none() {
+                                from_end = Some(pair[1].is_truthy());
+                            }
+                        }
+                        "START1" => {
+                            let n = pair[1].as_fixnum()?;
+                            if n < 0 {
+                                return None;
+                            }
+                            if start1.is_none() {
+                                start1 = Some(n as usize);
+                            }
+                        }
+                        "END1" => {
+                            let v = if pair[1].is_nil() {
+                                None
+                            } else {
+                                let n = pair[1].as_fixnum()?;
+                                if n < 0 {
+                                    return None;
+                                }
+                                Some(n as usize)
+                            };
+                            if end1.is_none() {
+                                end1 = Some(v);
+                            }
+                        }
+                        "START2" => {
+                            let n = pair[1].as_fixnum()?;
+                            if n < 0 {
+                                return None;
+                            }
+                            if start2.is_none() {
+                                start2 = Some(n as usize);
+                            }
+                        }
+                        "END2" => {
+                            let v = if pair[1].is_nil() {
+                                None
+                            } else {
+                                let n = pair[1].as_fixnum()?;
+                                if n < 0 {
+                                    return None;
+                                }
+                                Some(n as usize)
+                            };
+                            if end2.is_none() {
+                                end2 = Some(v);
+                            }
+                        }
+                        "TEST" => {
+                            if ci.is_none() {
+                                if pair[1].is_nil() {
+                                    ci = Some(Some(false));
+                                } else {
+                                    let fn_val = if let Some(s) = pair[1].as_symbol_raw() {
+                                        vm.heap.symbols.get(rucl_core::SymbolId(s)).function
+                                    } else {
+                                        pair[1]
+                                    };
+                                    let (1, b_idx) = fn_val.as_function()? else {
+                                        return None;
+                                    };
+                                    let bname = vm.builtins.get(b_idx as usize)?.0;
+                                    let is_ci = match bname {
+                                        "CHAR=" | "EQL" | "EQ" | "EQUAL" => false,
+                                        "CHAR-EQUAL" | "EQUALP" => true,
+                                        _ => return None,
+                                    };
+                                    ci = Some(Some(is_ci));
+                                }
+                            }
+                        }
+                        "KEY" => {
+                            if !pair[1].is_nil() {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                let from_end = from_end.unwrap_or(false);
+                let case_insensitive = ci.flatten().unwrap_or(false);
+                let sub_active = vm.heap.vector_active_len(args[0]);
+                let hay_active = vm.heap.vector_active_len(args[1]);
+                let sub_s = vm.heap.get_str(args[0])?;
+                let hay_s = vm.heap.get_str(args[1])?;
+                if !sub_s.is_ascii() || !hay_s.is_ascii() {
+                    return None;
+                }
+                let sub_all = sub_s.as_bytes();
+                let hay_all = hay_s.as_bytes();
+                let sub_len = sub_active.unwrap_or(sub_all.len()).min(sub_all.len());
+                let hay_len = hay_active.unwrap_or(hay_all.len()).min(hay_all.len());
+                let s1 = start1.unwrap_or(0);
+                let e1 = end1.flatten().unwrap_or(sub_len);
+                let s2 = start2.unwrap_or(0);
+                let e2 = end2.flatten().unwrap_or(hay_len);
+                if s1 > e1 || e1 > sub_len || s2 > e2 || e2 > hay_len {
+                    return None;
+                }
+                let sub = &sub_all[s1..e1];
+                let hay = &hay_all[s2..e2];
+                if sub.is_empty() {
+                    return Some(Some(if from_end { e2 } else { s2 }));
+                }
+                if sub.len() > hay.len() {
+                    return Some(None);
+                }
+                let pos = if !case_insensitive {
+                    if !from_end {
+                        if sub.len() == 1 {
+                            memchr::memchr(sub[0], hay)
+                        } else {
+                            memchr::memmem::find(hay, sub)
+                        }
+                    } else if sub.len() == 1 {
+                        memchr::memrchr(sub[0], hay)
+                    } else {
+                        memchr::memmem::rfind(hay, sub)
+                    }
+                } else {
+                    let b0_lo = sub[0].to_ascii_lowercase();
+                    let b0_hi = sub[0].to_ascii_uppercase();
+                    let max_i = hay.len() - sub.len();
+                    if !from_end {
+                        let mut cur = 0;
+                        let mut found = None;
+                        while cur <= max_i {
+                            let Some(rel) = memchr::memchr2(b0_lo, b0_hi, &hay[cur..=max_i]) else {
+                                break;
+                            };
+                            let idx = cur + rel;
+                            if hay[idx..idx + sub.len()].eq_ignore_ascii_case(sub) {
+                                found = Some(idx);
+                                break;
+                            }
+                            cur = idx + 1;
+                        }
+                        found
+                    } else {
+                        let mut found = None;
+                        let mut cur = max_i + 1;
+                        while cur > 0 {
+                            let Some(idx) = memchr::memrchr2(b0_lo, b0_hi, &hay[..cur]) else {
+                                break;
+                            };
+                            if hay[idx..idx + sub.len()].eq_ignore_ascii_case(sub) {
+                                found = Some(idx);
+                                break;
+                            }
+                            cur = idx;
+                        }
+                        found
+                    }
+                };
+                Some(pos.map(|rel| s2 + rel))
+            };
+            if let Some(res) = try_fast_str_search() {
+                vm.clear_stale_mv();
+                return Ok(res.map_or(Value::NIL, |p| Value::from_fixnum(p as i64)));
+            }
             vm.validate_keyword_args(
                 &args[2..],
                 &[
