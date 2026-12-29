@@ -6455,7 +6455,7 @@ impl Vm {
             }
         }
         let body_specials = self.collect_declared_specials(&body_forms[..decl_end]);
-        let tagbody_tail = self.heap.list(&body_forms[decl_end..]);
+        let mut tagbody_tail = self.heap.list(&body_forms[decl_end..]);
         let saved_specials_len = sub_env.local_specials.len();
         let mut dynamic_restores = Vec::new();
         for &sp in &body_specials {
@@ -6488,7 +6488,14 @@ impl Vm {
             } else {
                 self.heap.symbols.get_mut(var_sym).value = item;
             }
-            match self.eval_tagbody(tagbody_tail, &mut sub_env, form) {
+            let root_mark = self.tier0_root_vals.len();
+            self.tier0_root_vals.push(next);
+            self.tier0_root_vals.push(tagbody_tail);
+            let res = self.eval_tagbody(tagbody_tail, &mut sub_env, form);
+            tagbody_tail = self.tier0_root_vals[root_mark + 1];
+            let next = self.tier0_root_vals[root_mark];
+            self.tier0_root_vals.truncate(root_mark);
+            match res {
                 Ok(_) => {}
                 Err(ControlSignal::ReturnFrom { name, value }) if name.0 == 0 => {
                     sub_env.local_specials.truncate(saved_specials_len);
@@ -8728,6 +8735,8 @@ impl Vm {
         for &(k, _) in &tag_entries {
             self.active_go_tags.push(k);
         }
+        let root_mark = self.tier0_root_vals.len();
+        self.tier0_root_vals.extend_from_slice(&items);
         let mut pc = 0;
         let res = loop {
             if pc >= items.len() {
@@ -8735,7 +8744,7 @@ impl Vm {
                 self.multiple_values_zero = false;
                 break Ok(Value::NIL);
             }
-            let item = items[pc];
+            let item = self.tier0_root_vals[root_mark + pc];
             if item.is_cons() {
                 match self.eval(item, env) {
                     Ok(_) => pc += 1,
@@ -8754,6 +8763,7 @@ impl Vm {
                 pc += 1;
             }
         };
+        self.tier0_root_vals.truncate(root_mark);
         self.active_go_tags.truncate(saved_go_len);
         res
     }
