@@ -1085,6 +1085,50 @@ impl Heap {
         if len <= 6 {
             return self.with_str(val, |s| Value::from_short_str(&s[byte_start..byte_end]))?;
         }
+        if self.cow_slices_enabled()
+            && let Some((1, idx)) = val.as_vector()
+        {
+            let i = idx as usize;
+            if let Some(SpecializedVector::StringSlice {
+                base,
+                start,
+                len: plen,
+            }) = self.vectors.items.get(i)
+            {
+                let st = *start as usize;
+                let en = st + (*plen as usize);
+                if byte_end <= en - st {
+                    let new_slice = SpecializedVector::StringSlice {
+                        base: std::sync::Arc::clone(base),
+                        start: (st + byte_start) as u32,
+                        len: len as u32,
+                    };
+                    let new_idx = self.vectors.alloc(new_slice);
+                    return Some(Value::from_vector(1, new_idx));
+                }
+            }
+            if let Some(SpecializedVector::String(s)) = self.vectors.items.get(i)
+                && s.len() >= 24
+                && byte_end <= s.len()
+                && u32::try_from(s.len()).is_ok()
+            {
+                let base: std::sync::Arc<str> = std::sync::Arc::from(s.as_str());
+                let parent_len = s.len() as u32;
+                let child = SpecializedVector::StringSlice {
+                    base: std::sync::Arc::clone(&base),
+                    start: byte_start as u32,
+                    len: len as u32,
+                };
+                self.vectors.items[i] = SpecializedVector::StringSlice {
+                    base,
+                    start: 0,
+                    len: parent_len,
+                };
+                self.vectors.mark_dirty(idx);
+                let new_idx = self.vectors.alloc(child);
+                return Some(Value::from_vector(1, new_idx));
+            }
+        }
         if len <= 128 {
             let mut tmp = [0u8; 128];
             let copied = self.with_str(val, |s| {
