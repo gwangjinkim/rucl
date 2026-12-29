@@ -889,9 +889,17 @@ impl Vm {
             }
         }
 
-        self.jit_closure_flat_data.clear();
-        self.jit_closure_flat_offs.clear();
-        self.jit_closure_descs_dirty = true;
+        for v in &mut self.jit_closure_flat_data {
+            if let Some(cid) = v.as_cons()
+                && cid.is_nursery
+                && let Some(old_idx) = self.heap.conses.forwarded_old_index(cid.index)
+            {
+                *v = Value::from_cons(rucl_core::ConsId {
+                    index: old_idx,
+                    is_nursery: false,
+                });
+            }
+        }
 
         promoted
     }
