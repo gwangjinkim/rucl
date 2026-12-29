@@ -116,6 +116,13 @@
   - `full ppcre-logs 10k` (standalone): `33.27 ms` → **`29.57 ms`** (**first time under `30 ms`!**)
   - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `35.37 ms` → **`32.95 ms`** (**`2.28×` slower vs SBCL `14.43 ms` — new all-time best, −3.32 ms in this session!**)
   - `FLEXI-UTF8-5K`: **`0.96 ms`** (`11.81×` faster), `JSON-PARSE-2K`: **`2.66 ms`** (`1.17×` faster), standalone `ALEXANDRIA-CSV-5K`: **`2.77–2.83 ms`** (no regression), geomean **`1.51×`**.
+- **Paired `ldp_w` in `emit_load_vec_desc` + vector-first `AREF`/`SVREF` (`crates/rucl-jit/src/arm64.rs`):** Replaced two 32-bit loads (`desc.len`, `desc.kind`) with `enc::ldp_w_base(11, 12, 14, 8)` in `emit_load_vec_desc`, and skipped the `ShortStr` pre-check on `emit_indexed_read` when `allow_general_and_u8 == true` (`AREF`/`SVREF`), keeping `SCHAR`/`CHAR` `ShortStr`-first:
+  - `REGISTER-shape hit 200k`: `1.86 ms` → **`1.67 ms`** (`1.18×` vs SBCL `1.41 ms`); `fail 200k`: `2.33 → 2.23 ms`; `svref+set 200k`: `1.68 → 1.60 ms`
+  - `rx-kv CAP 10k`: `9.03 ms` → **`8.22 ms`** (`−0.81 ms`)
+  - `rx-line scan 10k`: `13.41 ms` → **`12.01 ms`** (`−1.40 ms`)
+  - `full ppcre-logs 10k` (standalone): `29.57 ms` → **`28.85 ms`** (**first time under `29 ms`!**)
+  - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `32.95 ms` → **`32.34 ms`** (**`2.24×` vs SBCL `14.43 ms` — new all-time best!**)
+  - `JSON-PARSE-2K`: **`2.62 ms`** (**`1.23×` faster than SBCL — new all-time best!**), `FLEXI-UTF8-5K`: **`0.97 ms`** (`11.66×` faster).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
