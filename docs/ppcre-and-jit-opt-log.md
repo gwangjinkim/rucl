@@ -61,6 +61,7 @@
 | **Heap-first `emit_indexed_read` (`Schar`/`Aref` checking `tag==4` before `ShortStr`)** | **Reverted** (`PPCRE-LOGS-10K`: `37.22 ms` → `37.26 ms`, `ALEXANDRIA`: `2.83 ms` → `3.03 ms`, `FLEXI`: `0.97 ms`, `JSON`: `2.78 ms`, geomean `1.55×`) | Verified `150/150` ANSI tests & exact checksums. Apple Silicon predicts the `ShortStr` branch perfectly, so flipping it gave zero absolute gain on `PPCRE-LOGS-10K` while slightly hurting short-string CSV access. |
 | **Per-BB `GetGlobal` CSE in `arm64.rs`** | **Reverted** (`PPCRE-LOGS-10K`: `37.22 ms` → `37.11 ms`, `FLEXI`: `1.03 ms`, `ALEXANDRIA`: `3.00 ms`, `JSON`: `2.71 ms`, geomean `1.52×`) | Verified `150/150` ANSI tests & exact checksums. Within noise on `PPCRE-LOGS-10K`; M-series OoO already hides the L1 `symbols[sym].value` load. |
 | **`JitVecPoolBucket` refill batch `8 → 64`** | **Kept** (`PPCRE-LOGS-10K`: `37.22 ms` → **`36.48 ms`**, `JSON-PARSE-2K`: `2.71 ms` → **`2.65 ms`** (`1.19×` faster), Cold ASDF: `19.4×–49.3×` faster) | 8× fewer `host_call` refills on active exact-length buckets; `make check` 0 warnings, `150/150` ANSI tests. |
+| **Paired `STP`/`LDP` in `BindDynamic`/`UnbindDynamic`** | **Kept** (`PPCRE-LOGS-10K`: `36.48 ms` → **`36.27 ms`** (`2.51×` vs SBCL `14.46 ms`), Cold ASDF: `19.0×–48.2×` faster) | Halves save/restore memory ops across `~325K` dynamic special bind/unbind pairs per 10K log lines; `make check` 0 warnings, `150/150` ANSI tests. |
 
 ---
 

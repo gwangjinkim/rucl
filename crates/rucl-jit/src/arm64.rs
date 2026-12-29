@@ -10210,8 +10210,7 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::ldr_uimm(12, 11, 0)); // old_val
                 asm.emit(enc::ldr_uimm(13, 28, 248)); // dyn_saves_ptr
                 asm.emit(enc::add_lsl(13, 13, 14, 4)); // &dyn_saves[len] (16 bytes each)
-                asm.emit(enc::str_w_uimm(9, 13, 0)); // save.sym = sym_raw
-                asm.emit(enc::str_uimm(12, 13, 8)); // save.val = old_val
+                asm.emit(enc::stp_base(9, 12, 13, 0)); // save.{sym, val} = (sym_raw, old_val)
                 asm.emit(enc::add_w_imm12(14, 14, 1));
                 asm.emit(enc::str_w_uimm(14, 28, 256)); // dyn_saves_len += 1
                 let val_reg = asm.load_slot(val_slot, 15);
@@ -10237,8 +10236,7 @@ pub(crate) fn compile_arm64(
                     for _ in 0..n {
                         asm.emit(enc::sub_w_imm12(14, 14, 1));
                         asm.emit(enc::add_lsl(15, 13, 14, 4)); // &dyn_saves[len]
-                        asm.emit(enc::ldr_w_uimm(9, 15, 0)); // sym
-                        asm.emit(enc::ldr_uimm(12, 15, 8)); // old_val
+                        asm.emit(enc::ldp_base(9, 12, 15, 0)); // (sym, old_val)
                         asm.emit(enc::add_lsl(10, 11, 9, 6)); // &symbols[sym]
                         asm.emit(enc::str_uimm(12, 10, 0)); // symbols[sym].value = old_val
                     }
