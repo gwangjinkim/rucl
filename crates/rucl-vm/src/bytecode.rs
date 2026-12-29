@@ -9927,7 +9927,6 @@ impl Vm {
                         }
                         self.jit_closure_flat_offs.push(flat_off);
                         if self.jit_closure_flat_data.as_ptr() != old_ptr {
-                            self.jit_closure_descs_dirty = true;
                             let n = self.jit_closure_descs.len();
                             for j in 0..n {
                                 if let Some(&fo) = self.jit_closure_flat_offs.get(j)
@@ -9940,13 +9939,9 @@ impl Vm {
                                 }
                             }
                             ctx.set_closure_descs(&self.jit_closure_descs);
-        let cur_c = ctx.cur_closure_idx as usize;
-        if cur_c < self.jit_closure_descs.len() {
-            ctx.cur_upvals_ptr = self.jit_closure_descs[cur_c].upvals_ptr;
-        }
-                            let active_c = ctx.cur_closure_idx as usize;
-                            if active_c < self.jit_closure_descs.len() {
-                                ctx.cur_upvals_ptr = self.jit_closure_descs[active_c].upvals_ptr;
+                            let cur_c = ctx.cur_closure_idx as usize;
+                            if cur_c < self.jit_closure_descs.len() {
+                                ctx.cur_upvals_ptr = self.jit_closure_descs[cur_c].upvals_ptr;
                             }
                         }
                     } else {
@@ -11097,9 +11092,9 @@ impl Vm {
                     .extend_from_slice(&c.upval_cells);
                 self.jit_closure_upval_meta.push((off << 32) | len);
             }
-            self.jit_closure_descs_dirty = true;
         }
         if self.jit_closure_flat_offs.len() < self.closures.len() {
+            let old_ptr = self.jit_closure_flat_data.as_ptr();
             let start = self.jit_closure_flat_offs.len();
             for c in &self.closures[start..] {
                 let is_flat = c
@@ -11123,7 +11118,9 @@ impl Vm {
                     self.jit_closure_flat_offs.push(u32::MAX);
                 }
             }
-            self.jit_closure_descs_dirty = true;
+            if self.jit_closure_flat_data.as_ptr() != old_ptr {
+                self.jit_closure_descs_dirty = true;
+            }
         }
         ctx.set_closure_upvals(&self.jit_closure_upval_meta, &self.jit_closure_upval_data);
         if self.jit_closure_descs_dirty || self.jit_closure_descs.len() > self.jit_closure_bcs.len()
