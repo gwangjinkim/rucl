@@ -110,6 +110,12 @@
   - `full ppcre-logs 10k` (standalone): `35.69 ms` → **`33.27 ms`** (**`−2.42 ms`**)
   - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `35.93 ms` → **`35.37 ms`** (**`2.44×` slower — new all-time best!**)
   - `FLEXI-UTF8-5K`: **`0.97 ms`** (`11.62×` faster), `ALEXANDRIA-CSV-5K`: **`2.84 ms`** (`1.07×` faster), `JSON-PARSE-2K`: **`2.79 ms`** (`1.13×` faster), geomean **`1.55×`**.
+- **Inline `ShortStr` `emit_subseq` inside `CallIndirect` (`argc == 3`) (`crates/rucl-jit/src/arm64.rs`):** `RUCL_PROFILE_HOST_CALLS=1` revealed `CallIndirect` `argc == 3` (`builtins.subseq_id`) bypassed `emit_subseq`'s inline `<= 6`-byte `ShortStr` packing and routed unconditionally to `host_op::SUBSEQ` (**240,000 calls, `8.236 ms`**). Adding a `dst_slot` parameter to `emit_subseq` and calling it directly at the `CallIndirect` `argc == 3` fast path:
+  - `SUBSEQ` host calls: `240,000` (`8.236 ms`) → **`30,000` (`1.071 ms`, −87.5%!)**
+  - `FALLBACK_STR_EQ2` host calls: `30,000` (`0.672 ms`) → **`0` (−100%!)** (`status` `"200"` is now an inline `ShortStr`)
+  - `full ppcre-logs 10k` (standalone): `33.27 ms` → **`29.57 ms`** (**first time under `30 ms`!**)
+  - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `35.37 ms` → **`32.95 ms`** (**`2.28×` slower vs SBCL `14.43 ms` — new all-time best, −3.32 ms in this session!**)
+  - `FLEXI-UTF8-5K`: **`0.96 ms`** (`11.81×` faster), `JSON-PARSE-2K`: **`2.66 ms`** (`1.17×` faster), standalone `ALEXANDRIA-CSV-5K`: **`2.77–2.83 ms`** (no regression), geomean **`1.51×`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

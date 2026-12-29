@@ -2537,6 +2537,7 @@ impl Arm64Assembler {
         seq_slot: u16,
         start_slot: u16,
         end_slot: Option<u16>,
+        dst_slot: u16,
         return_pc: u32,
     ) {
         let ra = self.load_slot(seq_slot, 9);
@@ -2548,7 +2549,7 @@ impl Arm64Assembler {
             arg0: None,
             arg1: None,
             arg_base_range: Some((seq_slot, argc)),
-            dst_slot: Some(seq_slot),
+            dst_slot: Some(dst_slot),
             branch_after: None,
             return_pc,
         });
@@ -2659,13 +2660,13 @@ impl Arm64Assembler {
             enc::b_cond_off(Cond::Eq, (lbl_assemble - br_short_empty) as i32);
         self.code[br_short_done] = enc::b_off((lbl_assemble as i32) - (br_short_done as i32));
         self.code[br_loop_done] = enc::b_cond_off(Cond::Hs, (lbl_assemble - br_loop_done) as i32);
-        let rd = self.dst_reg(seq_slot, 11);
+        let rd = self.dst_reg(dst_slot, 11);
         self.emit(enc::lsl_imm(12, 12, 16));
         self.emit(enc::lsl_imm(14, 14, 8));
         self.emit(enc::movz(rd, 0x23, 0));
         self.emit(enc::orr_reg(rd, rd, 14));
         self.emit(enc::orr_reg(rd, rd, 12));
-        self.finish_slot_write(seq_slot, rd);
+        self.finish_slot_write(dst_slot, rd);
     }
 
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
@@ -9048,14 +9049,13 @@ pub(crate) fn compile_arm64(
                         asm.emit_mov_imm64(10, u64::from(builtins.subseq_id));
                         asm.emit(enc::cmp_w_reg(9, 10));
                         asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
-                        asm.emit_host_call_raw(
-                            host_op::SUBSEQ,
-                            0,
-                            None,
-                            None,
-                            Some((arg_base, 3)),
+                        asm.emit_subseq(
+                            arg_base,
+                            arg_base + 1,
+                            Some(arg_base + 2),
+                            fn_slot,
+                            next_pc,
                         );
-                        asm.store_slot(fn_slot, 0);
                         asm.clear_mv_if_needed();
                     } else {
                         // Kind 1: 1-arg BuiltinFn (`0x105` + `builtin_idx` in upper 32 bits).
@@ -10283,9 +10283,9 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Subseq { has_end } => {
                 if has_end {
-                    asm.emit_subseq(d - 3, d - 2, Some(d - 1), next_pc);
+                    asm.emit_subseq(d - 3, d - 2, Some(d - 1), d - 3, next_pc);
                 } else {
-                    asm.emit_subseq(d - 2, d - 1, None, next_pc);
+                    asm.emit_subseq(d - 2, d - 1, None, d - 2, next_pc);
                 }
                 asm.clear_mv_if_needed();
             }
