@@ -695,6 +695,7 @@ impl Vm {
         });
 
         // `CL:FIND-CLASS`, `CL:CLASS-NAME`, `CL:CLASS-OF` + `SB-MOP` / `CLOSER-MOP` introspection!
+        self.find_class_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("FIND-CLASS", |vm, args| {
             if args.is_empty() || args.len() > 3 {
                 return Err(vm.make_error(

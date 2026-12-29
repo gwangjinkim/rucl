@@ -1440,6 +1440,9 @@ pub struct Vm {
     pub(crate) empty_closure_body: Rc<Vec<Value>>,
     pub(crate) parse_integer_builtin_idx: u32,
     pub(crate) flatten_builtin_idx: u32,
+    pub(crate) slot_value_builtin_idx: u32,
+    pub(crate) find_class_builtin_idx: u32,
+    pub(crate) member_builtin_idx: u32,
     /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
     pub(crate) active_bc_stacks: Vec<Vec<Value>>,
     /// Live Tier-0 lexical binding cells rooted during `SB-EXT:GC`.
@@ -1712,6 +1715,9 @@ impl Vm {
             empty_closure_body: Rc::new(Vec::new()),
             parse_integer_builtin_idx: u32::MAX,
             flatten_builtin_idx: u32::MAX,
+            slot_value_builtin_idx: u32::MAX,
+            find_class_builtin_idx: u32::MAX,
+            member_builtin_idx: u32::MAX,
             active_bc_stacks: Vec::new(),
             tier0_root_cells: Vec::new(),
             tier0_root_vals: Vec::new(),
@@ -30866,6 +30872,7 @@ impl Vm {
             Ok(vm.heap.alloc_instance(class_id, slot_vals))
         });
 
+        self.slot_value_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("SLOT-VALUE", |vm, args| {
             if args.len() != 2 {
                 return Err(vm.make_error(
@@ -32275,6 +32282,7 @@ impl Vm {
             vm.clear_stale_mv();
             Ok(Value::NIL)
         });
+        self.member_builtin_idx = self.builtins.len() as u32;
         self.def_builtin("MEMBER", |vm, args| {
             if args.len() < 2 || !(args.len() - 2).is_multiple_of(2) {
                 return Err(vm.make_error("PROGRAM-ERROR", "MEMBER requires item, list, and keyword pairs", Value::NIL));

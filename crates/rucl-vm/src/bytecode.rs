@@ -10733,6 +10733,33 @@ impl JitHost for Vm {
                 return Some(val);
             }
         }
+        // Zero-sync fast path for 2-arg SLOT-VALUE on bound standard instance slots.
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.slot_value_builtin_idx
+            && args.len() == 2
+            && let Some((class_id, inst_idx)) = self.instance_class_and_idx(args[0])
+            && let Some(slot_raw) = args[1].as_symbol_raw()
+        {
+            let slot_sym = SymbolId(slot_raw);
+            let meta = &self.classes[class_id.0 as usize];
+            if let Some(slot_idx) = meta.slots.iter().position(|(s, _, _)| *s == slot_sym)
+                && meta
+                    .slot_class_owner
+                    .get(slot_idx)
+                    .copied()
+                    .flatten()
+                    .is_none()
+                && let Some(val) = self
+                    .heap
+                    .instances
+                    .get(inst_idx as usize)
+                    .and_then(|slots| slots.get(slot_idx).copied())
+                && val != Value::UNBOUND
+            {
+                ctx.mv_active = 0;
+                return Some(val);
+            }
+        }
         // Ultra-fast path for `(parse-integer s)` and `(parse-integer s :start a :end b)`:
         // pure ASCII decimal scan, zero heap mutation, skips all container syncs.
         if op_kind == host_op::CALL_BUILTIN
@@ -10896,6 +10923,8 @@ impl JitHost for Vm {
                         let b_idx = op_arg as u32;
                         if b_idx == self.parse_integer_builtin_idx
                             || b_idx == self.rucl_regex_match_p_builtin_idx
+                            || b_idx == self.find_class_builtin_idx
+                            || (b_idx == self.member_builtin_idx && args.len() == 2)
                         {
                             // Never allocates/mutates heap containers.
                         } else if b_idx == self.flatten_builtin_idx

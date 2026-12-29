@@ -188,6 +188,10 @@
   - `create-scanner x100` (5 runs): `131.1–135.6 ms` → **`126.6–132.4 ms`** (**`1.266 ms/pair` run 0**; **`1.89×` faster run 0 / `4.02×` faster run 4** vs `239.6–529.1 ms` at start of turn!)
   - Cold ASDF `cl-ppcre`: **`18.7 ms`** vs SBCL `900.2 ms` (**`48.25×` faster — all-time record!**)
   - `PPCRE-LOGS-10K`: **`26.25 ms`** (`1.84×`), `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.22×`), `ALEXANDRIA-CSV-5K`: **`2.58 ms`** (`1.18×`), `JSON-PARSE-2K`: **`2.20 ms`** (`1.42×`), geomean **`1.83×` vs SBCL**.
+- **Zero-sync `SLOT-VALUE` + skip `RefreshKind::Full` for `FIND-CLASS` & 2-arg `MEMBER` (`lib.rs`, `sbcl.rs`, `bytecode.rs`):** Cached `slot_value_builtin_idx`, `find_class_builtin_idx`, and `member_builtin_idx`. Added a zero-sync fast path for 2-arg `SLOT-VALUE` on bound standard instance slots (clearing `ctx.mv_active = 0`) and excluded `FIND-CLASS` and 2-arg `MEMBER` from `RefreshKind::Full` (`~59,814` `CALL_BUILTIN` calls in `create-scanner x100`).
+  - `create-scanner x100` (5 runs): `126.6–132.4 ms` → **`123.8–132.7 ms`** (**`1.238 ms/pair` run 0**, **`1.94×` faster run 0 / `3.99×` faster run 4** vs `239.6–529.1 ms` at start!)
+  - **`PPCRE-LOGS-10K`:** **`25.95 ms`** (**first time under `26 ms`!** `1.81×` vs SBCL `14.35 ms`)
+  - `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.11×`), `ALEXANDRIA-CSV-5K`: **`2.53 ms`** (`1.23×`), `JSON-PARSE-2K`: **`2.24 ms`** (`1.39×`), **geomean `1.84×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
