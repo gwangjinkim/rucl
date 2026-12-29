@@ -15999,6 +15999,14 @@ impl crate::Vm {
                     && let Some((1, b_idx)) = fn_val.as_function()
                 {
                     merge_callees(&mut callees, &[(sym, fn_val)]);
+                    if argc == 1 && self.heap.symbols.name(sym) == "CHARACTERP" {
+                        out_ops.push(JitOp::Characterp);
+                        continue;
+                    }
+                    if argc == 1 && self.heap.symbols.name(sym) == "STRINGP" {
+                        out_ops.push(JitOp::Stringp);
+                        continue;
+                    }
                     out_ops.push(JitOp::HostCall {
                         kind: host_op::CALL_BUILTIN as u16,
                         argc,
@@ -16280,6 +16288,8 @@ impl crate::Vm {
                         .and_then(|v| v.as_symbol_raw())
                         .and_then(|s| match self.heap.symbols.name(SymbolId(s)) {
                             "FUNCTION" => Some(JitOp::Functionp),
+                            "CHARACTER" => Some(JitOp::Characterp),
+                            "STRING" => Some(JitOp::Stringp),
                             "SYMBOL" => Some(JitOp::Symbolp),
                             "CONS" => Some(JitOp::Consp),
                             "LIST" => Some(JitOp::Listp),

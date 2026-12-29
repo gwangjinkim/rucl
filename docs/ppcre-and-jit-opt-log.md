@@ -180,6 +180,14 @@
   - **`JSON-PARSE-2K`:** **`2.22 ms`** (**`1.44×` faster than SBCL `3.19 ms` — all-time record ratio!**)
   - **`ALEXANDRIA-CSV-5K`:** **`2.49 ms`** (**`1.23×` faster**), **`FLEXI-UTF8-5K`:** **`0.95 ms`** (**`12.03×` faster**)
   - **Real-world geomean:** **`1.85×` vs SBCL (NEW ALL-TIME RECORD!)**
+- **`EQUALP` `Cons`-vs-`Cons` `car` fast-NIL (`dd07d84`, `arm64.rs`):** When both operands are `Cons (1)`, load `lhs.car`/`rhs.car` (nursery or old-gen) and return `NIL` if they are different Fixnums/Symbols or mismatched `Cons`/`Symbol`/`Function` tags.
+  - `EQUALP` `CALL_INDIRECT` misses: **`305,054 → 153,260 → 1,470` (−99.52% total!)**
+  - `CALL_INDIRECT` profiled time: **`158.562 → 83.131 → 4.978 ms` (−96.86% / 31.9× faster!)**
+  - `create-scanner x100` (5 runs): `165.5–188.9 ms` → **`131.1–135.6 ms`** (`1.31 ms/pair`).
+- **Inline `JitOp::Characterp` & `JitOp::Stringp` (`native.rs`, `arm64.rs`, `x86_64.rs`, `bytecode.rs`):** Lowered 1-arg `CHARACTERP`/`STRINGP` (`16,672` `CALL_BUILTIN` misses in `create-scanner`) and `Op::TypepConst` for `"CHARACTER"`/`"STRING"` directly to inline tag checks (`(val & 0xFF) == 0x03`, `(val & 0xFF) == 0x23 || (val & 0xFFFF) == 0x0104`).
+  - `create-scanner x100` (5 runs): `131.1–135.6 ms` → **`126.6–132.4 ms`** (**`1.266 ms/pair` run 0**; **`1.89×` faster run 0 / `4.02×` faster run 4** vs `239.6–529.1 ms` at start of turn!)
+  - Cold ASDF `cl-ppcre`: **`18.7 ms`** vs SBCL `900.2 ms` (**`48.25×` faster — all-time record!**)
+  - `PPCRE-LOGS-10K`: **`26.25 ms`** (`1.84×`), `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.22×`), `ALEXANDRIA-CSV-5K`: **`2.58 ms`** (`1.18×`), `JSON-PARSE-2K`: **`2.20 ms`** (`1.42×`), geomean **`1.83×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

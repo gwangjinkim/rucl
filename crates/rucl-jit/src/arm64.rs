@@ -5377,6 +5377,8 @@ impl Arm64Assembler {
             | JitOp::Atom
             | JitOp::Symbolp
             | JitOp::Functionp
+            | JitOp::Characterp
+            | JitOp::Stringp
             | JitOp::TrimLocals(_)
             | JitOp::Return => {
                 if d >= 1 {
@@ -5720,6 +5722,8 @@ fn compute_slot_allocation(
             | JitOp::Atom
             | JitOp::Symbolp
             | JitOp::Functionp
+            | JitOp::Characterp
+            | JitOp::Stringp
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::ClosSlotRead { .. }
@@ -5918,6 +5922,8 @@ fn compute_slot_allocation(
             | JitOp::Atom
             | JitOp::Symbolp
             | JitOp::Functionp
+            | JitOp::Characterp
+            | JitOp::Stringp
             | JitOp::Integerp
             | JitOp::InstanceSlotGet(_)
             | JitOp::ClosSlotRead { .. }
@@ -10098,6 +10104,44 @@ pub(crate) fn compile_arm64(
                 let r = asm.load_slot(d - 1, 9);
                 asm.emit(enc::and_imm_0xf(15, r));
                 asm.emit(enc::cmp_imm12(15, 5)); // TAG_FUNCTION == 5
+                if let Some((_, br_cond, br_target, skip)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_remaining = skip;
+                } else {
+                    asm.emit_select_bool(d - 1, Cond::Eq);
+                    asm.clear_mv_if_needed();
+                }
+            }
+            JitOp::Characterp => {
+                let r = asm.load_slot(d - 1, 9);
+                asm.emit(enc::and_imm_0xff(15, r));
+                asm.emit(enc::cmp_imm12(15, 0x03)); // IMM_CHAR | TAG_IMMEDIATE
+                if let Some((_, br_cond, br_target, skip)) =
+                    peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
+                {
+                    asm.clear_mv_if_needed();
+                    asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                    skip_remaining = skip;
+                } else {
+                    asm.emit_select_bool(d - 1, Cond::Eq);
+                    asm.clear_mv_if_needed();
+                }
+            }
+            JitOp::Stringp => {
+                let r = asm.load_slot(d - 1, 9);
+                asm.emit(enc::and_imm_0xff(15, r));
+                asm.emit(enc::cmp_imm12(15, 0x23)); // IMM_SHORT_STR | TAG_IMMEDIATE
+                let br_str_t = asm.here();
+                asm.emit(0);
+                asm.emit(enc::movz(14, 0xFFFF, 0));
+                asm.emit(enc::and_reg(15, r, 14));
+                asm.emit(enc::movz(14, 0x0104, 0)); // Vector subtype=1 | TAG_VECTOR
+                asm.emit(enc::cmp_reg(15, 14));
+                let lbl_str_done = asm.here();
+                asm.code[br_str_t] = enc::b_cond_off(Cond::Eq, (lbl_str_done - br_str_t) as i32);
                 if let Some((_, br_cond, br_target, skip)) =
                     peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq)
                 {
