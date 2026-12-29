@@ -127,6 +127,10 @@
   - `PPCRE-LOGS-10K` (`bench_realworld_libs_vs_sbcl.py`, median of 3): `32.34 ms` → **`31.88 ms`** (**`2.21×` vs SBCL `14.40 ms` — new all-time best, −4.39 ms this session!**)
   - `JSON-PARSE-2K`: **`2.59 ms`** (**first time under `2.60 ms`**), `FLEXI-UTF8-5K`: **`0.98 ms`** (`11.43×` faster), geomean **`1.50×`**.
   - Note: remaining `30,000` `> 6`-byte `SUBSEQ` calls still total `1.071 ms` (`36 ns/call`, dominated by the `host_call` boundary + `Arc::clone`).
+- **Fixed `Tag::Function` sentinel (`0x8000_0005`) bug in `pick_gf_targets` (`crates/rucl-vm/src/bytecode.rs`):** For single-method GFs specialized on `FUNCTION`, the subclass-expansion loop pushed a second target so `count == 2` and skipped the `count == 1` check that maps `FUNCTION` to `0x8000_0005`, causing 100% of calls to fall back to `host_op::CALL_GLOBAL` (`136 ns/call`):
+  - `gf1 32.5k`: `4.70 ms` (`32,700` `CALL_GLOBAL` host calls) → **`0.09 ms`** (**`0` host calls, `52.2×` faster!**)
+  - `gf-plain 32.5k`: `5.17 ms` → **`0.08 ms`** (**`64.6×` faster, `2.5×` faster than SBCL `0.20 ms`!**)
+  - Next blocker exposed: `gf-key+dyn 32.5k` (`4.04 ms` vs `fn-key+dyn` `0.38 ms`) — `jit_min_max_arity` rejects `&key` methods via `(!abi.needs_prep)`.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

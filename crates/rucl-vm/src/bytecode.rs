@@ -15404,6 +15404,12 @@ impl crate::Vm {
     }
 
     fn pick_gf_targets(&mut self, gf_idx: u32, argc: u8) -> Option<GfTargets> {
+        let fn_cid = self
+            .heap
+            .symbols
+            .find_in(self.heap.symbols.cl_pkg, "FUNCTION")
+            .and_then(|sym| self.class_by_name.get(&sym).copied())
+            .map(|c| c.0);
         let mut raw_targets: Vec<(u32, Value)> = Vec::with_capacity(2);
         let gf_epoch = {
             let gf = &self.generics[gf_idx as usize];
@@ -15445,7 +15451,10 @@ impl crate::Vm {
                         }
                     }
                 }
-                if raw_targets.len() == 1 && gf.methods.len() == 1 {
+                if raw_targets.len() == 1
+                    && gf.methods.len() == 1
+                    && Some(raw_targets[0].0) != fn_cid
+                {
                     let base_cid = rucl_core::ClassId(raw_targets[0].0);
                     let m_fn = raw_targets[0].1;
                     for cls in &self.classes {
@@ -15480,15 +15489,12 @@ impl crate::Vm {
             // Map built-in FUNCTION class specializer to the ARM64 Tag::Function sentinel
             // (`0x8000_0005`) so `JitOp::CallGeneric` uses a 2-instruction tag check instead of
             // falling back to `host_op::CALL_GLOBAL`.
-            if count == 1
-                && cfg!(target_arch = "aarch64")
-                && let Some(fn_sym) = self
-                    .heap
-                    .symbols
-                    .find_in(self.heap.symbols.cl_pkg, "FUNCTION")
-                && self.class_by_name.get(&fn_sym).copied().map(|c| c.0) == Some(resolved[0].0)
+            if cfg!(target_arch = "aarch64")
+                && let Some(fc) = fn_cid
+                && resolved[0].0 == fc
             {
                 resolved[0].0 = 0x8000_0005;
+                count = 1;
             }
             Some(GfTargets {
                 pairs: resolved,
