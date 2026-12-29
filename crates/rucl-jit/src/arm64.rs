@@ -6545,6 +6545,77 @@ fn emit_inline_builtin2_sym_to_reg(
         asm.emit(0);
         let lbl_same_tag = asm.here();
         asm.code[br_same_tag] = enc::b_cond_off(Cond::Eq, (lbl_same_tag - br_same_tag) as i32);
+        // Fast NIL for two Cons values (tag 1) whose CARs are trivially non-EQUALP.
+        asm.emit(enc::cmp_imm12(11, 1));
+        let br_not_cons = asm.here();
+        asm.emit(0);
+        // Load lhs.car into x11 (uses x9, x13 as scratch).
+        asm.emit(enc::lsr_32(13, lhs_reg));
+        asm.emit(enc::tst_imm16(lhs_reg)); // NURSERY_BIT (0x10)
+        let br_l_old = asm.here();
+        asm.emit(0);
+        asm.emit(enc::ldr_uimm(9, 28, 0)); // nursery_ptr
+        let br_l_base = asm.here();
+        asm.emit(0);
+        let l_old = asm.here();
+        asm.code[br_l_old] = enc::b_cond_off(Cond::Eq, (l_old - br_l_old) as i32);
+        asm.emit(enc::ldr_uimm(9, 28, 16)); // old_ptr
+        let l_base = asm.here();
+        asm.code[br_l_base] = enc::b_off((l_base - br_l_base) as i32);
+        asm.emit(enc::add_lsl(9, 9, 13, 4));
+        asm.emit(enc::ldr_uimm(11, 9, 0)); // x11 = lhs.car
+        // Load rhs.car into x12 (uses x9, x13 as scratch).
+        asm.emit(enc::lsr_32(13, rhs_reg));
+        asm.emit(enc::tst_imm16(rhs_reg));
+        let br_r_old = asm.here();
+        asm.emit(0);
+        asm.emit(enc::ldr_uimm(9, 28, 0));
+        let br_r_base = asm.here();
+        asm.emit(0);
+        let r_old = asm.here();
+        asm.code[br_r_old] = enc::b_cond_off(Cond::Eq, (r_old - br_r_old) as i32);
+        asm.emit(enc::ldr_uimm(9, 28, 16));
+        let r_base = asm.here();
+        asm.code[br_r_base] = enc::b_off((r_base - br_r_base) as i32);
+        asm.emit(enc::add_lsl(9, 9, 13, 4));
+        asm.emit(enc::ldr_uimm(12, 9, 0)); // x12 = rhs.car
+        // Equal cars -> need full recursive EQUALP.
+        asm.emit(enc::cmp_reg(11, 12));
+        asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+        // Both Fixnum (0) or Symbol (2) with different bits -> guaranteed NIL.
+        asm.emit(enc::movz(13, 5, 0));
+        asm.emit(enc::and_reg(9, 11, 13));
+        asm.emit(enc::and_reg(13, 12, 13));
+        asm.emit(enc::orr_reg(9, 9, 13));
+        asm.emit(enc::cmp_imm12(9, 0));
+        let br_car_nil_sf = asm.here();
+        asm.emit(0);
+        // Different tags with either side Cons (1), Symbol (2), or Function (5) -> NIL.
+        asm.emit(enc::and_imm_0x7(9, 11));
+        asm.emit(enc::and_imm_0x7(13, 12));
+        asm.emit(enc::cmp_reg(9, 13));
+        asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+        asm.emit(enc::cmp_imm12(9, 1));
+        let br_car_nil_l1 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(9, 2));
+        let br_car_nil_l2 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(9, 5));
+        let br_car_nil_l5 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(13, 1));
+        let br_car_nil_r1 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(13, 2));
+        let br_car_nil_r2 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(13, 5));
+        let br_car_nil_r5 = asm.here();
+        asm.emit(0);
+        asm.emit_branch(BranchKind::UncondB, BranchTarget::Cold(miss_cold));
+        let lbl_not_cons = asm.here();
+        asm.code[br_not_cons] = enc::b_cond_off(Cond::Ne, (lbl_not_cons - br_not_cons) as i32);
         // Fast path for two ASCII Characters (low byte 0x03, bits >= 15 zero):
         // case-insensitive match iff `(lhs ^ rhs) == 0x2000` and lowercased byte is 'a'..='z'.
         asm.emit(enc::and_imm_0xff(11, lhs_reg));
@@ -6593,6 +6664,13 @@ fn emit_inline_builtin2_sym_to_reg(
         asm.code[br_nil_r1] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r1) as i32);
         asm.code[br_nil_r2] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r2) as i32);
         asm.code[br_nil_r5] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r5) as i32);
+        asm.code[br_car_nil_sf] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_sf) as i32);
+        asm.code[br_car_nil_l1] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_l1) as i32);
+        asm.code[br_car_nil_l2] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_l2) as i32);
+        asm.code[br_car_nil_l5] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_l5) as i32);
+        asm.code[br_car_nil_r1] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_r1) as i32);
+        asm.code[br_car_nil_r2] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_r2) as i32);
+        asm.code[br_car_nil_r5] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_car_nil_r5) as i32);
         asm.code[br_nil_char_diff] =
             enc::b_cond_off(Cond::Ne, (lbl_nil - br_nil_char_diff) as i32);
         asm.code[br_char_nil] = enc::b_off((lbl_nil - br_char_nil) as i32);
