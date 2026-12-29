@@ -150,6 +150,12 @@
   2. With `jit_entries[spec_bc] != 0` guard + `Op::CallIndirect` `const_states` (only hooked in `host_op::MAKE_CLOSURE`): `PPCRE-LOGS-10K` `25.62 ms` (`1.75×`, standalone `22.03 ms`).
   3. Also hooked in `exec_bytecode_fast_loop` `Op::MakeClosure` (even with `is_tail_extern` enabled by skipping `TrimLocals` before `Return`): `kv: =[0-9]+` improved `1.39 → 1.05 ms`, `FLEXI` `0.93 ms` (`12.10×`), `JSON` `2.52 ms` (`1.25×`), **but** `ln: ip` regressed `1.39 → 2.10 ms`, `ln: full cap` `11.31 → 14.22 ms`, `PPCRE-LOGS-10K` `26.07 → 29.57 ms` (`2.03×`, `CALL_BUILTIN` jumped to `32,855` calls / `2.28 ms`). Reverted cleanly back to `26.07 ms` (`1.80×`).
   - **Lesson:** `CallExtern` without full callee-body inlining doesn't beat RUCL's tuned single-cache-line `JitClosureDesc` `CallIndirect`, and specializing at `Op::MakeClosure` breaks `cl-ppcre`'s hot-cache locality / introduces `CALL_BUILTIN` overhead when closures are reconstructed. Any future attempt should keep `main`'s `26.07 ms` baseline intact and only inline small leaf closure bodies (`<= 12` ops) directly into the caller.
+- **Zero-copy `StringSlice` in `alloc_substr` (`605a063`, `crates/rucl-core/src/arena.rs`):** For `7..=128`-byte slices of `>= 24`-byte heap strings (or existing `StringSlice`s) when `RUCL:*COW-SLICES*` is enabled, `alloc_substr` previously copied into `tmp[128]`, re-validated UTF-8, and called `alloc_pooled_str`. Wiring `StringSlice` CoW directly into `alloc_substr`:
+  - `split-only`: `1.79 ms` → **`1.52 ms`** (**`−15.1%`**)
+  - `ht-only`: `0.89 ms` → **`0.85 ms`**
+  - `ALEXANDRIA-CSV-5K` standalone steady state (12-run probe): `2.81–2.96 ms` → **`2.47–2.61 ms`** (**`−0.30 ms`, `~1.20×` faster than SBCL `3.02 ms`!**)
+  - `ALEXANDRIA-CSV-5K` inside `bench_realworld_libs_vs_sbcl.py`: `3.67 ms` → **`3.39 ms`** (`−0.28 ms`; remaining `~0.8 ms` is the power-of-2 `Vec::grow` spike).
+  - Geomean: **`1.60×` vs SBCL** (`FLEXI` `0.96 ms` / `11.72×`, `JSON` `2.67 ms` / `1.15×`, `PPCRE` `26.71 ms` / `1.85×`).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
