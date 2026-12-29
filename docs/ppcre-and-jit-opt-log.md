@@ -192,6 +192,13 @@
   - `create-scanner x100` (5 runs): `126.6–132.4 ms` → **`123.8–132.7 ms`** (**`1.238 ms/pair` run 0**, **`1.94×` faster run 0 / `3.99×` faster run 4** vs `239.6–529.1 ms` at start!)
   - **`PPCRE-LOGS-10K`:** **`25.95 ms`** (**first time under `26 ms`!** `1.81×` vs SBCL `14.35 ms`)
   - `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.11×`), `ALEXANDRIA-CSV-5K`: **`2.53 ms`** (`1.23×`), `JSON-PARSE-2K`: **`2.24 ms`** (`1.39×`), **geomean `1.84×` vs SBCL**.
+- **Zero-alloc stack `[Value; 16]` `APPLY` (`230925c`, `lib.rs`):** Replaced the two heap `Vec<Value>` allocations (`call_args` + `tail_items`) in `def_builtin("APPLY")` with a stack `[Value; 16]` buffer (eliminating `~76,862` heap allocations per `create-scanner x100`).
+  - `create-scanner x100` (5 runs): `123.8–132.7 ms` → **`125.9–131.1 ms`** (avg `128.4 ms`, `run 4` `132.7 → 129.4 ms`).
+  - Cold ASDF `cl-ppcre`: **`18.6 ms`** (**`48.65×` faster — all-time record!**), `ALEXANDRIA-CSV-5K`: **`2.47 ms`** (**`1.23×` faster — all-time record!**), `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.21×`), `JSON-PARSE-2K`: **`2.25 ms`** (`1.41×`), `PPCRE-LOGS-10K`: `26.50 ms` (`1.82×`), **geomean `1.85×` vs SBCL (tied all-time record)**.
+- **Verified `EQUALP` & `SUBSEQ` profiles (no further low-hanging patches):**
+  - `EQUALP`: down from **`305,054 → 1,470` misses (−99.52%)** in `create-scanner x100` (~14/pair, mostly true-positive `'(char-class-test)` matches) and already skips `RefreshKind::Full`.
+  - `SUBSEQ`: **`20,000` calls across 2 `PPCRE-LOGS-10K` runs = `1.002 ms` (`50 ns/call`, `0.50 ms`/run)**, already using O(1) `sync_new_jit_vec` + zero-copy `StringSlice` CoW.
+  - `bc#52 GET-TOKEN`: `0.134 ms` (`0.67%`) in `PPCRE-LOGS-10K` and `3.76 ms` (`0.48%`) in `create-scanner x100` profiled time; skipped after diagnostic cleanup.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
