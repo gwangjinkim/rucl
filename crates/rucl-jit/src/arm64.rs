@@ -6518,6 +6518,33 @@ fn emit_inline_builtin2_sym_to_reg(
         asm.emit(enc::cmp_imm12(11, 0));
         let br_nil_symfix = asm.here();
         asm.emit(0);
+        // ANSI-exact cross-tag fast NIL: if tags differ and either side is Cons (1),
+        // Symbol (2), or Function (5), EQUALP is guaranteed NIL.
+        asm.emit(enc::and_imm_0x7(11, lhs_reg));
+        asm.emit(enc::and_imm_0x7(12, rhs_reg));
+        asm.emit(enc::cmp_reg(11, 12));
+        let br_same_tag = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(11, 1));
+        let br_nil_l1 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(11, 2));
+        let br_nil_l2 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(11, 5));
+        let br_nil_l5 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(12, 1));
+        let br_nil_r1 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(12, 2));
+        let br_nil_r2 = asm.here();
+        asm.emit(0);
+        asm.emit(enc::cmp_imm12(12, 5));
+        let br_nil_r5 = asm.here();
+        asm.emit(0);
+        let lbl_same_tag = asm.here();
+        asm.code[br_same_tag] = enc::b_cond_off(Cond::Eq, (lbl_same_tag - br_same_tag) as i32);
         // Fast path for two ASCII Characters (low byte 0x03, bits >= 15 zero):
         // case-insensitive match iff `(lhs ^ rhs) == 0x2000` and lowercased byte is 'a'..='z'.
         asm.emit(enc::and_imm_0xff(11, lhs_reg));
@@ -6560,6 +6587,12 @@ fn emit_inline_builtin2_sym_to_reg(
         // Emit NIL
         let lbl_nil = asm.here();
         asm.code[br_nil_symfix] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_symfix) as i32);
+        asm.code[br_nil_l1] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_l1) as i32);
+        asm.code[br_nil_l2] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_l2) as i32);
+        asm.code[br_nil_l5] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_l5) as i32);
+        asm.code[br_nil_r1] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r1) as i32);
+        asm.code[br_nil_r2] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r2) as i32);
+        asm.code[br_nil_r5] = enc::b_cond_off(Cond::Eq, (lbl_nil - br_nil_r5) as i32);
         asm.code[br_nil_char_diff] =
             enc::b_cond_off(Cond::Ne, (lbl_nil - br_nil_char_diff) as i32);
         asm.code[br_char_nil] = enc::b_off((lbl_nil - br_char_nil) as i32);
