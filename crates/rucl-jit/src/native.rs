@@ -1402,6 +1402,7 @@ fn infer_fixnum_index_params(program: &JitProgram, min_arity: u16) -> u64 {
     }
     let mut mask = 0_u64;
     let mut modified = 0_u64;
+    let mut non_fixnum = 0_u64;
     let ops = &program.ops;
     for (pc, &op) in ops.iter().enumerate() {
         match op {
@@ -1413,6 +1414,35 @@ fn infer_fixnum_index_params(program: &JitProgram, min_arity: u16) -> u64 {
                 if s < limit =>
             {
                 modified |= 1_u64 << s;
+            }
+            JitOp::InstanceSlotGet(_)
+            | JitOp::InstanceSlotSet { .. }
+            | JitOp::InstanceOfP(_)
+            | JitOp::Car
+            | JitOp::Cdr
+            | JitOp::Cadr
+            | JitOp::Caddr
+            | JitOp::Length
+            | JitOp::FillPointer
+            | JitOp::CharCode
+            | JitOp::CharCase { .. }
+            | JitOp::CharPred(_)
+            | JitOp::Consp
+            | JitOp::Atom
+            | JitOp::Listp
+            | JitOp::Symbolp
+            | JitOp::Functionp
+            | JitOp::Characterp
+            | JitOp::Stringp
+            | JitOp::Nreverse
+                if pc > 0 =>
+            {
+                if let JitOp::GetLocal(s) = ops[pc - 1]
+                    && s < limit
+                    && (modified & (1_u64 << s)) == 0
+                {
+                    non_fixnum |= 1_u64 << s;
+                }
             }
             JitOp::Schar | JitOp::Aref | JitOp::Subseq { has_end: false } if pc > 0 => {
                 if let JitOp::GetLocal(s) = ops[pc - 1]
@@ -1439,7 +1469,7 @@ fn infer_fixnum_index_params(program: &JitProgram, min_arity: u16) -> u64 {
             _ => {}
         }
     }
-    mask
+    mask & !non_fixnum
 }
 
 fn analyze_dataflow(

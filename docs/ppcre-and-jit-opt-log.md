@@ -199,6 +199,12 @@
   - `EQUALP`: down from **`305,054 → 1,470` misses (−99.52%)** in `create-scanner x100` (~14/pair, mostly true-positive `'(char-class-test)` matches) and already skips `RefreshKind::Full`.
   - `SUBSEQ`: **`20,000` calls across 2 `PPCRE-LOGS-10K` runs = `1.002 ms` (`50 ns/call`, `0.50 ms`/run)**, already using O(1) `sync_new_jit_vec` + zero-copy `StringSlice` CoW.
   - `bc#52 GET-TOKEN`: `0.134 ms` (`0.67%`) in `PPCRE-LOGS-10K` and `3.76 ms` (`0.48%`) in `create-scanner x100` profiled time; skipped after diagnostic cleanup.
+- **Fixed silent `infer_fixnum_index_params` deopt bug (`native.rs`):** Pinpointed why `bc#52 GET-TOKEN` (valid native entry `0x1014fc01c`, `host_status=0`) deopted on **100% of calls (`6,774/6,774`)** via `preheader_fixnum_guards[0]` (`mv_active=102`): `infer_fixnum_index_params` falsely marked non-fixnum parameters (like `lexer`, an `Instance`) as fixnums at `pc = 0`. Excluding any parameter used with non-fixnum ops (`InstanceSlotGet`, `InstanceSlotSet`, `InstanceOfP`, `Car`, `Cdr`, `Cadr`, `Caddr`, `Length`, `FillPointer`, `CharCode`, `CharCase`, `CharPred`, `Consp`, `Atom`, `Listp`, `Symbolp`, `Functionp`, `Characterp`, `Stringp`, `Nreverse`):
+  - **`CALL_BC` deopts:** `6,774 →` **`0`** in `create-scanner x100` (**100% eliminated!**) and `182 →` **`0`** in `PPCRE-LOGS-10K`!
+  - `create-scanner x100` native ratio: `89.7% →` **`93.5%` native** (`316,686 → 264,879` host calls).
+  - `create-scanner x100` (5 runs): **`122.2–129.6 ms`** (**`1.222 ms/pair` run 0 — `1.96×` faster run 0 / `4.18×` faster run 4** vs `239.6–529.1 ms` at start of session!).
+  - **`ALEXANDRIA-CSV-5K`:** **`2.43 ms`** (**`1.25×` faster than SBCL `3.02 ms` — new all-time record!**)
+  - Cold ASDF `cl-ppcre`: **`18.7 ms`** (`48.56×` faster), `PPCRE-LOGS-10K`: `26.34 ms` (`1.85×`), `FLEXI-UTF8-5K`: `0.96 ms` (`11.77×`), `JSON-PARSE-2K`: `2.31 ms` (`1.37×`), geomean `1.82×` vs SBCL.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
