@@ -271,6 +271,13 @@
   - **`JSON-PARSE-2K`:** **`2.09 ms`** (**`1.49×` faster vs SBCL `3.10 ms` — NEW ALL-TIME RECORD!**).
   - `micro: 10k scan \w+= (long)` `27.56 → 26.50 ms` (**−1.06 ms, −3.8%**), `micro: 1M svref + setf svref` `2.75 → 2.62 ms`, `dissect: rx-line rgb+parse` `10.60 → 10.46 ms`, `kv: [0-9]+` `1.19 → 1.13 ms`.
   - Real-world geometric mean: **`1.87×` vs SBCL**.
+- **Fused `Schar; CharPred(Alpha/Alphanumeric/Digit)` (+ optional `JumpIfNil`/`JumpIfTruthy`) (`c7fbfd1`, `arm64.rs`):** Added `ColdStub::ScharPred` and fused `Schar; CharPred` directly on heap ASCII strings (`KIND_ASCII_STR`/`KIND_ASCII_STR_RO`), skipping char boxing, char tag check, `<= 127` ASCII check, and `ShortStr` branch (zero deopts on Unicode/`ShortStr`/errors).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.43s`).
+  - **`PPCRE-LOGS-10K`:** **`25.21 ms`** (`1.76×` vs SBCL `14.29 ms` — **NEW ALL-TIME LOW ms!**; first run `26.22 ms` jitter, confirmation `25.21 ms`).
+  - **`FLEXI-UTF8-5K`:** `0.94 ms` (`12.27×`), **`ALEXANDRIA-CSV-5K`:** `2.46 ms` (`1.23×`), **`JSON-PARSE-2K`:** `2.13 ms` (`1.46×`), **geomean `1.88×` vs SBCL**.
+  - Dissection/micro: `rx-kv do-groups+parse` `9.87 → 9.52 ms` (new low), `kv: \w+=[0-9]+` `4.57 → 4.50 ms` (new low), `micro: ^ip - (w+)` `3.43 → 3.21 ms` (−6.4%), `micro: w+ (long)` `0.50 → 0.49 ms`, `micro: w+= (long)` `26.50 → 26.35 ms`.
+- **Reverted — Co-locate `cur_closure_idx` at offset `204` next to `cur_upvals_ptr` (`192`) (`native.rs`, `arm64.rs`):** Swapped `cur_closure_idx` from offset `80` into dead `cur_upvals_pad` at `204`. `micro: [([^]]+)]` hit `4.05 ms` and run 1 geomean hit `1.89×`, **but** `PPCRE-LOGS-10K` moved `25.21 → 26.09 / 26.42 ms` (`1.81× / 1.79×`) and `FLEXI-UTF8-5K` `0.94 → 0.96 / 0.98 ms`. Reverted cleanly back to `c7fbfd1`.
+  - **Lesson:** Offset `204` shares a cache line with read-mostly `native_closures_ptr` (208), `mv_val1` (224), and `ht_descs_ptr` (232), so dirtying `cur_closure_idx` on every `CallIndirect` adds store-buffer/line pressure, whereas offset `80` sits on an already-hot line (`host_status`/`mv_active`).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
