@@ -936,7 +936,8 @@ impl Vm {
                 .map(|s| self.heap.alloc_str(&s))
                 .collect();
             self.heap.symbols.get_mut(argv_sym).is_special = true;
-            self.heap.symbols.get_mut(argv_sym).value = self.heap.list(&args);
+            let list_val = self.heap.list(&args);
+            self.heap.symbols.set_val(argv_sym, list_val);
         }
 
         self.def_builtin_in_pkg("UIOP", "COMMAND-LINE-ARGUMENTS", |vm, _| {

@@ -1003,12 +1003,12 @@ impl Vm {
         for idx in self.base_sym_count..sym_count {
             let sid = SymbolId(idx as u32);
             let info = self.heap.symbols.get(sid);
+            let val = self.heap.symbols.val(sid);
             if info.package.0 != u32::MAX
                 && info.is_special
                 && !info.is_constant
-                && info.value != Value::UNBOUND
+                && val != Value::UNBOUND
             {
-                let val = info.value;
                 if let Some((prev_v, _)) = self.last_synced_globals.get(&sid)
                     && *prev_v == val
                     && is_immediate_immutable(val)
@@ -1134,9 +1134,9 @@ impl Vm {
                     .unwrap_or_else(|| self.heap.symbols.make_package(&pkg, &[], &[self.heap.symbols.cl_pkg]));
                 let sid = self.heap.symbols.intern_in(pid, &name);
                 let val = self.import_portable(&pv);
+                self.heap.symbols.set_val(sid, val);
                 let entry = self.heap.symbols.get_mut(sid);
                 entry.is_special = true;
-                entry.value = val;
                 self.last_synced_globals.insert(sid, (val, pv));
             }
             self.seen_globals_epoch = g_epoch;
@@ -1224,7 +1224,7 @@ impl Vm {
                 | ((info.is_constant as u64) << 2);
             mix(&mut h, flags);
             if idx >= self.base_sym_count && !info.is_special {
-                mix(&mut h, info.value.0);
+                mix(&mut h, self.heap.symbols.val(sid).0);
             }
         }
         let class_count = self.classes.len();
@@ -1684,7 +1684,7 @@ impl Vm {
             let sym = self.heap.symbols.intern_in(pkg, "*CURRENT-THREAD*");
             self.heap.symbols.export(pkg, sym);
             self.heap.symbols.get_mut(sym).is_special = true;
-            self.heap.symbols.get_mut(sym).value = main_th;
+            self.heap.symbols.set_val(sym, main_th);
         }
 
         // `MAKE-THREAD`
@@ -1914,7 +1914,7 @@ impl Vm {
         self.def_builtin_in_pkg("BORDEAUX-THREADS", "CURRENT-THREAD", |vm, _| {
             if let Some(pkg) = vm.heap.symbols.find_package("SB-THREAD") {
                 let cur = vm.heap.symbols.intern_in(pkg, "*CURRENT-THREAD*");
-                return Ok(vm.heap.symbols.get(cur).value);
+                return Ok(vm.heap.symbols.val(cur));
             }
             Ok(Value::NIL)
         });
@@ -2744,13 +2744,13 @@ fn run_worker_job(
         worker.heap.symbols.current_pkg = pid;
         if let Some(sp) = worker.star_package_sym {
             let pv = worker.package_value(pid);
-            worker.heap.symbols.get_mut(sp).value = pv;
+            worker.heap.symbols.set_val(sp, pv);
         }
     }
     let th_handle = worker.alloc_sync_handle("SB-THREAD", &job.thread_name, job.tid, Some(false));
     if let Some(pkg) = worker.heap.symbols.find_package("SB-THREAD") {
         let cur_sym = worker.heap.symbols.intern_in(pkg, "*CURRENT-THREAD*");
-        worker.heap.symbols.get_mut(cur_sym).value = th_handle;
+        worker.heap.symbols.set_val(cur_sym, th_handle);
     }
 
     let c_epoch_before = job.registry.shared_cells_epoch.load(Ordering::Acquire);

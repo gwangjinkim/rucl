@@ -1099,8 +1099,8 @@ impl Vm {
         for (name, val) in int_consts {
             let s_val = self.heap.symbols.intern_cl(name);
             let sym = SymbolId(s_val.as_symbol_raw().unwrap());
+            self.heap.symbols.set_val(sym, Value::from_fixnum(val));
             let entry = self.heap.symbols.get_mut(sym);
-            entry.value = Value::from_fixnum(val);
             entry.is_constant = true;
             entry.is_special = true;
         }
@@ -1111,13 +1111,13 @@ impl Vm {
                 .as_symbol_raw()
                 .unwrap(),
         );
-        self.heap.symbols.get_mut(mnf).value = Value::from_fixnum(-(1_i64 << 60));
+        self.heap.symbols.set_val(mnf, Value::from_fixnum(-(1_i64 << 60)));
         self.heap.symbols.get_mut(mnf).is_constant = true;
         self.heap.symbols.get_mut(mnf).is_special = true;
 
         let pi_val = self.heap.alloc_f64(std::f64::consts::PI);
         let pi_sym = SymbolId(self.heap.symbols.intern_cl("PI").as_symbol_raw().unwrap());
-        self.heap.symbols.get_mut(pi_sym).value = pi_val;
+        self.heap.symbols.set_val(pi_sym, pi_val);
         self.heap.symbols.get_mut(pi_sym).is_constant = true;
         self.heap.symbols.get_mut(pi_sym).is_special = true;
 
@@ -1221,8 +1221,8 @@ impl Vm {
         ];
         for (name, val) in float_consts {
             let sym = SymbolId(self.heap.symbols.intern_cl(name).as_symbol_raw().unwrap());
+            self.heap.symbols.set_val(sym, val);
             let entry = self.heap.symbols.get_mut(sym);
-            entry.value = val;
             entry.is_constant = true;
             entry.is_special = true;
         }
@@ -1237,8 +1237,8 @@ impl Vm {
             ),
         ] {
             let sym = SymbolId(self.heap.symbols.intern_cl(name).as_symbol_raw().unwrap());
+            self.heap.symbols.set_val(sym, val);
             let entry = self.heap.symbols.get_mut(sym);
-            entry.value = val;
             entry.is_constant = true;
             entry.is_special = true;
         }
@@ -1264,7 +1264,7 @@ impl Vm {
                 .as_symbol_raw()
                 .unwrap(),
         );
-        self.heap.symbols.get_mut(llk_sym).value = llk_list;
+        self.heap.symbols.set_val(llk_sym, llk_list);
         self.heap.symbols.get_mut(llk_sym).is_constant = true;
         self.heap.symbols.get_mut(llk_sym).is_special = true;
 
@@ -1313,8 +1313,8 @@ impl Vm {
         ] {
             let s_val = self.heap.symbols.intern_cl(name);
             let sym = SymbolId(s_val.as_symbol_raw().unwrap());
+            self.heap.symbols.set_val(sym, init_val);
             let entry = self.heap.symbols.get_mut(sym);
-            entry.value = init_val;
             entry.is_special = true;
         }
 
@@ -2691,7 +2691,7 @@ impl Vm {
             let dpd_sym = self.heap.symbols.intern_cl("*DEFAULT-PATHNAME-DEFAULTS*");
             if let Some(sid) = dpd_sym.as_symbol_raw() {
                 let s = SymbolId(sid);
-                self.heap.symbols.get_mut(s).value = dpd;
+                self.heap.symbols.set_val(s, dpd);
                 self.heap.symbols.get_mut(s).is_special = true;
             }
             for var in [
@@ -2707,7 +2707,7 @@ impl Vm {
                 let sym = self.heap.symbols.intern_cl(var);
                 if let Some(sid) = sym.as_symbol_raw() {
                     let s = SymbolId(sid);
-                    self.heap.symbols.get_mut(s).value = Value::NIL;
+                    self.heap.symbols.set_val(s, Value::NIL);
                     self.heap.symbols.get_mut(s).is_special = true;
                 }
             }
@@ -3363,7 +3363,7 @@ impl Vm {
             let Some(sr) = args[0].as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "SYMBOL-VALUE expects SYMBOL", args[0]));
             };
-            let v = vm.heap.symbols.get(SymbolId(sr)).value;
+            let v = vm.heap.symbols.val(SymbolId(sr));
             if v == Value::UNBOUND {
                 Err(vm.make_error("UNBOUND-VARIABLE", "Unbound symbol value", args[0]))
             } else {
@@ -3409,7 +3409,7 @@ impl Vm {
             let Some(sr) = args[0].as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "BOUNDP expects SYMBOL", args[0]));
             };
-            let bound = vm.heap.symbols.get(SymbolId(sr)).value != Value::UNBOUND;
+            let bound = vm.heap.symbols.val(SymbolId(sr)) != Value::UNBOUND;
             Ok(if bound { Value::T } else { Value::NIL })
         });
         self.def_builtin("FBOUNDP", |vm, args| {
@@ -3455,7 +3455,7 @@ impl Vm {
             let Some(sr) = args[0].as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "MAKUNBOUND expects SYMBOL", args[0]));
             };
-            vm.heap.symbols.get_mut(SymbolId(sr)).value = Value::UNBOUND;
+            vm.heap.symbols.set_val(SymbolId(sr), Value::UNBOUND);
             Ok(args[0])
         });
         self.def_builtin("SET", |vm, args| {
@@ -3465,7 +3465,7 @@ impl Vm {
             let Some(sr) = args[0].as_symbol_raw() else {
                 return Err(vm.make_error("TYPE-ERROR", "SET expects SYMBOL", args[0]));
             };
-            vm.heap.symbols.get_mut(SymbolId(sr)).value = args[1];
+            vm.heap.symbols.set_val(SymbolId(sr), args[1]);
             Ok(args[1])
         });
         self.def_builtin("COPY-SYMBOL", |vm, args| {
@@ -3488,8 +3488,9 @@ impl Vm {
                 } else {
                     src.plist
                 };
+                let src_val = vm.heap.symbols.val(SymbolId(sr));
+                vm.heap.symbols.set_val(new_id, src_val);
                 let dst = vm.heap.symbols.get_mut(new_id);
-                dst.value = src.value;
                 dst.function = src.function;
                 dst.is_macro = src.is_macro;
                 dst.plist = cloned_plist;
@@ -4419,7 +4420,7 @@ impl Vm {
         let ppd_sym_val = self.heap.symbols.intern_cl("*PRINT-PPRINT-DISPATCH*");
         let ppd_sym = SymbolId(ppd_sym_val.as_symbol_raw().unwrap());
         self.heap.symbols.get_mut(ppd_sym).is_special = true;
-        self.heap.symbols.get_mut(ppd_sym).value = default_ppd;
+        self.heap.symbols.set_val(ppd_sym, default_ppd);
         self.def_builtin("COPY-PPRINT-DISPATCH", |vm, args| {
             if args.len() > 1 {
                 return Err(vm.make_error(
@@ -6572,7 +6573,7 @@ impl Vm {
                 }
                 s
             } else {
-                let cur = vm.heap.symbols.get(star_rs_sym).value;
+                let cur = vm.heap.symbols.val(star_rs_sym);
                 if cur.is_nil() || !vm.check_typep(cur, rs_sym_val)? {
                     let cid = vm
                         .class_by_name
@@ -6582,7 +6583,7 @@ impl Vm {
                         let inst = vm
                             .heap
                             .alloc_instance(cid, vec![Value::from_fixnum(0x1234_5678_9ABC_DEF0)]);
-                        vm.heap.symbols.get_mut(star_rs_sym).value = inst;
+                        vm.heap.symbols.set_val(star_rs_sym, inst);
                         inst
                     } else {
                         Value::NIL
@@ -6669,14 +6670,14 @@ impl Vm {
                     .map_or(1, |d| (d.as_nanos() & 0x0FFF_FFFF_FFFF_FFFF) as i64)
                     .max(1),
                 None | Some(Value::NIL) => {
-                    let mut cur = vm.heap.symbols.get(star_rs_sym).value;
+                    let mut cur = vm.heap.symbols.val(star_rs_sym);
                     if (cur.is_nil() || !vm.check_typep(cur, rs_sym)?)
                         && let Some(c) = cid
                     {
                         cur = vm
                             .heap
                             .alloc_instance(c, vec![Value::from_fixnum(0x1234_5678_9ABC_DEF0)]);
-                        vm.heap.symbols.get_mut(star_rs_sym).value = cur;
+                        vm.heap.symbols.set_val(star_rs_sym, cur);
                     }
                     vm.heap
                         .instance_slot(cur, 0)
@@ -8833,15 +8834,15 @@ impl Vm {
             }
             let sym_id = self.heap.symbols.intern_in(cl_pkg, sym_name);
             let entry = self.heap.symbols.get(sym_id);
-            if entry.value == Value::UNBOUND
+            if self.heap.symbols.val(sym_id) == Value::UNBOUND
                 && entry.function == Value::UNBOUND
                 && (sym_name.starts_with('*')
                     || sym_name.contains("-FLOAT")
                     || sym_name.contains("-EPSILON")
                     || matches!(sym_name, "+" | "++" | "+++" | "-" | "/" | "//" | "///"))
             {
+                self.heap.symbols.set_val(sym_id, Value::NIL);
                 let entry = self.heap.symbols.get_mut(sym_id);
-                entry.value = Value::NIL;
                 entry.is_special = true;
             }
         }
@@ -10918,7 +10919,7 @@ impl Vm {
                 let is_defined_ext = {
                     let entry = self.heap.symbols.get(sym_id);
                     entry.function != Value::UNBOUND
-                        || entry.value != Value::UNBOUND
+                        || self.heap.symbols.val(sym_id) != Value::UNBOUND
                         || entry.is_macro
                         || entry.is_special
                         || self.class_by_name.contains_key(&sym_id)

@@ -24,7 +24,8 @@ fn run_embedded_core(core_bytes: &[u8]) -> ! {
         let argv: Vec<rucl_core::Value> = env::args()
             .map(|s| vm.heap.alloc_str(&s))
             .collect();
-        vm.heap.symbols.get_mut(argv_sym).value = vm.heap.list(&argv);
+        let argv_list = vm.heap.list(&argv);
+        vm.heap.symbols.set_val(argv_sym, argv_list);
     }
     if let Some(top_fn) = toplevel {
         let mut top_env = rucl_vm::LexicalEnv::new();

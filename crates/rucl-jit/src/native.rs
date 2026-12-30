@@ -2153,6 +2153,7 @@ pub struct JitRuntimeCtx {
     pub vec_pool_buckets_ptr: *mut JitVecPoolBucket,
     pub vec_pool_buckets_len: u32,
     pub vec_pool_buckets_pad: u32,
+    pub sym_values_ptr: *mut Value,
 }
 
 /// Flat 32-byte per-closure direct-call descriptor inspired by SBCL's `(LDR LR, [LEXENV, #-3]; BLR LR)`.
@@ -2363,6 +2364,7 @@ impl JitRuntimeCtx {
             vec_pool_buckets_ptr: std::ptr::null_mut(),
             vec_pool_buckets_len: 0,
             vec_pool_buckets_pad: 0,
+            sym_values_ptr: std::ptr::null_mut(),
         }
     }
 

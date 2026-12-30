@@ -249,8 +249,9 @@ impl Vm {
         // 1. Symbols
         let sym_count = self.heap.symbols.symbol_count();
         for i in 0..sym_count {
-            let e = self.heap.symbols.get(rucl_core::SymbolId(i as u32));
-            root_vals.push(e.value);
+            let sid = rucl_core::SymbolId(i as u32);
+            let e = self.heap.symbols.get(sid);
+            root_vals.push(self.heap.symbols.val(sid));
             root_vals.push(e.function);
             root_vals.push(e.plist);
         }
@@ -489,8 +490,9 @@ impl Vm {
                 cursor += 1;
             }
             for i in 0..sym_count {
-                let e = self.heap.symbols.get_mut(rucl_core::SymbolId(i as u32));
-                e.value = root_vals[cursor];
+                let sid = rucl_core::SymbolId(i as u32);
+                self.heap.symbols.set_val(sid, root_vals[cursor]);
+                let e = self.heap.symbols.get_mut(sid);
                 e.function = root_vals[cursor + 1];
                 e.plist = root_vals[cursor + 2];
                 cursor += 3;
@@ -910,8 +912,9 @@ impl Vm {
         }
         let sym_count = self.heap.symbols.symbol_count();
         for i in 0..sym_count {
-            let e = self.heap.symbols.get(rucl_core::SymbolId(i as u32));
-            roots.push(e.value);
+            let sid = rucl_core::SymbolId(i as u32);
+            let e = self.heap.symbols.get(sid);
+            roots.push(self.heap.symbols.val(sid));
             roots.push(e.function);
             roots.push(e.plist);
         }

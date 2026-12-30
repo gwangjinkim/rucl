@@ -537,8 +537,8 @@ impl Vm {
             let dname = self.symbol_display_name(sid);
             if i < old_sym_count {
                 let old_e = old_heap.symbols.get(sid);
-                let old_v = old_e.value;
-                let cur_v = cur_e.value;
+                let old_v = old_heap.symbols.val(sid);
+                let cur_v = self.heap.symbols.val(sid);
                 let old_vs = if old_v == Value::UNBOUND {
                     "#<UNBOUND>".to_string()
                 } else {
@@ -565,11 +565,12 @@ impl Vm {
                     diff.changed_functions.push(dname);
                 }
             } else {
-                if cur_e.value != Value::UNBOUND {
+                let cur_v = self.heap.symbols.val(sid);
+                if cur_v != Value::UNBOUND {
                     diff.changed_globals.push(SymbolChange {
                         name: dname.clone(),
                         old_val: "#<UNBOUND>".to_string(),
-                        new_val: self.heap.prin1(cur_e.value),
+                        new_val: self.heap.prin1(cur_v),
                     });
                 }
                 if cur_e.function != Value::UNBOUND {

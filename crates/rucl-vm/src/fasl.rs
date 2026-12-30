@@ -2722,17 +2722,17 @@ pub fn compile_file_to_fasl(
     let cl_pkg = vm.heap.symbols.cl_pkg;
     let cf_path_sym = vm.heap.symbols.find_in(cl_pkg, "*COMPILE-FILE-PATHNAME*");
     let cf_true_sym = vm.heap.symbols.find_in(cl_pkg, "*COMPILE-FILE-TRUENAME*");
-    let saved_cf_path = cf_path_sym.map(|s| vm.heap.symbols.get(s).value);
-    let saved_cf_true = cf_true_sym.map(|s| vm.heap.symbols.get(s).value);
+    let saved_cf_path = cf_path_sym.map(|s| vm.heap.symbols.val(s));
+    let saved_cf_true = cf_true_sym.map(|s| vm.heap.symbols.val(s));
     let abs_input = std::fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
     let raw_cf_path = vm.parse_pathname_str(&input_path.display().to_string());
     let cf_path_val = vm.merge_pathnames_val(raw_cf_path, None, None).unwrap_or(raw_cf_path);
     let cf_true_val = vm.parse_pathname_str(&abs_input.display().to_string());
     if let Some(s) = cf_path_sym {
-        vm.heap.symbols.get_mut(s).value = cf_path_val;
+        vm.heap.symbols.set_val(s, cf_path_val);
     }
     if let Some(s) = cf_true_sym {
-        vm.heap.symbols.get_mut(s).value = cf_true_val;
+        vm.heap.symbols.set_val(s, cf_true_val);
     }
 
     let mut interner = SymInterner::new();
@@ -2785,15 +2785,15 @@ pub fn compile_file_to_fasl(
     if let Err(sig) = compile_res {
         restore_fns(vm, saved_fns, saved_setf_fns);
         if let (Some(s), Some(v)) = (cf_path_sym, saved_cf_path) {
-            vm.heap.symbols.get_mut(s).value = v;
+            vm.heap.symbols.set_val(s, v);
         }
         if let (Some(s), Some(v)) = (cf_true_sym, saved_cf_true) {
-            vm.heap.symbols.get_mut(s).value = v;
+            vm.heap.symbols.set_val(s, v);
         }
         vm.heap.symbols.current_pkg = saved_pkg_id;
         if let Some(sp_sym) = vm.star_package_sym {
             let pkg_val = vm.package_value(saved_pkg_id);
-            vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+            vm.heap.symbols.set_val(sp_sym, pkg_val);
         }
         vm.set_evaluator_mode(prev_mode);
         let _ = sig;
@@ -2833,15 +2833,15 @@ pub fn compile_file_to_fasl(
 
     restore_fns(vm, saved_fns, saved_setf_fns);
     if let (Some(s), Some(v)) = (cf_path_sym, saved_cf_path) {
-        vm.heap.symbols.get_mut(s).value = v;
+        vm.heap.symbols.set_val(s, v);
     }
     if let (Some(s), Some(v)) = (cf_true_sym, saved_cf_true) {
-        vm.heap.symbols.get_mut(s).value = v;
+        vm.heap.symbols.set_val(s, v);
     }
     vm.heap.symbols.current_pkg = saved_pkg_id;
     if let Some(sp_sym) = vm.star_package_sym {
         let pkg_val = vm.package_value(saved_pkg_id);
-        vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+        vm.heap.symbols.set_val(sp_sym, pkg_val);
     }
     vm.set_evaluator_mode(prev_mode);
 
@@ -3684,7 +3684,7 @@ fn save_core_bytes_inner(
     for idx in 0..sym_count {
         let sid = SymbolId(idx as u32);
         let info = vm.heap.symbols.get(sid);
-        let val = info.value;
+        let val = vm.heap.symbols.val(sid);
         let fn_val = info.function;
         let is_macro = info.is_macro;
         let is_special = info.is_special;
@@ -4471,10 +4471,10 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
         let val = decode_val(vm, &syms, &fv)
             .map_err(|m| vm.make_error("FILE-ERROR", &m, Value::NIL))?;
         let sid = syms[sym_idx as usize];
+        vm.heap.symbols.set_val(sid, val);
         let entry = vm.heap.symbols.get_mut(sid);
         entry.is_special = is_special;
         entry.is_constant = is_constant;
-        entry.value = val;
     }
 
     let fn_n = r
@@ -4529,7 +4529,7 @@ pub fn load_core_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Option<Value>, Contr
         vm.heap.symbols.current_pkg = pid;
         if let Some(sp_sym) = vm.star_package_sym {
             let pkg_val = vm.package_value(pid);
-            vm.heap.symbols.get_mut(sp_sym).value = pkg_val;
+            vm.heap.symbols.set_val(sp_sym, pkg_val);
         }
     }
 
