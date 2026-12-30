@@ -3529,7 +3529,7 @@ impl Vm {
                 } else if sym.0 == 1 {
                     Some(Value::T)
                 } else if self.heap.symbols.get(sym).is_constant {
-                    let v = self.heap.symbols.get(sym).value;
+                    let v = self.heap.symbols.val(sym);
                     if v != Value::UNBOUND { Some(v) } else { None }
                 } else {
                     None
@@ -4757,7 +4757,7 @@ impl Vm {
                     chunk.emit(Op::True);
                     scope.stack_depth += 1;
                 } else if self.heap.symbols.get(sym).is_constant {
-                    let v = self.heap.symbols.get(sym).value;
+                    let v = self.heap.symbols.val(sym);
                     let c = chunk.add_const(v);
                     chunk.emit(Op::Const(c));
                     scope.stack_depth += 1;
@@ -9292,7 +9292,7 @@ impl Vm {
         ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
         while self.jit_dyn_saves.len() > dyn_mark {
             let save = self.jit_dyn_saves.pop().unwrap();
-            self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
+            self.heap.symbols.set_val(SymbolId(save.sym), Value(save.val));
         }
     }
 
@@ -9729,7 +9729,7 @@ impl Vm {
         ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
         while self.jit_dyn_saves.len() > dyn_mark {
             let save = self.jit_dyn_saves.pop().unwrap();
-            self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
+            self.heap.symbols.set_val(SymbolId(save.sym), Value(save.val));
         }
 
         match outcome {
@@ -9775,7 +9775,7 @@ impl Vm {
             }
             host_op::GET_GLOBAL => {
                 let sym = SymbolId(op_arg as u32);
-                let v = self.heap.symbols.get(sym).value;
+                let v = self.heap.symbols.val(sym);
                 if v == Value::UNBOUND {
                     return Err(self.make_error(
                         "UNBOUND-VARIABLE",
@@ -9788,7 +9788,7 @@ impl Vm {
             host_op::SET_GLOBAL => {
                 let sym = SymbolId(op_arg as u32);
                 let val = args[0];
-                self.heap.symbols.get_mut(sym).value = val;
+                self.heap.symbols.set_val(sym, val);
                 Ok(val)
             }
             host_op::GET_GLOBAL_FN => {
@@ -10219,7 +10219,7 @@ impl Vm {
                 let Some(sr) = sym_val.as_symbol_raw() else {
                     return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
                 };
-                self.heap.symbols.get_mut(SymbolId(sr)).value = new_val;
+                self.heap.symbols.set_val(SymbolId(sr), new_val);
                 Ok(new_val)
             }
             host_op::TYPEP_CONST => {
@@ -10246,19 +10246,19 @@ impl Vm {
             }
             host_op::BIND_DYNAMIC => {
                 let sym = SymbolId(op_arg as u32);
-                let old_val = self.heap.symbols.get(sym).value;
+                let old_val = self.heap.symbols.val(sym);
                 self.jit_dyn_saves.push(rucl_jit::JitDynSave {
                     sym: sym.0,
                     pad: 0,
                     val: old_val.0,
                 });
-                self.heap.symbols.get_mut(sym).value = args[0];
+                self.heap.symbols.set_val(sym, args[0]);
                 Ok(Value::NIL)
             }
             host_op::UNBIND_DYNAMIC => {
                 for _ in 0..op_arg {
                     if let Some(save) = self.jit_dyn_saves.pop() {
-                        self.heap.symbols.get_mut(SymbolId(save.sym)).value = Value(save.val);
+                        self.heap.symbols.set_val(SymbolId(save.sym), Value(save.val));
                     }
                 }
                 Ok(Value::NIL)
@@ -11344,6 +11344,7 @@ impl Vm {
         }
         ctx.set_lexical_cells(&mut self.lexical_cells);
         ctx.set_symbols(self.heap.symbols.entries_slice_mut());
+        ctx.sym_values_ptr = self.heap.symbols.values_slice_mut().as_mut_ptr();
         if self.jit_dyn_saves.capacity() - self.jit_dyn_saves.len() < 16 {
             self.jit_dyn_saves.reserve(64);
         }
@@ -11663,7 +11664,7 @@ impl Vm {
             &mut dyn_saves,
         );
         while let Some((sym, old_val, _)) = dyn_saves.pop() {
-            self.heap.symbols.get_mut(sym).value = old_val;
+            self.heap.symbols.set_val(sym, old_val);
         }
         stack.clear();
         frames.clear();
@@ -11713,12 +11714,12 @@ impl Vm {
             {
                 while dyn_saves.last().is_some_and(|e| e.2 > d) {
                     let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                    self.heap.symbols.get_mut(sym).value = old_val;
+                    self.heap.symbols.set_val(sym, old_val);
                 }
                 let at_d = dyn_saves.iter().rev().take_while(|e| e.2 == d).count();
                 for _ in 0..at_d.saturating_sub(exit_hit.dyn_depth as usize) {
                     if let Some((sym, old_val, _)) = dyn_saves.pop() {
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                        self.heap.symbols.set_val(sym, old_val);
                     }
                 }
                 stack.truncate(*frame_base + exit_hit.stack_depth as usize);
@@ -11899,7 +11900,7 @@ impl Vm {
                         let d = frames.len();
                         while dyn_saves.last().is_some_and(|e| e.2 >= d) {
                             let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                            self.heap.symbols.get_mut(sym).value = old_val;
+                            self.heap.symbols.set_val(sym, old_val);
                         }
                         if let Some((_ret_slot, _ret_pc, caller_base, _caller_closure)) = frames.pop()
                         {
@@ -11910,7 +11911,7 @@ impl Vm {
                     let d = frames.len();
                     while dyn_saves.last().is_some_and(|e| e.2 >= d) {
                         let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                        self.heap.symbols.set_val(sym, old_val);
                     }
                     self.multiple_values = multiple_values;
                     stack.truncate(frame_base);
@@ -11947,7 +11948,7 @@ impl Vm {
                         let d = frames.len();
                         while dyn_saves.last().is_some_and(|e| e.2 >= d) {
                             let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                            self.heap.symbols.get_mut(sym).value = old_val;
+                            self.heap.symbols.set_val(sym, old_val);
                         }
                         if let Some((_ret_slot, _ret_pc, caller_base, _caller_closure)) = frames.pop()
                         {
@@ -11958,7 +11959,7 @@ impl Vm {
                     let d = frames.len();
                     while dyn_saves.last().is_some_and(|e| e.2 >= d) {
                         let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                        self.heap.symbols.set_val(sym, old_val);
                     }
                     let restart_args = new_args.unwrap_or_else(|| cur_args.clone());
                     let sym_opt = cur_slot
@@ -12268,7 +12269,7 @@ impl Vm {
                     }
                 }
                 Op::GetGlobal(sym) => {
-                    let v = self.heap.symbols.get(sym).value;
+                    let v = self.heap.symbols.val(sym);
                     if v == Value::UNBOUND {
                         return Err(self.make_error(
                             "UNBOUND-VARIABLE",
@@ -12280,8 +12281,8 @@ impl Vm {
                 }
                 Op::SetGlobal(sym) => {
                     let val = *stack.last().unwrap();
-                    let old_val = self.heap.symbols.get(sym).value;
-                    self.heap.symbols.get_mut(sym).value = val;
+                    let old_val = self.heap.symbols.val(sym);
+                    self.heap.symbols.set_val(sym, val);
                     if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
                         let name = self.symbol_display_name(sym);
                         self.record_var_write(name, old_val, val)?;
@@ -12672,7 +12673,7 @@ impl Vm {
                         let cur_depth = frames.len();
                         while dyn_saves.last().is_some_and(|e| e.2 >= cur_depth) {
                             let (ds, old_val, _) = dyn_saves.pop().unwrap();
-                            self.heap.symbols.get_mut(ds).value = old_val;
+                            self.heap.symbols.set_val(ds, old_val);
                         }
                         stack.truncate(*frame_base_ref);
                         if let Some((ret_slot, ret_pc, caller_base, caller_closure)) = frames.pop()
@@ -14027,14 +14028,14 @@ impl Vm {
                 }
                 Op::BindDynamic(sym) => {
                     let val = stack.pop().unwrap_or(Value::NIL);
-                    let old_val = self.heap.symbols.get(sym).value;
+                    let old_val = self.heap.symbols.val(sym);
                     dyn_saves.push((sym, old_val, frames.len()));
-                    self.heap.symbols.get_mut(sym).value = val;
+                    self.heap.symbols.set_val(sym, val);
                 }
                 Op::UnbindDynamic(n) => {
                     for _ in 0..n {
                         if let Some((sym, old_val, _)) = dyn_saves.pop() {
-                            self.heap.symbols.get_mut(sym).value = old_val;
+                            self.heap.symbols.set_val(sym, old_val);
                         }
                     }
                 }
@@ -14166,8 +14167,8 @@ impl Vm {
                         return Err(self.make_error("TYPE-ERROR", "Expected SYMBOL", sym_val));
                     };
                     let sym = SymbolId(sr);
-                    let old_val = self.heap.symbols.get(sym).value;
-                    self.heap.symbols.get_mut(sym).value = new_val;
+                    let old_val = self.heap.symbols.val(sym);
+                    self.heap.symbols.set_val(sym, new_val);
                     if (self.debug_flags & crate::DEBUG_FLAG_RECORD) != 0 {
                         let name = self.symbol_display_name(sym);
                         self.record_var_write(name, old_val, new_val)?;
@@ -14186,7 +14187,7 @@ impl Vm {
                     let cur_depth = frames.len();
                     while dyn_saves.last().is_some_and(|e| e.2 >= cur_depth) {
                         let (sym, old_val, _) = dyn_saves.pop().unwrap();
-                        self.heap.symbols.get_mut(sym).value = old_val;
+                        self.heap.symbols.set_val(sym, old_val);
                     }
                     let ret_val = stack.pop().unwrap_or(Value::NIL);
                     stack.truncate(frame_base);

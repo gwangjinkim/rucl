@@ -176,17 +176,17 @@ fn shift_cl_var(vm: &mut Vm, older: &str, old: &str, cur: &str, new_val: Value) 
         .intern_in(cl, older);
     let old_s = vm.heap.symbols.intern_in(cl, old);
     let cur_s = vm.heap.symbols.intern_in(cl, cur);
-    let old_v = vm.heap.symbols.get(old_s).value;
-    let cur_v = vm.heap.symbols.get(cur_s).value;
-    vm.heap.symbols.get_mut(older_s).value = old_v;
-    vm.heap.symbols.get_mut(old_s).value = cur_v;
-    vm.heap.symbols.get_mut(cur_s).value = new_val;
+    let old_v = vm.heap.symbols.val(old_s);
+    let cur_v = vm.heap.symbols.val(cur_s);
+    vm.heap.symbols.set_val(older_s, old_v);
+    vm.heap.symbols.set_val(old_s, cur_v);
+    vm.heap.symbols.set_val(cur_s, new_val);
 }
 
 fn set_cl_var(vm: &mut Vm, name: &str, val: Value) {
     let cl = vm.heap.symbols.cl_pkg;
     let s = vm.heap.symbols.intern_in(cl, name);
-    vm.heap.symbols.get_mut(s).value = val;
+    vm.heap.symbols.set_val(s, val);
 }
 
 fn print_eval_values(vm: &mut Vm, io: &ReplIo, primary: Value) {

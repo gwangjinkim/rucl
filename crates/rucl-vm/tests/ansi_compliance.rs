@@ -776,7 +776,7 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
                 "SINGLE-FLOAT" | "DOUBLE-FLOAT" | "SHORT-FLOAT" | "LONG-FLOAT"
             );
         if ansi_unbound {
-            if entry.value != rucl_core::Value::UNBOUND
+            if vm.heap.symbols.val(sym_id) != rucl_core::Value::UNBOUND
                 || entry.function != rucl_core::Value::UNBOUND
             {
                 bogus_fboundp.push(sym_name);
@@ -888,7 +888,7 @@ fn ansi_all_978_common_lisp_symbols_exported_and_bound() {
                     bogus_fboundp.push(sym_name);
                 }
             } else if entry.function == rucl_core::Value::UNBOUND
-                && entry.value == rucl_core::Value::UNBOUND
+                && vm.heap.symbols.val(sym_id) == rucl_core::Value::UNBOUND
                 && !vm.is_builtin_cl_macro(sym_id)
                 && !rucl_vm::ansi_symbols::is_ansi_special_operator_name(sym_name)
                 && !vm.class_by_name.contains_key(&sym_id)

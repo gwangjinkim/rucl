@@ -31,6 +31,7 @@ const _: () = {
     assert!(std::mem::offset_of!(JitRuntimeCtx, closure_descs_len) == 320);
     assert!(std::mem::offset_of!(JitRuntimeCtx, vec_pool_buckets_ptr) == 328);
     assert!(std::mem::offset_of!(JitRuntimeCtx, vec_pool_buckets_len) == 336);
+    assert!(std::mem::offset_of!(JitRuntimeCtx, sym_values_ptr) == 344);
     assert!(std::mem::size_of::<crate::native::JitVecPoolSlot>() == 16);
     assert!(std::mem::size_of::<crate::native::JitVecPoolBucket>() == 16);
     assert!(std::mem::offset_of!(JitRuntimeCtx, ht_descs_len) == 240);
@@ -9474,7 +9475,7 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
                     asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw] (64 bytes each)
                     let rd = asm.dst_reg(arg_base, 14);
-                    asm.emit(enc::ldr_uimm(rd, 11, 8)); // symbols[sym_raw].function (offset 8)
+                    asm.emit(enc::ldr_uimm(rd, 11, 0)); // symbols[sym_raw].function (offset 0)
                     asm.emit(enc::cmp_imm12(rd, Value::UNBOUND.0 as u16));
                     asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                     asm.store_slot(arg_base, rd);
@@ -10347,10 +10348,10 @@ pub(crate) fn compile_arm64(
                     return_pc: next_pc,
                 });
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
-                asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw] (64 bytes each)
+                asm.emit(enc::ldr_uimm(11, 28, 344)); // sym_values_ptr (SoA)
+                asm.emit(enc::add_lsl(11, 11, 9, 3)); // &sym_values[sym_raw] (8 bytes each)
                 let rd = asm.dst_reg(d, 14);
-                asm.emit(enc::ldr_uimm(rd, 11, 0)); // symbols[sym_raw].value (offset 0)
+                asm.emit(enc::ldr_uimm(rd, 11, 0)); // sym_values[sym_raw]
                 asm.emit(enc::cmp_imm12(rd, Value::UNBOUND.0 as u16));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                 asm.store_slot(d, rd);
@@ -10358,8 +10359,8 @@ pub(crate) fn compile_arm64(
             JitOp::SetGlobal(sym_raw) => {
                 let val_slot = d - 1;
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
-                asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw]
+                asm.emit(enc::ldr_uimm(11, 28, 344)); // sym_values_ptr (SoA)
+                asm.emit(enc::add_lsl(11, 11, 9, 3)); // &sym_values[sym_raw]
                 let val_reg = asm.load_slot(val_slot, 14);
                 asm.emit(enc::str_uimm(val_reg, 11, 0));
             }
@@ -10380,8 +10381,8 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_w_reg(14, 15));
                 asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
-                asm.emit(enc::ldr_uimm(11, 28, 184)); // symbols_ptr
-                asm.emit(enc::add_lsl(11, 11, 9, 6)); // &symbols[sym_raw]
+                asm.emit(enc::ldr_uimm(11, 28, 344)); // sym_values_ptr (SoA)
+                asm.emit(enc::add_lsl(11, 11, 9, 3)); // &sym_values[sym_raw]
                 asm.emit(enc::ldr_uimm(12, 11, 0)); // old_val
                 asm.emit(enc::ldr_uimm(13, 28, 248)); // dyn_saves_ptr
                 asm.emit(enc::add_lsl(13, 13, 14, 4)); // &dyn_saves[len] (16 bytes each)
@@ -10389,7 +10390,7 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::add_w_imm12(14, 14, 1));
                 asm.emit(enc::str_w_uimm(14, 28, 256)); // dyn_saves_len += 1
                 let val_reg = asm.load_slot(val_slot, 15);
-                asm.emit(enc::str_uimm(val_reg, 11, 0)); // symbols[sym_raw].value = new_val
+                asm.emit(enc::str_uimm(val_reg, 11, 0)); // sym_values[sym_raw] = new_val
             }
             JitOp::UnbindDynamic(n) => {
                 if n > 0 {
@@ -10407,13 +10408,13 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::cmp_w_imm12(14, n));
                     asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(fb_id));
                     asm.emit(enc::ldr_uimm(13, 28, 248)); // x13 = dyn_saves_ptr
-                    asm.emit(enc::ldr_uimm(11, 28, 184)); // x11 = symbols_ptr
+                    asm.emit(enc::ldr_uimm(11, 28, 344)); // x11 = sym_values_ptr (SoA)
                     for _ in 0..n {
                         asm.emit(enc::sub_w_imm12(14, 14, 1));
                         asm.emit(enc::add_lsl(15, 13, 14, 4)); // &dyn_saves[len]
                         asm.emit(enc::ldp_base(9, 12, 15, 0)); // (sym, old_val)
-                        asm.emit(enc::add_lsl(10, 11, 9, 6)); // &symbols[sym]
-                        asm.emit(enc::str_uimm(12, 10, 0)); // symbols[sym].value = old_val
+                        asm.emit(enc::add_lsl(10, 11, 9, 3)); // &sym_values[sym]
+                        asm.emit(enc::str_uimm(12, 10, 0)); // sym_values[sym] = old_val
                     }
                     asm.emit(enc::str_w_uimm(14, 28, 256)); // dyn_saves_len -= n
                 }

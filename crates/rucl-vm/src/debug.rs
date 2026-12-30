@@ -291,18 +291,18 @@ impl Vm {
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*BREAK-ON-SIGNALS*");
-            let bos_val = bos_sym.map_or(Value::NIL, |s| self.heap.symbols.get(s).value);
+            let bos_val = bos_sym.map_or(Value::NIL, |s| self.heap.symbols.val(s));
             if !bos_val.is_nil()
                 && bos_val != Value::UNBOUND
                 && self.condition_matches_type(&rep, bos_val).unwrap_or(false)
             {
                 let old_bos = bos_val;
                 if let Some(sym) = bos_sym {
-                    self.heap.symbols.get_mut(sym).value = Value::NIL;
+                    self.heap.symbols.set_val(sym, Value::NIL);
                 }
                 let res = self.invoke_debugger(rep.clone(), true);
                 if let Some(sym) = bos_sym {
-                    self.heap.symbols.get_mut(sym).value = old_bos;
+                    self.heap.symbols.set_val(sym, old_bos);
                 }
                 match res {
                     Ok(_) => {}
@@ -334,7 +334,7 @@ impl Vm {
             .heap
             .symbols
             .find_in(self.heap.symbols.cl_pkg, "*DEBUGGER-HOOK*")
-            .map_or(Value::NIL, |s| self.heap.symbols.get(s).value);
+            .map_or(Value::NIL, |s| self.heap.symbols.val(s));
         let has_hook = !hook_val.is_nil() && hook_val != Value::UNBOUND;
         if has_hook || (self.debugger_frontend.is_some() && (self.debug_flags & DEBUG_FLAG_ON_ERROR) != 0)
         {
@@ -357,12 +357,12 @@ impl Vm {
             .symbols
             .find_in(self.heap.symbols.cl_pkg, "*DEBUGGER-HOOK*")
         {
-            let old_hook = self.heap.symbols.get(hook_sym).value;
+            let old_hook = self.heap.symbols.val(hook_sym);
             if !old_hook.is_nil() && old_hook != Value::UNBOUND {
-                self.heap.symbols.get_mut(hook_sym).value = Value::NIL;
+                self.heap.symbols.set_val(hook_sym, Value::NIL);
                 let mut tmp_env = LexicalEnv::new();
                 let hook_res = self.apply_function(old_hook, &[cond_val, old_hook], &mut tmp_env);
-                self.heap.symbols.get_mut(hook_sym).value = old_hook;
+                self.heap.symbols.set_val(hook_sym, old_hook);
                 match hook_res {
                     Ok(_) => {}
                     Err(e) => return Err(e),
@@ -376,8 +376,8 @@ impl Vm {
 
         // Update SB-DEBUG:*DEBUG-CONDITION*
         let prev_debug_cond = self.sb_debug_cond_sym.map(|s| {
-            let old = self.heap.symbols.get(s).value;
-            self.heap.symbols.get_mut(s).value = cond_val;
+            let old = self.heap.symbols.val(s);
+            self.heap.symbols.set_val(s, cond_val);
             (s, old)
         });
 
@@ -430,7 +430,7 @@ impl Vm {
 
         self.debug_level = self.debug_level.saturating_sub(1);
         if let Some((sym, old)) = prev_debug_cond {
-            self.heap.symbols.get_mut(sym).value = old;
+            self.heap.symbols.set_val(sym, old);
         }
 
         match action {
@@ -840,7 +840,7 @@ impl Vm {
             .heap
             .symbols
             .find_in(self.heap.symbols.cl_pkg, "*TRACE-OUTPUT*")
-            .map(|s| self.heap.symbols.get(s).value);
+            .map(|s| self.heap.symbols.val(s));
         self.write_str_to_stream(trace_out, &line);
 
         let id = self.next_trace_id;
@@ -916,7 +916,7 @@ impl Vm {
             .heap
             .symbols
             .find_in(self.heap.symbols.cl_pkg, "*TRACE-OUTPUT*")
-            .map(|s| self.heap.symbols.get(s).value);
+            .map(|s| self.heap.symbols.val(s));
         self.write_str_to_stream(trace_out, &line);
     }
 
@@ -1317,7 +1317,7 @@ impl Vm {
                     InspectField {
                         index: 0,
                         label: "VALUE".to_string(),
-                        value: entry.value,
+                        value: self.heap.symbols.val(sym),
                         editable: !entry.is_constant,
                     },
                     InspectField {
@@ -1607,7 +1607,7 @@ impl Vm {
             Tag::Symbol => {
                 let sym = SymbolId(container.as_symbol_raw().unwrap());
                 match field_idx {
-                    0 => self.heap.symbols.get_mut(sym).value = new_val,
+                    0 => self.heap.symbols.set_val(sym, new_val),
                     1 => self.heap.symbols.get_mut(sym).function = new_val,
                     2 => self.heap.symbols.get_mut(sym).plist = new_val,
                     _ => {
@@ -1734,12 +1734,12 @@ impl Vm {
                     .heap
                     .symbols
                     .find_in(vm.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
-                    .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value),
+                    .map_or(Value::T, |sym| vm.heap.symbols.val(sym)),
                 Some(Value::T) => vm
                     .heap
                     .symbols
                     .find_in(vm.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                    .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value),
+                    .map_or(Value::T, |sym| vm.heap.symbols.val(sym)),
                 Some(v) => v,
             };
             let do_fn = vm
@@ -2093,7 +2093,7 @@ impl Vm {
         let dbg_cond_sym = self.heap.symbols.intern_in(sb_dbg_pkg, "*DEBUG-CONDITION*");
         self.heap.symbols.export(sb_dbg_pkg, dbg_cond_sym);
         self.heap.symbols.get_mut(dbg_cond_sym).is_special = true;
-        self.heap.symbols.get_mut(dbg_cond_sym).value = Value::NIL;
+        self.heap.symbols.set_val(dbg_cond_sym, Value::NIL);
         self.sb_debug_cond_sym = Some(dbg_cond_sym);
 
         self.def_builtin_in_pkg("SB-DEBUG", "LIST-BACKTRACE", |vm, args| {

@@ -1329,7 +1329,7 @@ impl Heap {
     #[inline(always)]
     pub fn cow_slices_enabled(&self) -> bool {
         match self.cow_slices_sym {
-            Some(sym_id) => !self.symbols.get(SymbolId(sym_id)).value.is_nil(),
+            Some(sym_id) => !self.symbols.val(SymbolId(sym_id)).is_nil(),
             None => true,
         }
     }
@@ -3963,19 +3963,19 @@ mod tests {
         let mut heap = Heap::new();
         let sym_x = heap.symbols.intern("X");
         let sym_id = SymbolId(sym_x.as_symbol_raw().unwrap());
-        heap.symbols.get_mut(sym_id).value = Value::from_fixnum(42);
+        heap.symbols.set_val(sym_id, Value::from_fixnum(42));
 
         // Take a snapshot before speculative agent mutation
         let snap = heap.snapshot();
 
         // Mutate global state & allocate garbage in the speculative branch
-        heap.symbols.get_mut(sym_id).value = Value::from_fixnum(9999);
+        heap.symbols.set_val(sym_id, Value::from_fixnum(9999));
         let _garbage = heap.list(&[Value::from_fixnum(1), Value::from_fixnum(2)]);
-        assert_eq!(heap.symbols.get(sym_id).value, Value::from_fixnum(9999));
+        assert_eq!(heap.symbols.val(sym_id), Value::from_fixnum(9999));
 
         // Rollback in < 1ms!
         heap.rollback(snap);
-        assert_eq!(heap.symbols.get(sym_id).value, Value::from_fixnum(42));
+        assert_eq!(heap.symbols.val(sym_id), Value::from_fixnum(42));
         assert_eq!(heap.conses.nursery_len(), 0);
     }
 

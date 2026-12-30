@@ -1871,7 +1871,7 @@ impl Vm {
         let Some(sym) = self.evaluator_mode_sym else {
             return EvaluatorMode::Auto;
         };
-        let val = self.heap.symbols.get(sym).value;
+        let val = self.heap.symbols.val(sym);
         if val == self.kw_interpret {
             EvaluatorMode::Interpret
         } else if val == self.kw_compile {
@@ -1884,11 +1884,12 @@ impl Vm {
     /// Update `SB-EXT:*EVALUATOR-MODE*` programmatically (e.g. from `--interpret` / `--compile`).
     pub fn set_evaluator_mode(&mut self, mode: EvaluatorMode) {
         if let Some(sym) = self.evaluator_mode_sym {
-            self.heap.symbols.get_mut(sym).value = match mode {
+            let mv = match mode {
                 EvaluatorMode::Auto => self.kw_auto,
                 EvaluatorMode::Interpret => self.kw_interpret,
                 EvaluatorMode::Compile => self.kw_compile,
             };
+            self.heap.symbols.set_val(sym, mv);
         }
     }
 
@@ -2354,7 +2355,7 @@ impl Vm {
         if let Some(cl_pkg) = self.heap.symbols.find_package("COMMON-LISP")
             && let Some(feat_sym) = self.heap.symbols.find_in(cl_pkg, "*FEATURES*")
         {
-            let mut cur = self.heap.symbols.get(feat_sym).value;
+            let mut cur = self.heap.symbols.val(feat_sym);
             let mut feats = Vec::new();
             let mut feat_syms = Vec::new();
             while let Some(cid) = cur.as_cons() {
@@ -2625,7 +2626,7 @@ impl Vm {
             fn eval_read_time(&mut self, form: Value) -> Result<Value, String> {
                 if let Some(cl_pkg) = self.vm.heap.symbols.find_package("COMMON-LISP")
                     && let Some(re_sym) = self.vm.heap.symbols.find_in(cl_pkg, "*READ-EVAL*")
-                    && self.vm.heap.symbols.get(re_sym).value.is_nil()
+                    && self.vm.heap.symbols.val(re_sym).is_nil()
                 {
                     return Err(
                         "Read-time evaluation (#.) is disabled because *READ-EVAL* is NIL"
@@ -2966,12 +2967,12 @@ impl Vm {
             self.heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, var)
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym))
         } else if stream_arg == Value::T {
             self.heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym))
         } else {
             stream_arg
         };
@@ -2983,7 +2984,7 @@ impl Vm {
                 match kind {
                     "SYNONYM" => {
                         if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
-                            target = self.heap.symbols.get(SymbolId(sr)).value;
+                            target = self.heap.symbols.val(SymbolId(sr));
                             continue;
                         }
                     }
@@ -3017,7 +3018,7 @@ impl Vm {
                         "SYNONYM" => {
                             let sym = items.get(2).and_then(|x| x.as_symbol_raw());
                             (
-                                sym.map(|sr| self.heap.symbols.get(SymbolId(sr)).value),
+                                sym.map(|sr| self.heap.symbols.val(SymbolId(sr))),
                                 None,
                             )
                         }
@@ -3077,7 +3078,7 @@ impl Vm {
                         "SYNONYM" => {
                             let sym = items.get(2).and_then(|x| x.as_symbol_raw());
                             (
-                                sym.map(|sr| self.heap.symbols.get(SymbolId(sr)).value),
+                                sym.map(|sr| self.heap.symbols.val(SymbolId(sr))),
                                 None,
                             )
                         }
@@ -3133,7 +3134,7 @@ impl Vm {
                         && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
                         && let Some(sr) = items.get(2).and_then(|s| s.as_symbol_raw())
                     {
-                        let target = self.heap.symbols.get(SymbolId(sr)).value;
+                        let target = self.heap.symbols.val(SymbolId(sr));
                         return self.is_input_stream(target);
                     }
                     false
@@ -3166,7 +3167,7 @@ impl Vm {
                         && let SpecializedVector::General(items) = &self.heap.vectors[v_idx as usize]
                         && let Some(sr) = items.get(2).and_then(|s| s.as_symbol_raw())
                     {
-                        let target = self.heap.symbols.get(SymbolId(sr)).value;
+                        let target = self.heap.symbols.val(SymbolId(sr));
                         return self.is_output_stream(target);
                     }
                     false
@@ -3212,12 +3213,12 @@ impl Vm {
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(Value::T) => self
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(v) => v,
         };
         for _ in 0..8 {
@@ -3228,7 +3229,7 @@ impl Vm {
                 match kind {
                     "SYNONYM" => {
                         if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
-                            target = self.heap.symbols.get(SymbolId(sr)).value;
+                            target = self.heap.symbols.val(SymbolId(sr));
                             continue;
                         }
                     }
@@ -3252,12 +3253,12 @@ impl Vm {
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(Value::T) => self
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(v) => v,
         };
         for _ in 0..8 {
@@ -3269,7 +3270,7 @@ impl Vm {
                     match kind {
                         "SYNONYM" => {
                             if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
-                                target = self.heap.symbols.get(SymbolId(sr)).value;
+                                target = self.heap.symbols.val(SymbolId(sr));
                                 continue;
                             }
                             return;
@@ -3334,12 +3335,12 @@ impl Vm {
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(Value::T) => self
                 .heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value),
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym)),
             Some(v) => v,
         };
         for _ in 0..8 {
@@ -3350,7 +3351,7 @@ impl Vm {
                 match kind {
                     "SYNONYM" => {
                         if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
-                            target = self.heap.symbols.get(SymbolId(sr)).value;
+                            target = self.heap.symbols.val(SymbolId(sr));
                             continue;
                         }
                         return true;
@@ -3382,7 +3383,7 @@ impl Vm {
         self.heap
             .symbols
             .find_in(self.heap.symbols.cl_pkg, name)
-            .map(|sym| self.heap.symbols.get(sym).value)
+            .map(|sym| self.heap.symbols.val(sym))
             .filter(|&v| v != Value::UNBOUND)
     }
 
@@ -5085,12 +5086,12 @@ impl Vm {
             self.heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*STANDARD-INPUT*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym))
         } else if stream_arg == Value::T {
             self.heap
                 .symbols
                 .find_in(self.heap.symbols.cl_pkg, "*TERMINAL-IO*")
-                .map_or(Value::T, |sym| self.heap.symbols.get(sym).value)
+                .map_or(Value::T, |sym| self.heap.symbols.val(sym))
         } else {
             stream_arg
         };
@@ -5106,7 +5107,7 @@ impl Vm {
                 match kind {
                     "SYNONYM" => {
                         if let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw()) {
-                            resolved = self.heap.symbols.get(SymbolId(sr)).value;
+                            resolved = self.heap.symbols.val(SymbolId(sr));
                             continue;
                         }
                     }
@@ -5571,12 +5572,11 @@ impl Vm {
         let cur = self
             .heap
             .symbols
-            .get(counter_sym)
-            .value
+            .val(counter_sym)
             .as_fixnum()
             .unwrap_or(1)
             .max(0);
-        self.heap.symbols.get_mut(counter_sym).value = Value::from_fixnum(cur + 1);
+        self.heap.symbols.set_val(counter_sym, Value::from_fixnum(cur + 1));
         let sym_name = format!("{prefix}{cur}");
         let id = self.heap.symbols.make_symbol(&sym_name);
         Value::from_symbol_raw(id.0)
@@ -5585,7 +5585,7 @@ impl Vm {
     pub(crate) fn gensym_val_checked(&mut self, prefix: &str) -> Result<Value, ControlSignal> {
         let counter_sym_val = self.heap.symbols.intern_cl("*GENSYM-COUNTER*");
         let counter_sym = SymbolId(counter_sym_val.as_symbol_raw().unwrap_or(0));
-        let cur_val = self.heap.symbols.get(counter_sym).value;
+        let cur_val = self.heap.symbols.val(counter_sym);
         let Some(cur) = self.heap.get_bigint(cur_val) else {
             return Err(self.make_error(
                 "TYPE-ERROR",
@@ -5602,7 +5602,7 @@ impl Vm {
         }
         let next = cur.add(&rucl_core::BigInt::one());
         let next_val = self.heap.alloc_bigint(next);
-        self.heap.symbols.get_mut(counter_sym).value = next_val;
+        self.heap.symbols.set_val(counter_sym, next_val);
         let sym_name = format!("{prefix}{cur}");
         let id = self.heap.symbols.make_symbol(&sym_name);
         Ok(Value::from_symbol_raw(id.0))
@@ -5793,7 +5793,7 @@ impl Vm {
         call_env.truncate_blocks(saved_blocks_len);
         self.tier0_root_cells.truncate(saved_t0_roots);
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = old_val;
+            self.heap.symbols.set_val(sym, old_val);
         }
         match res {
             Ok(v) => Ok(v),
@@ -5864,7 +5864,7 @@ impl Vm {
                 }
                 let entry = self.heap.symbols.get(sym);
                 if entry.is_constant {
-                    return Ok(entry.value);
+                    return Ok(self.heap.symbols.val(sym));
                 }
                 // If NOT proclaimed or locally declared special, check lexical environment and symbol-macros first
                 if !(entry.is_special || env.is_locally_special(sym)) {
@@ -5878,7 +5878,7 @@ impl Vm {
                         return self.eval(exp, env);
                     }
                 }
-                let val = self.heap.symbols.get(sym).value;
+                let val = self.heap.symbols.val(sym);
                 if val == Value::UNBOUND {
                     Err(self.make_error(
                         "UNBOUND-VARIABLE",
@@ -6269,8 +6269,8 @@ impl Vm {
                 };
                 let sym = SymbolId(sym_raw);
                 let val = self.eval(parts[1], env)?;
+                self.heap.symbols.set_val(sym, val);
                 let entry = self.heap.symbols.get_mut(sym);
-                entry.value = val;
                 entry.is_constant = true;
                 entry.is_special = true;
                 if let Some(&doc_val) = parts.get(2) {
@@ -6549,7 +6549,7 @@ impl Vm {
             if let Some(ref c) = cell {
                 *c.borrow_mut() = item;
             } else {
-                self.heap.symbols.get_mut(var_sym).value = item;
+                self.heap.symbols.set_val(var_sym, item);
             }
             let root_mark = self.tier0_root_vals.len();
             self.tier0_root_vals.push(next);
@@ -6594,7 +6594,7 @@ impl Vm {
         if let Some(ref c) = cell {
             *c.borrow_mut() = Value::NIL;
         } else {
-            self.heap.symbols.get_mut(var_sym).value = Value::NIL;
+            self.heap.symbols.set_val(var_sym, Value::NIL);
         }
         let res = if let Some(rf) = result_form {
             match self.eval(rf, &mut sub_env) {
@@ -6676,7 +6676,7 @@ impl Vm {
             if let Some(ref c) = cell {
                 *c.borrow_mut() = iv;
             } else {
-                self.heap.symbols.get_mut(var_sym).value = iv;
+                self.heap.symbols.set_val(var_sym, iv);
             }
             match self.eval_tagbody(tagbody_tail, &mut sub_env, form) {
                 Ok(_) => {}
@@ -6696,7 +6696,7 @@ impl Vm {
         if let Some(ref c) = cell {
             *c.borrow_mut() = end_v;
         } else {
-            self.heap.symbols.get_mut(var_sym).value = end_v;
+            self.heap.symbols.set_val(var_sym, end_v);
         }
         let res = if let Some(rf) = result_form {
             match self.eval(rf, &mut sub_env) {
@@ -7280,7 +7280,7 @@ impl Vm {
 
     fn restore_dynamic_vars(&mut self, dynamic_restores: Vec<(SymbolId, Value)>) {
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = old_val;
+            self.heap.symbols.set_val(sym, old_val);
         }
     }
 
@@ -7294,9 +7294,9 @@ impl Vm {
     ) {
         let is_local_special = body_specials.contains(&sym);
         if self.heap.symbols.get(sym).is_special || is_local_special {
-            let old_val = self.heap.symbols.get(sym).value;
+            let old_val = self.heap.symbols.val(sym);
             dynamic_restores.push((sym, old_val));
-            self.heap.symbols.get_mut(sym).value = val;
+            self.heap.symbols.set_val(sym, val);
             if is_local_special {
                 env.push_local_special(sym, env.vars.len());
             }
@@ -7619,9 +7619,9 @@ impl Vm {
                 let is_bound_special =
                     self.heap.symbols.get(sym).is_special || body_specials.contains(&sym);
                 if is_bound_special {
-                    let old_val = self.heap.symbols.get(sym).value;
+                    let old_val = self.heap.symbols.val(sym);
                     dynamic_restores.push((sym, old_val));
-                    self.heap.symbols.get_mut(sym).value = val;
+                    self.heap.symbols.set_val(sym, val);
                     env.remove_symbol_macro(sym);
                     if body_specials.contains(&sym) {
                         env.push_local_special(sym, env.vars.len());
@@ -7666,9 +7666,9 @@ impl Vm {
             self.tier0_root_vals.truncate(base_rv);
             for (sym, val) in evaluated {
                 if self.heap.symbols.get(sym).is_special || body_specials.contains(&sym) {
-                    let old_val = self.heap.symbols.get(sym).value;
+                    let old_val = self.heap.symbols.val(sym);
                     dynamic_restores.push((sym, old_val));
-                    self.heap.symbols.get_mut(sym).value = val;
+                    self.heap.symbols.set_val(sym, val);
                     env.remove_symbol_macro(sym);
                 } else {
                     env.bind_var(sym, val);
@@ -7686,7 +7686,7 @@ impl Vm {
         if env.safety_3 && !decl_types.is_empty() {
             for &(var_sym, ty) in &decl_types {
                 let val_opt = if env.is_locally_special(var_sym) || self.heap.symbols.get(var_sym).is_special {
-                    Some(self.heap.symbols.get(var_sym).value)
+                    Some(self.heap.symbols.val(var_sym))
                 } else {
                     env.lookup_var(var_sym)
                 };
@@ -8533,11 +8533,11 @@ impl Vm {
             self.xref.record_def_span(1, sym, sp);
         }
         self.heap.symbols.get_mut(sym).is_special = true;
-        if parts.len() >= 2 && (always_assign || self.heap.symbols.get(sym).value == Value::UNBOUND)
+        if parts.len() >= 2 && (always_assign || self.heap.symbols.val(sym) == Value::UNBOUND)
         {
             let val = self.eval(parts[1], env)?;
-            let old_val = self.heap.symbols.get(sym).value;
-            self.heap.symbols.get_mut(sym).value = val;
+            let old_val = self.heap.symbols.val(sym);
+            self.heap.symbols.set_val(sym, val);
             if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
                 let name = self.symbol_display_name(sym);
                 self.record_var_write(name, old_val, val)?;
@@ -9127,15 +9127,14 @@ impl Vm {
         for (i, s_val) in syms.iter().enumerate() {
             if let Some(s_raw) = s_val.as_symbol_raw() {
                 let sym = SymbolId(s_raw);
-                let prev_val = self.heap.symbols.get(sym).value;
+                let prev_val = self.heap.symbols.val(sym);
                 saved.push((sym, prev_val));
-                self.heap.symbols.get_mut(sym).value =
-                    vals.get(i).copied().unwrap_or(Value::UNBOUND);
+                self.heap.symbols.set_val(sym, vals.get(i).copied().unwrap_or(Value::UNBOUND));
             }
         }
         let res = self.eval_body(&args[2..], env);
         for (sym, prev_val) in saved.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = prev_val;
+            self.heap.symbols.set_val(sym, prev_val);
         }
         res
     }
@@ -9311,17 +9310,17 @@ impl Vm {
                         .heap
                         .symbols
                         .find_in(self.heap.symbols.cl_pkg, "*BREAK-ON-SIGNALS*");
-                    let bos_val = bos_sym.map_or(Value::NIL, |s| self.heap.symbols.get(s).value);
+                    let bos_val = bos_sym.map_or(Value::NIL, |s| self.heap.symbols.val(s));
                     if !bos_val.is_nil()
                         && bos_val != Value::UNBOUND
                         && self.condition_matches_type(&rep, bos_val).unwrap_or(false)
                     {
                         if let Some(sym) = bos_sym {
-                            self.heap.symbols.get_mut(sym).value = Value::NIL;
+                            self.heap.symbols.set_val(sym, Value::NIL);
                         }
                         let brk_res = self.invoke_debugger(rep.clone(), true);
                         if let Some(sym) = bos_sym {
-                            self.heap.symbols.get_mut(sym).value = bos_val;
+                            self.heap.symbols.set_val(sym, bos_val);
                         }
                         brk_res?;
                     }
@@ -13012,15 +13011,15 @@ impl Vm {
         if (self.debug_flags & DEBUG_FLAG_RECORD) != 0 {
             let old_val = if !is_special {
                 env.lookup_var(sym)
-                    .unwrap_or_else(|| self.heap.symbols.get(sym).value)
+                    .unwrap_or_else(|| self.heap.symbols.val(sym))
             } else {
-                self.heap.symbols.get(sym).value
+                self.heap.symbols.val(sym)
             };
             if !is_special && env.set_var(sym, val) {
                 let name = self.heap.symbols.name(sym).to_string();
                 self.record_var_write(name, old_val, val)?;
             } else {
-                self.heap.symbols.get_mut(sym).value = val;
+                self.heap.symbols.set_val(sym, val);
                 let name = self.symbol_display_name(sym);
                 self.record_var_write(name, old_val, val)?;
             }
@@ -13029,7 +13028,7 @@ impl Vm {
         if !is_special && env.set_var(sym, val) {
             // updated lexical variable
         } else {
-            self.heap.symbols.get_mut(sym).value = val;
+            self.heap.symbols.set_val(sym, val);
         }
         Ok(())
     }
@@ -14134,7 +14133,7 @@ impl Vm {
                         sym_val,
                     ));
                 };
-                self.heap.symbols.get_mut(SymbolId(sr)).value = new_val;
+                self.heap.symbols.set_val(SymbolId(sr), new_val);
                 self.multiple_values.clear();
                 Ok(new_val)
             }
@@ -14347,7 +14346,7 @@ impl Vm {
                 {
                     let sym = SymbolId(sym_raw);
                     if !env.set_var(sym, updated_seq) {
-                        self.heap.symbols.get_mut(sym).value = updated_seq;
+                        self.heap.symbols.set_val(sym, updated_seq);
                     }
                 }
                 Ok(new_val)
@@ -14882,7 +14881,7 @@ impl Vm {
             if let ParamPattern::Symbol(s) = pat {
                 let v = call_env
                     .lookup_var(*s)
-                    .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+                    .unwrap_or_else(|| self.heap.symbols.val(*s));
                 extra_arg_forms.push(v);
             }
         }
@@ -14890,14 +14889,14 @@ impl Vm {
             if let ParamPattern::Symbol(s) = &opt.pattern {
                 let v = call_env
                     .lookup_var(*s)
-                    .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+                    .unwrap_or_else(|| self.heap.symbols.val(*s));
                 extra_arg_forms.push(v);
             }
         }
         if let Some(ParamPattern::Symbol(s)) = &params.rest {
             let rest_list = call_env
                 .lookup_var(*s)
-                .unwrap_or_else(|| self.heap.symbols.get(*s).value);
+                .unwrap_or_else(|| self.heap.symbols.val(*s));
             let rest_vec = self
                 .heap
                 .list_to_vec(rest_list)
@@ -14905,7 +14904,7 @@ impl Vm {
             extra_arg_forms.extend(rest_vec);
         }
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = old_val;
+            self.heap.symbols.set_val(sym, old_val);
         }
 
         let (dummies, vals, store_vars, writer, reader) =
@@ -14999,7 +14998,7 @@ impl Vm {
             }
         }
         let new_val = self.eval(parts[1], env)?;
-        let cur_val = self.heap.symbols.get(sym).value;
+        let cur_val = self.heap.symbols.val(sym);
         if cur_val != Value::UNBOUND {
             let test_fn = if let Some(te) = test_expr {
                 self.eval(te, env)?
@@ -15022,8 +15021,8 @@ impl Vm {
             entry.is_special = true;
             return Ok(parts[0]);
         }
+        self.heap.symbols.set_val(sym, new_val);
         let entry = self.heap.symbols.get_mut(sym);
-        entry.value = new_val;
         entry.is_constant = true;
         entry.is_special = true;
         Ok(parts[0])
@@ -18278,7 +18277,7 @@ impl Vm {
         )?;
         let res = self.eval_body(&args[2..], &mut new_env);
         for (sym, old_val) in dynamic_restores.into_iter().rev() {
-            self.heap.symbols.get_mut(sym).value = old_val;
+            self.heap.symbols.set_val(sym, old_val);
         }
         res
     }
@@ -19224,7 +19223,7 @@ impl Vm {
             .symbols
             .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
         {
-            let v = self.heap.symbols.get(sym).value;
+            let v = self.heap.symbols.val(sym);
             if self.is_pathname_val(v) {
                 return v;
             }
@@ -19493,9 +19492,9 @@ impl Vm {
         let cl_pkg = self.heap.symbols.cl_pkg;
         let sym_id = self.heap.symbols.intern_in(cl_pkg, "*PACKAGE*");
         let cur_pkg_val = self.package_value(self.heap.symbols.cl_user_pkg);
+        self.heap.symbols.set_val(sym_id, cur_pkg_val);
         let entry = self.heap.symbols.get_mut(sym_id);
         entry.is_special = true;
-        entry.value = cur_pkg_val;
         self.star_package_sym = Some(sym_id);
     }
 
@@ -19548,7 +19547,7 @@ impl Vm {
 
     pub(crate) fn current_package_id(&self) -> rucl_core::PackageId {
         if let Some(sp_sym) = self.star_package_sym {
-            let val = self.heap.symbols.get(sp_sym).value;
+            let val = self.heap.symbols.val(sp_sym);
             if val != Value::UNBOUND
                 && let Some(pid) = self.resolve_package_id(val)
             {
@@ -20474,7 +20473,7 @@ impl Vm {
             self.heap.symbols.current_pkg = pkg_id;
             let pkg_val = self.package_value(pkg_id);
             if let Some(sp_sym) = self.star_package_sym {
-                self.heap.symbols.get_mut(sp_sym).value = pkg_val;
+                self.heap.symbols.set_val(sp_sym, pkg_val);
             }
             return Ok(pkg_val);
         }
@@ -20609,7 +20608,7 @@ impl Vm {
         let set_do_var = |vm: &mut Self, lenv: &mut LexicalEnv, sym: SymbolId, val: Value| {
             let is_sp = body_specials.contains(&sym) || vm.heap.symbols.get(sym).is_special;
             if is_sp {
-                vm.heap.symbols.get_mut(sym).value = val;
+                vm.heap.symbols.set_val(sym, val);
             } else {
                 lenv.set_var(sym, val);
             }
@@ -21164,7 +21163,7 @@ impl Vm {
                             let val_opt = if call_env.is_locally_special(var_sym)
                                 || self.heap.symbols.get(var_sym).is_special
                             {
-                                Some(self.heap.symbols.get(var_sym).value)
+                                Some(self.heap.symbols.val(var_sym))
                             } else {
                                 call_env.lookup_var(var_sym)
                             };
@@ -21238,7 +21237,7 @@ impl Vm {
                             let val_opt = if call_env.is_locally_special(var_sym)
                                 || self.heap.symbols.get(var_sym).is_special
                             {
-                                Some(self.heap.symbols.get(var_sym).value)
+                                Some(self.heap.symbols.val(var_sym))
                             } else {
                                 call_env.lookup_var(var_sym)
                             };
@@ -22735,9 +22734,9 @@ impl Vm {
         dynamic_restores: &mut Vec<(SymbolId, Value)>,
     ) {
         if self.heap.symbols.get(sym).is_special || env.is_binding_special(sym) {
-            let old = self.heap.symbols.get(sym).value;
+            let old = self.heap.symbols.val(sym);
             dynamic_restores.push((sym, old));
-            self.heap.symbols.get_mut(sym).value = val;
+            self.heap.symbols.set_val(sym, val);
         } else {
             env.bind_var(sym, val);
         }
@@ -24650,7 +24649,7 @@ impl Vm {
                             .heap
                             .symbols
                             .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
-                            .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                            .is_some_and(|s| self.heap.symbols.val(s).is_truthy());
                         if pp {
                             let kind = if at_mod {
                                 pprint::TabKind::SectionRelative
@@ -24737,7 +24736,7 @@ impl Vm {
                         .heap
                         .symbols
                         .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
-                        .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                        .is_some_and(|s| self.heap.symbols.val(s).is_truthy());
                     if pp {
                         let kind = match (colon_mod, at_mod) {
                             (false, false) => pprint::NewlineKind::Linear,
@@ -24766,7 +24765,7 @@ impl Vm {
                         .heap
                         .symbols
                         .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
-                        .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                        .is_some_and(|s| self.heap.symbols.val(s).is_truthy());
                     if pp && let Some(ops) = self.format_pprint_stack.last_mut() {
                         if !out.is_empty() {
                             ops.push(pprint::PprintOp::Text(std::mem::take(&mut out)));
@@ -24834,7 +24833,7 @@ impl Vm {
                                 .heap
                                 .symbols
                                 .find_in(self.heap.symbols.cl_pkg, "*PRINT-PRETTY*")
-                                .is_some_and(|s| self.heap.symbols.get(s).value.is_truthy());
+                                .is_some_and(|s| self.heap.symbols.val(s).is_truthy());
                             let fill_spaces = end_colon && end_at && pp;
                             let run_logical_block = |vm: &mut Self,
                                                      sub_body: &str,
@@ -27848,7 +27847,7 @@ impl Vm {
                 .heap
                 .symbols
                 .find_in(vm.heap.symbols.cl_pkg, "*ERROR-OUTPUT*")
-                .map(|s| vm.heap.symbols.get(s).value);
+                .map(|s| vm.heap.symbols.val(s));
             vm.write_str_to_stream(err_out, &format!("WARNING: {msg}\n"));
             Ok(Value::NIL)
         });
@@ -28020,7 +28019,7 @@ impl Vm {
                     vm.heap
                         .symbols
                         .find_in(vm.heap.symbols.cl_pkg, "*STANDARD-OUTPUT*")
-                        .map_or(Value::T, |sym| vm.heap.symbols.get(sym).value)
+                        .map_or(Value::T, |sym| vm.heap.symbols.val(sym))
                 } else {
                     dest
                 };
@@ -28618,7 +28617,7 @@ impl Vm {
                     && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
                     && let Some(sr) = items.get(2).and_then(|x| x.as_symbol_raw())
                 {
-                    echo_cur = vm.heap.symbols.get(SymbolId(sr)).value;
+                    echo_cur = vm.heap.symbols.val(SymbolId(sr));
                 } else if kind == "TWO-WAY"
                     && let SpecializedVector::General(items) = &vm.heap.vectors[v_idx as usize]
                     && let Some(&in_s) = items.get(2)
@@ -29051,7 +29050,7 @@ impl Vm {
         self.def_builtin("COPY-READTABLE", |vm, args| {
             let rt_sym_val = vm.heap.symbols.intern_cl("*READTABLE*");
             let rt_sym = SymbolId(rt_sym_val.as_symbol_raw().unwrap());
-            let fallback = vm.heap.symbols.get(rt_sym).value;
+            let fallback = vm.heap.symbols.val(rt_sym);
             let src = args.first().copied().unwrap_or(fallback);
             if src.is_nil() {
                 let rt_tag = vm.heap.symbols.intern(":RUCL-READTABLE");
@@ -29066,7 +29065,7 @@ impl Vm {
         let rt_sym_val = self.heap.symbols.intern_cl("*READTABLE*");
         let rt_sym = SymbolId(rt_sym_val.as_symbol_raw().unwrap());
         self.heap.symbols.get_mut(rt_sym).is_special = true;
-        self.heap.symbols.get_mut(rt_sym).value = default_rt;
+        self.heap.symbols.set_val(rt_sym, default_rt);
         self.def_builtin("READTABLEP", |vm, args| {
             let tag = vm.heap.symbols.intern(":RUCL-READTABLE");
             let is_rt = args.first().copied().unwrap_or(Value::NIL).as_vector().is_some_and(|(kind, idx)| {
@@ -29123,8 +29122,7 @@ impl Vm {
                     let rt = vm
                         .heap
                         .symbols
-                        .get(SymbolId(sym_val.as_symbol_raw().unwrap()))
-                        .value;
+                        .val(SymbolId(sym_val.as_symbol_raw().unwrap()));
                     if let Some((0, idx)) = rt.as_vector()
                         && let SpecializedVector::General(elems) = &vm.heap.vectors[idx as usize]
                     {
@@ -30297,7 +30295,7 @@ impl Vm {
                 }
                 let saved_pkg_id = vm.current_package_id();
                 let rt_sym = vm.heap.symbols.find_in(vm.heap.symbols.cl_pkg, "*READTABLE*");
-                let saved_rt = rt_sym.map(|s| vm.heap.symbols.get(s).value);
+                let saved_rt = rt_sym.map(|s| vm.heap.symbols.val(s));
                 let sentinel = vm.heap.symbols.make_uninterned("EOF");
                 let read_sym = vm.heap.symbols.intern_cl("READ");
                 let read_fn = vm
@@ -30327,10 +30325,10 @@ impl Vm {
                 vm.heap.symbols.current_pkg = saved_pkg_id;
                 let restored_pkg_val = vm.package_value(saved_pkg_id);
                 if let Some(sp_sym) = vm.star_package_sym {
-                    vm.heap.symbols.get_mut(sp_sym).value = restored_pkg_val;
+                    vm.heap.symbols.set_val(sp_sym, restored_pkg_val);
                 }
                 if let (Some(s), Some(v)) = (rt_sym, saved_rt) {
-                    vm.heap.symbols.get_mut(s).value = v;
+                    vm.heap.symbols.set_val(s, v);
                 }
                 stream_res?;
                 return Ok(Value::T);
@@ -30499,9 +30497,9 @@ impl Vm {
                 .unwrap_or_else(|| self.heap.symbols.make_package("RUCL", &[], &[]));
             let cow_sym = self.heap.symbols.intern_in(rucl_pkg, "*COW-SLICES*");
             self.heap.symbols.export(rucl_pkg, cow_sym);
+            self.heap.symbols.set_val(cow_sym, Value::T);
             let entry = self.heap.symbols.get_mut(cow_sym);
             entry.is_special = true;
-            entry.value = Value::T;
             self.heap.cow_slices_sym = Some(cow_sym.0);
         }
         self.maphash_collect_keys_idx = self.builtins.len() as u32;

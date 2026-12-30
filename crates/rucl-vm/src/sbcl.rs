@@ -84,7 +84,7 @@ impl Vm {
         let feat_sym_val = self.heap.symbols.intern_cl("*FEATURES*");
         let feat_sym = SymbolId(feat_sym_val.as_symbol_raw().unwrap());
         self.heap.symbols.get_mut(feat_sym).is_special = true;
-        self.heap.symbols.get_mut(feat_sym).value = feat_list;
+        self.heap.symbols.set_val(feat_sym, feat_list);
 
         // `SB-EXT:*EVALUATOR-MODE*` -> `:AUTO` (default), `:INTERPRET`, or `:COMPILE`
         if let Some(sb_ext_pkg) = self.heap.symbols.find_package("SB-EXT") {
@@ -94,7 +94,7 @@ impl Vm {
             let kw_interpret = self.heap.symbols.intern(":INTERPRET");
             let kw_compile = self.heap.symbols.intern(":COMPILE");
             self.heap.symbols.get_mut(mode_sym_id).is_special = true;
-            self.heap.symbols.get_mut(mode_sym_id).value = kw_auto;
+            self.heap.symbols.set_val(mode_sym_id, kw_auto);
             self.evaluator_mode_sym = Some(mode_sym_id);
             self.kw_auto = kw_auto;
             self.kw_interpret = kw_interpret;

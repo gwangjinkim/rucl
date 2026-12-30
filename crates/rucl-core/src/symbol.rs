@@ -12,9 +12,7 @@ pub struct PackageId(pub u32);
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SymbolEntry {
-    /// Dynamic / global variable value (`UNBOUND` if not bound) — offset 0 for direct JIT loads/stores.
-    pub value: Value,
-    /// Global function or macro binding (`UNBOUND` if not fbound).
+    /// Global function or macro binding (`UNBOUND` if not fbound) — offset 0 for direct JIT loads.
     pub function: Value,
     /// Property list (`symbol-plist`).
     pub plist: Value,
@@ -29,7 +27,7 @@ pub struct SymbolEntry {
 }
 
 const _: () = assert!(std::mem::size_of::<SymbolEntry>() == 64);
-const _: () = assert!(std::mem::offset_of!(SymbolEntry, value) == 0);
+const _: () = assert!(std::mem::offset_of!(SymbolEntry, function) == 0);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SymbolStatus {
@@ -54,6 +52,8 @@ pub struct Package {
 /// Fully `Clone`-able in microseconds for speculative AI agent branching!
 #[derive(Clone, Debug)]
 pub struct SymbolTable {
+    /// Dense SoA column for dynamic/global variable values (8 values per 64-byte cache line).
+    values: Vec<Value>,
     symbols: Vec<SymbolEntry>,
     packages: Vec<Package>,
     pkg_by_name: HashMap<String, PackageId>,
@@ -72,6 +72,7 @@ impl Default for SymbolTable {
 impl SymbolTable {
     pub fn new() -> Self {
         let mut table = Self {
+            values: Vec::with_capacity(1024),
             symbols: Vec::with_capacity(1024),
             packages: Vec::with_capacity(8),
             pkg_by_name: HashMap::new(),
@@ -93,13 +94,13 @@ impl SymbolTable {
         // SymbolId(0) MUST be NIL, SymbolId(1) MUST be T!
         let nil_id = table.intern_in(cl_pkg, "NIL");
         debug_assert_eq!(nil_id.0, 0);
-        table.symbols[0].value = Value::NIL;
+        table.values[0] = Value::NIL;
         table.symbols[0].is_constant = true;
         table.export(cl_pkg, nil_id);
 
         let t_id = table.intern_in(cl_pkg, "T");
         debug_assert_eq!(t_id.0, 1);
-        table.symbols[1].value = Value::T;
+        table.values[1] = Value::T;
         table.symbols[1].is_constant = true;
         table.export(cl_pkg, t_id);
 
@@ -221,10 +222,10 @@ impl SymbolTable {
         }
         let id = SymbolId(self.symbols.len() as u32);
         let name_str = name.to_string();
+        self.values.push(Value::UNBOUND);
         self.symbols.push(SymbolEntry {
             name: name_str.clone(),
             package: pkg_id,
-            value: Value::UNBOUND,
             function: Value::UNBOUND,
             is_macro: false,
             is_special: false,
@@ -275,10 +276,10 @@ impl SymbolTable {
             Value::UNBOUND
         };
 
+        self.values.push(val);
         self.symbols.push(SymbolEntry {
             name: name.clone(),
             package: pkg_id,
-            value: val,
             function: Value::UNBOUND,
             is_macro: false,
             is_special: is_keyword,
@@ -328,10 +329,10 @@ impl SymbolTable {
     /// Allocate a fresh uninterned symbol (for `MAKE-SYMBOL` and `GENSYM`).
     pub fn make_symbol(&mut self, name: &str) -> SymbolId {
         let id = SymbolId(self.symbols.len() as u32);
+        self.values.push(Value::UNBOUND);
         self.symbols.push(SymbolEntry {
             name: name.to_string(),
             package: PackageId(u32::MAX),
-            value: Value::UNBOUND,
             function: Value::UNBOUND,
             is_macro: false,
             is_special: false,
@@ -339,6 +340,26 @@ impl SymbolTable {
             plist: Value::NIL,
         });
         id
+    }
+
+    #[inline]
+    pub fn val(&self, id: SymbolId) -> Value {
+        self.values[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn set_val(&mut self, id: SymbolId, v: Value) {
+        self.values[id.0 as usize] = v;
+    }
+
+    #[inline]
+    pub fn values_slice(&self) -> &[Value] {
+        &self.values
+    }
+
+    #[inline]
+    pub fn values_slice_mut(&mut self) -> &mut [Value] {
+        &mut self.values
     }
 
     #[inline]

@@ -586,10 +586,11 @@ impl McpServer {
         let sym = SymbolId(sym_val.as_symbol_raw().unwrap());
         let entry = self.vm.heap.symbols.get(sym).clone();
 
-        let bound_val = if entry.value == Value::UNBOUND {
+        let sym_val_raw = self.vm.heap.symbols.val(sym);
+        let bound_val = if sym_val_raw == Value::UNBOUND {
             "UNBOUND".to_string()
         } else {
-            self.vm.heap.prin1(entry.value)
+            self.vm.heap.prin1(sym_val_raw)
         };
 
         let mut fn_kind = "NONE";

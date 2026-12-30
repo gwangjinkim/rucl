@@ -84,7 +84,7 @@ fn eval_feature_expr(vm: &Vm, expr: Value) -> bool {
             .symbols
             .find_symbol_with_status(cl_pkg, "*FEATURES*")
         {
-            let feats = vm.heap.symbols.get(feat_sym).value;
+            let feats = vm.heap.symbols.val(feat_sym);
             if let Ok(items) = vm.heap.list_to_vec(feats) {
                 return items.iter().any(|&it| vm.designator_str(it) == target);
             }
@@ -293,7 +293,7 @@ impl Vm {
             .heap
             .symbols
             .find_symbol_with_status(cl_pkg, "*DEFAULT-PATHNAME-DEFAULTS*")
-            .map(|(sym, _)| self.heap.symbols.get(sym).value);
+            .map(|(sym, _)| self.heap.symbols.val(sym));
         let dpd_has_file = dpd_val
             .and_then(|v| self.pathname_slots(v))
             .is_some_and(|[_, _, _, name, ty, _]| !name.is_nil() || !ty.is_nil());
@@ -383,7 +383,7 @@ impl Vm {
             .symbols
             .find_symbol_with_status(cl_pkg, "*READTABLE*")
             .map(|(s, _)| s);
-        let saved_rt = rt_sym.map(|s| self.heap.symbols.get(s).value);
+        let saved_rt = rt_sym.map(|s| self.heap.symbols.val(s));
         let load_path_sym = self
             .heap
             .symbols
@@ -394,8 +394,8 @@ impl Vm {
             .symbols
             .find_symbol_with_status(cl_pkg, "*LOAD-TRUENAME*")
             .map(|(s, _)| s);
-        let saved_load_path = load_path_sym.map(|s| self.heap.symbols.get(s).value);
-        let saved_load_true = load_true_sym.map(|s| self.heap.symbols.get(s).value);
+        let saved_load_path = load_path_sym.map(|s| self.heap.symbols.val(s));
+        let saved_load_true = load_true_sym.map(|s| self.heap.symbols.val(s));
 
         let raw_path_val = self.parse_pathname_str(&path.display().to_string());
         let path_val = self
@@ -403,10 +403,10 @@ impl Vm {
             .unwrap_or(raw_path_val);
         let true_val = self.parse_pathname_str(&abs_path.display().to_string());
         if let Some(s) = load_path_sym {
-            self.heap.symbols.get_mut(s).value = path_val;
+            self.heap.symbols.set_val(s, path_val);
         }
         if let Some(s) = load_true_sym {
-            self.heap.symbols.get_mut(s).value = true_val;
+            self.heap.symbols.set_val(s, true_val);
         }
         if let Some(dir) = parent_dir {
             self.asdf_current_dir = Some(dir);
@@ -415,7 +415,7 @@ impl Vm {
             self.heap.symbols.current_pkg = pkg;
             let pkg_val = self.package_value(pkg);
             if let Some(sp_sym) = self.star_package_sym {
-                self.heap.symbols.get_mut(sp_sym).value = pkg_val;
+                self.heap.symbols.set_val(sp_sym, pkg_val);
             }
         }
 
@@ -431,18 +431,18 @@ impl Vm {
 
         self.asdf_current_dir = saved_asdf_dir;
         if let (Some(s), Some(v)) = (load_path_sym, saved_load_path) {
-            self.heap.symbols.get_mut(s).value = v;
+            self.heap.symbols.set_val(s, v);
         }
         if let (Some(s), Some(v)) = (load_true_sym, saved_load_true) {
-            self.heap.symbols.get_mut(s).value = v;
+            self.heap.symbols.set_val(s, v);
         }
         if let (Some(s), Some(v)) = (rt_sym, saved_rt) {
-            self.heap.symbols.get_mut(s).value = v;
+            self.heap.symbols.set_val(s, v);
         }
         self.heap.symbols.current_pkg = saved_pkg_id;
         let restored_pkg_val = self.package_value(saved_pkg_id);
         if let Some(sp_sym) = self.star_package_sym {
-            self.heap.symbols.get_mut(sp_sym).value = restored_pkg_val;
+            self.heap.symbols.set_val(sp_sym, restored_pkg_val);
         }
 
         res.map(|_| ())
@@ -452,7 +452,7 @@ impl Vm {
         let primary = sys_name.split('/').next().unwrap_or(sys_name);
         let asd_filename = format!("{primary}.asd");
         let reg_sym = self.asdf_central_registry_sym?;
-        let reg_val = self.heap.symbols.get(reg_sym).value;
+        let reg_val = self.heap.symbols.val(reg_sym);
         let entries = self.heap.list_to_vec(reg_val).ok()?;
         for entry in entries {
             let Some(dir_str) = path_str_from_value(self, entry) else {
@@ -557,7 +557,7 @@ impl Vm {
             self.heap.symbols.current_pkg = saved_pkg;
             if let Some(sp_sym) = self.star_package_sym {
                 let pkg_val = self.package_value(saved_pkg);
-                self.heap.symbols.get_mut(sp_sym).value = pkg_val;
+                self.heap.symbols.set_val(sp_sym, pkg_val);
             }
             if let Ok((_, _, false)) = compile_res
                 && fasl_path.is_file()
@@ -770,7 +770,7 @@ impl Vm {
             .symbols
             .find_symbol_with_status(cl_pkg, "*FEATURES*")
         {
-            let mut cur = self.heap.symbols.get(feat_sym).value;
+            let mut cur = self.heap.symbols.val(feat_sym);
             for kw in [":ASDF", ":ASDF3", ":ASDF3.1", ":ASDF3.2", ":ASDF3.3"] {
                 let sym = self.heap.symbols.intern(kw);
                 let items = self.heap.list_to_vec(cur).unwrap_or_default();
@@ -778,14 +778,14 @@ impl Vm {
                     cur = self.heap.cons(sym, cur);
                 }
             }
-            self.heap.symbols.get_mut(feat_sym).value = cur;
+            self.heap.symbols.set_val(feat_sym, cur);
         }
 
         // `ASDF:*CENTRAL-REGISTRY*`
         let reg_sym = self.heap.symbols.intern_in(asdf_pkg, "*CENTRAL-REGISTRY*");
         self.heap.symbols.export(asdf_pkg, reg_sym);
         self.heap.symbols.get_mut(reg_sym).is_special = true;
-        self.heap.symbols.get_mut(reg_sym).value = Value::NIL;
+        self.heap.symbols.set_val(reg_sym, Value::NIL);
         self.asdf_central_registry_sym = Some(reg_sym);
 
         for sym_name in ["DEFSYSTEM", "LOAD-OP", "TEST-OP", "COMPILE-OP"] {
@@ -1155,11 +1155,11 @@ impl Vm {
             let cl_pkg = vm.heap.symbols.cl_pkg;
             if let Some((mod_sym, _)) = vm.heap.symbols.find_symbol_with_status(cl_pkg, "*MODULES*")
             {
-                let cur = vm.heap.symbols.get(mod_sym).value;
+                let cur = vm.heap.symbols.val(mod_sym);
                 let items = vm.heap.list_to_vec(cur).unwrap_or_default();
                 if !items.iter().any(|&v| vm.designator_str(v) == name) {
                     let next = vm.heap.cons(name_val, cur);
-                    vm.heap.symbols.get_mut(mod_sym).value = next;
+                    vm.heap.symbols.set_val(mod_sym, next);
                 }
             }
             Ok(Value::T)
@@ -1169,7 +1169,7 @@ impl Vm {
             let cl_pkg = vm.heap.symbols.cl_pkg;
             if let Some((mod_sym, _)) = vm.heap.symbols.find_symbol_with_status(cl_pkg, "*MODULES*")
             {
-                let cur = vm.heap.symbols.get(mod_sym).value;
+                let cur = vm.heap.symbols.val(mod_sym);
                 let items = vm.heap.list_to_vec(cur).unwrap_or_default();
                 if items.iter().any(|&v| vm.designator_str(v) == name) {
                     return Ok(vm.heap.alloc_str(&name));
@@ -1180,9 +1180,9 @@ impl Vm {
                 if let Some((mod_sym, _)) =
                     vm.heap.symbols.find_symbol_with_status(cl_pkg, "*MODULES*")
                 {
-                    let cur = vm.heap.symbols.get(mod_sym).value;
+                    let cur = vm.heap.symbols.val(mod_sym);
                     let next = vm.heap.cons(name_val, cur);
-                    vm.heap.symbols.get_mut(mod_sym).value = next;
+                    vm.heap.symbols.set_val(mod_sym, next);
                 }
                 return Ok(name_val);
             }
@@ -1237,13 +1237,13 @@ impl Vm {
                     let dirs = crate::quicklisp::ensure_quicklisp_system(&name)
                         .map_err(|e| vm.make_error("ERROR", &e, sv))?;
                     if let Some(reg_sym) = vm.asdf_central_registry_sym {
-                        let mut cur = vm.heap.symbols.get(reg_sym).value;
+                        let mut cur = vm.heap.symbols.val(reg_sym);
                         for dir in dirs {
                             let dir_str = format!("{}/", dir.display());
                             let dir_val = vm.heap.alloc_str(&dir_str);
                             cur = vm.heap.cons(dir_val, cur);
                         }
-                        vm.heap.symbols.get_mut(reg_sym).value = cur;
+                        vm.heap.symbols.set_val(reg_sym, cur);
                     }
                 }
                 vm.asdf_load_system(&name)?;
