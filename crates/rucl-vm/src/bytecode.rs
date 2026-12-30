@@ -16320,9 +16320,9 @@ impl crate::Vm {
                     arg: u64::from(idx),
                 }),
                 Op::TypepConst(idx) => {
-                    let inline_op = chunk
-                        .consts
-                        .get(idx as usize)
+                    let ty_val = chunk.consts.get(idx as usize).copied();
+                    let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
+                    let inline_op = ty_val
                         .and_then(|v| v.as_symbol_raw())
                         .and_then(|s| {
                             let sym = SymbolId(s);
@@ -16336,7 +16336,6 @@ impl crate::Vm {
                                 "ATOM" => Some(JitOp::Atom),
                                 "NULL" => Some(JitOp::Not),
                                 _ => {
-                                    let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
                                     if cl_pkg.is_some_and(|p| self.heap.symbols.get(sym).package == p)
                                     {
                                         None
@@ -16350,6 +16349,45 @@ impl crate::Vm {
                         });
                     if let Some(op) = inline_op {
                         out_ops.push(op);
+                    } else if let Some(ty) = ty_val
+                        && let Ok(items) = self.heap.list_to_vec(ty)
+                        && items.len() >= 2
+                        && let Some(head_raw) = items[0].as_symbol_raw()
+                        && cl_pkg.is_some_and(|p| self.heap.symbols.get(SymbolId(head_raw)).package == p)
+                        && self.heap.symbols.name(SymbolId(head_raw)) == "OR"
+                        && let Some(cids) = items[1..]
+                            .iter()
+                            .map(|v| {
+                                let sr = v.as_symbol_raw()?;
+                                let sym = SymbolId(sr);
+                                if cl_pkg.is_some_and(|p| self.heap.symbols.get(sym).package == p) {
+                                    return None;
+                                }
+                                self.class_by_name.get(&sym).map(|cid| cid.0)
+                            })
+                            .collect::<Option<Vec<u32>>>()
+                    {
+                        let mut true_jumps = Vec::with_capacity(cids.len());
+                        for (i, cid) in cids.iter().enumerate() {
+                            if i + 1 < cids.len() {
+                                out_ops.push(JitOp::Dup);
+                                out_ops.push(JitOp::InstanceOfP(*cid));
+                                true_jumps.push(out_ops.len());
+                                out_ops.push(JitOp::JumpIfTruthy(0));
+                            } else {
+                                out_ops.push(JitOp::InstanceOfP(*cid));
+                            }
+                        }
+                        let j_done = out_ops.len();
+                        out_ops.push(JitOp::Jump(0));
+                        let lbl_true = out_ops.len();
+                        out_ops.push(JitOp::Pop);
+                        out_ops.push(JitOp::True);
+                        let lbl_done = out_ops.len();
+                        for j in true_jumps {
+                            direct_out_jumps.push((j, lbl_true));
+                        }
+                        direct_out_jumps.push((j_done, lbl_done));
                     } else {
                         out_ops.push(JitOp::HostCall {
                             kind: host_op::TYPEP_CONST as u16,

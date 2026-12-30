@@ -1214,6 +1214,22 @@ impl HostCallProfile {
                 let v = Value(raw);
                 let desc = if let Some(s) = v.as_symbol_raw() {
                     vm.heap.symbols.name(SymbolId(s)).to_string()
+                } else if let Some(items) = vm.heap.list_to_vec(v).ok() {
+                    let parts: Vec<String> = items
+                        .into_iter()
+                        .map(|x| {
+                            if let Some(sr) = x.as_symbol_raw() {
+                                vm.heap.symbols.name(SymbolId(sr)).to_string()
+                            } else if let Some(n) = x.as_fixnum() {
+                                n.to_string()
+                            } else if let Some(c) = x.as_char() {
+                                format!("#\\{c}")
+                            } else {
+                                format!("0x{:x}", x.0)
+                            }
+                        })
+                        .collect();
+                    format!("({})", parts.join(" "))
                 } else {
                     format!("raw(0x{raw:x})")
                 };
