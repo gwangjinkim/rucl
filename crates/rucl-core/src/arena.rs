@@ -741,6 +741,146 @@ impl ConsArena {
 /// Complete Lisp World Heap (Cons Arena + Symbols + Vectors/Strings + Heap Numbers).
 /// Because every reference is a 32-bit integer index (zero raw pointers!),
 /// `Heap::snapshot()` and `Heap::rollback()` branch or restore the entire Lisp world in <1ms!
+/// Contiguous flat arena for CLOS / `defstruct` instance slots (eliminating one heap
+/// `Vec<Value>` allocation per instance and improving cache locality on `SLOT-VALUE`).
+#[derive(Clone, Debug, Default)]
+pub struct InstanceSlab {
+    slots: Vec<Value>,
+    descs: Vec<(u32, u32)>,
+    free_by_len: [Vec<u32>; 17],
+    pub all_dirty: bool,
+}
+
+impl InstanceSlab {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.descs.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.descs.is_empty()
+    }
+
+    #[inline]
+    fn alloc_range(&mut self, len: usize) -> u32 {
+        if len == 0 {
+            return 0;
+        }
+        if len < self.free_by_len.len()
+            && let Some(off) = self.free_by_len[len].pop()
+        {
+            return off;
+        }
+        let old_ptr = self.slots.as_ptr();
+        let off = self.slots.len() as u32;
+        self.slots.resize(self.slots.len() + len, Value::NIL);
+        if self.slots.as_ptr() != old_ptr {
+            self.all_dirty = true;
+        }
+        off
+    }
+
+    #[inline]
+    pub fn push(&mut self, vals: &[Value]) -> u32 {
+        let len = vals.len();
+        let off = self.alloc_range(len);
+        if len > 0 {
+            let s = off as usize;
+            self.slots[s..s + len].copy_from_slice(vals);
+        }
+        let idx = self.descs.len() as u32;
+        self.descs.push((off, len as u32));
+        idx
+    }
+
+    #[inline]
+    pub fn set_slice(&mut self, idx: usize, vals: &[Value]) {
+        let new_len = vals.len();
+        let (old_off, old_len) = self.descs[idx];
+        if old_len as usize == new_len && new_len > 0 {
+            let s = old_off as usize;
+            self.slots[s..s + new_len].copy_from_slice(vals);
+            return;
+        }
+        if old_len > 0 && (old_len as usize) < self.free_by_len.len() {
+            self.free_by_len[old_len as usize].push(old_off);
+        }
+        let off = self.alloc_range(new_len);
+        if new_len > 0 {
+            let s = off as usize;
+            self.slots[s..s + new_len].copy_from_slice(vals);
+        }
+        self.descs[idx] = (off, new_len as u32);
+    }
+
+    #[inline]
+    pub fn clear_slot(&mut self, idx: usize) {
+        let (off, len) = self.descs[idx];
+        if len > 0 {
+            let s = off as usize;
+            self.slots[s..s + len as usize].fill(Value::NIL);
+            if (len as usize) < self.free_by_len.len() {
+                self.free_by_len[len as usize].push(off);
+            }
+        }
+        self.descs[idx] = (0, 0);
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&[Value]> {
+        let &(off, len) = self.descs.get(idx)?;
+        let s = off as usize;
+        self.slots.get(s..s + len as usize)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut [Value]> {
+        let &(off, len) = self.descs.get(idx)?;
+        let s = off as usize;
+        self.slots.get_mut(s..s + len as usize)
+    }
+
+    #[inline]
+    pub fn slots_ptr_and_len(&mut self, idx: usize) -> Option<(*mut Value, u64)> {
+        let &(off, len) = self.descs.get(idx)?;
+        let s = off as usize;
+        let slice = self.slots.get_mut(s..s + len as usize)?;
+        Some((slice.as_mut_ptr(), len as u64))
+    }
+
+    #[inline]
+    pub fn has_nursery_cons(&self, idx: usize) -> bool {
+        self.get(idx)
+            .is_some_and(|sl| sl.iter().any(|v| v.as_cons().is_some_and(|c| c.is_nursery)))
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &[Value]> {
+        let slots = &self.slots;
+        self.descs
+            .iter()
+            .map(move |&(off, len)| &slots[off as usize..off as usize + len as usize])
+    }
+}
+
+impl std::ops::Index<usize> for InstanceSlab {
+    type Output = [Value];
+    #[inline]
+    fn index(&self, idx: usize) -> &[Value] {
+        let (off, len) = self.descs[idx];
+        &self.slots[off as usize..off as usize + len as usize]
+    }
+}
+
+impl std::ops::IndexMut<usize> for InstanceSlab {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut [Value] {
+        let (off, len) = self.descs[idx];
+        &mut self.slots[off as usize..off as usize + len as usize]
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Heap {
     pub conses: ConsArena,
@@ -756,7 +896,7 @@ pub struct Heap {
     pub complexes: Vec<(Value, Value)>,
     pub complex_free: Vec<u32>,
     /// Slot storage for `defstruct` and CLOS instances (indexed by `u32` inside `Tag::Instance`).
-    pub instances: Vec<Vec<Value>>,
+    pub instances: InstanceSlab,
     pub instance_free: Vec<u32>,
     /// Instance indices whose `Vec<Value>` buffer or length changed (e.g., free-slot reuse or sweep).
     pub instance_dirty: Vec<u32>,
@@ -2608,15 +2748,22 @@ impl Heap {
     /// Allocate a CLOS or `defstruct` instance with an INLINE 24-bit `ClassId`!
     /// Checking `(typep x 'my-class)` or dispatching a generic function takes 1 CPU cycle
     /// without dereferencing `self.instances`!
+    #[allow(clippy::needless_pass_by_value)]
     pub fn alloc_instance(&mut self, class_id: crate::value::ClassId, slots: Vec<Value>) -> Value {
+        self.alloc_instance_slice(class_id, &slots)
+    }
+
+    pub fn alloc_instance_slice(
+        &mut self,
+        class_id: crate::value::ClassId,
+        slots: &[Value],
+    ) -> Value {
         let idx = if let Some(free_idx) = self.instance_free.pop() {
-            self.instances[free_idx as usize] = slots;
+            self.instances.set_slice(free_idx as usize, slots);
             self.instance_dirty.push(free_idx);
             free_idx
         } else {
-            let idx = self.instances.len() as u32;
-            self.instances.push(slots);
-            idx
+            self.instances.push(slots)
         };
         Value::from_instance(class_id, idx)
     }
@@ -2639,8 +2786,8 @@ impl Heap {
 
     pub fn copy_instance(&mut self, val: Value) -> Option<Value> {
         let (class_id, idx) = val.as_instance()?;
-        let cloned = self.instances.get(idx as usize)?.clone();
-        Some(self.alloc_instance(class_id, cloned))
+        let cloned = self.instances.get(idx as usize)?.to_vec();
+        Some(self.alloc_instance_slice(class_id, &cloned))
     }
 
     /// Allocate an `f64` (`double-float`) on the number arena.
@@ -3248,12 +3395,21 @@ impl Heap {
             (Value::NIL, Value::NIL),
         );
         let old_free_len = self.instance_free.len();
-        stats.instances_reclaimed = sweep_plain_arena_with(
-            &mut self.instances,
-            &mut self.instance_free,
-            &marks.instances,
-            Vec::new,
-        );
+        let mut reclaimed_inst = 0usize;
+        let mut free_set = vec![false; self.instances.len()];
+        for &f in &self.instance_free {
+            if let Some(slot) = free_set.get_mut(f as usize) {
+                *slot = true;
+            }
+        }
+        for (i, &is_free) in free_set.iter().enumerate() {
+            if !is_free && !bitset_get(&marks.instances, i) {
+                self.instances.clear_slot(i);
+                self.instance_free.push(i as u32);
+                reclaimed_inst += 1;
+            }
+        }
+        stats.instances_reclaimed = reclaimed_inst;
         if self.instance_free.len() > old_free_len {
             self.instance_dirty
                 .extend_from_slice(&self.instance_free[old_free_len..]);

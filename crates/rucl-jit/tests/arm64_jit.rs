@@ -1297,18 +1297,17 @@ fn jit_inline_instance_slot_and_predicate() {
     })
     .unwrap();
 
-    let mut instances = vec![
-        vec![
-            Value::from_fixnum(10),
-            Value::from_fixnum(20),
-            Value::from_fixnum(30),
-        ],
-        vec![
-            Value::from_fixnum(1),
-            Value::from_fixnum(2),
-            Value::from_fixnum(3),
-        ],
-    ];
+    let mut instances = rucl_core::InstanceSlab::default();
+    instances.push(&[
+        Value::from_fixnum(10),
+        Value::from_fixnum(20),
+        Value::from_fixnum(30),
+    ]);
+    instances.push(&[
+        Value::from_fixnum(1),
+        Value::from_fixnum(2),
+        Value::from_fixnum(3),
+    ]);
     let mut descs: Vec<JitInstDesc> = Vec::new();
     sync_jit_inst_descs(&mut descs, &mut instances, &mut Vec::new());
 

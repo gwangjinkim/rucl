@@ -5023,7 +5023,7 @@ impl Vm {
                 ctx.gensym,
                 cur_pkg,
             );
-            let slot_vals = self.heap.instances[inst_idx as usize].clone();
+            let slot_vals = self.heap.instances[inst_idx as usize].to_vec();
             let mut item_idx = 1usize;
             for (i, &(slot_sym, _, _)) in meta.slots.iter().enumerate() {
                 if ctx.length.is_some_and(|max| item_idx >= max) || i >= 256 || out.len() > 65_536 {
@@ -31289,8 +31289,7 @@ impl Vm {
                 .heap
                 .instances
                 .get(inst_idx as usize)
-                .cloned()
-                .unwrap_or_else(|| vec![Value::UNBOUND; old_meta.slots.len()]);
+                .map_or_else(|| vec![Value::UNBOUND; old_meta.slots.len()], <[Value]>::to_vec);
             let mut old_bound_map: HashMap<SymbolId, Value> = HashMap::new();
             let mut prev_slots = vec![Value::UNBOUND; old_meta.slots.len()];
             for (idx, &(slot_sym, _, _)) in old_meta.slots.iter().enumerate() {
@@ -31332,8 +31331,9 @@ impl Vm {
             } else {
                 vm.changed_instance_classes.insert(inst_idx, new_cid);
             }
-            if let Some(slots) = vm.heap.instances.get_mut(inst_idx as usize) {
-                *slots = next_slots;
+            if (inst_idx as usize) < vm.heap.instances.len() {
+                vm.heap.instances.set_slice(inst_idx as usize, &next_slots);
+                vm.heap.instance_dirty.push(inst_idx);
             }
             Ok(previous_copy)
         });

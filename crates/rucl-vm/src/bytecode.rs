@@ -11201,7 +11201,8 @@ impl Vm {
         ctx.set_vec_descs(&self.jit_vec_descs);
         ctx.set_vec_fps(&self.jit_vec_fps);
         ctx.set_vec_pool_buckets(&mut self.jit_vec_pool_buckets);
-        if self.jit_inst_descs.len() != self.heap.instances.len()
+        if self.heap.instances.all_dirty
+            || self.jit_inst_descs.len() != self.heap.instances.len()
             || !self.heap.instance_dirty.is_empty()
         {
             sync_jit_inst_descs(

@@ -217,7 +217,11 @@
 - **Zero-sync `FIND-CLASS` + `MEMBER` (`1033b6c`, `bytecode.rs`):** Added zero-sync fast paths for `FIND-CLASS` (`9,608` calls) and `MEMBER` (`12,708` calls, 2-arg default `EQL` and 4-arg `:test` `EQ`/`EQL`/`CHAR=`/`CHAR-EQUAL`).
   - `create-scanner x100` (5 runs): `119.9–126.8 ms` → **`116.6–122.7 ms`** (**`1.166 ms/pair` run 0 — `2.06×` faster run 0 / `4.32×` faster run 4** vs `239.6–529.1 ms` at start!).
   - `PPCRE-LOGS-10K`: `26.11 ms` (`1.81×`), `FLEXI-UTF8-5K`: `0.95 ms` (`12.06×`), `ALEXANDRIA-CSV-5K`: `2.59 ms` (`1.17×`), `JSON-PARSE-2K`: `2.24 ms` (`1.40×`), geomean `1.82×` vs SBCL.
-- **Self-healing deopt recompilation (`bytecode.rs`):** Added `jit_deopt_count: u8` and `jit_conservative: bool` to `BytecodeChunk`; after 2 deopts, automatically clears `declared_fixnum_params = 0` and invalidates/recompiles conservatively so no chunk can remain stuck in a native→deopt→VM loop.
+- **Self-healing deopt recompilation (`f940856`, `bytecode.rs`):** Added `jit_deopt_count: u8` and `jit_conservative: bool` to `BytecodeChunk`; after 2 deopts, automatically clears `declared_fixnum_params = 0` and invalidates/recompiles conservatively so no chunk can remain stuck in a native→deopt→VM loop.
+- **Contiguous `InstanceSlab` replacing `Vec<Vec<Value>>` (`arena.rs`, `native.rs`, `bytecode.rs`, `lib.rs`):** Flattened `Heap::instances` into `slots: Vec<Value>` + `descs: Vec<(u32, u32)>` + size-bucketed `free_by_len` (`1..=16`) + `all_dirty` tracking for `JitInstDesc`. Eliminates 1 heap allocation per `MAKE-INSTANCE` and replaces `N` `Vec::clone()` calls in `timeline.rs` snapshots with 1 flat `memcpy`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`), `gc_and_weak_refs` `7/7` (`0.10s`).
+  - `create-scanner x100` (5 runs): **`119.6–123.5 ms`** (`run 3: 119.861 ms`), `cold ASDF trivial-gray-streams`: **`6.9 ms` (`20.09×` faster — all-time record)**, `cl-ppcre`: **`18.6 ms` (`48.41×`)**.
+  - `PPCRE-LOGS-10K`: `26.49 ms` (`1.83×`), `FLEXI-UTF8-5K`: `0.95 ms` (`12.03×`), `ALEXANDRIA-CSV-5K`: `2.49 ms` (`1.22×`), `JSON-PARSE-2K`: `2.25 ms` (`1.41×`), **geomean `1.83×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

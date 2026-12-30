@@ -2023,27 +2023,25 @@ pub struct JitInstDesc {
 /// Incrementally synchronize instance descriptors against `instances` in `O(new + dirty)` time.
 pub fn sync_jit_inst_descs(
     descs: &mut Vec<JitInstDesc>,
-    instances: &mut [Vec<Value>],
+    instances: &mut rucl_core::InstanceSlab,
     dirty: &mut Vec<u32>,
 ) {
-    if descs.len() > instances.len() {
+    if instances.all_dirty || descs.len() > instances.len() {
         descs.clear();
+        instances.all_dirty = false;
     }
-    for inst in &mut instances[descs.len()..] {
-        descs.push(JitInstDesc {
-            ptr: inst.as_mut_ptr(),
-            len: inst.len() as u64,
-        });
+    let start = descs.len();
+    for i in start..instances.len() {
+        if let Some((ptr, len)) = instances.slots_ptr_and_len(i) {
+            descs.push(JitInstDesc { ptr, len });
+        }
     }
     for idx in dirty.drain(..) {
         let i = idx as usize;
         if i < descs.len()
-            && let Some(inst) = instances.get_mut(i)
+            && let Some((ptr, len)) = instances.slots_ptr_and_len(i)
         {
-            descs[i] = JitInstDesc {
-                ptr: inst.as_mut_ptr(),
-                len: inst.len() as u64,
-            };
+            descs[i] = JitInstDesc { ptr, len };
         }
     }
 }
