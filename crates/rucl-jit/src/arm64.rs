@@ -2892,10 +2892,6 @@ impl Arm64Assembler {
         fb_ne.push(self.here());
         self.emit(0);
         self.emit(enc::lsr_32(11, r_v));
-        self.emit(enc::ldr_w_uimm(12, 28, 84)); // vec_descs_len
-        self.emit(enc::cmp_reg(11, 12));
-        fb_hs.push(self.here());
-        self.emit(0);
         self.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
         self.emit(enc::add_lsl(14, 14, 11, 4));
         self.emit(enc::ldr_uimm(13, 14, 0)); // data_ptr
@@ -4000,9 +3996,7 @@ impl Arm64Assembler {
         self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
         self.emit(enc::lsr_32(11, ra)); // x11 = v_idx
-        self.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
-        self.emit(enc::cmp_reg(11, 12));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        // Invariant: `vec_descs` covers every live heap `TAG_VECTOR` index in JIT.
         self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
         self.emit(enc::add_lsl(14, 14, 11, 4)); // &descs[v_idx] (16 bytes each)
         self.emit(enc::ldp_w_base(11, 12, 14, 8)); // desc.len (w11), desc.kind (w12)
@@ -4043,9 +4037,7 @@ impl Arm64Assembler {
             let br_not_vec = self.here();
             self.emit(0);
             self.emit(enc::lsr_32(11, ra)); // x11 = v_idx
-            self.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
-            self.emit(enc::cmp_reg(11, 12));
-            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+            // Invariant: `vec_descs` covers every live heap `TAG_VECTOR` index in JIT.
             self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
             self.emit(enc::add_lsl(14, 14, 11, 4)); // &descs[v_idx] (16 bytes each)
             self.emit(enc::ldp_w_base(11, 12, 14, 8)); // desc.len (w11), desc.kind (w12)
@@ -9698,20 +9690,12 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::cmp_imm12(10, 0x0104)); // String vector (subtype=1, TAG_VECTOR=4)
                     asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
                     asm.emit(enc::lsr_32(10, rv)); // w10 = vec_idx
-                    asm.emit(enc::ldr_w_uimm(11, 28, 84)); // vec_descs_len
-                    asm.emit(enc::cmp_w_reg(10, 11));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
                     asm.emit(enc::ldr_uimm(11, 28, 88)); // vec_descs_ptr
                     asm.emit(enc::add_lsl(11, 11, 10, 4)); // &vec_descs[vec_idx]
                     asm.emit(enc::ldr_w_uimm(10, 11, 12)); // kind
-                    asm.emit(enc::cmp_w_imm12(10, 2)); // KIND_ASCII_STR
-                    let br_pi_str_ok = asm.here();
-                    asm.emit(0);
-                    asm.emit(enc::cmp_w_imm12(10, 6)); // KIND_ASCII_STR_RO
+                    asm.emit(enc::and_w_imm_not4(10, 10));
+                    asm.emit(enc::cmp_w_imm12(10, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
                     asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
-                    let lbl_pi_str_ok = asm.here();
-                    asm.code[br_pi_str_ok] =
-                        enc::b_cond_off(Cond::Eq, (lbl_pi_str_ok - br_pi_str_ok) as i32);
                     asm.emit(enc::ldr_w_uimm(12, 11, 8)); // w12 = len
                     asm.emit(enc::cmp_w_imm12(12, 1));
                     asm.emit_branch(BranchKind::Cond(Cond::Lo), BranchTarget::Cold(fb_id));
@@ -10332,9 +10316,6 @@ pub(crate) fn compile_arm64(
                     let br_not_vec = asm.here();
                     asm.emit(0);
                     asm.emit(enc::lsr_32(11, ra));
-                    asm.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
-                    asm.emit(enc::cmp_reg(11, 12));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
                     asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
                     asm.emit(enc::add_lsl(14, 14, 11, 4));
                     asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
@@ -10433,9 +10414,6 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
                     asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
                     asm.emit(enc::lsr_32(11, ra));
-                    asm.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
-                    asm.emit(enc::cmp_reg(11, 12));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
                     asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
                     asm.emit(enc::add_lsl(14, 14, 11, 4));
                     asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind

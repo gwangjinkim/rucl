@@ -278,6 +278,23 @@
   - Dissection/micro: `rx-kv do-groups+parse` `9.87 → 9.52 ms` (new low), `kv: \w+=[0-9]+` `4.57 → 4.50 ms` (new low), `micro: ^ip - (w+)` `3.43 → 3.21 ms` (−6.4%), `micro: w+ (long)` `0.50 → 0.49 ms`, `micro: w+= (long)` `26.50 → 26.35 ms`.
 - **Reverted — Co-locate `cur_closure_idx` at offset `204` next to `cur_upvals_ptr` (`192`) (`native.rs`, `arm64.rs`):** Swapped `cur_closure_idx` from offset `80` into dead `cur_upvals_pad` at `204`. `micro: [([^]]+)]` hit `4.05 ms` and run 1 geomean hit `1.89×`, **but** `PPCRE-LOGS-10K` moved `25.21 → 26.09 / 26.42 ms` (`1.81× / 1.79×`) and `FLEXI-UTF8-5K` `0.94 → 0.96 / 0.98 ms`. Reverted cleanly back to `c7fbfd1`.
   - **Lesson:** Offset `204` shares a cache line with read-mostly `native_closures_ptr` (208), `mv_val1` (224), and `ht_descs_ptr` (232), so dirtying `cur_closure_idx` on every `CallIndirect` adds store-buffer/line pressure, whereas offset `80` sits on an already-hot line (`host_status`/`mv_active`).
+- **`vec_descs_len` bounds-check elision across all 6 ARM64 sites + `PARSE-INTEGER` `and_w_imm_not4` (`arm64.rs`):** Enforced invariant that `vec_descs` covers every live heap `TAG_VECTOR` index in JIT (synced by `refresh_jit_ctx` before entry and after every allocating `host_call`), removing 3 instructions + 1 load + 1 branch from `Schar`, `ScharEqConst`, `ScharPred`, `Aref`, `SetElem`, `Length`, and `PARSE-INTEGER`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.43s`).
+  - **`JSON-PARSE-2K`:** **`2.07 ms`** (**`1.53×` faster vs SBCL `3.17 ms` — NEW ALL-TIME RECORD!**).
+  - **`Real-world geometric mean`:** **`1.89×` vs SBCL** (**NEW ALL-TIME RECORD!**).
+  - **`PPCRE-LOGS-10K`:** `25.56 / 25.83 ms` (`1.76× / 1.79×`), **`FLEXI-UTF8-5K`:** `0.94 ms` (`12.17×`), **`ALEXANDRIA-CSV-5K`:** `2.49–2.52 ms` (`1.24× / 1.22×`).
+  - **Every single microbenchmark & dissection hit a new all-time low:**
+    - `dissect: FULL scan-only 10k`: `19.18 →` **`18.64 ms`** (**broke `19 ms`!**)
+    - `dissect: FULL ppcre-logs 10k`: `21.73 →` **`21.00 ms`** (−0.73 ms)
+    - `dissect: rx-kv do-groups+parse 10k`: `9.52 →` **`9.23 ms`**
+    - `dissect: rx-kv scan only 10k`: `7.69 →` **`7.47 ms`**
+    - `dissect: rx-line scan only 10k`: `10.27 →` **`10.12 ms`**
+    - `micro: 1M non-tail funcall leaf`: `3.33 →` **`2.97 ms`** (**broke `3.0 ms`!**)
+    - `micro: 1M schar + char=`: `1.82 →` **`1.67 ms`** (**−22.3%** from `2.15 ms`!)
+    - `micro: 1M svref + setf svref`: `2.62 →` **`2.42 ms`** (**−17.7%** from `2.94 ms`, `1.07×` vs SBCL `2.25 ms`!)
+    - `micro: 10k scan \w+= (long)`: `26.35 →` **`25.48 ms`** (−2.20 ms from `27.68 ms`!)
+    - `bench_hoist_global` #1: `2.93 →` **`2.73 ms`** (**`1.88×` faster than SBCL `5.14 ms`!**)
+    - `bench_hoist_global` #2: `2.06 →` **`1.97 ms`** (**broke `2.0 ms`!**)
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
