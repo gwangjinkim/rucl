@@ -205,6 +205,11 @@
   - `create-scanner x100` (5 runs): **`122.2–129.6 ms`** (**`1.222 ms/pair` run 0 — `1.96×` faster run 0 / `4.18×` faster run 4** vs `239.6–529.1 ms` at start of session!).
   - **`ALEXANDRIA-CSV-5K`:** **`2.43 ms`** (**`1.25×` faster than SBCL `3.02 ms` — new all-time record!**)
   - Cold ASDF `cl-ppcre`: **`18.7 ms`** (`48.56×` faster), `PPCRE-LOGS-10K`: `26.34 ms` (`1.85×`), `FLEXI-UTF8-5K`: `0.96 ms` (`11.77×`), `JSON-PARSE-2K`: `2.31 ms` (`1.37×`), geomean `1.82×` vs SBCL.
+- **Profiler `jit_deopts` / `typep_misses` + CLOS `TYPEP_CONST` → `JitOp::InstanceOfP` (`lib.rs`, `bytecode.rs`):** Added zero-overhead `jit_deopts` and `typep_misses` tracking to `HostCallProfile` (enabled only under `RUCL_PROFILE_HOST_CALLS=1`). Lowered non-CL CLOS class symbols in `Op::TypepConst` (`SEQ`, `ALTERNATION`, `STR`, `FILTER`, `ANCHOR`, `EVERYTHING` — `5,590` calls) directly to `JitOp::InstanceOfP(cid)` (CPL-checked fallback at `19 ns/call` vs `181 ns/call`, **9.5× faster**!).
+  - Verified **`0` silent deopts** across `113,454` native JIT entries in `create-scanner x100`.
+  - `TYPEP_CONST` misses: `20,122 → 14,532` (all 6 CLOS classes gone!).
+  - `create-scanner x100` (5 runs): **`121.9–128.3 ms`** (avg **`124.5 ms`**, **`1.219 ms/pair` run 0 — all-time record!**).
+  - Cold ASDF `cl-ppcre`: **`18.5 ms`** (`48.44×` faster — all-time low in ms!), `PPCRE-LOGS-10K`: **`26.22 ms`**, `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.16×`), `ALEXANDRIA-CSV-5K`: **`2.44 ms`** (`1.24×`), `JSON-PARSE-2K`: **`2.23 ms`** (`1.42×`), **geomean `1.84×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

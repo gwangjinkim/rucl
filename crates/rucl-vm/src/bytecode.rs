@@ -9380,6 +9380,9 @@ impl Vm {
                 Some(Ok(val))
             }
             JitHostCallResult::Deopt => {
+                if let Some(prof) = self.host_call_profile.as_deref_mut() {
+                    prof.record_deopt();
+                }
                 self.multiple_values.clear();
                 None
             }
@@ -9714,6 +9717,9 @@ impl Vm {
                 Some(Ok(val))
             }
             JitHostCallResult::Deopt => {
+                if let Some(prof) = self.host_call_profile.as_deref_mut() {
+                    prof.record_deopt();
+                }
                 self.multiple_values.clear();
                 None
             }
@@ -10187,6 +10193,9 @@ impl Vm {
                 let bc = (op_arg >> 32) as usize;
                 let idx = (op_arg & 0xFFFF_FFFF) as usize;
                 let ty = self.bytecode_chunks[bc].consts[idx];
+                if let Some(prof) = self.host_call_profile.as_deref_mut() {
+                    *prof.typep_misses.entry(ty.0).or_insert(0) += 1;
+                }
                 let matched = self.check_typep(args[0], ty)?;
                 Ok(if matched { Value::T } else { Value::NIL })
             }
@@ -16315,16 +16324,29 @@ impl crate::Vm {
                         .consts
                         .get(idx as usize)
                         .and_then(|v| v.as_symbol_raw())
-                        .and_then(|s| match self.heap.symbols.name(SymbolId(s)) {
-                            "FUNCTION" => Some(JitOp::Functionp),
-                            "CHARACTER" => Some(JitOp::Characterp),
-                            "STRING" => Some(JitOp::Stringp),
-                            "SYMBOL" => Some(JitOp::Symbolp),
-                            "CONS" => Some(JitOp::Consp),
-                            "LIST" => Some(JitOp::Listp),
-                            "ATOM" => Some(JitOp::Atom),
-                            "NULL" => Some(JitOp::Not),
-                            _ => None,
+                        .and_then(|s| {
+                            let sym = SymbolId(s);
+                            match self.heap.symbols.name(sym) {
+                                "FUNCTION" => Some(JitOp::Functionp),
+                                "CHARACTER" => Some(JitOp::Characterp),
+                                "STRING" => Some(JitOp::Stringp),
+                                "SYMBOL" => Some(JitOp::Symbolp),
+                                "CONS" => Some(JitOp::Consp),
+                                "LIST" => Some(JitOp::Listp),
+                                "ATOM" => Some(JitOp::Atom),
+                                "NULL" => Some(JitOp::Not),
+                                _ => {
+                                    let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
+                                    if cl_pkg.is_some_and(|p| self.heap.symbols.get(sym).package == p)
+                                    {
+                                        None
+                                    } else {
+                                        self.class_by_name
+                                            .get(&sym)
+                                            .map(|cid| JitOp::InstanceOfP(cid.0))
+                                    }
+                                }
+                            }
                         });
                     if let Some(op) = inline_op {
                         out_ops.push(op);

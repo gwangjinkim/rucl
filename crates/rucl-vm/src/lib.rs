@@ -1077,8 +1077,12 @@ pub struct HostCallProfile {
     pub builtin_calls: HashMap<u32, u64>,
     /// `callee_raw -> count` of `CALL_INDIRECT` host-call misses
     pub indirect_misses: HashMap<u64, u64>,
+    /// `type_spec_raw -> count` of `TYPEP_CONST` host-call misses
+    pub typep_misses: HashMap<u64, u64>,
     /// Total Tier-2 native JIT entries
     pub jit_entries: u64,
+    /// Total Tier-2 native JIT deopts
+    pub jit_deopts: u64,
 }
 
 impl HostCallProfile {
@@ -1099,6 +1103,11 @@ impl HostCallProfile {
         self.jit_entries += 1;
     }
 
+    #[inline]
+    pub fn record_deopt(&mut self) {
+        self.jit_deopts += 1;
+    }
+
     pub fn format_report(&self, vm: &Vm) -> String {
         use std::fmt::Write as _;
         let total_host: u64 = self.host_ops.values().map(|&(c, _)| c).sum();
@@ -1114,8 +1123,9 @@ impl HostCallProfile {
         let _ = writeln!(out, "\n=== RUCL_PROFILE_HOST_CALLS Report ===");
         let _ = writeln!(
             out,
-            "Calls: {} JIT, {} VM ({:.1}% native) | host_calls: {} ({:.3} ms total)",
+            "Calls: {} JIT ({} deopts), {} VM ({:.1}% native) | host_calls: {} ({:.3} ms total)",
             self.jit_entries,
+            self.jit_deopts,
             total_vm,
             native_pct,
             total_host,
@@ -1190,6 +1200,20 @@ impl HostCallProfile {
                     }
                 } else if let Some(s) = v.as_symbol_raw() {
                     format!("sym({})", vm.heap.symbols.name(SymbolId(s)))
+                } else {
+                    format!("raw(0x{raw:x})")
+                };
+                let _ = writeln!(out, "  {:38} {:>9} calls", desc, c);
+            }
+        }
+        if !self.typep_misses.is_empty() {
+            let mut tys: Vec<(u64, u64)> = self.typep_misses.iter().map(|(&k, &c)| (k, c)).collect();
+            tys.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let _ = writeln!(out, "Top TYPEP_CONST misses:");
+            for (raw, c) in tys.into_iter().take(12) {
+                let v = Value(raw);
+                let desc = if let Some(s) = v.as_symbol_raw() {
+                    vm.heap.symbols.name(SymbolId(s)).to_string()
                 } else {
                     format!("raw(0x{raw:x})")
                 };
