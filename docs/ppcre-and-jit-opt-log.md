@@ -295,6 +295,11 @@
     - `micro: 10k scan \w+= (long)`: `26.35 →` **`25.48 ms`** (−2.20 ms from `27.68 ms`!)
     - `bench_hoist_global` #1: `2.93 →` **`2.73 ms`** (**`1.88×` faster than SBCL `5.14 ms`!**)
     - `bench_hoist_global` #2: `2.06 →` **`1.97 ms`** (**broke `2.0 ms`!**)
+- **Register-hoisted `(x26 = data_ptr, x27 = len)` for pure `Schar` loops (`arm64.rs`):** When `layout.max_slots <= 7`, caches a loop-invariant heap ASCII string's `(data_ptr, len)` in unused callee-saved `x26`/`x27` once before `op_offsets[start]` (with `x26 = 0` sentinel for unbound/`ShortStr`/Unicode), used across `Schar`, `ScharEqConst`, and `ScharPred`.
+  - `make check` zero warnings, `make test-ansi` `150/150`.
+  - **`bench_hoist_global` #1:** `2.73 →` **`2.38 ms`** (**−12.8%, `2.16×` faster than SBCL `5.14 ms`!**)
+  - **`PPCRE-LOGS-10K`:** **`25.34 ms`** (`1.76×` vs SBCL `14.37 ms`), **`JSON-PARSE-2K`:** **`2.08 ms`** (**`1.50×` faster**), **`ASDF cold load cl-ppcre`:** **`18.4 ms`** (**`49.17×` faster**), **geomean `1.88×` vs SBCL**.
+  - Micro/dissection lows: `micro: 10k scan [^]]+` **`3.06 ms`**, `dissect: kv: \w+=[0-9]+` **`4.43 ms`**, `dissect: ln: ip` **`1.43 ms`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

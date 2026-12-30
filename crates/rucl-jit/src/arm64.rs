@@ -6934,7 +6934,137 @@ pub(crate) fn compile_arm64(
     let (f64_slot_to_dreg, used_dregs, active_f64) = compute_unboxed_f64_plan(program, layout);
     let d_save_pairs = used_dregs.div_ceil(2);
 
-    let reg_slots = layout.max_slots.min(9);
+    // Register-hoisted `(x26 = data_ptr, x27 = len)` for a pure single-entry `Schar` loop
+    // when `layout.max_slots <= 7` (leaving callee-saved `x26` and `x27` completely unused).
+    #[derive(Copy, Clone)]
+    enum HoistedStrSrc {
+        Local(u16),
+        Global(u32),
+    }
+    let mut hoisted_str: Option<(usize, usize, HoistedStrSrc)> = None; // (loop_start, loop_end, src)
+    let mut hoisted_schar_pcs: Vec<bool> = Vec::new();
+    if layout.max_slots <= 7 && program.ops.len() > 3 {
+        let ops_len = program.ops.len();
+        let mut loop_candidates: Vec<(usize, usize)> = Vec::new();
+        for (end, &op) in program.ops.iter().enumerate() {
+            if let Some(t) = op.branch_target() {
+                let start = t as usize;
+                if start < end && start < ops_len {
+                    loop_candidates.push((start, end));
+                }
+            }
+        }
+        // Prefer innermost (tightest) loop first!
+        loop_candidates.sort_by_key(|&(s, e)| e - s);
+        'outer: for (start, end) in loop_candidates {
+            if layout.depths[start].is_none() {
+                continue;
+            }
+            // Reject loops with any external branch into `[start..=end]`.
+            for (src, &src_op) in program.ops.iter().enumerate() {
+                if src >= start && src <= end {
+                    continue;
+                }
+                if let Some(t) = src_op.branch_target() {
+                    let tu = t as usize;
+                    if tu >= start && tu <= end {
+                        continue 'outer;
+                    }
+                }
+            }
+            // Must be pure w.r.t. globals, calls, and vector mutation.
+            for &lop in &program.ops[start..=end] {
+                if matches!(
+                    lop,
+                    JitOp::SetGlobal(_)
+                        | JitOp::BindDynamic(_)
+                        | JitOp::UnbindDynamic(_)
+                        | JitOp::CallExtern { .. }
+                        | JitOp::CallExternPadded { .. }
+                        | JitOp::CallIndirect(_)
+                        | JitOp::CallGeneric { .. }
+                        | JitOp::CallSelf(_)
+                        | JitOp::TailCallSelf(_)
+                        | JitOp::HostCall { .. }
+                        | JitOp::ClosSlotRead { .. }
+                        | JitOp::InstanceSlotSet { .. }
+                        | JitOp::SetElem(_)
+                        | JitOp::TrimLocals(_)
+                ) {
+                    continue 'outer;
+                }
+            }
+            // Look for `GetLocal(s)/GetGlobal(sym); (GetLocal|Const); Schar` inside `[start..=end]`.
+            for pc in (start + 2)..=end {
+                if !matches!(program.ops[pc], JitOp::Schar) {
+                    continue;
+                }
+                if !matches!(
+                    program.ops[pc - 1],
+                    JitOp::GetLocal(_) | JitOp::Const(_)
+                ) {
+                    continue;
+                }
+                let src = match program.ops[pc - 2] {
+                    JitOp::GetLocal(slot) => {
+                        let written = program.ops[start..=end].iter().any(|&lop| match lop {
+                            JitOp::SetLocal(s)
+                            | JitOp::PopSetLocal(s)
+                            | JitOp::SetCellLocal(s) => s == slot,
+                            JitOp::AddAssignLocal { dst, .. }
+                            | JitOp::AddConstAssignLocal { dst, .. }
+                            | JitOp::SubConstAssignLocal { dst, .. } => dst == slot,
+                            JitOp::ConsStep {
+                                cur_slot, var_slot, ..
+                            } => cur_slot == slot || var_slot == slot,
+                            _ => false,
+                        });
+                        if written || layout.depths[start].is_some_and(|d| slot >= d) {
+                            continue;
+                        }
+                        HoistedStrSrc::Local(slot)
+                    }
+                    JitOp::GetGlobal(sym) => HoistedStrSrc::Global(sym),
+                    _ => continue,
+                };
+                hoisted_schar_pcs.resize(ops_len, false);
+                hoisted_schar_pcs[pc] = true;
+                // Also match any other `Schar` in the same loop reading the exact same source.
+                for (pc2, slot_flag) in hoisted_schar_pcs
+                    .iter_mut()
+                    .enumerate()
+                    .take(end + 1)
+                    .skip(start + 2)
+                {
+                    if !matches!(program.ops[pc2], JitOp::Schar) {
+                        continue;
+                    }
+                    if !matches!(
+                        program.ops[pc2 - 1],
+                        JitOp::GetLocal(_) | JitOp::Const(_)
+                    ) {
+                        continue;
+                    }
+                    let same = match (src, program.ops[pc2 - 2]) {
+                        (HoistedStrSrc::Local(a), JitOp::GetLocal(b)) => a == b,
+                        (HoistedStrSrc::Global(a), JitOp::GetGlobal(b)) => a == b,
+                        _ => false,
+                    };
+                    if same {
+                        *slot_flag = true;
+                    }
+                }
+                hoisted_str = Some((start, end, src));
+                break 'outer;
+            }
+        }
+    }
+
+    let reg_slots = if hoisted_str.is_some() {
+        9
+    } else {
+        layout.max_slots.min(9)
+    };
     let save_pairs = reg_slots.div_ceil(2);
     let d_save_base = 16 + save_pairs * 16;
     let host_out_off = d_save_base + d_save_pairs * 16;
@@ -7104,6 +7234,69 @@ pub(crate) fn compile_arm64(
                     asm.guard_fixnum1(r, BranchTarget::Deopt);
                 }
             }
+        }
+
+        if let Some((h_start, _h_end, h_src)) = hoisted_str
+            && pc == h_start
+            && layout.depths[pc].is_some()
+        {
+            // Preheader: cache `(x26 = data_ptr, x27 = len)` for heap ASCII string,
+            // or `x26 = 0` sentinel if unbound / ShortStr / Unicode.
+            asm.emit(enc::movz(26, 0, 0));
+            let br_not_ascii = match h_src {
+                HoistedStrSrc::Local(slot) => {
+                    let ra = asm.load_slot(slot, 9);
+                    asm.emit(enc::and_imm_0xf(15, ra));
+                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                    let br1 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::lsr_32(11, ra));
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    asm.emit(enc::and_w_imm_not4(15, 12));
+                    asm.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
+                    let br2 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(26, 13));
+                    asm.emit(enc::mov_w_reg(27, 11));
+                    (None, br1, br2)
+                }
+                HoistedStrSrc::Global(sym_raw) => {
+                    asm.emit_mov_imm64(9, u64::from(sym_raw));
+                    asm.emit(enc::ldr_uimm(11, 28, 344)); // sym_values_ptr
+                    asm.emit(enc::add_lsl(11, 11, 9, 3));
+                    asm.emit(enc::ldr_uimm(9, 11, 0)); // sym_values[sym_raw]
+                    asm.emit(enc::cmp_imm12(9, Value::UNBOUND.0 as u16));
+                    let br0 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::and_imm_0xf(15, 9));
+                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                    let br1 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::lsr_32(11, 9));
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    asm.emit(enc::and_w_imm_not4(15, 12));
+                    asm.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
+                    let br2 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(26, 13));
+                    asm.emit(enc::mov_w_reg(27, 11));
+                    (Some(br0), br1, br2)
+                }
+            };
+            let lbl_done = asm.here();
+            if let Some(br0) = br_not_ascii.0 {
+                asm.code[br0] = enc::b_cond_off(Cond::Eq, (lbl_done - br0) as i32);
+            }
+            asm.code[br_not_ascii.1] =
+                enc::b_cond_off(Cond::Ne, (lbl_done - br_not_ascii.1) as i32);
+            asm.code[br_not_ascii.2] =
+                enc::b_cond_off(Cond::Ne, (lbl_done - br_not_ascii.2) as i32);
         }
 
         op_offsets[pc] = asm.here();
@@ -10310,72 +10503,107 @@ pub(crate) fn compile_arm64(
                     });
                     let fallback_target = BranchTarget::Cold(fb_id);
                     let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, idx_slot);
-                    // Heap ASCII string fast path FIRST.
-                    asm.emit(enc::and_imm_0xf(15, ra));
-                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
-                    let br_not_vec = asm.here();
-                    asm.emit(0);
-                    asm.emit(enc::lsr_32(11, ra));
-                    asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
-                    asm.emit(enc::add_lsl(14, 14, 11, 4));
-                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
-                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
-                    if !idx_known_fixnum {
+                    let use_hoisted = hoisted_schar_pcs.get(pc).copied().unwrap_or(false);
+                    let br_done = if use_hoisted {
+                        asm.emit(enc::cmp_imm12(26, 0));
+                        asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                        if !idx_known_fixnum {
+                            asm.emit(enc::tst_imm7(rb));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
+                        asm.emit(enc::asr_imm(10, rb, 3));
+                        asm.emit(enc::cmp_reg(10, 27));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::ldrb_reg(14, 26, 10));
+                        asm.emit(enc::cmp_w_imm12(14, u16::from(ch_byte)));
+                        if let Some((br_cond, br_target)) = branch_after {
+                            asm.clear_mv_if_needed();
+                            asm.emit_branch(
+                                BranchKind::Cond(br_cond),
+                                BranchTarget::Op(br_target),
+                            );
+                        } else {
+                            asm.emit_select_bool(dst_slot, Cond::Eq);
+                            asm.clear_mv_if_needed();
+                        }
+                        None
+                    } else {
+                        // Heap ASCII string fast path FIRST.
+                        asm.emit(enc::and_imm_0xf(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                        let br_not_vec = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::lsr_32(11, ra));
+                        asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+                        asm.emit(enc::add_lsl(14, 14, 11, 4));
+                        asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                        asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                        if !idx_known_fixnum {
+                            asm.emit(enc::tst_imm7(rb));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
+                        asm.emit(enc::asr_imm(10, rb, 3));
+                        asm.emit(enc::cmp_reg(10, 11));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::and_w_imm_not4(15, 12));
+                        asm.emit(enc::cmp_w_imm12(15, 2));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::ldrb_reg(14, 13, 10));
+                        asm.emit(enc::cmp_w_imm12(14, u16::from(ch_byte)));
+                        let br_d = if let Some((br_cond, br_target)) = branch_after {
+                            asm.clear_mv_if_needed();
+                            asm.emit_branch(
+                                BranchKind::Cond(br_cond),
+                                BranchTarget::Op(br_target),
+                            );
+                            let b = asm.here();
+                            asm.emit(0);
+                            b
+                        } else {
+                            asm.emit_select_bool(dst_slot, Cond::Eq);
+                            asm.clear_mv_if_needed();
+                            let b = asm.here();
+                            asm.emit(0);
+                            b
+                        };
+                        // ShortStr inline fast path.
+                        let chk_short = asm.here();
+                        asm.code[br_not_vec] =
+                            enc::b_cond_off(Cond::Ne, (chk_short - br_not_vec) as i32);
+                        asm.emit(enc::and_imm_0xff(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 0x23));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
                         asm.emit(enc::tst_imm7(rb));
                         asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    }
-                    asm.emit(enc::asr_imm(10, rb, 3));
-                    asm.emit(enc::cmp_reg(10, 11));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-                    asm.emit(enc::and_w_imm_not4(15, 12));
-                    asm.emit(enc::cmp_w_imm12(15, 2));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::ldrb_reg(14, 13, 10));
-                    asm.emit(enc::cmp_w_imm12(14, u16::from(ch_byte)));
-                    let br_done = if let Some((br_cond, br_target)) = branch_after {
-                        asm.clear_mv_if_needed();
-                        asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
-                        let b = asm.here();
-                        asm.emit(0);
-                        b
-                    } else {
-                        asm.emit_select_bool(dst_slot, Cond::Eq);
-                        asm.clear_mv_if_needed();
-                        let b = asm.here();
-                        asm.emit(0);
-                        b
+                        asm.emit_mov_imm64(14, 0x8080_8080_8080_0000);
+                        asm.emit(enc::tst_reg(ra, 14));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::lsr_imm(11, ra, 8));
+                        asm.emit(enc::and_imm_0xff(11, 11));
+                        asm.emit(enc::cmp_imm12(11, 6));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+                        asm.emit(enc::asr_imm(12, rb, 3));
+                        asm.emit(enc::cmp_reg(12, 11));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::add_x_imm12(13, 12, 2));
+                        asm.emit(enc::lsl_imm(13, 13, 3));
+                        asm.emit(enc::lsrv(14, ra, 13));
+                        asm.emit(enc::and_imm_0xff(14, 14));
+                        asm.emit(enc::cmp_w_imm12(14, u16::from(ch_byte)));
+                        if let Some((br_cond, br_target)) = branch_after {
+                            asm.emit_branch(
+                                BranchKind::Cond(br_cond),
+                                BranchTarget::Op(br_target),
+                            );
+                        } else {
+                            asm.emit_select_bool(dst_slot, Cond::Eq);
+                        }
+                        Some(br_d)
                     };
-                    // ShortStr inline fast path.
-                    let chk_short = asm.here();
-                    asm.code[br_not_vec] =
-                        enc::b_cond_off(Cond::Ne, (chk_short - br_not_vec) as i32);
-                    asm.emit(enc::and_imm_0xff(15, ra));
-                    asm.emit(enc::cmp_imm12(15, 0x23));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::tst_imm7(rb));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit_mov_imm64(14, 0x8080_8080_8080_0000);
-                    asm.emit(enc::tst_reg(ra, 14));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::lsr_imm(11, ra, 8));
-                    asm.emit(enc::and_imm_0xff(11, 11));
-                    asm.emit(enc::cmp_imm12(11, 6));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
-                    asm.emit(enc::asr_imm(12, rb, 3));
-                    asm.emit(enc::cmp_reg(12, 11));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-                    asm.emit(enc::add_x_imm12(13, 12, 2));
-                    asm.emit(enc::lsl_imm(13, 13, 3));
-                    asm.emit(enc::lsrv(14, ra, 13));
-                    asm.emit(enc::and_imm_0xff(14, 14));
-                    asm.emit(enc::cmp_w_imm12(14, u16::from(ch_byte)));
-                    if let Some((br_cond, br_target)) = branch_after {
-                        asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
-                    } else {
-                        asm.emit_select_bool(dst_slot, Cond::Eq);
+                    if let Some(br_d) = br_done {
+                        let done = asm.here();
+                        asm.code[br_d] = enc::b_off((done - br_d) as i32);
                     }
-                    let done = asm.here();
-                    asm.code[br_done] = enc::b_off((done - br_done) as i32);
                     skip_remaining = 2 + br_skip;
                 } else if pc + 1 < program.ops.len()
                     && !branch_targets[pc + 1]
@@ -10408,27 +10636,41 @@ pub(crate) fn compile_arm64(
                         return_pc: ret_pc,
                     });
                     let fallback_target = BranchTarget::Cold(fb_id);
-                    // Heap ASCII string fast path: pure ASCII bytes (0..=127), no char boxing,
-                    // no char tag check, no ASCII <= 127 check, and zero internal branches.
-                    asm.emit(enc::and_imm_0xf(15, ra));
-                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::lsr_32(11, ra));
-                    asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
-                    asm.emit(enc::add_lsl(14, 14, 11, 4));
-                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
-                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
-                    if !idx_known_fixnum {
-                        asm.emit(enc::tst_imm7(rb));
+                    let use_hoisted = hoisted_schar_pcs.get(pc).copied().unwrap_or(false);
+                    if use_hoisted {
+                        asm.emit(enc::cmp_imm12(26, 0));
+                        asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                        if !idx_known_fixnum {
+                            asm.emit(enc::tst_imm7(rb));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
+                        asm.emit(enc::asr_imm(10, rb, 3));
+                        asm.emit(enc::cmp_reg(10, 27));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::ldrb_reg(11, 26, 10)); // raw ASCII byte (0..=127)
+                    } else {
+                        // Heap ASCII string fast path: pure ASCII bytes (0..=127), no char boxing,
+                        // no char tag check, no ASCII <= 127 check, and zero internal branches.
+                        asm.emit(enc::and_imm_0xf(15, ra));
+                        asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
                         asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::lsr_32(11, ra));
+                        asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+                        asm.emit(enc::add_lsl(14, 14, 11, 4));
+                        asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                        asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                        if !idx_known_fixnum {
+                            asm.emit(enc::tst_imm7(rb));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
+                        asm.emit(enc::asr_imm(10, rb, 3));
+                        asm.emit(enc::cmp_reg(10, 11));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::and_w_imm_not4(15, 12));
+                        asm.emit(enc::cmp_w_imm12(15, 2));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::ldrb_reg(11, 13, 10)); // raw ASCII byte (0..=127)
                     }
-                    asm.emit(enc::asr_imm(10, rb, 3));
-                    asm.emit(enc::cmp_reg(10, 11));
-                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-                    asm.emit(enc::and_w_imm_not4(15, 12));
-                    asm.emit(enc::cmp_w_imm12(15, 2));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                    asm.emit(enc::ldrb_reg(11, 13, 10)); // raw ASCII byte (0..=127)
                     match pred {
                         CharPredKind::Digit => {
                             asm.emit(enc::subs_imm12(12, 11, 48));
@@ -10492,7 +10734,32 @@ pub(crate) fn compile_arm64(
                     skip_remaining = 1 + br_skip;
                 } else {
                     let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, d - 1);
-                    asm.emit_indexed_read(d - 2, d - 1, d - 2, false, idx_known_fixnum, next_pc);
+                    if hoisted_schar_pcs.get(pc).copied().unwrap_or(false) {
+                        let rb = asm.load_slot(d - 1, 10);
+                        let fallback_target = asm.push_fallback(
+                            host_op::FALLBACK_SCHAR,
+                            FallbackArg::Slot(d - 2),
+                            Some(FallbackArg::Slot(d - 1)),
+                            d - 2,
+                            next_pc,
+                        );
+                        asm.emit(enc::cmp_imm12(26, 0));
+                        asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                        if !idx_known_fixnum {
+                            asm.emit(enc::tst_imm7(rb));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
+                        asm.emit(enc::asr_imm(10, rb, 3));
+                        asm.emit(enc::cmp_reg(10, 27));
+                        asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                        asm.emit(enc::ldrb_reg(14, 26, 10));
+                        let rd = asm.dst_reg(d - 2, 14);
+                        asm.emit(enc::lsl_imm(14, 14, 8));
+                        asm.emit(enc::add_x_imm12(rd, 14, 0x03));
+                        asm.finish_slot_write(d - 2, rd);
+                    } else {
+                        asm.emit_indexed_read(d - 2, d - 1, d - 2, false, idx_known_fixnum, next_pc);
+                    }
                     asm.clear_mv_if_needed();
                 }
             }
