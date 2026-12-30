@@ -278,6 +278,14 @@ enum ColdStub {
         branch_after: Option<(Cond, u32)>,
         return_pc: u32,
     },
+    ScharPred {
+        seq_slot: u16,
+        idx_slot: u16,
+        pred: CharPredKind,
+        dst_slot: u16,
+        branch_after: Option<FallbackBranch>,
+        return_pc: u32,
+    },
     FusedArefMulAdd {
         acc: u16,
         vec_a: u16,
@@ -4928,6 +4936,49 @@ impl Arm64Assembler {
                     self.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
                 } else {
                     self.emit_select_bool(dst_slot, Cond::Eq);
+                }
+                self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
+            }
+            ColdStub::ScharPred {
+                seq_slot,
+                idx_slot,
+                pred,
+                dst_slot,
+                branch_after,
+                return_pc,
+            } => {
+                self.emit_host_call_raw(
+                    host_op::FALLBACK_SCHAR,
+                    0,
+                    Some(FallbackArg::Slot(seq_slot)),
+                    Some(FallbackArg::Slot(idx_slot)),
+                    None,
+                );
+                self.store_slot(dst_slot, 0);
+                let pred_kind = match pred {
+                    CharPredKind::Digit => host_op::FALLBACK_CHAR_PRED_DIGIT,
+                    CharPredKind::Alpha => host_op::FALLBACK_CHAR_PRED_ALPHA,
+                    CharPredKind::Alphanumeric => host_op::FALLBACK_CHAR_PRED_ALNUM,
+                };
+                self.emit_host_call_raw(
+                    pred_kind,
+                    0,
+                    Some(FallbackArg::Slot(dst_slot)),
+                    None,
+                    None,
+                );
+                if let Some(br) = branch_after {
+                    self.emit(enc::cmp_imm12(0, 2)); // Value::NIL
+                    match br {
+                        FallbackBranch::JumpIfFalse(target) => {
+                            self.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Op(target));
+                        }
+                        FallbackBranch::JumpIfTrue(target) => {
+                            self.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Op(target));
+                        }
+                    }
+                } else {
+                    self.store_slot(dst_slot, 0);
                 }
                 self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
             }
@@ -10345,6 +10396,122 @@ pub(crate) fn compile_arm64(
                     let done = asm.here();
                     asm.code[br_done] = enc::b_off((done - br_done) as i32);
                     skip_remaining = 2 + br_skip;
+                } else if pc + 1 < program.ops.len()
+                    && !branch_targets[pc + 1]
+                    && let JitOp::CharPred(pred) = program.ops[pc + 1]
+                {
+                    let (branch_after, br_skip) = if pc + 2 < program.ops.len()
+                        && !branch_targets[pc + 2]
+                    {
+                        match program.ops[pc + 2] {
+                            JitOp::JumpIfNil(t) => (Some(FallbackBranch::JumpIfFalse(t)), 1),
+                            JitOp::JumpIfTruthy(t) => (Some(FallbackBranch::JumpIfTrue(t)), 1),
+                            _ => (None, 0),
+                        }
+                    } else {
+                        (None, 0)
+                    };
+                    let ret_pc = (pc + 2 + br_skip) as u32;
+                    let seq_slot = d - 2;
+                    let idx_slot = d - 1;
+                    let dst_slot = d - 2;
+                    let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, idx_slot);
+                    let ra = asm.load_slot(seq_slot, 9);
+                    let rb = asm.load_slot(idx_slot, 10);
+                    let fb_id = asm.push_cold(ColdStub::ScharPred {
+                        seq_slot,
+                        idx_slot,
+                        pred,
+                        dst_slot,
+                        branch_after,
+                        return_pc: ret_pc,
+                    });
+                    let fallback_target = BranchTarget::Cold(fb_id);
+                    // Heap ASCII string fast path: pure ASCII bytes (0..=127), no char boxing,
+                    // no char tag check, no ASCII <= 127 check, and zero internal branches.
+                    asm.emit(enc::and_imm_0xf(15, ra));
+                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::lsr_32(11, ra));
+                    asm.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
+                    asm.emit(enc::cmp_reg(11, 12));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    if !idx_known_fixnum {
+                        asm.emit(enc::tst_imm7(rb));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    }
+                    asm.emit(enc::asr_imm(10, rb, 3));
+                    asm.emit(enc::cmp_reg(10, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                    asm.emit(enc::and_w_imm_not4(15, 12));
+                    asm.emit(enc::cmp_w_imm12(15, 2));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::ldrb_reg(11, 13, 10)); // raw ASCII byte (0..=127)
+                    match pred {
+                        CharPredKind::Digit => {
+                            asm.emit(enc::subs_imm12(12, 11, 48));
+                            asm.emit(enc::cmp_imm12(12, 9));
+                            if let Some(br) = branch_after {
+                                asm.clear_mv_if_needed();
+                                match br {
+                                    FallbackBranch::JumpIfFalse(t) => asm.emit_branch(
+                                        BranchKind::Cond(Cond::Hi),
+                                        BranchTarget::Op(t),
+                                    ),
+                                    FallbackBranch::JumpIfTrue(t) => asm.emit_branch(
+                                        BranchKind::Cond(Cond::Ls),
+                                        BranchTarget::Op(t),
+                                    ),
+                                }
+                            } else {
+                                asm.emit(enc::lsl_imm(12, 12, 3));
+                                asm.emit(enc::movz(13, Value::NIL.0 as u16, 0));
+                                let rd = asm.dst_reg(dst_slot, 12);
+                                asm.emit(enc::csel(rd, 12, 13, Cond::Ls));
+                                asm.finish_slot_write(dst_slot, rd);
+                                asm.clear_mv_if_needed();
+                            }
+                        }
+                        CharPredKind::Alpha | CharPredKind::Alphanumeric => {
+                            if matches!(pred, CharPredKind::Alphanumeric) {
+                                asm.emit(enc::movz(12, 0x03FF, 3));
+                            }
+                            asm.emit(enc::movz(13, 0xFFFE, 0));
+                            asm.emit(enc::movk(13, 0x07FF, 1));
+                            asm.emit(enc::movk(13, 0xFFFE, 2));
+                            asm.emit(enc::movk(13, 0x07FF, 3));
+                            asm.emit(enc::tst_imm_bit(11, 6));
+                            let lo_reg = if matches!(pred, CharPredKind::Alphanumeric) {
+                                12
+                            } else {
+                                31 // xzr
+                            };
+                            asm.emit(enc::csel(12, 13, lo_reg, Cond::Ne));
+                            asm.emit(enc::lsrv(12, 12, 11));
+                            asm.emit(enc::tst_imm1(12));
+                            if let Some(br) = branch_after {
+                                asm.clear_mv_if_needed();
+                                match br {
+                                    FallbackBranch::JumpIfFalse(t) => asm.emit_branch(
+                                        BranchKind::Cond(Cond::Eq),
+                                        BranchTarget::Op(t),
+                                    ),
+                                    FallbackBranch::JumpIfTrue(t) => asm.emit_branch(
+                                        BranchKind::Cond(Cond::Ne),
+                                        BranchTarget::Op(t),
+                                    ),
+                                }
+                            } else {
+                                asm.emit_select_bool(dst_slot, Cond::Ne);
+                                asm.clear_mv_if_needed();
+                            }
+                        }
+                    }
+                    skip_remaining = 1 + br_skip;
                 } else {
                     let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, d - 1);
                     asm.emit_indexed_read(d - 2, d - 1, d - 2, false, idx_known_fixnum, next_pc);
