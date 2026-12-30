@@ -1343,9 +1343,24 @@ impl Heap {
         char_start: usize,
         char_end: Option<usize>,
     ) -> Option<Value> {
+        self.alloc_subseq_str_hint(val, char_start, char_end, false)
+    }
+
+    pub fn alloc_subseq_str_hint(
+        &mut self,
+        val: Value,
+        char_start: usize,
+        char_end: Option<usize>,
+        known_ascii: bool,
+    ) -> Option<Value> {
         #[inline]
-        fn slice_bounds(s: &str, char_start: usize, char_end: Option<usize>) -> (usize, usize) {
-            if s.is_ascii() {
+        fn slice_bounds(
+            s: &str,
+            char_start: usize,
+            char_end: Option<usize>,
+            known_ascii: bool,
+        ) -> (usize, usize) {
+            if known_ascii || s.is_ascii() {
                 let st = char_start.min(s.len());
                 let en = char_end.unwrap_or(s.len()).min(s.len()).max(st);
                 (st, en)
@@ -1380,7 +1395,7 @@ impl Heap {
                 let en = st + (len as usize);
                 let (b_start, b_end) = {
                     let base = self.vectors.items.get(base_idx as usize)?.as_str()?;
-                    slice_bounds(&base[st..en], char_start, char_end)
+                    slice_bounds(&base[st..en], char_start, char_end, known_ascii)
                 };
                 let new_slice = SpecializedVector::StringSlice {
                     base_idx,
@@ -1396,7 +1411,7 @@ impl Heap {
                 && s.len() >= 24
                 && u32::try_from(s.len()).is_ok()
             {
-                let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                let (b_start, b_end) = slice_bounds(s, char_start, char_end, known_ascii);
                 let parent_len = s.len() as u32;
                 let owned = std::mem::replace(
                     &mut self.vectors.items[i],
@@ -1423,7 +1438,7 @@ impl Heap {
         let ok = if let Some((1, idx)) = val.as_vector() {
             match self.vectors.items.get(idx as usize) {
                 Some(SpecializedVector::String(s)) => {
-                    let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                    let (b_start, b_end) = slice_bounds(s, char_start, char_end, known_ascii);
                     buf.push_str(&s[b_start..b_end]);
                     true
                 }
@@ -1431,7 +1446,7 @@ impl Heap {
             }
         } else if let Some((bytes, len)) = val.as_short_str_bytes() {
             if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
-                let (b_start, b_end) = slice_bounds(s, char_start, char_end);
+                let (b_start, b_end) = slice_bounds(s, char_start, char_end, known_ascii);
                 buf.push_str(&s[b_start..b_end]);
                 true
             } else {

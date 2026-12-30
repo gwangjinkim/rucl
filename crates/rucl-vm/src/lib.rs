@@ -10224,11 +10224,24 @@ impl Vm {
         start_val: Value,
         end_val: Option<Value>,
     ) -> Result<Value, ControlSignal> {
+        self.subseq_value_hint(seq, start_val, end_val, false)
+    }
+
+    pub(crate) fn subseq_value_hint(
+        &mut self,
+        seq: Value,
+        start_val: Value,
+        end_val: Option<Value>,
+        known_ascii: bool,
+    ) -> Result<Value, ControlSignal> {
         let start = start_val.as_fixnum().unwrap_or(0).max(0) as usize;
         let end_opt = end_val
             .and_then(Value::as_fixnum)
             .map(|n| n.max(0) as usize);
-        if let Some(sub) = self.heap.alloc_subseq_str(seq, start, end_opt) {
+        if let Some(sub) = self
+            .heap
+            .alloc_subseq_str_hint(seq, start, end_opt, known_ascii)
+        {
             if !self.base_char_arrays.is_empty()
                 && let Some((_, src_idx)) = seq.as_vector()
                 && self.base_char_arrays.contains(&src_idx)

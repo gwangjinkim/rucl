@@ -10605,7 +10605,19 @@ impl Vm {
                 Ok(val)
             }
             host_op::SUBSEQ => {
-                let val = self.subseq_value(args[0], args[1], args.get(2).copied())?;
+                let known_ascii = args[0].as_vector().is_some_and(|(sub, idx)| {
+                    sub == 1
+                        && self
+                            .jit_vec_descs
+                            .get(idx as usize)
+                            .is_some_and(|d| (d.kind & !4) == 2)
+                });
+                let val = self.subseq_value_hint(
+                    args[0],
+                    args[1],
+                    args.get(2).copied(),
+                    known_ascii,
+                )?;
                 self.sync_new_jit_vec(ctx, val);
                 Ok(val)
             }
