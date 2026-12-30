@@ -370,6 +370,12 @@ mod enc {
     }
 
     #[inline]
+    pub fn and_w_imm_not4(wd: u8, wn: u8) -> u32 {
+        // AND Wd, Wn, #0xfffffffb (sf=0, N=0, immr=29, imms=30)
+        0x121d_7800 | (u32::from(wn) << 5) | u32::from(wd)
+    }
+
+    #[inline]
     pub fn and_imm_0xffff(rd: u8, rn: u8) -> u32 {
         0x9240_3c00 | (u32::from(rn) << 5) | u32::from(rd)
     }
@@ -4033,12 +4039,42 @@ impl Arm64Assembler {
 
         let mut done_branches = Vec::new();
         if !allow_general_and_u8 {
-            self.emit(enc::and_imm_0xff(15, ra));
-            self.emit(enc::cmp_imm12(15, 0x23));
-            let br_not_short = self.here();
+            // Heap ASCII string fast path FIRST (zero taken branches on strings > 6 chars).
+            self.emit(enc::and_imm_0xf(15, ra));
+            self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+            let br_not_vec = self.here();
+            self.emit(0);
+            self.emit(enc::lsr_32(11, ra)); // x11 = v_idx
+            self.emit(enc::ldr_w_uimm(12, 28, 84)); // ctx.vec_descs_len
+            self.emit(enc::cmp_reg(11, 12));
+            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+            self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+            self.emit(enc::add_lsl(14, 14, 11, 4)); // &descs[v_idx] (16 bytes each)
+            self.emit(enc::ldp_w_base(11, 12, 14, 8)); // desc.len (w11), desc.kind (w12)
+            self.emit(enc::ldr_uimm(13, 14, 0)); // desc.ptr
+            self.emit(enc::tst_imm7(rb));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::asr_imm(10, rb, 3));
+            self.emit(enc::cmp_reg(10, 11));
+            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+            // Match KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6) in one mask+compare.
+            self.emit(enc::and_w_imm_not4(15, 12));
+            self.emit(enc::cmp_w_imm12(15, 2));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::ldrb_reg(14, 13, 10));
+            let rd = self.dst_reg(dst_slot, 14);
+            self.emit(enc::lsl_imm(14, 14, 8));
+            self.emit(enc::add_x_imm12(rd, 14, 0x03));
+            self.finish_slot_write(dst_slot, rd);
+            done_branches.push(self.here());
             self.emit(0);
 
             // ShortStr inline fast path (`len <= 6`, pure-ASCII bytes)
+            let chk_short = self.here();
+            self.code[br_not_vec] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_vec) as i32);
+            self.emit(enc::and_imm_0xff(15, ra));
+            self.emit(enc::cmp_imm12(15, 0x23));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
             self.emit(enc::tst_imm7(rb));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
             self.emit_mov_imm64(14, 0x8080_8080_8080_0000);
@@ -4059,35 +4095,14 @@ impl Arm64Assembler {
             self.emit(enc::lsl_imm(14, 14, 8));
             self.emit(enc::add_x_imm12(rd_short, 14, 0x03));
             self.finish_slot_write(dst_slot, rd_short);
-            let br_done_short = self.here();
-            self.emit(0);
-            done_branches.push(br_done_short);
-
-            let chk_heap = self.here();
-            self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
-        }
-
-        // Heap Vector / ASCII String fast path via `JitRuntimeCtx::vec_descs_ptr`
-        self.emit_load_vec_desc(ra, fallback_target);
-        self.emit(enc::tst_imm7(rb));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        self.emit(enc::asr_imm(10, rb, 3));
-        self.emit(enc::cmp_reg(10, 11));
-        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
-        if !allow_general_and_u8 {
-            self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
-            let br_schar_ok = self.here();
-            self.emit(0);
-            self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-            let lbl_schar_ok = self.here();
-            self.code[br_schar_ok] = enc::b_cond_off(Cond::Eq, (lbl_schar_ok - br_schar_ok) as i32);
-            self.emit(enc::ldrb_reg(14, 13, 10));
-            let rd = self.dst_reg(dst_slot, 14);
-            self.emit(enc::lsl_imm(14, 14, 8));
-            self.emit(enc::add_x_imm12(rd, 14, 0x03));
-            self.finish_slot_write(dst_slot, rd);
         } else {
+            // Heap Vector / ASCII String fast path via `JitRuntimeCtx::vec_descs_ptr`
+            self.emit_load_vec_desc(ra, fallback_target);
+            self.emit(enc::tst_imm7(rb));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::asr_imm(10, rb, 3));
+            self.emit(enc::cmp_reg(10, 11));
+            self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
             // Check KIND_GENERAL (1)
             self.emit(enc::cmp_w_imm12(12, 1));
             let br_not_gen = self.here();
