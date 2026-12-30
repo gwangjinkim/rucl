@@ -4207,6 +4207,7 @@ impl Arm64Assembler {
         idx_slot: u16,
         val_slot: u16,
         elem_kind: u8,
+        idx_known_fixnum: bool,
         return_pc: u32,
     ) {
         let ra = self.load_slot(seq_slot, 9);
@@ -4224,8 +4225,10 @@ impl Arm64Assembler {
         let fallback_target = BranchTarget::Cold(cold_id);
 
         self.emit_load_vec_desc(ra, fallback_target);
-        self.emit(enc::tst_imm7(rb));
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        if !idx_known_fixnum {
+            self.emit(enc::tst_imm7(rb));
+            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        }
         self.emit(enc::asr_imm(10, rb, 3));
         self.emit(enc::cmp_reg(10, 11));
         self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
@@ -10373,7 +10376,8 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
             }
             JitOp::SetElem(elem_kind) => {
-                asm.emit_set_elem(d - 3, d - 2, d - 1, elem_kind, next_pc);
+                let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, d - 2);
+                asm.emit_set_elem(d - 3, d - 2, d - 1, elem_kind, idx_known_fixnum, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::InstanceSlotGet(slot_idx) => {
