@@ -2566,11 +2566,30 @@ impl Arm64Assembler {
         self.emit(enc::cmp_imm12(10, 0));
         self.emit_branch(BranchKind::Cond(Cond::Lt), fallback_target);
 
-        // Path A: ShortStr (<= 6 ASCII bytes)
+        // Path A: Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6) FIRST
+        // (zero taken branch on strings > 6 bytes such as HTTP log lines & URL paths).
+        self.emit(enc::and_imm_0xf(15, ra));
+        self.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+        let br_not_vec = self.here();
+        self.emit(0);
+        self.emit(enc::lsr_32(11, ra));
+        self.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+        self.emit(enc::add_lsl(14, 14, 11, 4));
+        self.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+        self.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+        self.emit(enc::and_w_imm_not4(15, 12));
+        self.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::movz(9, 0, 0));
+        let br_heap_ready = self.here();
+        self.emit(0);
+
+        // Path B: ShortStr (<= 6 ASCII bytes)
+        let chk_short = self.here();
+        self.code[br_not_vec] = enc::b_cond_off(Cond::Ne, (chk_short - br_not_vec) as i32);
         self.emit(enc::and_imm_0xff(15, ra));
         self.emit(enc::cmp_imm12(15, 0x23));
-        let br_not_short = self.here();
-        self.emit(0);
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
         self.emit_mov_imm64(14, 0x8080_8080_8080_0000);
         self.emit(enc::tst_reg(ra, 14));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
@@ -2580,26 +2599,10 @@ impl Arm64Assembler {
         self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
         self.emit(enc::lsr_imm(13, ra, 16));
         self.emit(enc::movz(9, 1, 0));
-        let br_short_ready = self.here();
-        self.emit(0);
-
-        // Path B: Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6)
-        let chk_heap = self.here();
-        self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
-        self.emit_load_vec_desc(ra, fallback_target);
-        self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
-        let br_sub_str_ok = self.here();
-        self.emit(0);
-        self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
-        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        let lbl_sub_str_ok = self.here();
-        self.code[br_sub_str_ok] =
-            enc::b_cond_off(Cond::Eq, (lbl_sub_str_ok - br_sub_str_ok) as i32);
-        self.emit(enc::movz(9, 0, 0));
 
         // Clamp start/end against len (x11) and require sub_len <= 6.
         let lbl_clamp = self.here();
-        self.code[br_short_ready] = enc::b_off((lbl_clamp as i32) - (br_short_ready as i32));
+        self.code[br_heap_ready] = enc::b_off((lbl_clamp as i32) - (br_heap_ready as i32));
         self.emit(enc::cmp_reg(10, 11));
         self.emit(enc::csel(10, 10, 11, Cond::Ls));
         if let Some(es) = end_slot {

@@ -10645,7 +10645,8 @@ impl Vm {
                 && self.jit_vec_fps.len() == idx as usize
                 && sub == 1
                 && dirty.is_empty()
-                && !self.heap.vector_meta.contains_key(&idx)
+                && (self.heap.vector_meta.is_empty()
+                    || !self.heap.vector_meta.contains_key(&idx))
             {
                 self.jit_vec_descs
                     .push(rucl_jit::JitVecDesc::from_sv_in(items, idx as usize));
