@@ -236,6 +236,25 @@
   - **`ALEXANDRIA-CSV-5K`:** **`2.42 ms`** (**`1.26×` faster than SBCL `3.04 ms` — NEW ALL-TIME RECORD RATIO!**).
   - `PPCRE-LOGS-10K`: **`26.11 ms`** (`1.81×` vs SBCL `14.39 ms`, `scan-only` `22.36–23.98 ms` / median `23.02 ms`), `FLEXI-UTF8-5K`: **`0.95 ms`** (`11.97×`), `JSON-PARSE-2K`: **`2.26 ms`** (`1.38×`), **geomean `1.84×` vs SBCL** (prototype peak **`1.87×`**).
   - Cold ASDF `cl-ppcre`: **`18.6 ms`** (**`48.76×` faster**).
+- **SBCL 2.6.9 vs RUCL (`6840de6`) 14-row dissection + 9-row microbenchmark (`--no-userinit --no-sysinit`):**
+  - **Key surprise:** On macro/wrapper overhead (`register-groups-bind`, `do-register-groups`, `parse-integer`, `string=`), RUCL is already **faster** than SBCL (`+1.77 ms` vs `+3.16 ms`).
+  - **True remaining gap (pure JIT ARM64 code inside `cl-ppcre:scan`):**
+    - `1M schar + char=`: RUCL `2.15 ms` vs SBCL `1.26 ms` (`1.71×`)
+    - `1M non-tail funcall leaf`: RUCL `3.71 ms` vs SBCL `2.12 ms` (`1.75×`)
+    - `10k scan [([^]]+)]`: RUCL `4.62 ms` vs SBCL `2.45 ms` (`1.89×` — adding `\[`, capture group, `\]` added `+1.57 ms` on RUCL vs `+0.13 ms` on SBCL)
+    - `kv: \w+= 10k`: RUCL `5.55 ms` vs SBCL `3.04 ms` (`1.83×`), `ln: ip-user-ts 10k`: RUCL `7.55 ms` vs SBCL `3.90 ms` (`1.94×`).
+- **Heap-first `Schar` + single-mask `KIND_ASCII_STR`/`KIND_ASCII_STR_RO` check (`98321d9`, `arm64.rs`):** Reordered `emit_indexed_read` (`!allow_general_and_u8`) so heap `TAG_VECTOR` ASCII strings execute with zero taken branches (moving `ShortStr` after), and collapsed the two `kind` compares (`2` / `6`) into `and_w_imm_not4(15, 12); cmp_w_imm12(15, 2)`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`).
+  - **`PPCRE-LOGS-10K`:** **`25.75 ms`** (`1.77×` vs SBCL `14.54 ms`, `4345000`), **`FLEXI-UTF8-5K`:** **`0.92 ms`** (**`12.53×` faster** vs SBCL `11.49 ms`).
+  - `dissect`: `kv: \w+= 10k` `5.55 → 4.96 ms` (−10.6%), `FULL scan-only 10k` `19.69 → 19.25 ms` (−2.2%), `micro: [([^]]+)]` `4.62 → 4.28 ms` (−7.4%).
+- **Fused `Schar; Const(ascii_char); CharEq2` (+ optional `JumpIfFalse`/`JumpIfTrue`) (`4e0fdab`, `arm64.rs`):** Added `ColdStub::ScharEqConst` and fused `Schar; Const(ascii_char); CharEq2` directly into `ldrb w14, [x13, x10]; cmp w14, #ch_byte`, eliminating intermediate character boxing and both redundant char tag checks (zero deopts on Unicode strings via `FALLBACK_SCHAR` cold stub).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.43s`).
+  - **`PPCRE-LOGS-10K`:** **`25.57 ms`** (**`1.76×` vs SBCL `14.52 ms` — NEW ALL-TIME RECORD!**).
+  - **`FLEXI-UTF8-5K`:** **`0.91 ms`** (**`12.51×` faster — NEW ALL-TIME LOW ms!**).
+  - **`JSON-PARSE-2K`:** **`2.20 ms`** (**`1.45×` faster vs SBCL `3.18 ms` — NEW ALL-TIME RECORD!**).
+  - **`ALEXANDRIA-CSV-5K`:** `2.54 ms` (`1.23×` faster).
+  - **Real-world geometric mean:** **`1.88×` vs SBCL** (**NEW ALL-TIME RECORD**, beating `1.87×` prototype peak).
+  - Microbenchmarks: `1M schar + char=` `2.15 → 1.81 ms` (−15.8%), `1M non-tail funcall leaf` `3.71 → 3.33 ms` (−10.2%), `dissect: kv: \w+ 10k` `0.77 → 0.71 ms` (`1.04×` vs SBCL `0.68 ms`), `rx-kv scan only` `8.24 → 7.82 ms` (−5.1%).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
