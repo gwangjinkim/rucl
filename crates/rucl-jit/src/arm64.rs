@@ -4028,6 +4028,7 @@ impl Arm64Assembler {
         idx_slot: u16,
         dst_slot: u16,
         allow_general_and_u8: bool,
+        idx_known_fixnum: bool,
         return_pc: u32,
     ) {
         let ra = self.load_slot(seq_slot, 9);
@@ -4060,8 +4061,10 @@ impl Arm64Assembler {
             self.emit(enc::add_lsl(14, 14, 11, 4)); // &descs[v_idx] (16 bytes each)
             self.emit(enc::ldp_w_base(11, 12, 14, 8)); // desc.len (w11), desc.kind (w12)
             self.emit(enc::ldr_uimm(13, 14, 0)); // desc.ptr
-            self.emit(enc::tst_imm7(rb));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            if !idx_known_fixnum {
+                self.emit(enc::tst_imm7(rb));
+                self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            }
             self.emit(enc::asr_imm(10, rb, 3));
             self.emit(enc::cmp_reg(10, 11));
             self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
@@ -4083,8 +4086,10 @@ impl Arm64Assembler {
             self.emit(enc::and_imm_0xff(15, ra));
             self.emit(enc::cmp_imm12(15, 0x23));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-            self.emit(enc::tst_imm7(rb));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            if !idx_known_fixnum {
+                self.emit(enc::tst_imm7(rb));
+                self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            }
             self.emit_mov_imm64(14, 0x8080_8080_8080_0000);
             self.emit(enc::tst_reg(ra, 14));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
@@ -4106,8 +4111,10 @@ impl Arm64Assembler {
         } else {
             // Heap Vector / ASCII String fast path via `JitRuntimeCtx::vec_descs_ptr`
             self.emit_load_vec_desc(ra, fallback_target);
-            self.emit(enc::tst_imm7(rb));
-            self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            if !idx_known_fixnum {
+                self.emit(enc::tst_imm7(rb));
+                self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            }
             self.emit(enc::asr_imm(10, rb, 3));
             self.emit(enc::cmp_reg(10, 11));
             self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
@@ -10283,6 +10290,7 @@ pub(crate) fn compile_arm64(
                         return_pc: ret_pc,
                     });
                     let fallback_target = BranchTarget::Cold(fb_id);
+                    let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, idx_slot);
                     // Heap ASCII string fast path FIRST.
                     asm.emit(enc::and_imm_0xf(15, ra));
                     asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
@@ -10296,8 +10304,10 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::add_lsl(14, 14, 11, 4));
                     asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
                     asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
-                    asm.emit(enc::tst_imm7(rb));
-                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    if !idx_known_fixnum {
+                        asm.emit(enc::tst_imm7(rb));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    }
                     asm.emit(enc::asr_imm(10, rb, 3));
                     asm.emit(enc::cmp_reg(10, 11));
                     asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
@@ -10352,12 +10362,14 @@ pub(crate) fn compile_arm64(
                     asm.code[br_done] = enc::b_off((done - br_done) as i32);
                     skip_remaining = 2 + br_skip;
                 } else {
-                    asm.emit_indexed_read(d - 2, d - 1, d - 2, false, next_pc);
+                    let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, d - 1);
+                    asm.emit_indexed_read(d - 2, d - 1, d - 2, false, idx_known_fixnum, next_pc);
                     asm.clear_mv_if_needed();
                 }
             }
             JitOp::Aref => {
-                asm.emit_indexed_read(d - 2, d - 1, d - 2, true, next_pc);
+                let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, d - 1);
+                asm.emit_indexed_read(d - 2, d - 1, d - 2, true, idx_known_fixnum, next_pc);
                 asm.clear_mv_if_needed();
             }
             JitOp::SetElem(elem_kind) => {
