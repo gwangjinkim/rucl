@@ -10769,6 +10769,87 @@ impl JitHost for Vm {
                 return Some(val);
             }
         }
+        // Zero-sync fast path for FIND-CLASS on existing symbol class names.
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.find_class_builtin_idx
+            && !args.is_empty()
+            && args.len() <= 3
+            && let Some(s_raw) = args[0].as_symbol_raw()
+        {
+            if let Some(&cid) = self.class_by_name.get(&SymbolId(s_raw)) {
+                ctx.mv_active = 0;
+                return Some(self.classes[cid.0 as usize].class_object);
+            }
+            if args.get(1).is_some_and(|v| v.is_nil()) {
+                ctx.mv_active = 0;
+                return Some(Value::NIL);
+            }
+        }
+        // Zero-sync fast path for MEMBER (2-arg default EQL or 4-arg :TEST EQ/EQL/CHAR=/CHAR-EQUAL).
+        if op_kind == host_op::CALL_BUILTIN
+            && (op_arg as u32) == self.member_builtin_idx
+            && (args.len() == 2 || args.len() == 4)
+            && args[1].is_list()
+        {
+            let mode = if args.len() == 2 {
+                Some(0_u8) // EQL
+            } else if let Some(kw) = args[2].as_symbol_raw()
+                && self.heap.symbols.name(SymbolId(kw)).eq_ignore_ascii_case("TEST")
+            {
+                let t_name = if let Some(s) = args[3].as_symbol_raw() {
+                    Some(self.heap.symbols.name(SymbolId(s)))
+                } else if let Some((1, bi)) = args[3].as_function() {
+                    self.builtins.get(bi as usize).map(|(n, _)| *n)
+                } else {
+                    None
+                };
+                t_name.and_then(|n| match n {
+                    "EQ" => Some(1_u8),
+                    "EQL" => Some(0_u8),
+                    "CHAR=" => Some(2_u8),
+                    "CHAR-EQUAL" => Some(3_u8),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            if let Some(m) = mode {
+                let item = args[0];
+                let mut cur = args[1];
+                let mut matched = false;
+                let mut ok_list = true;
+                while let Some(cid) = cur.as_cons() {
+                    let elem = self.heap.conses.car(cid);
+                    let hit = match m {
+                        1 => item == elem,
+                        0 => self.values_eql(item, elem),
+                        2 => match (item.as_char(), elem.as_char()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => {
+                                ok_list = false;
+                                break;
+                            }
+                        },
+                        _ => match (item.as_char(), elem.as_char()) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                            _ => {
+                                ok_list = false;
+                                break;
+                            }
+                        },
+                    };
+                    if hit {
+                        matched = true;
+                        break;
+                    }
+                    cur = self.heap.conses.cdr(cid);
+                }
+                if ok_list && (matched || cur.is_nil()) {
+                    ctx.mv_active = 0;
+                    return Some(if matched { cur } else { Value::NIL });
+                }
+            }
+        }
         // Ultra-fast path for `(parse-integer s)` and `(parse-integer s :start a :end b)`:
         // pure ASCII decimal scan, zero heap mutation, skips all container syncs.
         if op_kind == host_op::CALL_BUILTIN
