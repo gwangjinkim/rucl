@@ -2616,10 +2616,15 @@ fn collect_seq_values(vm: &Vm, seq: Value, out: &mut Vec<Value>) -> Result<(), C
                     out.push(Value::from_char(ch));
                 }
             }
-            SpecializedVector::StringSlice { base, start, len } => {
+            SpecializedVector::StringSlice {
+                base_idx,
+                start,
+                len,
+            } => {
                 let st = *start as usize;
                 let en = st + (*len as usize);
-                for ch in base[st..en].chars() {
+                for ch in vm.heap.vectors[*base_idx as usize].as_str().unwrap_or("")[st..en].chars()
+                {
                     out.push(Value::from_char(ch));
                 }
             }

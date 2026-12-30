@@ -904,10 +904,19 @@ impl Vm {
                     SpecializedVector::I32(v) => VecSnap::I32s(v.clone()),
                     SpecializedVector::F64(v) => VecSnap::F64s(v.clone()),
                     SpecializedVector::String(s) => VecSnap::Str(s.clone()),
-                    SpecializedVector::StringSlice { base, start, len } => {
+                    SpecializedVector::StringSlice {
+                        base_idx,
+                        start,
+                        len,
+                    } => {
                         let st = *start as usize;
                         let en = st + (*len as usize);
-                        VecSnap::Str(base[st..en].to_owned())
+                        VecSnap::Str(
+                            self.heap.vectors[*base_idx as usize]
+                                .as_str()
+                                .unwrap_or("")[st..en]
+                                .to_owned(),
+                        )
                     }
                 };
                 match snap {

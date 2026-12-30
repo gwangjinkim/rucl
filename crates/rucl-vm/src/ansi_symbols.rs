@@ -7624,10 +7624,16 @@ impl Vm {
                                     .chars()
                                     .nth(i)
                                     .map(|ch| EqElem::Val(Value::from_char(ch))),
-                                SpecializedVector::StringSlice { base, start, len } => {
+                                SpecializedVector::StringSlice {
+                                    base_idx,
+                                    start,
+                                    len,
+                                } => {
                                     let st = *start as usize;
                                     let en = st + (*len as usize);
-                                    base[st..en]
+                                    vm.heap.vectors[*base_idx as usize]
+                                        .as_str()
+                                        .unwrap_or("")[st..en]
                                         .chars()
                                         .nth(i)
                                         .map(|ch| EqElem::Val(Value::from_char(ch)))
@@ -9218,10 +9224,16 @@ impl Vm {
                 rucl_core::SpecializedVector::String(s) => {
                     s.chars().take(active).map(Value::from_char).collect()
                 }
-                rucl_core::SpecializedVector::StringSlice { base, start, len } => {
+                rucl_core::SpecializedVector::StringSlice {
+                    base_idx,
+                    start,
+                    len,
+                } => {
                     let st = start as usize;
                     let en = st + (len as usize);
-                    base[st..en]
+                    self.heap.vectors[base_idx as usize]
+                        .as_str()
+                        .unwrap_or("")[st..en]
                         .chars()
                         .take(active)
                         .map(Value::from_char)

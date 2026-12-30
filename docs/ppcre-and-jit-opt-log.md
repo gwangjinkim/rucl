@@ -222,6 +222,11 @@
   - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`), `gc_and_weak_refs` `7/7` (`0.10s`).
   - `create-scanner x100` (5 runs): **`119.6–123.5 ms`** (`run 3: 119.861 ms`), `cold ASDF trivial-gray-streams`: **`6.9 ms` (`20.09×` faster — all-time record)**, `cl-ppcre`: **`18.6 ms` (`48.41×`)**.
   - `PPCRE-LOGS-10K`: `26.49 ms` (`1.83×`), `FLEXI-UTF8-5K`: `0.95 ms` (`12.03×`), `ALEXANDRIA-CSV-5K`: `2.49 ms` (`1.22×`), `JSON-PARSE-2K`: `2.25 ms` (`1.41×`), **geomean `1.83×` vs SBCL**.
+- **Atomic-free `StringSlice { base_idx: u32, start: u32, len: u32 }` (`arena.rs`, `native.rs`, `bytecode.rs`, `lib.rs`, `ansi_symbols.rs`, `debug.rs`, `threads.rs`, `ecosystem_intrinsics.rs`, `rucl-reader`):** Replaced `Arc<str>` in `SpecializedVector::StringSlice` with a `u32` index into an immutable `SpecializedVector::String` slot inside `VectorSlab` (GC-marked cleanly, 12-byte payload vs 24-byte `Arc<str>`, zero byte copies on first slice, zero atomic `fetch_add`/`fetch_sub` on every `SUBSEQ` and GC sweep). Fixed `make_str_mut_at` to always call `mark_dirty` before returning `&mut String`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`), `gc_and_weak_refs` `7/7` (`0.10s`), `cow_slices_toggle_global_and_dynamic_local` passed.
+  - **`ALEXANDRIA-CSV-5K`:** **`2.41 ms`** (**`1.25×` faster than SBCL `3.02 ms` — NEW ALL-TIME RECORD!**)
+  - **Cold ASDF `cl-ppcre`:** **`18.6 ms`** (**`49.03×` faster than SBCL `910.1 ms` — NEW ALL-TIME RECORD!**)
+  - `PPCRE-LOGS-10K`: **`25.87 ms`** (`1.81×` slower, `4345000`), `FLEXI-UTF8-5K`: `0.96 ms` (`11.73×`), `JSON-PARSE-2K`: `2.42 ms` (`1.29×`), geomean `1.80×` vs SBCL.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

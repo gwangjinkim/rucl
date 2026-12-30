@@ -4513,10 +4513,19 @@ impl Vm {
                     .collect()
             }
             SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
-            SpecializedVector::StringSlice { base, start, len } => {
+            SpecializedVector::StringSlice {
+                base_idx,
+                start,
+                len,
+            } => {
                 let st = *start as usize;
                 let en = st + (*len as usize);
-                base[st..en].chars().map(Value::from_char).collect()
+                self.heap.vectors[*base_idx as usize]
+                    .as_str()
+                    .unwrap_or("")[st..en]
+                    .chars()
+                    .map(Value::from_char)
+                    .collect()
             }
         })
     }
@@ -25912,10 +25921,16 @@ impl Vm {
                             None
                         }
                     }
-                    SpecializedVector::StringSlice { base, start, len } => {
+                    SpecializedVector::StringSlice {
+                        base_idx,
+                        start,
+                        len,
+                    } => {
                         let st = *start as usize;
                         let en = st + (*len as usize);
-                        let s = &base[st..en];
+                        let s = &self.heap.vectors[*base_idx as usize]
+                            .as_str()
+                            .unwrap_or("")[st..en];
                         if s.is_ascii() {
                             Some(self.heap.vector_active_len(seq).unwrap_or(s.len()))
                         } else {
@@ -25952,11 +25967,17 @@ impl Vm {
                     SpecializedVector::String(s) => {
                         s.as_bytes().get(idx).map(|&b| Value::from_char(b as char))
                     }
-                    SpecializedVector::StringSlice { base, start, len } => {
+                    SpecializedVector::StringSlice {
+                        base_idx,
+                        start,
+                        len,
+                    } => {
                         let st = *start as usize;
                         let en = st + (*len as usize);
-                        base[st..en]
-                            .as_bytes()
+                        self.heap.vectors[*base_idx as usize]
+                            .as_str()
+                            .unwrap_or("")
+                            .as_bytes()[st..en]
                             .get(idx)
                             .map(|&b| Value::from_char(b as char))
                     }
@@ -29607,10 +29628,16 @@ impl Vm {
                                 SpecializedVector::String(s) => {
                                     s.chars().nth(abs_idx).map_or(Value::NIL, Value::from_char)
                                 }
-                                SpecializedVector::StringSlice { base, start, len } => {
+                                SpecializedVector::StringSlice {
+                                    base_idx,
+                                    start,
+                                    len,
+                                } => {
                                     let st = *start as usize;
                                     let en = st + (*len as usize);
-                                    base[st..en]
+                                    vm.heap.vectors[*base_idx as usize]
+                                        .as_str()
+                                        .unwrap_or("")[st..en]
                                         .chars()
                                         .nth(abs_idx)
                                         .map_or(Value::NIL, Value::from_char)

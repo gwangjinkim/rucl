@@ -10648,7 +10648,7 @@ impl Vm {
                 && !self.heap.vector_meta.contains_key(&idx)
             {
                 self.jit_vec_descs
-                    .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx as usize]));
+                    .push(rucl_jit::JitVecDesc::from_sv_in(items, idx as usize));
                 self.jit_vec_fps.push(-1);
             } else {
                 sync_jit_vec_descs(
@@ -10698,7 +10698,7 @@ impl JitHost for Vm {
                     let idx = self.jit_vec_descs.len();
                     self.jit_vec_fps.push(-1);
                     self.jit_vec_descs
-                        .push(rucl_jit::JitVecDesc::from_sv(&mut items[idx]));
+                        .push(rucl_jit::JitVecDesc::from_sv_in(items, idx));
                     ctx.set_vec_descs(&self.jit_vec_descs);
                     ctx.set_vec_fps(&self.jit_vec_fps);
                 } else if dirty.len() == 1
@@ -10708,7 +10708,7 @@ impl JitHost for Vm {
                     let idx = dirty.pop().unwrap() as usize;
                     if idx < items.len() {
                         self.jit_vec_fps[idx] = -1;
-                        self.jit_vec_descs[idx] = rucl_jit::JitVecDesc::from_sv(&mut items[idx]);
+                        self.jit_vec_descs[idx] = rucl_jit::JitVecDesc::from_sv_in(items, idx);
                     }
                 } else if self.jit_vec_descs.len() != items.len()
                     || self.jit_vec_fps.len() != items.len()
@@ -10738,7 +10738,7 @@ impl JitHost for Vm {
                             let pv = self.heap.alloc_vector_filled(b, Value::NIL);
                             if let Some((_, pidx)) = pv.as_vector() {
                                 let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
-                                let desc = rucl_jit::JitVecDesc::from_sv(&mut items[pidx as usize]);
+                                let desc = rucl_jit::JitVecDesc::from_sv_in(items, pidx as usize);
                                 if self.jit_vec_descs.len() == pidx as usize
                                     && self.jit_vec_fps.len() == pidx as usize
                                     && dirty.is_empty()

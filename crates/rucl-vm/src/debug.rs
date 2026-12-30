@@ -1446,10 +1446,16 @@ impl Vm {
                             Vec::new(),
                             format!("String length {} bytes / {} chars", s.len(), s.chars().count()),
                         ),
-                        SpecializedVector::StringSlice { base, start, len } => {
+                        SpecializedVector::StringSlice {
+                            base_idx,
+                            start,
+                            len,
+                        } => {
                             let st = *start as usize;
                             let en = st + (*len as usize);
-                            let s = &base[st..en];
+                            let s = &self.heap.vectors[*base_idx as usize]
+                                .as_str()
+                                .unwrap_or("")[st..en];
                             (
                                 "STRING",
                                 Vec::new(),

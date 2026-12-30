@@ -1891,6 +1891,32 @@ impl JitVecDesc {
     pub const KIND_ASCII_STR_RO: u32 = 6;
 
     #[inline]
+    pub fn from_sv_in(items: &mut [SpecializedVector], idx: usize) -> Self {
+        if let SpecializedVector::StringSlice {
+            base_idx,
+            start,
+            len,
+        } = items[idx]
+        {
+            if let Some(SpecializedVector::String(s)) = items.get(base_idx as usize) {
+                let st = start as usize;
+                let ln = len as usize;
+                if let Some(sub) = s.get(st..st + ln)
+                    && sub.is_ascii()
+                {
+                    return Self {
+                        ptr: sub.as_ptr().cast_mut(),
+                        len,
+                        kind: Self::KIND_ASCII_STR_RO,
+                    };
+                }
+            }
+            return Self::default();
+        }
+        Self::from_sv(&mut items[idx])
+    }
+
+    #[inline]
     pub fn from_sv(sv: &mut SpecializedVector) -> Self {
         match sv {
             SpecializedVector::General(vec) => Self {
@@ -1911,22 +1937,7 @@ impl JitVecDesc {
                     Self::default()
                 }
             }
-            SpecializedVector::StringSlice { base, start, len } => {
-                let st = *start as usize;
-                let ln = *len as usize;
-                let slice = &base[st..st + ln];
-                if slice.is_ascii() {
-                    // Shared CoW slices are strictly read-only in JIT; `emit_set_elem`
-                    // still requires KIND_ASCII_STR (2) so writes trigger CoW materialization.
-                    Self {
-                        ptr: slice.as_ptr().cast_mut(),
-                        len: *len,
-                        kind: Self::KIND_ASCII_STR_RO,
-                    }
-                } else {
-                    Self::default()
-                }
-            }
+            SpecializedVector::StringSlice { .. } => Self::default(),
             SpecializedVector::U8(vec) => Self {
                 ptr: vec.as_mut_ptr(),
                 len: vec.len().min(u32::MAX as usize) as u32,
@@ -1964,8 +1975,8 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
     }
     let start = descs.len();
     let has_meta = !meta_map.is_empty();
-    for (offset, sv) in items[start..].iter_mut().enumerate() {
-        let idx = (start + offset) as u32;
+    for i in start..items.len() {
+        let idx = i as u32;
         let meta = if has_meta { meta_map.get(&idx) } else { None };
         let fp_i32 = meta.map_or(-1, |m| {
             if m.displaced_to.is_some() {
@@ -1983,7 +1994,7 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
         descs.push(if ineligible {
             JitVecDesc::default()
         } else {
-            JitVecDesc::from_sv(sv)
+            JitVecDesc::from_sv_in(items, i)
         });
     }
     for idx in dirty.drain(..) {
@@ -2007,7 +2018,7 @@ pub fn sync_jit_vec_descs<S: std::hash::BuildHasher>(
         descs[i] = if ineligible {
             JitVecDesc::default()
         } else {
-            JitVecDesc::from_sv(&mut items[i])
+            JitVecDesc::from_sv_in(items, i)
         };
     }
 }
