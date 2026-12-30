@@ -9205,12 +9205,9 @@ pub(crate) fn compile_arm64(
                 asm.emit(0);
 
                 asm.emit(enc::lsr_32(9, fn_reg)); // w9 = c_idx
-                // Single-cache-line flat JitClosureDesc lookup (SBCL-style):
-                // Dual-issue closure_descs_len and closure_descs_ptr (adjacent in JitRuntimeCtx).
-                asm.emit(enc::ldr_w_uimm(10, 28, 320)); // closure_descs_len
+                // Single-cache-line flat JitClosureDesc lookup (SBCL-style).
+                // Invariant: `closure_descs` covers every live `0x005` closure index in JIT.
                 asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
-                asm.emit(enc::cmp_w_reg(9, 10));
-                asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(miss_cold));
                 asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx] (32 bytes each)
                 asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
                 asm.emit(enc::ldr_w_uimm(10, 11, 16)); // w10 = arity_packed

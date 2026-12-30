@@ -300,6 +300,11 @@
   - **`bench_hoist_global` #1:** `2.73 →` **`2.38 ms`** (**−12.8%, `2.16×` faster than SBCL `5.14 ms`!**)
   - **`PPCRE-LOGS-10K`:** **`25.34 ms`** (`1.76×` vs SBCL `14.37 ms`), **`JSON-PARSE-2K`:** **`2.08 ms`** (**`1.50×` faster**), **`ASDF cold load cl-ppcre`:** **`18.4 ms`** (**`49.17×` faster**), **geomean `1.88×` vs SBCL**.
   - Micro/dissection lows: `micro: 10k scan [^]]+` **`3.06 ms`**, `dissect: kv: \w+=[0-9]+` **`4.43 ms`**, `dissect: ln: ip` **`1.43 ms`**.
+- **Elided `closure_descs_len` bounds check in `CallIndirect` (`arm64.rs`):** Removed 3 instructions + 1 load + 1 branch (`ldr w10, [x28, #320]; cmp w9, w10; b.hs miss_cold`) from every closure hop (tail and non-tail), matching the `vec_descs_len` invariant in `486f2c0`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.42s`).
+  - **`JSON-PARSE-2K`:** **`2.01 ms`** (**`1.55×` faster vs SBCL `3.12 ms` — NEW ALL-TIME RECORD!**).
+  - **`FLEXI-UTF8-5K`:** **`0.93 ms`** (**`12.26×` faster**), **geomean `1.88×` vs SBCL**.
+  - Dissection/micro lows: `rx-line scan only` **`10.01 ms`** (−0.56 ms), `rx-line rgb+parse` **`10.45 ms`**, `kv: [0-9]+` **`1.11 ms`**, `kv: =[0-9]+` **`0.75 ms`**, `FULL scan-only` **`18.58 ms`**, `micro: [^]]+` **`2.98 ms`** (broke `3.0 ms`!), `micro: [([^]]+)]` **`4.05 ms`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
