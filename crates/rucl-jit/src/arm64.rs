@@ -2339,64 +2339,45 @@ impl Arm64Assembler {
 
         match pred {
             CharPredKind::Digit => {
+                // Branchless ASCII digit-char-p: Fixnum(n) if '0'..'9', else NIL.
                 self.emit(enc::subs_imm12(12, 11, 48)); // '0'
                 self.emit(enc::cmp_imm12(12, 9));
-                let br_nil = self.here();
-                self.emit(0);
-                let rd = self.dst_reg(dst_slot, 11);
-                self.emit(enc::lsl_imm(rd, 12, 3)); // Fixnum(n)
+                self.emit(enc::lsl_imm(12, 12, 3)); // Fixnum(n)
+                self.emit(enc::movz(13, Value::NIL.0 as u16, 0));
+                let rd = self.dst_reg(dst_slot, 12);
+                self.emit(enc::csel(rd, 12, 13, Cond::Ls));
                 self.finish_slot_write(dst_slot, rd);
-                let br_done = self.here();
-                self.emit(0);
-
-                let lbl_nil = self.here();
-                self.code[br_nil] = enc::b_cond_off(Cond::Hi, (lbl_nil - br_nil) as i32);
-                let rd_nil = self.dst_reg(dst_slot, 11);
-                self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
-                self.finish_slot_write(dst_slot, rd_nil);
-
-                let lbl_done = self.here();
-                self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
             }
-            CharPredKind::Alpha | CharPredKind::Alphanumeric => {
+            CharPredKind::Alpha => {
                 self.emit(enc::cmp_imm12(11, 127));
                 self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
-
-                let br_true_digit = if matches!(pred, CharPredKind::Alphanumeric) {
-                    self.emit(enc::subs_imm12(12, 11, 48));
-                    self.emit(enc::cmp_imm12(12, 9));
-                    let br = self.here();
-                    self.emit(0);
-                    Some(br)
-                } else {
-                    None
-                };
-
-                self.emit(enc::movz(14, 0x20, 0));
-                self.emit(enc::orr_reg(12, 11, 14));
-                self.emit(enc::subs_imm12(12, 12, 97));
-                self.emit(enc::cmp_imm12(12, 25));
-                let br_nil = self.here();
-                self.emit(0);
-
-                let lbl_true = self.here();
-                if let Some(br) = br_true_digit {
-                    self.code[br] = enc::b_cond_off(Cond::Ls, (lbl_true - br) as i32);
-                }
-                let rd = self.dst_reg(dst_slot, 11);
-                self.emit_mov_imm64(rd, Value::T.0);
-                self.finish_slot_write(dst_slot, rd);
-                let br_done = self.here();
-                self.emit(0);
-
-                let lbl_nil = self.here();
-                self.code[br_nil] = enc::b_cond_off(Cond::Hi, (lbl_nil - br_nil) as i32);
-                let rd_nil = self.dst_reg(dst_slot, 11);
-                self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
-                self.finish_slot_write(dst_slot, rd_nil);
-
-                let lbl_done = self.here();
-                self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+                // Branchless 128-bit bitmask for 'A'..'Z' | 'a'..'z' (lo=0, hi=0x07FF_FFFE_07FF_FFFE).
+                self.emit(enc::movz(13, 0xFFFE, 0));
+                self.emit(enc::movk(13, 0x07FF, 1));
+                self.emit(enc::movk(13, 0xFFFE, 2));
+                self.emit(enc::movk(13, 0x07FF, 3));
+                self.emit(enc::tst_imm_bit(11, 6));
+                self.emit(enc::csel(12, 13, 31, Cond::Ne)); // x31 = xzr when code < 64
+                self.emit(enc::lsrv(12, 12, 11));
+                self.emit(enc::tst_imm1(12));
+                self.emit_select_bool(dst_slot, Cond::Ne);
+            }
+            CharPredKind::Alphanumeric => {
+                self.emit(enc::cmp_imm12(11, 127));
+                self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+                // Branchless 128-bit bitmask:
+                // lo (0..63):  0x03FF_0000_0000_0000 ('0'..'9')
+                // hi (64..127): 0x07FF_FFFE_07FF_FFFE ('A'..'Z' | 'a'..'z')
+                self.emit(enc::movz(12, 0x03FF, 3));
+                self.emit(enc::movz(13, 0xFFFE, 0));
+                self.emit(enc::movk(13, 0x07FF, 1));
+                self.emit(enc::movk(13, 0xFFFE, 2));
+                self.emit(enc::movk(13, 0x07FF, 3));
+                self.emit(enc::tst_imm_bit(11, 6));
+                self.emit(enc::csel(12, 13, 12, Cond::Ne));
+                self.emit(enc::lsrv(12, 12, 11));
+                self.emit(enc::tst_imm1(12));
+                self.emit_select_bool(dst_slot, Cond::Ne);
             }
         }
     }
