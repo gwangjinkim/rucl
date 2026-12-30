@@ -452,6 +452,10 @@ pub struct BytecodeChunk {
     pub has_loop: bool,
     /// Set once Tier-2 JIT compilation has been attempted (success or fallback).
     pub jit_attempted: bool,
+    /// Number of runtime JIT deopts observed for this chunk.
+    pub jit_deopt_count: u8,
+    /// Set after repeated deopts to recompile with `declared_fixnum_params = 0`.
+    pub jit_conservative: bool,
     /// Optional native ARM64 JIT machine code compiled from this chunk.
     pub jit_code: Option<Arc<JitCode>>,
     /// Global callees `(sym, expected_fn_val)` depended on by `jit_code` (inlined or `CallExtern`).
@@ -9573,7 +9577,7 @@ impl Vm {
                     ) {
                         return Some(Err(sig));
                     }
-                    return self.call_jit_with_vm(
+                    let res = self.call_jit_with_vm(
                         &jit,
                         &prep_buf[..eff],
                         closure_idx,
@@ -9581,6 +9585,10 @@ impl Vm {
                         uses_floats,
                         has_loop,
                     );
+                    if res.is_none() {
+                        self.record_chunk_deopt(bc_idx);
+                    }
+                    return res;
                 }
                 let mut prep_buf = [Value::UNBOUND; 64];
                 if let Err(sig) = self.prepare_chunk_slots(
@@ -9591,7 +9599,7 @@ impl Vm {
                 ) {
                     return Some(Err(sig));
                 }
-                return self.call_jit_with_vm(
+                let res = self.call_jit_with_vm(
                     &jit,
                     &prep_buf[..eff],
                     closure_idx,
@@ -9599,8 +9607,12 @@ impl Vm {
                     uses_floats,
                     has_loop,
                 );
+                if res.is_none() {
+                    self.record_chunk_deopt(bc_idx);
+                }
+                return res;
             }
-            return self.call_jit_with_vm(
+            let res = self.call_jit_with_vm(
                 &jit,
                 args,
                 closure_idx,
@@ -9608,8 +9620,29 @@ impl Vm {
                 uses_floats,
                 has_loop,
             );
+            if res.is_none() {
+                self.record_chunk_deopt(bc_idx);
+            }
+            return res;
         }
         None
+    }
+
+    fn record_chunk_deopt(&mut self, bc_idx: u32) {
+        let should_heal = {
+            let chunk = &mut self.bytecode_chunks[bc_idx as usize];
+            chunk.jit_deopt_count = chunk.jit_deopt_count.saturating_add(1);
+            if !chunk.jit_conservative && chunk.jit_deopt_count >= 2 {
+                chunk.jit_conservative = true;
+                chunk.declared_fixnum_params = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_heal {
+            self.invalidate_jit_idx(bc_idx);
+        }
     }
 
     /// Reuse the caller's live `JitRuntimeCtx` when calling a compiled bytecode chunk
@@ -10823,20 +10856,22 @@ impl JitHost for Vm {
                     let hit = match m {
                         1 => item == elem,
                         0 => self.values_eql(item, elem),
-                        2 => match (item.as_char(), elem.as_char()) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => {
+                        2 => {
+                            if let (Some(a), Some(b)) = (item.as_char(), elem.as_char()) {
+                                a == b
+                            } else {
                                 ok_list = false;
                                 break;
                             }
-                        },
-                        _ => match (item.as_char(), elem.as_char()) {
-                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-                            _ => {
+                        }
+                        _ => {
+                            if let (Some(a), Some(b)) = (item.as_char(), elem.as_char()) {
+                                a.eq_ignore_ascii_case(&b)
+                            } else {
                                 ok_list = false;
                                 break;
                             }
-                        },
+                        }
                     };
                     if hit {
                         matched = true;
@@ -16404,7 +16439,7 @@ impl crate::Vm {
                     let ty_val = chunk.consts.get(idx as usize).copied();
                     let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
                     let inline_op = ty_val
-                        .and_then(|v| v.as_symbol_raw())
+                        .and_then(rucl_core::Value::as_symbol_raw)
                         .and_then(|s| {
                             let sym = SymbolId(s);
                             match self.heap.symbols.name(sym) {

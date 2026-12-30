@@ -210,6 +210,14 @@
   - `TYPEP_CONST` misses: `20,122 → 14,532` (all 6 CLOS classes gone!).
   - `create-scanner x100` (5 runs): **`121.9–128.3 ms`** (avg **`124.5 ms`**, **`1.219 ms/pair` run 0 — all-time record!**).
   - Cold ASDF `cl-ppcre`: **`18.5 ms`** (`48.44×` faster — all-time low in ms!), `PPCRE-LOGS-10K`: **`26.22 ms`**, `FLEXI-UTF8-5K`: **`0.94 ms`** (`12.16×`), `ALEXANDRIA-CSV-5K`: **`2.44 ms`** (`1.24×`), `JSON-PARSE-2K`: **`2.23 ms`** (`1.42×`), **geomean `1.84×` vs SBCL**.
+- **Compound CLOS `(OR ...)` `TYPEP_CONST` → chained `InstanceOfP` (`94c48d4`, `lib.rs`, `bytecode.rs`):** Printed compound `TYPEP_CONST` specs in `HostCallProfile` and discovered all 13,161 `raw(...)` misses were `(OR REPETITION REGISTER LOOKAHEAD LOOKBEHIND STANDALONE)`, `(OR CHAR-CLASS EVERYTHING)`, etc. Lowered them directly to chained `Dup` + `InstanceOfP` + `JumpIfTruthy` checks.
+  - `TYPEP_CONST`: **`20,122 calls (3.634 ms) → 1,371 calls (0.105 ms)` (−97.1% time / −93.2% calls!)**.
+  - **`PPCRE-LOGS-10K`:** **`25.86 ms`** vs SBCL `14.53 ms` (**`1.78×` slower — NEW ALL-TIME RECORD!**).
+  - `create-scanner x100` (5 runs): **`119.9–126.8 ms`** (**`1.199 ms/pair` run 0**).
+- **Zero-sync `FIND-CLASS` + `MEMBER` (`1033b6c`, `bytecode.rs`):** Added zero-sync fast paths for `FIND-CLASS` (`9,608` calls) and `MEMBER` (`12,708` calls, 2-arg default `EQL` and 4-arg `:test` `EQ`/`EQL`/`CHAR=`/`CHAR-EQUAL`).
+  - `create-scanner x100` (5 runs): `119.9–126.8 ms` → **`116.6–122.7 ms`** (**`1.166 ms/pair` run 0 — `2.06×` faster run 0 / `4.32×` faster run 4** vs `239.6–529.1 ms` at start!).
+  - `PPCRE-LOGS-10K`: `26.11 ms` (`1.81×`), `FLEXI-UTF8-5K`: `0.95 ms` (`12.06×`), `ALEXANDRIA-CSV-5K`: `2.59 ms` (`1.17×`), `JSON-PARSE-2K`: `2.24 ms` (`1.40×`), geomean `1.82×` vs SBCL.
+- **Self-healing deopt recompilation (`bytecode.rs`):** Added `jit_deopt_count: u8` and `jit_conservative: bool` to `BytecodeChunk`; after 2 deopts, automatically clears `declared_fixnum_params = 0` and invalidates/recompiles conservatively so no chunk can remain stuck in a native→deopt→VM loop.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
