@@ -373,6 +373,21 @@ mod enc {
     }
 
     #[inline]
+    pub fn bic_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+        0x8a20_0000 | (u32::from(rm) << 16) | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn rbit(rd: u8, rn: u8) -> u32 {
+        0xdac0_0000 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
+    pub fn clz(rd: u8, rn: u8) -> u32 {
+        0xdac0_1000 | (u32::from(rn) << 5) | u32::from(rd)
+    }
+
+    #[inline]
     pub fn add_reg(rd: u8, rn: u8, rm: u8) -> u32 {
         0x8b00_0000 | (u32::from(rm) << 16) | (u32::from(rn) << 5) | u32::from(rd)
     }
@@ -2493,21 +2508,51 @@ impl Arm64Assembler {
         self.emit(0);
         self.code[br_short_back] = enc::b_off((lbl_short_loop as i32) - (br_short_back as i32));
 
-        // Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6) fast path
+        // Heap KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6) fast path (8-byte SWAR scan + byte tail).
         let chk_heap = self.here();
         self.code[br_not_short] = enc::b_cond_off(Cond::Ne, (chk_heap - br_not_short) as i32);
         self.emit_load_vec_desc(rb, fallback_target);
-        self.emit(enc::cmp_w_imm12(12, 2)); // KIND_ASCII_STR
-        let br_pos_str_ok = self.here();
-        self.emit(0);
-        self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
+        self.emit(enc::and_w_imm_not4(15, 12));
+        self.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR (2) or KIND_ASCII_STR_RO (6)
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-        let lbl_pos_str_ok = self.here();
-        self.code[br_pos_str_ok] =
-            enc::b_cond_off(Cond::Eq, (lbl_pos_str_ok - br_pos_str_ok) as i32);
-        self.emit(enc::movz(12, 0, 0));
+        self.emit(enc::movz(12, 0, 0)); // i = 0
 
+        // Broadcast target byte in x9 -> x10 = 0x0101_0101_0101_0101 * byte.
+        self.emit_mov_imm64(15, 0x0101_0101_0101_0101);
+        self.emit(enc::mul_reg(10, 9, 15));
+        self.emit_mov_imm64(16, 0x8080_8080_8080_8080);
+
+        let lbl_swar_loop = self.here();
+        self.emit(enc::add_x_imm12(17, 12, 8));
+        self.emit(enc::cmp_reg(17, 11)); // i + 8 > len?
+        let br_swar_done = self.here();
+        self.emit(0);
+        self.emit(enc::ldr_x_reg(14, 13, 12)); // 8 bytes
+        self.emit(enc::eor_reg(14, 14, 10)); // matching bytes -> 0x00
+        self.emit(enc::sub_reg(17, 14, 15)); // x17 = x - 0x0101..
+        self.emit(enc::bic_reg(17, 17, 14)); // x17 = (x - 0x0101..) & ~x
+        self.emit(enc::and_reg(17, 17, 16)); // x17 = & 0x8080..
+        self.emit(enc::cmp_imm12(17, 0));
+        let br_swar_hit = self.here();
+        self.emit(0);
+        self.emit(enc::add_x_imm12(12, 12, 8));
+        let br_swar_back = self.here();
+        self.emit(0);
+        self.code[br_swar_back] = enc::b_off((lbl_swar_loop as i32) - (br_swar_back as i32));
+
+        // SWAR hit: first matching byte index = i + (ctz(x17) >> 3).
+        let lbl_swar_hit = self.here();
+        self.code[br_swar_hit] = enc::b_cond_off(Cond::Ne, (lbl_swar_hit - br_swar_hit) as i32);
+        self.emit(enc::rbit(17, 17));
+        self.emit(enc::clz(17, 17));
+        self.emit(enc::lsr_imm(17, 17, 3));
+        self.emit(enc::add_reg(12, 12, 17));
+        let br_swar_found = self.here();
+        self.emit(0);
+
+        // Byte tail loop for remaining < 8 bytes.
         let lbl_heap_loop = self.here();
+        self.code[br_swar_done] = enc::b_cond_off(Cond::Hi, (lbl_heap_loop - br_swar_done) as i32);
         self.emit(enc::cmp_reg(12, 11));
         let br_heap_nf = self.here();
         self.emit(0);
@@ -2524,6 +2569,7 @@ impl Arm64Assembler {
         let lbl_found = self.here();
         self.code[br_short_found] = enc::b_cond_off(Cond::Eq, (lbl_found - br_short_found) as i32);
         self.code[br_heap_found] = enc::b_cond_off(Cond::Eq, (lbl_found - br_heap_found) as i32);
+        self.code[br_swar_found] = enc::b_off((lbl_found as i32) - (br_swar_found as i32));
         let rd_found = self.dst_reg(dst_slot, 11);
         self.emit(enc::lsl_imm(rd_found, 12, 3));
         self.finish_slot_write(dst_slot, rd_found);
@@ -8671,14 +8717,86 @@ pub(crate) fn compile_arm64(
                         let chk_heap = asm.here();
                         asm.code[br_chk_heap] =
                             enc::b_cond_off(Cond::Ne, (chk_heap - br_chk_heap) as i32);
-                        asm.emit(enc::cmp_reg(ra, rb));
-                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        // Both must be heap vector subtype=1 (0x0104).
                         asm.emit(enc::and_imm_0xfff(15, ra));
                         asm.emit(enc::cmp_imm12(15, 0x104));
                         asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        asm.emit(enc::cmp_reg(ra, rb));
+                        let br_heap_eq_ptr = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::and_imm_0xfff(15, rb));
+                        asm.emit(enc::cmp_imm12(15, 0x104));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+
+                        // Load JitVecDesc for ra -> (x13 = ptr1, w11 = len1, w12 = kind1)
+                        asm.emit(enc::ldr_uimm(16, 28, 88)); // vec_descs_ptr
+                        asm.emit(enc::lsr_32(14, ra));
+                        asm.emit(enc::add_lsl(14, 16, 14, 4));
+                        asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len1, kind1
+                        asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr1
+                        asm.emit(enc::and_w_imm_not4(12, 12));
+                        asm.emit(enc::cmp_w_imm12(12, 2)); // ASCII or ASCII_RO
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+
+                        // Load JitVecDesc for rb -> (x15 = ptr2, w14 = len2, w12 = kind2)
+                        asm.emit(enc::lsr_32(14, rb));
+                        asm.emit(enc::add_lsl(14, 16, 14, 4));
+                        asm.emit(enc::ldp_w_base(17, 12, 14, 8)); // len2, kind2
+                        asm.emit(enc::ldr_uimm(15, 14, 0)); // ptr2
+                        asm.emit(enc::and_w_imm_not4(12, 12));
+                        asm.emit(enc::cmp_w_imm12(12, 2)); // ASCII or ASCII_RO
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+
+                        // Different lengths => immediately unequal (NZCV = Ne).
+                        asm.emit(enc::cmp_w_reg(11, 17));
+                        let br_done_neq = asm.here();
+                        asm.emit(0);
+
+                        // Same length: 8-byte word compare loop + byte tail.
+                        asm.emit(enc::movz(12, 0, 0)); // i = 0
+                        let lbl_wloop = asm.here();
+                        asm.emit(enc::add_x_imm12(17, 12, 8));
+                        asm.emit(enc::cmp_reg(17, 11));
+                        let br_wloop_done = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::ldr_x_reg(14, 13, 12));
+                        asm.emit(enc::ldr_x_reg(16, 15, 12));
+                        asm.emit(enc::cmp_reg(14, 16));
+                        let br_word_ne = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::add_x_imm12(12, 12, 8));
+                        let br_wback = asm.here();
+                        asm.emit(0);
+                        asm.code[br_wback] = enc::b_off((lbl_wloop as i32) - (br_wback as i32));
+
+                        let lbl_bloop = asm.here();
+                        asm.code[br_wloop_done] =
+                            enc::b_cond_off(Cond::Hi, (lbl_bloop - br_wloop_done) as i32);
+                        asm.emit(enc::cmp_reg(12, 11));
+                        let br_all_eq = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::ldrb_reg(14, 13, 12));
+                        asm.emit(enc::ldrb_reg(16, 15, 12));
+                        asm.emit(enc::cmp_w_reg(14, 16));
+                        let br_byte_ne = asm.here();
+                        asm.emit(0);
+                        asm.emit(enc::add_x_imm12(12, 12, 1));
+                        let br_bback = asm.here();
+                        asm.emit(0);
+                        asm.code[br_bback] = enc::b_off((lbl_bloop as i32) - (br_bback as i32));
 
                         let done = asm.here();
                         asm.code[br_done_short] = enc::b_off((done - br_done_short) as i32);
+                        asm.code[br_heap_eq_ptr] =
+                            enc::b_cond_off(Cond::Eq, (done - br_heap_eq_ptr) as i32);
+                        asm.code[br_done_neq] =
+                            enc::b_cond_off(Cond::Ne, (done - br_done_neq) as i32);
+                        asm.code[br_word_ne] =
+                            enc::b_cond_off(Cond::Ne, (done - br_word_ne) as i32);
+                        asm.code[br_all_eq] =
+                            enc::b_cond_off(Cond::Hs, (done - br_all_eq) as i32);
+                        asm.code[br_byte_ne] =
+                            enc::b_cond_off(Cond::Ne, (done - br_byte_ne) as i32);
                     },
                 );
             }
