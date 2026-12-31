@@ -7715,7 +7715,7 @@ impl Vm {
                 };
                 if let Some(v) = val_opt
                     && v != Value::UNBOUND
-                    && !self.check_typep(v, ty)?
+                    && !self.check_declared_type(v, ty)?
                 {
                     env.vars.truncate(saved_vars_len);
                     env.local_specials.truncate(saved_specials_len);
@@ -15992,6 +15992,20 @@ impl Vm {
         Ok(())
     }
 
+    fn check_declared_type(
+        &mut self,
+        val: Value,
+        raw_spec: Value,
+    ) -> Result<bool, ControlSignal> {
+        if let Some(cid) = raw_spec.as_cons()
+            && let Some(hr) = self.heap.conses.car(cid).as_symbol_raw()
+            && self.heap.symbols.name(SymbolId(hr)) == "FUNCTION"
+        {
+            return Ok(val.as_function().is_some());
+        }
+        self.check_typep(val, raw_spec)
+    }
+
     pub(crate) fn check_typep(
         &mut self,
         val: Value,
@@ -16260,11 +16274,7 @@ impl Vm {
                 };
                 Ok(lo.is_none_or(|l| n >= l) && hi.is_none_or(|h| n <= h))
             }
-            "RATIONAL" => Ok(self.heap.is_rational(val)
-                && self
-                    .heap
-                    .get_real_f64(val)
-                    .is_some_and(|f| self.check_f64_bounds(f, args))),
+            "RATIONAL" => Ok(self.heap.is_rational(val) && self.check_real_bounds(val, args)),
             "REAL" => Ok(
                 (self.heap.is_rational(val) || self.heap.get_f64(val).is_some())
                     && self.check_real_bounds(val, args),
@@ -16308,7 +16318,11 @@ impl Vm {
                 if let Some(&len_v) = args.first()
                     && !self.is_wildcard_type(len_v)
                 {
-                    return Ok(self.heap.get_int(len_v) == Some(s.chars().count() as i128));
+                    let total_len = self
+                        .heap
+                        .vector_total_size(val)
+                        .unwrap_or_else(|| s.chars().count());
+                    return Ok(self.heap.get_int(len_v) == Some(total_len as i128));
                 }
                 Ok(true)
             }

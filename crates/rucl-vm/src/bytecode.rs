@@ -9466,6 +9466,9 @@ impl Vm {
                     self.prepare_jit_ctx(closure_idx, min_spare, min_float_spare);
                 let batch_res = jit.call_2arg_batch(pairs, &mut ctx, self);
                 self.finish_jit_ctx(&mut ctx, dyn_mark);
+                if !self.env_cell_bridges.is_empty() {
+                    self.sync_cells_to_bridges();
+                }
                 return match batch_res {
                     Ok(()) => {
                         self.multiple_values.clear();
@@ -16435,10 +16438,6 @@ impl crate::Vm {
                     merge_callees(&mut callees, &[(sym, fn_val)]);
                     if argc == 1 && self.heap.symbols.name(sym) == "CHARACTERP" {
                         out_ops.push(JitOp::Characterp);
-                        continue;
-                    }
-                    if argc == 1 && self.heap.symbols.name(sym) == "STRINGP" {
-                        out_ops.push(JitOp::Stringp);
                         continue;
                     }
                     out_ops.push(JitOp::HostCall {
