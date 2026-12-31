@@ -7072,6 +7072,17 @@ impl Vm {
                                 self.compile_expr(arg, chunk, scope, macro_env)?;
                             }
                             chunk.emit(Op::CallSelf(argc));
+                        } else if items.len() >= 3
+                            && self.try_compile_apply_direct(
+                                sym,
+                                &items,
+                                base_depth,
+                                chunk,
+                                scope,
+                                macro_env,
+                            )?
+                        {
+                            // Emitted directly as `Op::CallIndirect(total_argc)`.
                         } else if let Some(inline_fn) = scope.resolve_parent_inline_fn(sym) {
                             let min_a = inline_fn.params.required.len();
                             let max_a = min_a + inline_fn.params.optional.len();
@@ -7937,6 +7948,77 @@ impl Vm {
         let let_form = self.heap.list(&let_parts);
         let block_form = self.heap.list(&[block_sym, Value::NIL, let_form]);
         self.compile_expr(block_form, chunk, scope, macro_env)
+    }
+
+    #[inline(never)]
+    fn try_compile_apply_direct(
+        &mut self,
+        sym: SymbolId,
+        items: &[Value],
+        base_depth: u16,
+        chunk: &mut BytecodeChunk,
+        scope: &mut CompilerScope,
+        macro_env: &mut LexicalEnv,
+    ) -> Result<bool, ControlSignal> {
+        if self.heap.symbols.get(sym).package != self.heap.symbols.cl_pkg
+            || self.heap.symbols.name(sym) != "APPLY"
+            || scope.resolve_local_fn(sym).is_some()
+            || scope.has_outer_local_fn(sym)
+        {
+            return Ok(false);
+        }
+        let last = items[items.len() - 1];
+        let (tail_vals, is_quoted) = if last == Value::NIL {
+            (Vec::new(), false)
+        } else if let Ok(l_parts) = self.heap.list_to_vec(last)
+            && !l_parts.is_empty()
+            && let Some(lh_raw) = l_parts[0].as_symbol_raw()
+        {
+            let lh_sym = SymbolId(lh_raw);
+            if self.heap.symbols.get(lh_sym).package == self.heap.symbols.cl_pkg
+                && self.heap.symbols.name(lh_sym) == "LIST"
+                && scope.resolve_local_fn(lh_sym).is_none()
+                && !scope.has_outer_local_fn(lh_sym)
+            {
+                (l_parts[1..].to_vec(), false)
+            } else if self.heap.symbols.get(lh_sym).package == self.heap.symbols.cl_pkg
+                && self.heap.symbols.name(lh_sym) == "QUOTE"
+                && l_parts.len() == 2
+            {
+                if l_parts[1] == Value::NIL {
+                    (Vec::new(), true)
+                } else if let Ok(q_items) = self.heap.list_to_vec(l_parts[1]) {
+                    (q_items, true)
+                } else {
+                    return Ok(false);
+                }
+            } else {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        };
+        if (items.len() - 3) + tail_vals.len() > 32 {
+            return Ok(false);
+        }
+        self.compile_expr(items[1], chunk, scope, macro_env)?;
+        for &arg in &items[2..items.len() - 1] {
+            self.compile_expr(arg, chunk, scope, macro_env)?;
+        }
+        if is_quoted {
+            for qv in tail_vals {
+                let idx = chunk.add_const(qv);
+                chunk.emit(Op::Const(idx));
+                scope.stack_depth += 1;
+            }
+        } else {
+            for sv in tail_vals {
+                self.compile_expr(sv, chunk, scope, macro_env)?;
+            }
+        }
+        let total_argc = (scope.stack_depth - base_depth - 1) as u8;
+        chunk.emit(Op::CallIndirect(total_argc));
+        Ok(true)
     }
 
     fn is_direct_callable_cl_op(op: CompileOp) -> bool {

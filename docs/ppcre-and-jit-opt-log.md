@@ -412,6 +412,12 @@
   - `bench_more_fns.lisp`: **`1. 10k find (list 75)`** `3.44 →` **`1.51 ms` (`2.28×` faster, −56.1%!)**.
   - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` **`23.95 ms`** (`1.66×` slower vs `14.45 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.52×` faster), `ALEXANDRIA-CSV-5K` **`2.56 ms`** (`1.21×` faster), `JSON-PARSE-2K` **`1.90 ms`** (`1.68×` faster), **geomean `1.94×` vs SBCL 2.7.0**.
   - *(Skipped inlining `VECTOR-PUSH-EXTEND` because `jit_vec_fps` is a read-only snapshot mirror of `vector_meta.fill_pointer` and isn't flushed back on JIT exit.)*
+- **Compile-time `(apply fn ... (list ...))` / `(quote (...))` / `nil` → `Op::CallIndirect(n)` (`bytecode.rs`):**
+  - Added `#[inline(never)] fn try_compile_apply_direct` (guarded against `FLET`/`LABELS` shadowing of both `APPLY` and `LIST`, total argc `<= 32`), eliminating temporary cons-list allocation and `CALL_BUILTIN` `APPLY`.
+  - *(Also measured `CAR` vs SBCL 2.7.0: RUCL is already **`2.75×–2.94×` faster** — `old-gen` **`0.93 ms`** vs `2.73 ms`, `nursery` **`0.79 ms`** vs `2.17 ms`.)*
+  - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.41s`), Paul Dietz `data-and-control-flow` **`76/76` (`1,428/1,428`, `100.0%`)**.
+  - `bench_more_fns.lisp`: **`15. 100k apply 2-arg`** `5.63 →` **`0.28 ms` (`20.1×` faster, −95.0% — right next to SBCL 2.7.0 `0.20 ms`!)**.
+  - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` `24.51 ms` (`1.70×` slower vs `14.45 ms`), `FLEXI-UTF8-5K` **`0.94 ms`** (`11.70×` faster), `ALEXANDRIA-CSV-5K` **`2.54 ms`** (`1.22×` faster), `JSON-PARSE-2K` **`1.88 ms`** (`1.71×` faster), **geomean `1.95×` vs SBCL 2.7.0**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
