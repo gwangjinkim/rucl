@@ -278,6 +278,14 @@ enum ColdStub {
         branch_after: Option<(Cond, u32)>,
         return_pc: u32,
     },
+    ScharEqUpval {
+        seq_slot: u16,
+        idx_slot: u16,
+        up_idx: u16,
+        dst_slot: u16,
+        branch_after: Option<(Cond, u32)>,
+        return_pc: u32,
+    },
     ScharPred {
         seq_slot: u16,
         idx_slot: u16,
@@ -4981,6 +4989,68 @@ impl Arm64Assembler {
                     self.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
                 } else {
                     self.emit_select_bool(dst_slot, Cond::Eq);
+                }
+                self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
+            }
+            ColdStub::ScharEqUpval {
+                seq_slot,
+                idx_slot,
+                up_idx,
+                dst_slot,
+                branch_after,
+                return_pc,
+            } => {
+                self.emit_host_call_raw(
+                    host_op::FALLBACK_SCHAR,
+                    0,
+                    Some(FallbackArg::Slot(seq_slot)),
+                    Some(FallbackArg::Slot(idx_slot)),
+                    None,
+                );
+                self.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                if up_idx < 1024 {
+                    self.emit(enc::ldr_uimm(15, 13, up_idx * 8));
+                } else {
+                    self.emit(enc::movz(10, up_idx, 0));
+                    self.emit(enc::ldr_x_reg_lsl3(15, 13, 10));
+                }
+                self.store_slot(dst_slot, 0);
+                self.store_slot(dst_slot + 1, 15);
+                self.emit(enc::and_imm_0xff(14, 15));
+                self.emit(enc::cmp_imm12(14, 0x03));
+                let br_not_char = self.here();
+                self.emit(0);
+                self.emit(enc::and_imm_0xff(14, 0));
+                self.emit(enc::cmp_imm12(14, 0x03));
+                let br_not_char2 = self.here();
+                self.emit(0);
+                self.emit(enc::cmp_reg(0, 15));
+                if let Some((br_cond, br_target)) = branch_after {
+                    self.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                } else {
+                    self.emit_select_bool(dst_slot, Cond::Eq);
+                }
+                self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
+                let lbl_fb = self.here();
+                self.code[br_not_char] = enc::b_cond_off(Cond::Ne, (lbl_fb - br_not_char) as i32);
+                self.code[br_not_char2] = enc::b_cond_off(Cond::Ne, (lbl_fb - br_not_char2) as i32);
+                self.emit_host_call_raw(
+                    host_op::FALLBACK_CHAR_EQ2,
+                    0,
+                    Some(FallbackArg::Slot(dst_slot)),
+                    Some(FallbackArg::Slot(dst_slot + 1)),
+                    None,
+                );
+                if let Some((br_cond, br_target)) = branch_after {
+                    self.emit(enc::cmp_imm12(0, Value::NIL.0 as u16));
+                    let c = if matches!(br_cond, Cond::Eq) {
+                        Cond::Ne
+                    } else {
+                        Cond::Eq
+                    };
+                    self.emit_branch(BranchKind::Cond(c), BranchTarget::Op(br_target));
+                } else {
+                    self.store_slot(dst_slot, 0);
                 }
                 self.emit_branch(BranchKind::UncondB, BranchTarget::Op(return_pc));
             }
@@ -10653,6 +10723,83 @@ pub(crate) fn compile_arm64(
                     if let Some(br_d) = br_done {
                         let done = asm.here();
                         asm.code[br_d] = enc::b_off((done - br_d) as i32);
+                    }
+                    skip_remaining = 2 + br_skip;
+                } else if pc + 2 < program.ops.len()
+                    && !branch_targets[pc + 1]
+                    && !branch_targets[pc + 2]
+                    && matches!(program.ops[pc + 2], JitOp::CharEq2)
+                    && let JitOp::GetFlatUpval(up_idx) = program.ops[pc + 1]
+                {
+                    let branch_info =
+                        peek_fused_bool_branch(program, &branch_targets, pc + 2, Cond::Eq);
+                    let (branch_after, br_skip) = match branch_info {
+                        Some((_is_truthy, br_cond, br_target, skip)) => {
+                            (Some((br_cond, br_target)), skip)
+                        }
+                        None => (None, 0),
+                    };
+                    let ret_pc = (pc + 3 + br_skip) as u32;
+                    let seq_slot = d - 2;
+                    let idx_slot = d - 1;
+                    let dst_slot = d - 2;
+                    let ra = asm.load_slot(seq_slot, 9);
+                    let rb = asm.load_slot(idx_slot, 10);
+                    let fb_id = asm.push_cold(ColdStub::ScharEqUpval {
+                        seq_slot,
+                        idx_slot,
+                        up_idx,
+                        dst_slot,
+                        branch_after,
+                        return_pc: ret_pc,
+                    });
+                    let fallback_target = BranchTarget::Cold(fb_id);
+                    let idx_known_fixnum = Arm64Assembler::is_known(fixnum_mask, idx_slot);
+                    // Load captured char upval into x15 and verify it is a Latin-1/ASCII char (<= 0xFF).
+                    asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                    if up_idx < 1024 {
+                        asm.emit(enc::ldr_uimm(15, 13, up_idx * 8));
+                    } else {
+                        asm.emit(enc::movz(11, up_idx, 0));
+                        asm.emit(enc::ldr_x_reg_lsl3(15, 13, 11));
+                    }
+                    asm.emit(enc::and_imm_0xff(14, 15));
+                    asm.emit(enc::cmp_imm12(14, 0x03));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::lsr_imm(14, 15, 16));
+                    asm.emit(enc::cmp_imm12(14, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::lsr_imm(15, 15, 8)); // w15 = target char byte
+                    // Heap ASCII string fast path FIRST.
+                    asm.emit(enc::and_imm_0xf(14, ra));
+                    asm.emit(enc::cmp_imm12(14, 4)); // TAG_VECTOR
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::lsr_32(11, ra));
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // ctx.vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    if !idx_known_fixnum {
+                        asm.emit(enc::tst_imm7(rb));
+                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    }
+                    asm.emit(enc::asr_imm(10, rb, 3));
+                    asm.emit(enc::cmp_reg(10, 11));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+                    asm.emit(enc::and_w_imm_not4(14, 12));
+                    asm.emit(enc::cmp_w_imm12(14, 2));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::ldrb_reg(14, 13, 10));
+                    asm.emit(enc::cmp_w_reg(14, 15));
+                    if let Some((br_cond, br_target)) = branch_after {
+                        asm.clear_mv_if_needed();
+                        asm.emit_branch(
+                            BranchKind::Cond(br_cond),
+                            BranchTarget::Op(br_target),
+                        );
+                    } else {
+                        asm.emit_select_bool(dst_slot, Cond::Eq);
+                        asm.clear_mv_if_needed();
                     }
                     skip_remaining = 2 + br_skip;
                 } else if pc + 1 < program.ops.len()
