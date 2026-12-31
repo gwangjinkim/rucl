@@ -31038,8 +31038,10 @@ impl Vm {
                     }
                 })
             };
-            let has_custom_init =
-                is_std_obj && (gf_has_custom_for_class(ii_fn) || gf_has_custom_for_class(si_fn));
+            let has_custom_init = is_std_obj
+                && (!meta.default_initargs.is_empty()
+                    || gf_has_custom_for_class(ii_fn)
+                    || gf_has_custom_for_class(si_fn));
             if has_custom_init {
                 let inst = vm
                     .heap

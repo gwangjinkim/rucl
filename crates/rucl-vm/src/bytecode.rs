@@ -10690,18 +10690,26 @@ impl Vm {
         for entry in self.jit_str_slice_log.drain(..) {
             let parent_i = entry.parent_idx as usize;
             let slice_i = entry.slice_idx as usize;
-            if let Some(&rucl_core::SpecializedVector::StringSlice {
-                base_idx,
-                start: p_start,
-                ..
-            }) = items.get(parent_i)
-                && slice_i < items.len()
-            {
-                items[slice_i] = rucl_core::SpecializedVector::StringSlice {
+            match items.get(parent_i) {
+                Some(&rucl_core::SpecializedVector::StringSlice {
                     base_idx,
-                    start: p_start + entry.start,
-                    len: entry.len,
-                };
+                    start: p_start,
+                    ..
+                }) if slice_i < items.len() => {
+                    items[slice_i] = rucl_core::SpecializedVector::StringSlice {
+                        base_idx,
+                        start: p_start + entry.start,
+                        len: entry.len,
+                    };
+                }
+                Some(rucl_core::SpecializedVector::String(_)) if slice_i < items.len() => {
+                    items[slice_i] = rucl_core::SpecializedVector::StringSlice {
+                        base_idx: parent_i as u32,
+                        start: entry.start,
+                        len: entry.len,
+                    };
+                }
+                _ => {}
             }
         }
         ctx.str_slice_log_len = 0;

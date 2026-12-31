@@ -2785,12 +2785,15 @@ impl JitCode {
         if args.len() < usize::from(self.min_arity) || args.len() > usize::from(self.max_arity) {
             return JitHostCallResult::Deopt;
         }
+        let saved_host_ptr = ctx.host_ptr;
+        let saved_host_fn = ctx.host_fn;
         let host_fat_ptr: *mut &mut dyn JitHost = &raw mut host;
         ctx.host_ptr = host_fat_ptr.cast::<c_void>();
         ctx.host_fn = jit_host_trampoline as *const () as usize;
         ctx.host_status = 0;
         let res = self.call_raw(args, ctx);
-        ctx.host_ptr = std::ptr::null_mut();
+        ctx.host_ptr = saved_host_ptr;
+        ctx.host_fn = saved_host_fn;
         if ctx.host_status != 0 {
             JitHostCallResult::HostError
         } else if let Some(val) = res {

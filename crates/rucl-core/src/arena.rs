@@ -1314,7 +1314,7 @@ impl Heap {
             Tag::Vector => {
                 let (sub, idx) = val.as_vector()?;
                 if sub == 1 {
-                    if let Some(s) = self.vectors[idx as usize].as_str() {
+                    if let Some(s) = self.vectors.str_at(idx as usize) {
                         return Some(s.to_owned());
                     }
                 }
