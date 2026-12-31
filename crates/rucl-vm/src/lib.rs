@@ -27669,6 +27669,9 @@ impl Vm {
                             tail,
                         ));
                     }
+                    if matches!(args[0].as_function(), Some((0..=2, _))) {
+                        return vm.call_function_fast(args[0], &stack_buf[..len]);
+                    }
                     let mut env = LexicalEnv::new();
                     return vm.apply_function(args[0], &stack_buf[..len], &mut env);
                 }
@@ -27679,6 +27682,9 @@ impl Vm {
                 .list_to_vec(tail)
                 .map_err(|m| vm.make_error("TYPE-ERROR", &m, tail))?;
             call_args.extend(tail_items);
+            if matches!(args[0].as_function(), Some((0..=2, _))) {
+                return vm.call_function_fast(args[0], &call_args);
+            }
             let mut env = LexicalEnv::new();
             vm.apply_function(args[0], &call_args, &mut env)
         });

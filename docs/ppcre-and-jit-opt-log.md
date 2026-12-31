@@ -315,6 +315,10 @@
   - **`ASDF cold load cl-ppcre`:** **`18.0 ms`** (**`51.23×` faster vs SBCL `923.8 ms` — NEW ALL-TIME RECORD!**).
   - **`ASDF cold load alexandria`:** **`9.3 ms`** (**`47.70×` faster**), **`trivial-gray-streams`:** **`6.8 ms`** (**`19.64×` faster**).
   - `JSON-PARSE-2K`: `2.07 ms` (`1.43×`), `FLEXI-UTF8-5K`: `0.96 ms` (`11.33×`), `ALEXANDRIA-CSV-5K`: `2.54 ms` (`1.20×`).
+  - Fresh Quicklisp restore confirmation (`477aa72`): **`JSON-PARSE-2K` `2.08 ms` (`1.57×` faster — NEW ALL-TIME RECORD!)**, **`geomean 1.91×` vs SBCL (NEW ALL-TIME RECORD — BROKE `1.90×`!)**, `PPCRE-LOGS-10K` `25.40 ms` (`1.75×`).
+- **`APPLY` fast path for closures/builtins/bytecode (`lib.rs`):** Dispatched `Some((0..=2, _))` directly through `call_function_fast` instead of `LexicalEnv::new()` + `apply_function` (leaving `(3, gf)` / `(4, native_closure)` on `apply_function` to preserve `CALL-NEXT-METHOD` semantics).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.67s`).
+  - **`create-scanner x100`:** `144.00 →` **`136.22 ms` (`1.362 ms/pair`, −7.78 ms / −5.4%!)**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
