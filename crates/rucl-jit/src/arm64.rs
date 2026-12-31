@@ -8620,6 +8620,9 @@ pub(crate) fn compile_arm64(
             JitOp::CharEq2 => {
                 let ra = asm.load_slot(d - 2, 9);
                 let rb = asm.load_slot(d - 1, 10);
+                let rhs_is_const_char = pc > 0
+                    && !branch_targets[pc]
+                    && matches!(program.ops[pc - 1], JitOp::Const(v) if (v.0 & 0xff) == 0x03);
                 skip_remaining = emit_bin_eq_with_fallback(
                     &mut asm,
                     program,
@@ -8631,9 +8634,11 @@ pub(crate) fn compile_arm64(
                         asm.emit(enc::and_imm_0xff(15, ra));
                         asm.emit(enc::cmp_imm12(15, 0x03));
                         asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
-                        asm.emit(enc::and_imm_0xff(15, rb));
-                        asm.emit(enc::cmp_imm12(15, 0x03));
-                        asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        if !rhs_is_const_char {
+                            asm.emit(enc::and_imm_0xff(15, rb));
+                            asm.emit(enc::cmp_imm12(15, 0x03));
+                            asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                        }
                         asm.emit(enc::cmp_reg(ra, rb));
                     },
                 );

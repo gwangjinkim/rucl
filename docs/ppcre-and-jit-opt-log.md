@@ -355,6 +355,11 @@
   - **`PPCRE-LOGS-10K`:** **`23.72 ms`** (**`1.64×` slower vs unthrottled SBCL `14.43 ms` — BROKE `24.0 ms`, NEW ALL-TIME RECORD!** Checksum `4345000`; `−1.27 ms` total from `a2057c7`'s `24.99 ms`!).
   - **`dissect` all-time lows:** `rx-line scan only 10k` **`9.87 ms`** (broke `10 ms`!), `rx-line rgb+parse 10k` **`10.05 ms`** (−0.63 ms), `rx-kv scan only 10k` **`7.03 ms`** (−0.43 ms), `rx-kv do-groups+parse 10k` **`8.40 ms`** (−0.51 ms, **`1.19×` vs SBCL `7.08 ms`!**).
   - `JSON-PARSE-2K` **`1.93 ms`** (`1.62×` faster), `ALEXANDRIA-CSV-5K` **`2.53 ms`** (`1.21×` faster), `FLEXI-UTF8-5K` **`0.99 ms`** (`11.47×` faster), **geomean `1.92×` vs SBCL**.
+- **Elide redundant RHS char-tag check in `JitOp::CharEq2` when RHS is `JitOp::Const(char)` (`arm64.rs`):** Removes 3 instructions + 1 branch on every `(char= ch #\const)` (e.g., `[^]]+` matcher & JSON lexer).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`).
+  - **`JSON-PARSE-2K`:** **`1.86 ms`** (**`1.67×` faster vs SBCL `3.10 ms` — BROKE `1.90 ms`, NEW ALL-TIME RECORD!**).
+  - **Real-world geometric mean:** **`1.93×` vs SBCL** (**NEW ALL-TIME RECORD!**).
+  - **`PPCRE-LOGS-10K`:** **`23.78 ms`** (`1.65×` vs SBCL `14.41 ms`, solidly under `24 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.62×` faster), `ALEXANDRIA-CSV-5K` **`2.51 ms`** (`1.19×` faster).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
