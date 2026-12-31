@@ -319,6 +319,12 @@
 - **`APPLY` fast path for closures/builtins/bytecode (`lib.rs`):** Dispatched `Some((0..=2, _))` directly through `call_function_fast` instead of `LexicalEnv::new()` + `apply_function` (leaving `(3, gf)` / `(4, native_closure)` on `apply_function` to preserve `CALL-NEXT-METHOD` semantics).
   - `make check` zero warnings, `make test-ansi` `150/150` (`0.67s`).
   - **`create-scanner x100`:** `144.00 →` **`136.22 ms` (`1.362 ms/pair`, −7.78 ms / −5.4%!)**.
+- **Per-class custom-init check in `%MAKE-INSTANCE` (`lib.rs`):** Replaced the global `gf.methods.len() > 1` check with a per-class `meta.cpl` check (matching the bootstrap `T` / `STANDARD-OBJECT` primary methods in `ansi_symbols.rs:8645,8654`). Because `cl-ppcre` only defines `initialize-instance :after ((str str))`, 11 of 12 `cl-ppcre` classes now bypass `INITIALIZE-INSTANCE` + `SHARED-INITIALIZE` + both `APPLY` calls and go straight to `eval_class_initargs` + `alloc_instance`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.61s`).
+  - **`b#92 APPLY` (`create-scanner x100`):** `38,431 →` **`21,959` calls (−16,472 calls, −42.9%!)**.
+  - **`CALL_BUILTIN` (`create-scanner x100`):** `41,325 →` **`24,853` calls**, `40.851 →` **`25.577 ms` (−37.4%!)**.
+  - **`PPCRE-LOGS-10K`:** **`1.63×` vs SBCL** (broke `1.70×`! `1.60×` / `1.63×`), **`geomean 1.92×` vs SBCL** (confirmed all-time record!).
+  - **`ASDF cold load trivial-gray-streams`:** **`20.90×` faster** (new record!), `split-sequence` **`52.28×`**, `cl-ppcre` **`51.53×`**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

@@ -30941,18 +30941,39 @@ impl Vm {
                     .as_symbol_raw()
                     .unwrap_or(0),
             );
+            let t_cid = vm
+                .heap
+                .symbols
+                .find_in(vm.heap.symbols.cl_pkg, "T")
+                .and_then(|s| vm.class_by_name.get(&s).copied());
             let ii_fn = vm.heap.symbols.get(ii_sym).function;
             let si_fn = vm.heap.symbols.get(si_sym).function;
-            let has_custom_init = is_std_obj
-                && (matches!(
-                    ii_fn.as_function(),
-                    Some((3, gf_idx))
-                        if vm.generics.get(gf_idx as usize).is_some_and(|gf| gf.methods.len() > 1)
-                ) || matches!(
-                    si_fn.as_function(),
-                    Some((3, gf_idx))
-                        if vm.generics.get(gf_idx as usize).is_some_and(|gf| gf.methods.len() > 1)
-                ));
+            let gf_has_custom_for_class = |gf_fn: Value| -> bool {
+                let Some((3, gf_idx)) = gf_fn.as_function() else {
+                    return false;
+                };
+                let Some(gf) = vm.generics.get(gf_idx as usize) else {
+                    return false;
+                };
+                gf.methods.iter().any(|m| {
+                    let first_spec = m.specializers.first().copied().flatten();
+                    if m.qualifier == MethodQualifier::Primary
+                        && m.eql_specializers.iter().all(Option::is_none)
+                        && (first_spec.is_none()
+                            || first_spec == t_cid
+                            || first_spec == std_obj_cid)
+                        && m.specializers[1..].iter().all(Option::is_none)
+                    {
+                        return false;
+                    }
+                    match first_spec {
+                        Some(spec_cid) => meta.cpl.contains(&spec_cid),
+                        None => true,
+                    }
+                })
+            };
+            let has_custom_init =
+                is_std_obj && (gf_has_custom_for_class(ii_fn) || gf_has_custom_for_class(si_fn));
             if has_custom_init {
                 let inst = vm
                     .heap
