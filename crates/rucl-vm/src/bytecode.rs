@@ -15601,6 +15601,7 @@ impl crate::Vm {
             kw_init_elem_id: self.make_array_syms[0],
             char_equal_id: cl_builtin_idx("CHAR-EQUAL"),
             equal_id: cl_builtin_idx("EQUAL"),
+            find_id: cl_builtin_idx("FIND"),
         }
     }
 

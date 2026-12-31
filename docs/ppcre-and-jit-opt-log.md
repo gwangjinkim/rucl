@@ -406,6 +406,12 @@
   - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.43s`), Paul Dietz `characters` + `cons` + `data-and-control-flow` **`150/150` (`3,569/3,569`, `100.0%`)**.
   - `bench_more_fns.lisp` (**vs SBCL 2.7.0**): **`10. 1M char-equal`** `25.45 →` **`1.28 ms` (`19.9×` faster, −95.0%, `1.73×` faster than SBCL `2.21 ms`!)**; **`14. 100k equal (str)`** `4.94 →` **`0.62 ms` (`8.0×` faster, −87.5%!)**.
   - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` **`24.00 ms`** (`1.66×` slower vs `14.45 ms`), `FLEXI-UTF8-5K` **`0.95 ms`** (`11.74×` faster), `ALEXANDRIA-CSV-5K` **`2.51 ms`** (`1.20×` faster), `JSON-PARSE-2K` **`1.88 ms`** (`1.68×` faster), **geomean `1.94×` vs SBCL 2.7.0**.
+- **Inline 2-arg `FIND` (preloaded nursery/old list scan) (`native.rs`, `bytecode.rs`, `arm64.rs`):**
+  - Added `find_id` to `FastBuiltinIds` and an inline ARM64 preloaded nursery/old cons scan matching `emit_member2`'s safe heap-number bail (`(key & 7) == 7 || (key & 0xff) == 0x13`), returning `car` on match or `NIL` at end; vectors/strings/improper lists fall back cleanly.
+  - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.43s`), Paul Dietz `sequences` **`39/39` (`3,287/3,287`, `100.0%`)**.
+  - `bench_more_fns.lisp`: **`1. 10k find (list 75)`** `3.44 →` **`1.51 ms` (`2.28×` faster, −56.1%!)**.
+  - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` **`23.95 ms`** (`1.66×` slower vs `14.45 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.52×` faster), `ALEXANDRIA-CSV-5K` **`2.56 ms`** (`1.21×` faster), `JSON-PARSE-2K` **`1.90 ms`** (`1.68×` faster), **geomean `1.94×` vs SBCL 2.7.0**.
+  - *(Skipped inlining `VECTOR-PUSH-EXTEND` because `jit_vec_fps` is a read-only snapshot mirror of `vector_meta.fill_pointer` and isn't flushed back on JIT exit.)*
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

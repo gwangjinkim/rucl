@@ -2967,6 +2967,7 @@ pub struct FastBuiltinIds {
     pub kw_init_elem_id: u32,
     pub char_equal_id: u32,
     pub equal_id: u32,
+    pub find_id: u32,
 }
 
 impl Default for FastBuiltinIds {
@@ -3002,6 +3003,7 @@ impl Default for FastBuiltinIds {
             kw_init_elem_id: u32::MAX,
             char_equal_id: u32::MAX,
             equal_id: u32::MAX,
+            find_id: u32::MAX,
         }
     }
 }

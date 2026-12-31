@@ -10616,6 +10616,90 @@ pub(crate) fn compile_arm64(
                         asm.emit_select_bool(arg_base, Cond::Eq);
                         asm.clear_mv_if_needed();
                     }
+                } else if u32::from(kind) == host_op::CALL_BUILTIN
+                    && argc == 2
+                    && pushes == 1
+                    && builtins.find_id != u32::MAX
+                    && arg == u64::from(builtins.find_id)
+                {
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::CALL_BUILTIN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: Some((arg_base, 2)),
+                        dst_slot: Some(arg_base),
+                        branch_after: None,
+                        return_pc: next_pc,
+                    });
+                    let fallback_target = BranchTarget::Cold(fb_id);
+                    let rk = asm.load_slot(arg_base, 8);
+                    if rk != 8 {
+                        asm.emit(enc::mov_reg(8, rk));
+                    }
+                    let rl = asm.load_slot(arg_base + 1, 9);
+                    if rl != 9 {
+                        asm.emit(enc::mov_reg(9, rl));
+                    }
+                    // Bail to host if HeapNumber ((key & 7) == 7) or SingleFloat ((key & 0xff) == 0x13).
+                    asm.emit(enc::and_imm_0x7(15, 8));
+                    asm.emit(enc::cmp_imm12(15, 7));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                    asm.emit(enc::and_imm_0xff(15, 8));
+                    asm.emit(enc::cmp_imm12(15, 0x13));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+
+                    asm.emit(enc::ldp_base(11, 12, 28, 0));
+                    asm.emit(enc::ldp_base(13, 14, 28, 16));
+                    asm.emit(enc::movz(5, 0, 0)); // step guard
+
+                    asm.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
+                    let br_ret_nil_init = asm.here();
+                    asm.emit(0);
+
+                    let loop_start = asm.here();
+                    asm.emit(enc::and_imm_0xf(15, 9));
+                    asm.emit(enc::cmp_imm12(15, 1)); // TAG_CONS; vectors/strings/improper fall back
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+                    asm.emit(enc::cmp_imm12(5, 4095));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+
+                    asm.emit_preloaded_cons_pair(6, 16, 9, fallback_target); // x6 = car, x16 = cdr
+                    asm.emit(enc::cmp_reg(6, 8));
+                    let br_match = asm.here();
+                    asm.emit(0);
+
+                    asm.emit(enc::mov_reg(9, 16));
+                    asm.emit(enc::add_x_imm12(5, 5, 1));
+                    asm.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
+                    asm.emit(enc::b_cond_off(
+                        Cond::Ne,
+                        -((asm.here() - loop_start) as i32),
+                    ));
+                    let br_ret_nil_loop = asm.here();
+                    asm.emit(0);
+
+                    let match_lbl = asm.here();
+                    asm.code[br_match] = enc::b_cond_off(Cond::Eq, (match_lbl - br_match) as i32);
+                    let rd = asm.dst_reg(arg_base, 6);
+                    if rd != 6 {
+                        asm.emit(enc::mov_reg(rd, 6));
+                    }
+                    asm.finish_slot_write(arg_base, rd);
+                    let br_done = asm.here();
+                    asm.emit(0);
+
+                    let ret_nil = asm.here();
+                    asm.code[br_ret_nil_init] =
+                        enc::b_cond_off(Cond::Eq, (ret_nil - br_ret_nil_init) as i32);
+                    asm.code[br_ret_nil_loop] = enc::b_off((ret_nil - br_ret_nil_loop) as i32);
+                    let rd_nil = asm.dst_reg(arg_base, 6);
+                    asm.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
+                    asm.finish_slot_write(arg_base, rd_nil);
+
+                    let done = asm.here();
+                    asm.code[br_done] = enc::b_off((done - br_done) as i32);
+                    asm.clear_mv_if_needed();
                 } else if u32::from(kind) == host_op::VALUES
                     && (2..=4).contains(&argc)
                     && pushes == 1
