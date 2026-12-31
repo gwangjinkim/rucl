@@ -1413,6 +1413,8 @@ pub struct Vm {
     pub(crate) jit_specialized_closures: std::collections::HashSet<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
+    /// GC-rooted AST forms currently being evaluated by `eval_body` across minor GCs.
+    pub(crate) eval_roots: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
     pub(crate) env_cell_bridges: HashMap<u32, Rc<RefCell<Value>>>,
     /// Deduplication map from `Rc::as_ptr` to `Vm::lexical_cells` index.
@@ -1717,6 +1719,7 @@ impl Vm {
             jit_specialized_code: Vec::new(),
             jit_specialized_closures: std::collections::HashSet::new(),
             lexical_cells: Vec::new(),
+            eval_roots: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),
             jit_dyn_saves: Vec::new(),
@@ -7477,8 +7480,13 @@ impl Vm {
             idx += 1;
         }
         let mut last = Value::NIL;
-        for &f in &forms[idx..] {
+        let roots_base = self.eval_roots.len();
+        let body_len = forms.len() - idx;
+        self.eval_roots.extend_from_slice(&forms[idx..]);
+        for i in 0..body_len {
+            let f = self.eval_roots[roots_base + i];
             if self.is_declare_form(f) {
+                self.eval_roots.truncate(roots_base);
                 env.local_specials.truncate(saved_specials_len);
                 env.safety_3 = saved_safety_3;
                 return Err(self.make_error("PROGRAM-ERROR", "Misplaced DECLARE in body", f));
@@ -7486,12 +7494,14 @@ impl Vm {
             match self.eval(f, env) {
                 Ok(val) => last = val,
                 Err(e) => {
+                    self.eval_roots.truncate(roots_base);
                     env.local_specials.truncate(saved_specials_len);
                     env.safety_3 = saved_safety_3;
                     return Err(e);
                 }
             }
         }
+        self.eval_roots.truncate(roots_base);
         env.local_specials.truncate(saved_specials_len);
         env.safety_3 = saved_safety_3;
         Ok(last)

@@ -277,8 +277,9 @@ impl Vm {
             chunk_const_starts.push((start, chunk.consts.len(), chunk.jit_callees.len()));
         }
 
-        // 4. Lexical cells
+        // 4. Lexical cells & active eval_body roots
         root_vals.extend_from_slice(&self.lexical_cells);
+        root_vals.extend_from_slice(&self.eval_roots);
 
         // 5. Classes
         for cls in &self.classes {
@@ -555,6 +556,10 @@ impl Vm {
                 cursor = start + c_len + j_len;
             }
             for slot in &mut self.lexical_cells {
+                *slot = root_vals[cursor];
+                cursor += 1;
+            }
+            for slot in &mut self.eval_roots {
                 *slot = root_vals[cursor];
                 cursor += 1;
             }
@@ -930,6 +935,7 @@ impl Vm {
             }
         }
         roots.extend_from_slice(&self.lexical_cells);
+        roots.extend_from_slice(&self.eval_roots);
         for rc in self.env_cell_bridges.values() {
             roots.push(*rc.borrow());
         }
