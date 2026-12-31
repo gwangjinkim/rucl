@@ -1428,6 +1428,8 @@ pub struct Vm {
     /// 16 exact-length (`0..=15`) pre-allocated vector pools for zero-`host_call` ARM64 `MAKE-ARRAY`.
     pub(crate) jit_vec_pools: [Vec<rucl_jit::JitVecPoolSlot>; 16],
     pub(crate) jit_vec_pool_buckets: [rucl_jit::JitVecPoolBucket; 16],
+    pub(crate) jit_str_slice_pool: Vec<u32>,
+    pub(crate) jit_str_slice_log: Vec<rucl_jit::JitStrSliceEntry>,
     /// Incremental flat CLOS/struct instance descriptor cache mirrored for Tier-2 ARM64 JIT.
     pub(crate) jit_inst_descs: Vec<rucl_jit::JitInstDesc>,
     pub(crate) jit_ht_descs: Vec<rucl_jit::JitHtDesc>,
@@ -1719,6 +1721,8 @@ impl Vm {
             jit_vec_fps: Vec::new(),
             jit_vec_pools: std::array::from_fn(|_| Vec::new()),
             jit_vec_pool_buckets: [rucl_jit::JitVecPoolBucket::default(); 16],
+            jit_str_slice_pool: Vec::new(),
+            jit_str_slice_log: Vec::with_capacity(256),
             jit_inst_descs: Vec::new(),
             jit_ht_descs: Vec::new(),
             global_symbol_macros: HashMap::new(),

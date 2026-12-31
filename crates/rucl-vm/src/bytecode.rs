@@ -9290,6 +9290,7 @@ impl Vm {
             self.sync_cells_to_bridges();
         }
         ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
+        self.flush_jit_str_slices(ctx);
         while self.jit_dyn_saves.len() > dyn_mark {
             let save = self.jit_dyn_saves.pop().unwrap();
             self.heap.symbols.set_val(SymbolId(save.sym), Value(save.val));
@@ -9727,6 +9728,7 @@ impl Vm {
         ctx.cur_upvals_len = saved_upvals_len;
         ctx.cur_upvals_ptr = saved_upvals_ptr;
         ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
+        self.flush_jit_str_slices(ctx);
         while self.jit_dyn_saves.len() > dyn_mark {
             let save = self.jit_dyn_saves.pop().unwrap();
             self.heap.symbols.set_val(SymbolId(save.sym), Value(save.val));
@@ -10623,6 +10625,7 @@ impl Vm {
                 Ok(val)
             }
             host_op::SUBSEQ => {
+                self.flush_jit_str_slices(ctx);
                 let known_ascii = args[0].as_vector().is_some_and(|(sub, idx)| {
                     sub == 1
                         && self
@@ -10637,6 +10640,9 @@ impl Vm {
                     known_ascii,
                 )?;
                 self.sync_new_jit_vec(ctx, val);
+                if self.jit_str_slice_pool.is_empty() && self.heap.cow_slices_enabled() {
+                    self.refill_jit_str_slice_pool(ctx);
+                }
                 Ok(val)
             }
             host_op::NREVERSE => {
@@ -10666,6 +10672,63 @@ impl Vm {
                 Value::NIL,
             )),
         }
+    }
+
+    fn flush_jit_str_slices(&mut self, ctx: &mut JitRuntimeCtx) {
+        if ctx.str_slice_log_len == 0 && self.jit_str_slice_log.is_empty() {
+            return;
+        }
+        ctx.sync_str_slice_log_to_vec(&mut self.jit_str_slice_pool, &mut self.jit_str_slice_log);
+        let (items, _) = self.heap.vectors.items_and_dirty_mut();
+        for entry in self.jit_str_slice_log.drain(..) {
+            let parent_i = entry.parent_idx as usize;
+            let slice_i = entry.slice_idx as usize;
+            if let Some(&rucl_core::SpecializedVector::StringSlice {
+                base_idx,
+                start: p_start,
+                ..
+            }) = items.get(parent_i)
+                && slice_i < items.len()
+            {
+                items[slice_i] = rucl_core::SpecializedVector::StringSlice {
+                    base_idx,
+                    start: p_start + entry.start,
+                    len: entry.len,
+                };
+            }
+        }
+        ctx.str_slice_log_len = 0;
+    }
+
+    fn refill_jit_str_slice_pool(&mut self, ctx: &mut JitRuntimeCtx) {
+        const REFILL: usize = 256;
+        self.jit_str_slice_pool.reserve(REFILL);
+        if self.jit_str_slice_log.capacity() < REFILL {
+            self.jit_str_slice_log
+                .reserve(REFILL - self.jit_str_slice_log.capacity());
+        }
+        for _ in 0..REFILL {
+            let pidx = self
+                .heap
+                .vectors
+                .alloc(rucl_core::SpecializedVector::StringSlice {
+                    base_idx: 0,
+                    start: 0,
+                    len: 0,
+                });
+            self.jit_str_slice_pool.push(pidx);
+        }
+        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+        sync_jit_vec_descs(
+            &mut self.jit_vec_descs,
+            &mut self.jit_vec_fps,
+            items,
+            dirty,
+            &self.heap.vector_meta,
+        );
+        ctx.set_vec_descs(&self.jit_vec_descs);
+        ctx.set_vec_fps(&self.jit_vec_fps);
+        ctx.set_str_slice_pool(&mut self.jit_str_slice_pool, &mut self.jit_str_slice_log);
     }
 
     fn sync_new_jit_vec(&mut self, ctx: &mut JitRuntimeCtx, val: Value) {
@@ -10800,6 +10863,7 @@ impl JitHost for Vm {
                         ctx.set_vec_descs(&self.jit_vec_descs);
                         ctx.set_vec_fps(&self.jit_vec_fps);
                         ctx.set_vec_pool_buckets(&mut self.jit_vec_pool_buckets);
+        ctx.set_str_slice_pool(&mut self.jit_str_slice_pool, &mut self.jit_str_slice_log);
                     }
                 }
                 ctx.mv_active = 0;
@@ -11052,6 +11116,7 @@ impl JitHost for Vm {
             self.sync_cells_to_bridges();
         }
         ctx.sync_dyn_saves_to_vec(&mut self.jit_dyn_saves);
+        self.flush_jit_str_slices(ctx);
         if ctx.mv_active == 0 {
             self.clear_stale_mv();
         } else if (2..=4).contains(&ctx.mv_active) && host_op::consumes_mv(op_kind) {
@@ -11066,6 +11131,9 @@ impl JitHost for Vm {
             }
         }
         let prof_t0 = self.host_call_profile.as_ref().map(|_| std::time::Instant::now());
+        if op_kind != host_op::SUBSEQ {
+            self.flush_jit_str_slices(ctx);
+        }
         let res = self.jit_host_dispatch(ctx, op_kind, op_arg, args);
         if res.is_ok() {
             match host_op::refresh_kind(op_kind) {
@@ -11232,6 +11300,7 @@ impl Vm {
         ctx.set_vec_descs(&self.jit_vec_descs);
         ctx.set_vec_fps(&self.jit_vec_fps);
         ctx.set_vec_pool_buckets(&mut self.jit_vec_pool_buckets);
+        ctx.set_str_slice_pool(&mut self.jit_str_slice_pool, &mut self.jit_str_slice_log);
         if self.heap.instances.all_dirty
             || self.jit_inst_descs.len() != self.heap.instances.len()
             || !self.heap.instance_dirty.is_empty()

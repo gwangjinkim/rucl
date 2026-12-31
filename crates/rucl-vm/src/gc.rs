@@ -1201,6 +1201,8 @@ impl Vm {
             self.jit_vec_pools[i].clear();
             self.jit_vec_pool_buckets[i] = rucl_jit::JitVecPoolBucket::default();
         }
+        self.jit_str_slice_pool.clear();
+        self.jit_str_slice_log.clear();
         let stats = self.heap.sweep_unmarked(&marks);
         self.source_table
             .cons_spans

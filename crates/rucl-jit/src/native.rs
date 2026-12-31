@@ -2154,6 +2154,24 @@ pub struct JitRuntimeCtx {
     pub vec_pool_buckets_len: u32,
     pub vec_pool_buckets_pad: u32,
     pub sym_values_ptr: *mut Value,
+    pub str_slice_pool_ptr: *mut u32,
+    pub str_slice_pool_len: u32,
+    pub str_slice_log_len: u32,
+    pub str_slice_log_ptr: *mut JitStrSliceEntry,
+    pub str_slice_log_cap: u32,
+    pub str_slice_pad: u32,
+}
+
+/// 16-byte log entry written by inline ARM64 `SUBSEQ` when allocating a `StringSlice`
+/// directly from `JitRuntimeCtx::str_slice_pool_ptr`, flushed back into `VectorSlab`
+/// before any Rust host call or GC cycle.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitStrSliceEntry {
+    pub slice_idx: u32,
+    pub parent_idx: u32,
+    pub start: u32,
+    pub len: u32,
 }
 
 /// Flat 32-byte per-closure direct-call descriptor inspired by SBCL's `(LDR LR, [LEXENV, #-3]; BLR LR)`.
@@ -2365,6 +2383,12 @@ impl JitRuntimeCtx {
             vec_pool_buckets_len: 0,
             vec_pool_buckets_pad: 0,
             sym_values_ptr: std::ptr::null_mut(),
+            str_slice_pool_ptr: std::ptr::null_mut(),
+            str_slice_pool_len: 0,
+            str_slice_log_len: 0,
+            str_slice_log_ptr: std::ptr::null_mut(),
+            str_slice_log_cap: 0,
+            str_slice_pad: 0,
         }
     }
 
@@ -2439,6 +2463,37 @@ impl JitRuntimeCtx {
     pub fn set_vec_pool_buckets(&mut self, buckets: &mut [JitVecPoolBucket; 16]) {
         self.vec_pool_buckets_len = 16;
         self.vec_pool_buckets_ptr = buckets.as_mut_ptr();
+    }
+
+    /// Expose pre-allocated `StringSlice` vector-ID pool and write-log for zero-FFI
+    /// inline ARM64 `SUBSEQ` on `KIND_ASCII_STR_RO` strings (`> 6` bytes).
+    pub fn set_str_slice_pool(&mut self, pool: &mut Vec<u32>, log: &mut Vec<JitStrSliceEntry>) {
+        self.str_slice_pool_ptr = pool.as_mut_ptr();
+        self.str_slice_pool_len = pool.len().min(u32::MAX as usize) as u32;
+        self.str_slice_log_ptr = log.as_mut_ptr();
+        self.str_slice_log_cap = log.capacity().min(u32::MAX as usize) as u32;
+        self.str_slice_log_len = log.len().min(u32::MAX as usize) as u32;
+    }
+
+    /// Sync inline ARM64 `SUBSEQ` pool length and write-log back into VM `Vec`s.
+    #[inline]
+    pub fn sync_str_slice_log_to_vec(
+        &self,
+        pool: &mut Vec<u32>,
+        log: &mut Vec<JitStrSliceEntry>,
+    ) {
+        let new_pool_len = self.str_slice_pool_len as usize;
+        if new_pool_len < pool.len() {
+            pool.truncate(new_pool_len);
+        }
+        let new_log_len = self.str_slice_log_len as usize;
+        if new_log_len != log.len() && new_log_len <= log.capacity() {
+            // SAFETY: Inline ARM64 `SUBSEQ` initializes all 4 `u32` fields of each
+            // `JitStrSliceEntry` before incrementing `str_slice_log_len`.
+            unsafe {
+                log.set_len(new_log_len);
+            }
+        }
     }
 
     /// Expose flat `JitVecDesc` slice to Tier-2 ARM64 JIT (`AREF`, `SCHAR`, `LENGTH`, `SET_ELEM`).

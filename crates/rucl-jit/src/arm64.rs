@@ -2621,7 +2621,8 @@ impl Arm64Assembler {
         }
         self.emit(enc::subs_reg(14, 15, 10));
         self.emit(enc::cmp_imm12(14, 6));
-        self.emit_branch(BranchKind::Cond(Cond::Hi), fallback_target);
+        let br_long_slice = self.here();
+        self.emit(0);
 
         self.emit(enc::cmp_imm12(9, 0));
         let br_heap_pack = self.here();
@@ -2674,6 +2675,55 @@ impl Arm64Assembler {
         self.emit(enc::orr_reg(rd, rd, 14));
         self.emit(enc::orr_reg(rd, rd, 12));
         self.finish_slot_write(dst_slot, rd);
+        let br_done_short_pack = self.here();
+        self.emit(0);
+
+        // Zero-FFI inline `StringSlice` allocation for `sub_len > 6` on immutable
+        // `KIND_ASCII_STR_RO` (6) parents using `JitRuntimeCtx::str_slice_pool_ptr`.
+        let lbl_long_slice = self.here();
+        self.code[br_long_slice] =
+            enc::b_cond_off(Cond::Hi, (lbl_long_slice - br_long_slice) as i32);
+        self.emit(enc::cmp_imm12(9, 0));
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::cmp_w_imm12(12, 6)); // KIND_ASCII_STR_RO
+        self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+        self.emit(enc::ldr_w_uimm(11, 28, 360)); // str_slice_pool_len
+        self.emit(enc::cmp_w_imm12(11, 0));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::ldr_w_uimm(15, 28, 364)); // str_slice_log_len
+        self.emit(enc::ldr_w_uimm(9, 28, 376)); // str_slice_log_cap
+        self.emit(enc::cmp_w_reg(15, 9));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        // Pop slice_idx from pool.
+        self.emit(enc::sub_w_imm12(11, 11, 1));
+        self.emit(enc::str_w_uimm(11, 28, 360)); // str_slice_pool_len = new_len
+        self.emit(enc::ldr_uimm(9, 28, 352)); // str_slice_pool_ptr
+        self.emit(enc::add_lsl(9, 9, 11, 2)); // &pool[new_len]
+        self.emit(enc::ldr_w_uimm(11, 9, 0)); // w11 = slice_idx
+        // Write JitVecDesc { ptr: x13 + x10, len: w14, kind: 6 }.
+        self.emit(enc::ldr_uimm(9, 28, 88)); // vec_descs_ptr
+        self.emit(enc::add_lsl(9, 9, 11, 4)); // &vec_descs[slice_idx]
+        self.emit(enc::add_lsl(13, 13, 10, 0)); // parent_ptr + start
+        self.emit(enc::str_uimm(13, 9, 0));
+        self.emit(enc::movz(12, 6, 0)); // KIND_ASCII_STR_RO
+        self.emit(enc::stp_w_base(14, 12, 9, 8)); // len, kind
+        // Append JitStrSliceEntry { slice_idx: w11, parent_idx: w9, start: w10, len: w14 }.
+        let ra_reload = self.load_slot(seq_slot, 9);
+        self.emit(enc::lsr_32(9, ra_reload)); // w9 = parent_idx
+        self.emit(enc::ldr_uimm(13, 28, 368)); // str_slice_log_ptr
+        self.emit(enc::add_lsl(13, 13, 15, 4)); // &log[log_len]
+        self.emit(enc::stp_w_base(11, 9, 13, 0)); // slice_idx, parent_idx
+        self.emit(enc::stp_w_base(10, 14, 13, 8)); // start, len
+        self.emit(enc::add_w_imm12(15, 15, 1));
+        self.emit(enc::str_w_uimm(15, 28, 364)); // str_slice_log_len += 1
+        // Return Value::from_vector(1, slice_idx) = (x11 << 32) | 0x0104.
+        let rd_long = self.dst_reg(dst_slot, 11);
+        self.emit(enc::lsl_imm(rd_long, 11, 32));
+        self.emit(enc::add_x_imm12(rd_long, rd_long, 0x0104));
+        self.finish_slot_write(dst_slot, rd_long);
+
+        let lbl_subseq_done = self.here();
+        self.code[br_done_short_pack] = enc::b_off((lbl_subseq_done - br_done_short_pack) as i32);
     }
 
     /// Emit descriptor load + bounds check for heap `Tag::Vector` held in `ra`.
