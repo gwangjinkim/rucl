@@ -9675,7 +9675,9 @@ impl Vm {
         }
         let chunk = &mut self.bytecode_chunks[bc_idx as usize];
         chunk.exec_count = chunk.exec_count.saturating_add(1);
-        let hit_spec_gate = chunk.exec_count == 256;
+        let hit_spec_gate = chunk.exec_count >= 256
+            && chunk.exec_count <= 4096
+            && chunk.exec_count.trailing_zeros() >= 8;
         let jit = chunk.jit_code.as_ref()?.clone();
         let uses_cons = chunk.jit_uses_cons;
         let uses_floats = chunk.jit_uses_floats;
@@ -15541,7 +15543,7 @@ impl crate::Vm {
     /// `GetFlatUpval(u); ...; CallIndirect(1)` hops with `CallDirectClosure { argc: 1, c_idx }`
     /// without mutating shared `jit_entries[bc_idx]` or slowing down `create-scanner`.
     fn specialize_hot_closure_chain(&mut self, root_c: u32, ctx: &mut JitRuntimeCtx) {
-        if self.jit_closure_descs_dirty {
+        if self.jit_closure_descs_dirty || self.jit_specialized_closures.contains(&root_c) {
             return;
         }
         let mut queue = std::collections::VecDeque::new();
@@ -15630,7 +15632,7 @@ impl crate::Vm {
                 {
                     Some(pc - 2)
                 } else if pc >= 4
-                    && matches!(lowered.ops[pc - 1], JitOp::Add2 | JitOp::Schar)
+                    && matches!(lowered.ops[pc - 1], JitOp::Add2 | JitOp::Sub2 | JitOp::Schar)
                     && matches!(lowered.ops[pc - 2], JitOp::Const(_) | JitOp::GetLocal(_))
                     && matches!(lowered.ops[pc - 3], JitOp::GetLocal(_) | JitOp::GetGlobal(_))
                     && matches!(lowered.ops[pc - 4], JitOp::GetFlatUpval(_))

@@ -366,6 +366,10 @@
   - **`Real-world geometric mean`:** **`1.95×` vs SBCL** (**NEW ALL-TIME RECORD — closing in on `2.0×`!**).
   - **`JSON-PARSE-2K`:** **`1.86 ms`** (**`1.74×` faster vs SBCL `3.23 ms` — NEW ALL-TIME RECORD!**).
   - **`PPCRE-LOGS-10K`:** **`23.94 ms`** (`1.65×` vs SBCL `14.48 ms`, checksum `4345000`), **`rx-line rgb+parse 10k`:** **`9.99 ms`** (broke `10 ms`!), **`rx-kv scan only 10k`:** **`6.97 ms`** (broke `7 ms`!).
+- **Widen `CallDirectClosure` hot gate to `256..=4096` every 256 calls + `Sub2` (`bytecode.rs`):** Ensures secondary scanners (`rx-kv`) passed to `cl-ppcre:scan` also get specialized with O(1) early-return for already-specialized roots.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.46s`).
+  - **`dissect` new all-time lows:** `kv: \w+= 10k` `5.37 →` **`4.79 ms` (−0.58 ms, −10.8%!)**, `kv: \w+=[0-9]+ 10k` `4.42 →` **`4.23 ms` (−0.19 ms)**.
+  - `PPCRE-LOGS-10K` `24.32 ms` (**`1.63×` vs SBCL `14.89 ms`**), `FLEXI-UTF8-5K` `0.98 ms` (`11.74×`), `ALEXANDRIA-CSV-5K` `2.58 ms` (`1.19×`), `JSON-PARSE-2K` `1.99 ms` (`1.58×`), geomean `1.92×`.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
