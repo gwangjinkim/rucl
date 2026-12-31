@@ -332,6 +332,10 @@
   - **`create-scanner x100` (unprofiled):** `136.22 →` **`129.29 ms` (`1.293 ms/pair`, −10.2% total from `144.00 ms`!)**.
   - **Total `host_calls` (profiled):** `633.990 →` **`525.588 ms`** (**−161 ms total from `686.496 ms`!**).
   - Real-world suite: `FLEXI-UTF8-5K` **`12.45×` faster** (`0.94 ms`), `JSON-PARSE-2K` **`1.50×` faster** (`2.11 ms`), `ALEXANDRIA-CSV-5K` **`1.23×` faster** (`2.46 ms`), `PPCRE-LOGS-10K` `25.79 ms` (`1.77×`), **geomean `1.90×` vs SBCL**.
+- **Skip `GetGlobal` before hoisted `Schar`/`ScharEqConst`/`ScharPred` when `x26 != 0` (`arm64.rs`):** Avoided 6 instructions + 2 dependent loads on every character iteration of a hoisted global-string loop while retaining the full cold `GetGlobal` fallback when `x26 == 0`.
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`).
+  - **Dissection lows:** `rx-line scan only 10k` `10.01 →` **`9.96 ms`** (**broke `10 ms`!**), `ln: ip 10k` `1.43 →` **`1.39 ms`** (**broke `1.4 ms`!**), `ln: ip-user-ts 10k` `7.40 →` **`7.15 ms`** (−0.25 ms), `rx-kv do-groups+parse` `9.23 →` **`9.20 ms`**, `bench_hoist_global` #1 `2.38 →` **`2.31 ms`** (**`2.23×` faster than SBCL `5.14 ms`!**).
+  - Real-world suite: `JSON-PARSE-2K` **`2.05 ms`** (**`1.54×` faster**), `PPCRE-LOGS-10K` `25.50 ms` (`1.76×`), `FLEXI-UTF8-5K` `0.95 ms` (`12.03×`), `ALEXANDRIA-CSV-5K` `2.53 ms` (`1.23×`), **geomean `1.90×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

@@ -10906,6 +10906,18 @@ pub(crate) fn compile_arm64(
                     branch_after: None,
                     return_pc: next_pc,
                 });
+                let skip_for_hoisted = pc + 2 < program.ops.len()
+                    && hoisted_schar_pcs.get(pc + 2).copied().unwrap_or(false)
+                    && !branch_targets[pc + 1]
+                    && !branch_targets[pc + 2];
+                let br_skip = if skip_for_hoisted {
+                    asm.emit(enc::cmp_imm12(26, 0));
+                    let b = asm.here();
+                    asm.emit(0);
+                    Some(b)
+                } else {
+                    None
+                };
                 asm.emit_mov_imm64(9, u64::from(sym_raw));
                 asm.emit(enc::ldr_uimm(11, 28, 344)); // sym_values_ptr (SoA)
                 asm.emit(enc::add_lsl(11, 11, 9, 3)); // &sym_values[sym_raw] (8 bytes each)
@@ -10914,6 +10926,10 @@ pub(crate) fn compile_arm64(
                 asm.emit(enc::cmp_imm12(rd, Value::UNBOUND.0 as u16));
                 asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(fb_id));
                 asm.store_slot(d, rd);
+                if let Some(b) = br_skip {
+                    let lbl_skip = asm.here();
+                    asm.code[b] = enc::b_cond_off(Cond::Ne, (lbl_skip - b) as i32);
+                }
             }
             JitOp::SetGlobal(sym_raw) => {
                 let val_slot = d - 1;
