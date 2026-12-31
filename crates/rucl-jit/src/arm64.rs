@@ -4767,60 +4767,50 @@ impl Arm64Assembler {
         if rl != 9 {
             self.emit(enc::mov_reg(9, rl));
         }
-        // Fallback if item is a heap number (Bignum=8, Ratio/Complex=9, Float64=10) requiring EQL value comparison.
-        self.emit(enc::and_imm_0xf(15, 8));
-        self.emit(enc::cmp_imm12(15, 8));
+        // Bail to host if HeapNumber ((key & 7) == 7) or SingleFloat ((key & 0xff) == 0x13) requiring EQL value comparison.
+        self.emit(enc::and_imm_0x7(15, 8));
+        self.emit(enc::cmp_imm12(15, 7));
         self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
-        self.emit(enc::cmp_imm12(15, 9));
-        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
-        self.emit(enc::cmp_imm12(15, 10));
+        self.emit(enc::and_imm_0xff(15, 8));
+        self.emit(enc::cmp_imm12(15, 0x13));
         self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
 
-        self.emit(enc::movz(13, 0, 0)); // step guard
-        let mut br_ret_nils = Vec::new();
+        self.emit(enc::ldp_base(11, 12, 28, 0));
+        self.emit(enc::ldp_base(13, 14, 28, 16));
+        self.emit(enc::movz(5, 0, 0)); // step guard
 
-        let loop_start = self.here();
         // If current tail (x9) == NIL, return NIL.
         self.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
-        br_ret_nils.push(self.here());
+        let br_ret_nil_init = self.here();
         self.emit(0);
 
+        let loop_start = self.here();
         // Must be a cons cell (tag == 1), otherwise improper list -> fallback.
         self.emit(enc::and_imm_0xf(15, 9));
         self.emit(enc::cmp_imm12(15, 1));
         self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
 
-        self.emit(enc::cmp_imm12(13, 4095));
+        self.emit(enc::cmp_imm12(5, 4095));
         self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
 
-        // Load car -> x14, cdr -> x11 from nursery (0x11) or oldspace (0x01).
-        self.emit(enc::and_imm_0x1f(15, 9));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_not_nursery = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit_arena_field_load(14, 8, 0, 0, fallback_target);
-        self.emit_arena_field_load(11, 8, 0, 8, fallback_target);
-        let br_chk_elem = self.here();
-        self.emit(0);
+        // Preloaded mixed-generation (Nursery + Old-Gen) pair load: x6 = car, x16 = cdr.
+        self.emit_preloaded_cons_pair(6, 16, 9, fallback_target);
 
-        let load_old = self.here();
-        self.code[br_not_nursery] = enc::b_cond_off(Cond::Ne, (load_old - br_not_nursery) as i32);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit_arena_field_load(14, 24, 16, 0, fallback_target);
-        self.emit_arena_field_load(11, 24, 16, 8, fallback_target);
-
-        let chk_elem = self.here();
-        self.code[br_chk_elem] = enc::b_off((chk_elem - br_chk_elem) as i32);
-        // Compare element (x14) with item (x8).
-        self.emit(enc::cmp_reg(14, 8));
+        // Compare element (x6) with item (x8).
+        self.emit(enc::cmp_reg(6, 8));
         let br_match = self.here();
         self.emit(0);
 
-        // Advance to cdr (x11) and continue loop.
-        self.emit(enc::mov_reg(9, 11));
-        self.emit(enc::add_x_imm12(13, 13, 1));
-        self.emit(enc::b_off(-((self.here() - loop_start) as i32)));
+        // Advance to cdr (x16) and loop while non-NIL.
+        self.emit(enc::mov_reg(9, 16));
+        self.emit(enc::add_x_imm12(5, 5, 1));
+        self.emit(enc::cmp_imm12(9, Value::NIL.0 as u16));
+        self.emit(enc::b_cond_off(
+            Cond::Ne,
+            -((self.here() - loop_start) as i32),
+        ));
+        let br_ret_nil_loop = self.here();
+        self.emit(0);
 
         // Match! Store current cons tail (x9) to dst_slot.
         let match_lbl = self.here();
@@ -4834,9 +4824,8 @@ impl Arm64Assembler {
         self.emit(0);
 
         let ret_nil = self.here();
-        for br in br_ret_nils {
-            self.code[br] = enc::b_cond_off(Cond::Eq, (ret_nil - br) as i32);
-        }
+        self.code[br_ret_nil_init] = enc::b_cond_off(Cond::Eq, (ret_nil - br_ret_nil_init) as i32);
+        self.code[br_ret_nil_loop] = enc::b_off((ret_nil - br_ret_nil_loop) as i32);
         let rd_nil = self.dst_reg(dst_slot, 9);
         self.emit(enc::movz(rd_nil, Value::NIL.0 as u16, 0));
         self.finish_slot_write(dst_slot, rd_nil);
@@ -8464,7 +8453,6 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Mod2 => {
                 let ra = asm.load_slot(d - 2, 9);
-                let rb = asm.load_slot(d - 1, 10);
                 let fallback_target = asm.push_fallback(
                     host_op::FALLBACK_MOD2,
                     FallbackArg::Slot(d - 2),
@@ -8472,28 +8460,61 @@ pub(crate) fn compile_arm64(
                     d - 2,
                     next_pc,
                 );
-                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
-                asm.emit(enc::asr_imm(11, ra, 3));
-                asm.emit(enc::asr_imm(12, rb, 3));
-                asm.emit(enc::cmp_imm12(12, 0));
-                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
-                asm.emit(enc::sdiv(13, 11, 12));
-                asm.emit(enc::msub(14, 13, 12, 11));
-                asm.emit(enc::cmp_imm12(14, 0));
-                let br_zero = asm.here();
-                asm.emit(0);
-                asm.emit(enc::eor_reg(15, 14, 12));
-                asm.emit(enc::cmp_imm12(15, 0));
-                let br_same = asm.here();
-                asm.emit(0);
-                asm.emit(enc::adds_reg(14, 14, 12));
-                let lbl_done = asm.here();
-                asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
-                asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
-                let rd = asm.dst_reg(d - 2, 11);
-                asm.emit(enc::lsl_imm(rd, 14, 3));
-                asm.finish_slot_write(d - 2, rd);
-                asm.clear_mv_if_needed();
+                let pow2_divisor = if pc > 0 && !branch_targets[pc] {
+                    if let JitOp::Const(v) = program.ops[pc - 1]
+                        && v.0.trailing_zeros() >= 3
+                    {
+                        let k = (v.0 as i64) >> 3;
+                        if k > 0 && (k as u64).is_power_of_two() {
+                            Some(k as u64)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(k) = pow2_divisor {
+                    if !Arm64Assembler::is_known(fixnum_mask, d - 2) {
+                        asm.guard_fixnum1(ra, fallback_target);
+                    }
+                    let rd = asm.dst_reg(d - 2, 11);
+                    if k == 1 {
+                        asm.emit(enc::movz(rd, 0, 0));
+                    } else {
+                        let mask = (k - 1) << 3;
+                        asm.emit_mov_imm64(11, mask);
+                        asm.emit(enc::and_reg(rd, ra, 11));
+                    }
+                    asm.finish_slot_write(d - 2, rd);
+                    asm.clear_mv_if_needed();
+                } else {
+                    let rb = asm.load_slot(d - 1, 10);
+                    asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                    asm.emit(enc::asr_imm(11, ra, 3));
+                    asm.emit(enc::asr_imm(12, rb, 3));
+                    asm.emit(enc::cmp_imm12(12, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                    asm.emit(enc::sdiv(13, 11, 12));
+                    asm.emit(enc::msub(14, 13, 12, 11));
+                    asm.emit(enc::cmp_imm12(14, 0));
+                    let br_zero = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::eor_reg(15, 14, 12));
+                    asm.emit(enc::cmp_imm12(15, 0));
+                    let br_same = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::adds_reg(14, 14, 12));
+                    let lbl_done = asm.here();
+                    asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
+                    asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
+                    let rd = asm.dst_reg(d - 2, 11);
+                    asm.emit(enc::lsl_imm(rd, 14, 3));
+                    asm.finish_slot_write(d - 2, rd);
+                    asm.clear_mv_if_needed();
+                }
             }
             JitOp::Rem2 => {
                 let ra = asm.load_slot(d - 2, 9);
@@ -8544,7 +8565,6 @@ pub(crate) fn compile_arm64(
             }
             JitOp::Floor2 => {
                 let ra = asm.load_slot(d - 2, 9);
-                let rb = asm.load_slot(d - 1, 10);
                 let fallback_target = asm.push_fallback(
                     host_op::FALLBACK_FLOOR2,
                     FallbackArg::Slot(d - 2),
@@ -8552,32 +8572,75 @@ pub(crate) fn compile_arm64(
                     d - 2,
                     next_pc,
                 );
-                asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
-                asm.emit(enc::asr_imm(11, ra, 3));
-                asm.emit(enc::asr_imm(12, rb, 3));
-                asm.emit(enc::cmp_imm12(12, 0));
-                asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
-                asm.emit(enc::sdiv(13, 11, 12)); // q
-                asm.emit(enc::msub(14, 13, 12, 11)); // r
-                asm.emit(enc::cmp_imm12(14, 0));
-                let br_zero = asm.here();
-                asm.emit(0);
-                asm.emit(enc::eor_reg(15, 14, 12));
-                asm.emit(enc::cmp_imm12(15, 0));
-                let br_same = asm.here();
-                asm.emit(0);
-                asm.emit(enc::subs_imm12(13, 13, 1)); // q -= 1
-                asm.emit(enc::adds_reg(14, 14, 12)); // r += b
-                let lbl_done = asm.here();
-                asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
-                asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
-                let rd = asm.dst_reg(d - 2, 11);
-                asm.emit(enc::lsl_imm(rd, 13, 3));
-                asm.finish_slot_write(d - 2, rd);
-                asm.emit(enc::lsl_imm(14, 14, 3));
-                asm.emit(enc::str_uimm(14, 28, 224)); // ctx.mv_val1 = rem
-                asm.emit(enc::movz(11, 2, 0));
-                asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = 2
+                let pow2_divisor = if pc > 0 && !branch_targets[pc] {
+                    if let JitOp::Const(v) = program.ops[pc - 1]
+                        && v.0.trailing_zeros() >= 3
+                    {
+                        let k = (v.0 as i64) >> 3;
+                        if k > 0 && (k as u64).is_power_of_two() {
+                            Some(k as u64)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(k) = pow2_divisor {
+                    if !Arm64Assembler::is_known(fixnum_mask, d - 2) {
+                        asm.guard_fixnum1(ra, fallback_target);
+                    }
+                    let shift = k.trailing_zeros() as u8;
+                    if shift == 0 {
+                        let rd = asm.dst_reg(d - 2, 11);
+                        if rd != ra {
+                            asm.emit(enc::mov_reg(rd, ra));
+                        }
+                        asm.finish_slot_write(d - 2, rd);
+                        asm.emit(enc::movz(14, 0, 0));
+                    } else {
+                        let mask = (k - 1) << 3;
+                        asm.emit_mov_imm64(12, mask);
+                        asm.emit(enc::and_reg(14, ra, 12)); // r_tagged (compute before rd may alias ra)
+                        asm.emit(enc::asr_imm(11, ra, shift));
+                        let rd = asm.dst_reg(d - 2, 11);
+                        asm.emit(enc::and_imm_not7(rd, 11)); // q_tagged
+                        asm.finish_slot_write(d - 2, rd);
+                    }
+                    asm.emit(enc::str_uimm(14, 28, 224)); // ctx.mv_val1 = rem
+                    asm.emit(enc::movz(11, 2, 0));
+                    asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = 2
+                } else {
+                    let rb = asm.load_slot(d - 1, 10);
+                    asm.guard_fixnum2_or_target(ra, d - 2, rb, d - 1, fixnum_mask, fallback_target);
+                    asm.emit(enc::asr_imm(11, ra, 3));
+                    asm.emit(enc::asr_imm(12, rb, 3));
+                    asm.emit(enc::cmp_imm12(12, 0));
+                    asm.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+                    asm.emit(enc::sdiv(13, 11, 12)); // q
+                    asm.emit(enc::msub(14, 13, 12, 11)); // r
+                    asm.emit(enc::cmp_imm12(14, 0));
+                    let br_zero = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::eor_reg(15, 14, 12));
+                    asm.emit(enc::cmp_imm12(15, 0));
+                    let br_same = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::subs_imm12(13, 13, 1)); // q -= 1
+                    asm.emit(enc::adds_reg(14, 14, 12)); // r += b
+                    let lbl_done = asm.here();
+                    asm.code[br_zero] = enc::b_cond_off(Cond::Eq, (lbl_done - br_zero) as i32);
+                    asm.code[br_same] = enc::b_cond_off(Cond::Ge, (lbl_done - br_same) as i32);
+                    let rd = asm.dst_reg(d - 2, 11);
+                    asm.emit(enc::lsl_imm(rd, 13, 3));
+                    asm.finish_slot_write(d - 2, rd);
+                    asm.emit(enc::lsl_imm(14, 14, 3));
+                    asm.emit(enc::str_uimm(14, 28, 224)); // ctx.mv_val1 = rem
+                    asm.emit(enc::movz(11, 2, 0));
+                    asm.emit(enc::str_w_uimm(11, 28, 76)); // ctx.mv_active = 2
+                }
             }
             JitOp::Logbitp => {
                 let ra = asm.load_slot(d - 2, 9);

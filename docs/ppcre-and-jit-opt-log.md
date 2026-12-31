@@ -376,6 +376,13 @@
   - `make check` zero warnings, `make test-ansi` `150/150` (`0.42s`), Paul Dietz `strings` + `sequences` `57/57` files OK (**`3,796/3,796`, `100.0%`** in `3.8s`).
   - `bench_common_fns.lisp`: **`100k string=`** `2.03 →` **`0.69 ms` (`2.94×` faster, −66.0%!)**; **`100k position/str`** `1.59 →` **`0.44 ms` (`3.61×` faster, −72.3%!)**.
   - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**, median of 3): **`PPCRE-LOGS-10K` `23.97 ms` (`1.66×` slower vs `14.41 ms`)**, **`FLEXI-UTF8-5K` `0.97 ms` (`11.42×` faster)**, **`ALEXANDRIA-CSV-5K` `2.51 ms` (`1.21×` faster)**, **`JSON-PARSE-2K` `1.84 ms` (`1.74×` faster)**, **geomean `1.95×` vs SBCL 2.7.0**.
+- **Preloaded `emit_member2` (+ odd-fixnum tag-check fix) + power-of-2 `Mod2`/`Floor2` (`arm64.rs`):**
+  - Fixed latent bug in `emit_member2` where `(key & 0xf) == 8` matched **every odd fixnum** (e.g., `75` → `0x258`), forcing 100% of odd-fixnum `MEMBER` calls to `FALLBACK_MEMBER2` (`246 ns/call`). Now matches `emit_assoc` (`(key & 7) == 7 || (key & 0xff) == 0x13`).
+  - Upgraded `emit_member2` to preloaded nursery/old pointers + `emit_preloaded_cons_pair` + bottom-tested loop.
+  - Added positive power-of-2 constant divisor fast paths for `JitOp::Mod2` (`and ((k-1)<<3)`) and `JitOp::Floor2` (`asr #m; and !7` + `and ((k-1)<<3)`), eliminating `sdiv` + `msub` + sign-fixup branches.
+  - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.42s`), Paul Dietz `numbers` **`91/91` (`1,444/1,444`, `100.0%`)**, `cons` **`71/71` (`1,882/1,882`, `100.0%`)**.
+  - `bench_control_and_fns.lisp` (**vs SBCL 2.7.0**): **`10k member (100)`** `2.48 →` **`0.71 ms` (`3.49×` faster, now beats SBCL `0.75 ms`!)**; **`1M mod pow2 (64)`** `1.35 →` **`0.56 ms` (`2.41×` faster, `3.54×` faster than SBCL `1.98 ms`!)**; **`1M floor (64)`** `1.33 →` **`0.83 ms` (`1.60×` faster, `2.35×` faster than SBCL `1.95 ms`!)**; **`1M schar (mod 64)`** `1.61 →` **`1.16 ms` (−28.0%!)**.
+  - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` **`23.76 ms`** (`1.66×` slower vs `14.36 ms`), `FLEXI-UTF8-5K` **`0.96 ms`** (`11.38×` faster), `ALEXANDRIA-CSV-5K` **`2.58 ms`** (`1.20×` faster), `JSON-PARSE-2K` **`1.86 ms`** (`1.74×` faster), **geomean `1.95×` vs SBCL 2.7.0**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
