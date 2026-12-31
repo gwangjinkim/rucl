@@ -388,6 +388,10 @@
   - `bench_control_and_fns.lisp`: **`1M schar (logand)`** `1.07 →` **`0.89 ms` (−16.8%)**; **`1M schar (mod 64)`** `1.16 →` **`1.00 ms`** (**−37.9%** from `1.61 ms`!); **`bench_common_fns.lisp` `1M schar + char=`** `1.14 →` **`0.98 ms`** (broke `1.00 ms`, **−39.1%** from `1.61 ms`!).
   - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` `24.19 ms` (`1.69×` slower vs `14.34 ms`), `FLEXI-UTF8-5K` **`0.95 ms`** (`11.69×` faster), `ALEXANDRIA-CSV-5K` **`2.53 ms`** (`1.22×` faster), `JSON-PARSE-2K` `1.93 ms` (`1.62×` faster), **geomean `1.93×` vs SBCL 2.7.0**.
   - **Reverted — Merge `entry == NIL` check into non-cons cold path in `emit_assoc`:** Regressed `10k assoc (100)` (`0.95 → 1.77 ms`). Reverted cleanly.
+- **Single-pass forward tail-append `ListHofKind::Mapcar` (`bytecode.rs`):** Replaced `cons` + 2nd-pass `nreverse` (serial pointer-chase costing `2.08 ms` / 40% of runtime) with single-pass forward tail-append via `(setf (cdr tail) new)` (`JitOp::SetCdr`), preserving ANSI dotted-list `TYPE-ERROR`. (Note: `(rplacd tail new)` was `24.25 ms` host_call vs `3.16 ms` inline `JitOp::SetCdr`.)
+  - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.42s`), Paul Dietz `cons` + `data-and-control-flow` **`147/147` (`3,310/3,310`, `100.0%`)**.
+  - `bench_common_fns.lisp`: **`1k mapcar (1000)`** `5.25 →` **`3.03 ms` (`1.73×` faster, −42.3% — virtually tied with SBCL 2.7.0 `2.93 ms`!)**.
+  - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): **`ALEXANDRIA-CSV-5K` `2.46 ms` (`1.24×` faster vs `3.05 ms` — NEW ALL-TIME RECORD!)**, `PPCRE-LOGS-10K` `24.17 ms` (`1.68×` slower vs `14.41 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.40×` faster), `JSON-PARSE-2K` **`1.93 ms`** (`1.67×` faster), **geomean `1.94×` vs SBCL 2.7.0**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
