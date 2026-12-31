@@ -7099,6 +7099,8 @@ pub(crate) fn compile_arm64(
     enum HoistedStrSrc {
         Local(u16),
         Global(u32),
+        FlatUpval(u16),
+        Upval(u16),
     }
     let mut hoisted_str: Option<(usize, usize, HoistedStrSrc)> = None; // (loop_start, loop_end, src)
     let mut hoisted_schar_pcs: Vec<bool> = Vec::new();
@@ -7154,18 +7156,49 @@ pub(crate) fn compile_arm64(
                     continue 'outer;
                 }
             }
-            // Look for `GetLocal(s)/GetGlobal(sym); (GetLocal|Const); Schar` inside `[start..=end]`.
+            let has_inner_target = |lo: usize, hi: usize| -> bool {
+                program.ops[start..=end]
+                    .iter()
+                    .filter_map(JitOp::branch_target)
+                    .any(|t| {
+                        let tu = t as usize;
+                        tu >= lo && tu <= hi
+                    })
+            };
+            let schar_str_op = |ops: &[JitOp], pc: usize, start: usize| -> Option<JitOp> {
+                if !matches!(ops[pc], JitOp::Schar) {
+                    return None;
+                }
+                if pc >= start + 2
+                    && !has_inner_target(pc - 1, pc)
+                    && matches!(ops[pc - 1], JitOp::GetLocal(_) | JitOp::Const(_))
+                {
+                    return Some(ops[pc - 2]);
+                }
+                if pc >= start + 4
+                    && !has_inner_target(pc - 3, pc)
+                    && matches!(
+                        ops[pc - 1],
+                        JitOp::Logand2
+                            | JitOp::Mod2
+                            | JitOp::Rem2
+                            | JitOp::Logior2
+                            | JitOp::Add2
+                            | JitOp::Sub2
+                    )
+                    && matches!(ops[pc - 2], JitOp::GetLocal(_) | JitOp::Const(_))
+                    && matches!(ops[pc - 3], JitOp::GetLocal(_) | JitOp::Const(_))
+                {
+                    return Some(ops[pc - 4]);
+                }
+                None
+            };
+            // Look for `GetLocal(s)/GetGlobal(sym); <idx>; Schar` inside `[start..=end]`.
             for pc in (start + 2)..=end {
-                if !matches!(program.ops[pc], JitOp::Schar) {
+                let Some(str_op) = schar_str_op(&program.ops, pc, start) else {
                     continue;
-                }
-                if !matches!(
-                    program.ops[pc - 1],
-                    JitOp::GetLocal(_) | JitOp::Const(_)
-                ) {
-                    continue;
-                }
-                let src = match program.ops[pc - 2] {
+                };
+                let src = match str_op {
                     JitOp::GetLocal(slot) => {
                         let written = program.ops[start..=end].iter().any(|&lop| match lop {
                             JitOp::SetLocal(s)
@@ -7185,6 +7218,22 @@ pub(crate) fn compile_arm64(
                         HoistedStrSrc::Local(slot)
                     }
                     JitOp::GetGlobal(sym) => HoistedStrSrc::Global(sym),
+                    JitOp::GetFlatUpval(up_idx) => HoistedStrSrc::FlatUpval(up_idx),
+                    JitOp::GetUpval(up_idx) => {
+                        let written = program.ops[start..=end].iter().any(|&lop| {
+                            matches!(
+                                lop,
+                                JitOp::SetUpval(u) if u == up_idx
+                            ) || matches!(
+                                lop,
+                                JitOp::SetCellLocal(_) | JitOp::AddConstUpval { .. }
+                            )
+                        });
+                        if written {
+                            continue;
+                        }
+                        HoistedStrSrc::Upval(up_idx)
+                    }
                     _ => continue,
                 };
                 hoisted_schar_pcs.resize(ops_len, false);
@@ -7196,17 +7245,13 @@ pub(crate) fn compile_arm64(
                     .take(end + 1)
                     .skip(start + 2)
                 {
-                    if !matches!(program.ops[pc2], JitOp::Schar) {
+                    let Some(str_op2) = schar_str_op(&program.ops, pc2, start) else {
                         continue;
-                    }
-                    if !matches!(
-                        program.ops[pc2 - 1],
-                        JitOp::GetLocal(_) | JitOp::Const(_)
-                    ) {
-                        continue;
-                    }
-                    let same = match (src, program.ops[pc2 - 2]) {
-                        (HoistedStrSrc::Local(a), JitOp::GetLocal(b)) => a == b,
+                    };
+                    let same = match (src, str_op2) {
+                        (HoistedStrSrc::Local(a), JitOp::GetLocal(b))
+                        | (HoistedStrSrc::FlatUpval(a), JitOp::GetFlatUpval(b))
+                        | (HoistedStrSrc::Upval(a), JitOp::GetUpval(b)) => a == b,
                         (HoistedStrSrc::Global(a), JitOp::GetGlobal(b)) => a == b,
                         _ => false,
                     };
@@ -7432,6 +7477,63 @@ pub(crate) fn compile_arm64(
                     asm.emit(enc::cmp_imm12(9, Value::UNBOUND.0 as u16));
                     let br0 = asm.here();
                     asm.emit(0);
+                    asm.emit(enc::and_imm_0xf(15, 9));
+                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                    let br1 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::lsr_32(11, 9));
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    asm.emit(enc::and_w_imm_not4(15, 12));
+                    asm.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
+                    let br2 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(26, 13));
+                    asm.emit(enc::mov_w_reg(27, 11));
+                    (Some(br0), br1, br2)
+                }
+                HoistedStrSrc::FlatUpval(up_idx) => {
+                    asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                    if up_idx < 1024 {
+                        asm.emit(enc::ldr_uimm(9, 13, up_idx * 8));
+                    } else {
+                        asm.emit(enc::movz(10, up_idx, 0));
+                        asm.emit(enc::ldr_x_reg_lsl3(9, 13, 10));
+                    }
+                    asm.emit(enc::and_imm_0xf(15, 9));
+                    asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
+                    let br1 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::lsr_32(11, 9));
+                    asm.emit(enc::ldr_uimm(14, 28, 88)); // vec_descs_ptr
+                    asm.emit(enc::add_lsl(14, 14, 11, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len, kind
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr
+                    asm.emit(enc::and_w_imm_not4(15, 12));
+                    asm.emit(enc::cmp_w_imm12(15, 2)); // KIND_ASCII_STR or KIND_ASCII_STR_RO
+                    let br2 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(26, 13));
+                    asm.emit(enc::mov_w_reg(27, 11));
+                    (None, br1, br2)
+                }
+                HoistedStrSrc::Upval(up_idx) => {
+                    asm.emit(enc::ldr_w_uimm(15, 28, 152)); // lexical_cells_len
+                    asm.emit(enc::cmp_w_imm12(15, 0));
+                    let br0 = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::ldr_uimm(13, 28, 192)); // cur_upvals_ptr
+                    asm.emit(enc::ldr_uimm(12, 28, 144)); // lexical_cells_ptr
+                    if up_idx < 1024 {
+                        asm.emit(enc::ldr_w_uimm(10, 13, up_idx * 4)); // x10 = cell_id
+                    } else {
+                        asm.emit(enc::movz(10, up_idx, 0));
+                        asm.emit(enc::add_lsl(13, 13, 10, 2));
+                        asm.emit(enc::ldr_w_uimm(10, 13, 0));
+                    }
+                    asm.emit(enc::ldr_x_reg_lsl3(9, 12, 10));
                     asm.emit(enc::and_imm_0xf(15, 9));
                     asm.emit(enc::cmp_imm12(15, 4)); // TAG_VECTOR
                     let br1 = asm.here();
