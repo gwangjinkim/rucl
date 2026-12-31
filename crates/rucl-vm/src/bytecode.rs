@@ -2910,12 +2910,6 @@ impl Vm {
             )?;
         }
 
-        for c in &mut fn_chunk.consts {
-            *c = self.heap.conses.promote_subtree_to_old(*c);
-        }
-        for (_, exp) in &mut fn_chunk.jit_callees {
-            *exp = self.heap.conses.promote_subtree_to_old(*exp);
-        }
         let bc_idx = self.bytecode_chunks.len() as u32;
         if let Some(fn_sym) = name
             && let Some(ref mut info) = fn_chunk.debug_info
@@ -14356,6 +14350,7 @@ impl Vm {
             }
             let ptr = Rc::as_ptr(rc) as usize;
             let cid = if let Some(&existing_cid) = self.rc_to_cell_id.get(&ptr) {
+                self.lexical_cells[existing_cid as usize] = *rc.borrow();
                 existing_cid
             } else {
                 let new_cid = self.lexical_cells.len() as u32;
