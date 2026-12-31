@@ -9834,29 +9834,47 @@ impl Vm {
                         }
                         self.exec_bytecode_idx(bc_idx, args)
                     }
-                    Some((3, gf_idx)) => match self.resolve_gf_dispatch(gf_idx, args, fn_val)? {
-                        crate::CachedDispatch::SinglePrimary(m_fn) => match m_fn.as_function() {
-                            Some((2, bc_idx)) => {
-                                if let Some(res) = self.try_call_bc_reusing_ctx(bc_idx, args, ctx) {
-                                    return res;
-                                }
-                                self.exec_bytecode_idx(bc_idx, args)
-                            }
-                            Some((1, idx)) => {
-                                self.clear_stale_mv();
-                                self.invoke_builtin(idx, args)
-                            }
-                            Some((0, idx)) => self.call_closure_fast(idx, args),
-                            _ => {
-                                let mut env = LexicalEnv::new();
-                                self.apply_function(m_fn, args, &mut env)
-                            }
-                        },
-                        crate::CachedDispatch::Steps(steps) => {
-                            let mut env = LexicalEnv::new();
-                            self.exec_next_method_chain(args, &steps, &mut env, fn_val)
+                    Some((3, gf_idx)) => {
+                        if sym.0 == self.make_instance_sym
+                            && self.percent_make_instance_idx != u32::MAX
+                            && self.boot_complete
+                            && self.generics.get(gf_idx as usize).is_some_and(|gf| {
+                                gf.methods.len() == 2
+                                    && gf.methods.iter().all(|m| {
+                                        m.qualifier == crate::MethodQualifier::Primary
+                                            && m.eql_specializers.iter().all(Option::is_none)
+                                    })
+                            })
+                        {
+                            self.clear_stale_mv();
+                            return self.invoke_builtin(self.percent_make_instance_idx, args);
                         }
-                    },
+                        match self.resolve_gf_dispatch(gf_idx, args, fn_val)? {
+                            crate::CachedDispatch::SinglePrimary(m_fn) => match m_fn.as_function() {
+                                Some((2, bc_idx)) => {
+                                    if let Some(res) =
+                                        self.try_call_bc_reusing_ctx(bc_idx, args, ctx)
+                                    {
+                                        return res;
+                                    }
+                                    self.exec_bytecode_idx(bc_idx, args)
+                                }
+                                Some((1, idx)) => {
+                                    self.clear_stale_mv();
+                                    self.invoke_builtin(idx, args)
+                                }
+                                Some((0, idx)) => self.call_closure_fast(idx, args),
+                                _ => {
+                                    let mut env = LexicalEnv::new();
+                                    self.apply_function(m_fn, args, &mut env)
+                                }
+                            },
+                            crate::CachedDispatch::Steps(steps) => {
+                                let mut env = LexicalEnv::new();
+                                self.exec_next_method_chain(args, &steps, &mut env, fn_val)
+                            }
+                        }
+                    }
                     _ => self.call_function_fast(fn_val, args),
                 }
             }

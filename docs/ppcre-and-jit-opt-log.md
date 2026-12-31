@@ -325,6 +325,13 @@
   - **`CALL_BUILTIN` (`create-scanner x100`):** `41,325 →` **`24,853` calls**, `40.851 →` **`25.577 ms` (−37.4%!)**.
   - **`PPCRE-LOGS-10K`:** **`1.63×` vs SBCL** (broke `1.70×`! `1.60×` / `1.63×`), **`geomean 1.92×` vs SBCL** (confirmed all-time record!).
   - **`ASDF cold load trivial-gray-streams`:** **`20.90×` faster** (new record!), `split-sequence` **`52.28×`**, `cl-ppcre` **`51.53×`**.
+- **Direct `MAKE-INSTANCE` → `rucl::%make-instance` dispatch in `host_op::CALL_GLOBAL` (`lib.rs`, `bytecode.rs`):** Bypassed the 2 bootstrap `MAKE-INSTANCE` methods (`symbol` and `t`) and both `APPLY` calls whenever `gf.methods.len() == 2` and both are unspecialized primary methods (100% ANSI-exact if any custom `defmethod make-instance` is added).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`).
+  - **`b#92 APPLY` (`create-scanner x100`):** `21,959 →` **`5,247` calls** (**−86.3% total from `38,431`!**).
+  - **`CALL_BUILTIN` (`create-scanner x100`):** `25.577 →` **`5.472 ms`** (**−86.6% total from `40.851 ms`!**).
+  - **`create-scanner x100` (unprofiled):** `136.22 →` **`129.29 ms` (`1.293 ms/pair`, −10.2% total from `144.00 ms`!)**.
+  - **Total `host_calls` (profiled):** `633.990 →` **`525.588 ms`** (**−161 ms total from `686.496 ms`!**).
+  - Real-world suite: `FLEXI-UTF8-5K` **`12.45×` faster** (`0.94 ms`), `JSON-PARSE-2K` **`1.50×` faster** (`2.11 ms`), `ALEXANDRIA-CSV-5K` **`1.23×` faster** (`2.46 ms`), `PPCRE-LOGS-10K` `25.79 ms` (`1.77×`), **geomean `1.90×` vs SBCL**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

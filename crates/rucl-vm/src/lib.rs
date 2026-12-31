@@ -1481,6 +1481,8 @@ pub struct Vm {
     pub(crate) parse_integer_builtin_idx: u32,
     pub(crate) flatten_builtin_idx: u32,
     pub(crate) slot_value_builtin_idx: u32,
+    pub(crate) make_instance_sym: u32,
+    pub(crate) percent_make_instance_idx: u32,
     pub(crate) find_class_builtin_idx: u32,
     pub(crate) member_builtin_idx: u32,
     /// Live Tier-1 bytecode operand stacks temporarily rooted during `SB-EXT:GC`.
@@ -1756,6 +1758,8 @@ impl Vm {
             parse_integer_builtin_idx: u32::MAX,
             flatten_builtin_idx: u32::MAX,
             slot_value_builtin_idx: u32::MAX,
+            make_instance_sym: u32::MAX,
+            percent_make_instance_idx: u32::MAX,
             find_class_builtin_idx: u32::MAX,
             member_builtin_idx: u32::MAX,
             active_bc_stacks: Vec::new(),
@@ -30883,6 +30887,13 @@ impl Vm {
                 self.builtin_macro_stub = self.heap.symbols.get(SymbolId(sr)).function;
             }
         }
+        self.make_instance_sym = self
+            .heap
+            .symbols
+            .intern_cl("MAKE-INSTANCE")
+            .as_symbol_raw()
+            .unwrap_or(u32::MAX);
+        self.percent_make_instance_idx = self.builtins.len() as u32;
         self.def_builtin_in_pkg("RUCL", "%MAKE-INSTANCE", |vm, args| {
             if args.is_empty() || !(args.len() - 1).is_multiple_of(2) {
                 return Err(vm.make_error(
