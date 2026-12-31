@@ -494,6 +494,12 @@ pub enum JitOp {
         pad_to: u8,
     },
     CallIndirect(u8),
+    /// Specialized direct call to a known flat closure `c_idx` (bypasses tag check,
+    /// `arity_packed` check, kind-2/builtin dispatch, and variadic range check).
+    CallDirectClosure {
+        argc: u8,
+        c_idx: u32,
+    },
     CallGeneric {
         argc: u8,
         expected_cid0: u32,
@@ -777,7 +783,9 @@ const fn slot_modified_by_op(op: JitOp, d: u16, slot: u16) -> bool {
         | JitOp::Cons => d.saturating_sub(2),
         JitOp::SetElem(_) => d.saturating_sub(3),
         JitOp::Subseq { has_end } => d.saturating_sub(if has_end { 3 } else { 2 }),
-        JitOp::CallIndirect(argc) => d.saturating_sub(argc as u16 + 1),
+        JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
+            d.saturating_sub(argc as u16 + 1)
+        }
         JitOp::CallSelf(argc)
         | JitOp::TailCallSelf(argc)
         | JitOp::CallExtern { argc, .. }
@@ -1224,7 +1232,7 @@ fn run_forward_masks(
                 st.truncate(base + 1);
                 push_edge(pc + 1, st);
             }
-            JitOp::CallIndirect(argc) => {
+            JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
                 let base = d - 1 - u16::from(argc);
                 st.clear_slot(base);
                 st.truncate(base + 1);
@@ -1292,6 +1300,7 @@ fn compute_preheader_guards(
             JitOp::Div2
                 | JitOp::HostCall { .. }
                 | JitOp::CallIndirect(_)
+                | JitOp::CallDirectClosure { .. }
                 | JitOp::CallGeneric { .. }
         )
     }) {
@@ -1805,7 +1814,7 @@ pub fn verify_layout_with_declared(
                 }
                 visit_edge(pc + 1, d - u16::from(argc) + 1, &mut depths, &mut work)?;
             }
-            JitOp::CallIndirect(argc) => {
+            JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
                 if argc > 8 || d < u16::from(argc) + 1 {
                     return None;
                 }

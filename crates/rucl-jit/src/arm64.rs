@@ -5671,7 +5671,7 @@ impl Arm64Assembler {
                     }
                 }
             }
-            JitOp::CallIndirect(argc) => {
+            JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
                 let n = u16::from(argc) + 1;
                 for k in 1..=n {
                     if d >= k {
@@ -5991,6 +5991,7 @@ fn compute_slot_allocation(
             | JitOp::CallExtern { argc, .. }
             | JitOp::CallExternPadded { argc, .. }
             | JitOp::CallIndirect(argc)
+            | JitOp::CallDirectClosure { argc, .. }
             | JitOp::HostCall { argc, .. } => {
                 for k in 1..=u16::from(argc) {
                     add_w(d - k, w);
@@ -6208,7 +6209,7 @@ fn compute_slot_allocation(
                     set_bit(&mut uses, pc, d - k);
                 }
             }
-            JitOp::CallIndirect(argc) => {
+            JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
                 let a = u16::from(argc) + 1;
                 for k in 1..=a {
                     set_bit(&mut uses, pc, d - k);
@@ -7043,7 +7044,9 @@ pub(crate) fn compile_arm64(
             | JitOp::CallExtern { argc, .. }
             | JitOp::CallExternPadded { argc, .. }
             | JitOp::CallGeneric { argc, .. } => Some(u16::from(*argc)),
-            JitOp::CallIndirect(argc) => Some(u16::from(*argc) + 1),
+            JitOp::CallIndirect(argc) | JitOp::CallDirectClosure { argc, .. } => {
+                Some(u16::from(*argc) + 1)
+            }
             JitOp::SetElem(_) => Some(3),
             JitOp::Subseq { has_end } => Some(if *has_end { 3 } else { 2 }),
             _ => None,
@@ -7103,6 +7106,7 @@ pub(crate) fn compile_arm64(
                         | JitOp::CallExtern { .. }
                         | JitOp::CallExternPadded { .. }
                         | JitOp::CallIndirect(_)
+                        | JitOp::CallDirectClosure { .. }
                         | JitOp::CallGeneric { .. }
                         | JitOp::CallSelf(_)
                         | JitOp::TailCallSelf(_)
@@ -7204,6 +7208,7 @@ pub(crate) fn compile_arm64(
             JitOp::CallExtern { .. }
                 | JitOp::CallExternPadded { .. }
                 | JitOp::CallIndirect(_)
+                | JitOp::CallDirectClosure { .. }
                 | JitOp::CallGeneric { .. }
                 | JitOp::CallSelf(_)
                 | JitOp::TailCallSelf(_)
@@ -9306,6 +9311,63 @@ pub(crate) fn compile_arm64(
                 asm.clear_mv_if_needed();
                 asm.emit(enc::blr_reg(15));
                 asm.emit_call_return_check(arg_base, Some(BranchTarget::Cold(miss_cold)));
+            }
+            JitOp::CallDirectClosure { argc, c_idx } => {
+                let fn_slot = d - 1 - u16::from(argc);
+                let arg_base = d - u16::from(argc);
+                let miss_cold = asm.push_cold(ColdStub::HostFallback {
+                    kind: host_op::CALL_INDIRECT,
+                    op_arg: 0,
+                    arg0: None,
+                    arg1: None,
+                    arg_base_range: Some((fn_slot, argc + 1)),
+                    dst_slot: Some(fn_slot),
+                    branch_after: None,
+                    return_pc: next_pc,
+                });
+                asm.emit_mov_imm64(9, u64::from(c_idx));
+                asm.emit(enc::ldr_uimm(11, 28, 312)); // closure_descs_ptr
+                asm.emit(enc::add_lsl(11, 11, 9, 5)); // &descs[c_idx]
+                asm.emit(enc::ldp_base(15, 13, 11, 0)); // x15 = entry_addr, x13 = upvals_ptr
+                asm.emit(enc::cmp_imm12(15, 0));
+                asm.emit_branch(BranchKind::Cond(Cond::Eq), BranchTarget::Cold(miss_cold));
+                let next_pc_usize = next_pc as usize;
+                let is_tail_closure_call = argc <= 8
+                    && next_pc_usize < program.ops.len()
+                    && matches!(program.ops[next_pc_usize], JitOp::Return)
+                    && !branch_targets[next_pc_usize];
+                if is_tail_closure_call {
+                    asm.emit(enc::str_w_uimm(9, 28, 80));
+                    asm.emit(enc::str_uimm(13, 28, 192));
+                    asm.emit_setup_args(arg_base, argc);
+                    asm.clear_mv_if_needed();
+                    for p in 0..d_save_pairs {
+                        let d1 = 8 + (p * 2) as u8;
+                        let d2 = d1 + 1;
+                        asm.emit(enc::ldp_d_sp(d1, d2, d_save_base + p * 16));
+                    }
+                    for p in 0..save_pairs {
+                        let r1 = 19 + (p * 2) as u8;
+                        let r2 = r1 + 1;
+                        asm.emit(enc::ldp_sp(r1, r2, 16 + p * 16));
+                    }
+                    asm.emit(enc::ldp_base(29, 30, 31, 0));
+                    asm.emit(enc::add_x_imm12(31, 31, frame_bytes as u16));
+                    asm.emit(enc::br_reg(15));
+                } else {
+                    asm.emit(enc::ldr_w_uimm(10, 28, 80));
+                    asm.emit(enc::ldr_uimm(14, 28, 192));
+                    asm.emit(enc::stp_base(10, 14, 31, asm.host_out_off));
+                    asm.emit(enc::str_w_uimm(9, 28, 80));
+                    asm.emit(enc::str_uimm(13, 28, 192));
+                    asm.emit_setup_args(arg_base, argc);
+                    asm.clear_mv_if_needed();
+                    asm.emit(enc::blr_reg(15));
+                    asm.emit(enc::ldp_base(10, 14, 31, asm.host_out_off));
+                    asm.emit(enc::str_w_uimm(10, 28, 80));
+                    asm.emit(enc::str_uimm(14, 28, 192));
+                    asm.emit_call_return_check(fn_slot, Some(BranchTarget::Cold(miss_cold)));
+                }
             }
             JitOp::CallIndirect(argc) => {
                 let fn_slot = d - 1 - u16::from(argc);

@@ -1407,6 +1407,10 @@ pub struct Vm {
     pub(crate) jit_closure_flat_offs: Vec<u32>,
     /// Inline immutable captured `Value`s for `flat_upvals` closures (Step A1).
     pub(crate) jit_closure_flat_data: Vec<Value>,
+    /// Per-closure specialized native code clones (`CallDirectClosure`), kept alive for `jit_closure_descs`.
+    pub(crate) jit_specialized_code: Vec<std::sync::Arc<rucl_jit::JitCode>>,
+    /// Closures already specialized by `specialize_hot_closure_chain`.
+    pub(crate) jit_specialized_closures: std::collections::HashSet<u32>,
     /// Mutable captured lexical binding cells indexed by `BytecodeChunk` upvalues (`Op::BoxLocal`/`GetCellLocal`/`GetUpval`).
     pub(crate) lexical_cells: Vec<Value>,
     /// Bridged `LexicalEnv` cells shared between Tier-0 AST and Tier-1 bytecode closures.
@@ -1710,6 +1714,8 @@ impl Vm {
             jit_closure_upval_data: Vec::new(),
             jit_closure_flat_offs: Vec::new(),
             jit_closure_flat_data: Vec::new(),
+            jit_specialized_code: Vec::new(),
+            jit_specialized_closures: std::collections::HashSet::new(),
             lexical_cells: Vec::new(),
             env_cell_bridges: HashMap::new(),
             rc_to_cell_id: HashMap::new(),

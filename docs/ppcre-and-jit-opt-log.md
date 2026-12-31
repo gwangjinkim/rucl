@@ -360,6 +360,12 @@
   - **`JSON-PARSE-2K`:** **`1.86 ms`** (**`1.67×` faster vs SBCL `3.10 ms` — BROKE `1.90 ms`, NEW ALL-TIME RECORD!**).
   - **Real-world geometric mean:** **`1.93×` vs SBCL** (**NEW ALL-TIME RECORD!**).
   - **`PPCRE-LOGS-10K`:** **`23.78 ms`** (`1.65×` vs SBCL `14.41 ms`, solidly under `24 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.62×` faster), `ALEXANDRIA-CSV-5K` **`2.51 ms`** (`1.19×` faster).
+- **`and_imm_0xfff` callable dispatch cleanup (`8d809fc`, `arm64.rs`):** Collapsed 3 `movz #0xFFF; and` pairs into single-instruction `and_imm_0xfff` (`PPCRE-LOGS-10K` `24.23 ms` / `1.67×`, `JSON-PARSE-2K` `1.88 ms` / `1.67×`, geomean `1.93×`).
+- **Hot-gated `CallDirectClosure` closure-chain specialization (`native.rs`, `arm64.rs`, `lib.rs`, `bytecode.rs`):** Added `JitOp::CallDirectClosure { argc, c_idx }` (skips tag check, `arity_packed` check, kind-2/builtin dispatch, and variadic range check; supports tail `BR x15`) triggered only when `try_call_bc_reusing_ctx` hits `exec_count == 256` (BFS cap 64 over reachable flat `0x005` closures, zero mutation of shared `jit_entries`). Eliminated the `+2.7 ms` `create-scanner` startup regression from eager v1/v2 (`create-scanner`: **`1.02 ms`**).
+  - `make check` zero warnings, `make test-ansi` `150/150` (`0.41s`).
+  - **`Real-world geometric mean`:** **`1.95×` vs SBCL** (**NEW ALL-TIME RECORD — closing in on `2.0×`!**).
+  - **`JSON-PARSE-2K`:** **`1.86 ms`** (**`1.74×` faster vs SBCL `3.23 ms` — NEW ALL-TIME RECORD!**).
+  - **`PPCRE-LOGS-10K`:** **`23.94 ms`** (`1.65×` vs SBCL `14.48 ms`, checksum `4345000`), **`rx-line rgb+parse 10k`:** **`9.99 ms`** (broke `10 ms`!), **`rx-kv scan only 10k`:** **`6.97 ms`** (broke `7 ms`!).
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**

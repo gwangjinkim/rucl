@@ -9675,10 +9675,17 @@ impl Vm {
         }
         let chunk = &mut self.bytecode_chunks[bc_idx as usize];
         chunk.exec_count = chunk.exec_count.saturating_add(1);
+        let hit_spec_gate = chunk.exec_count == 256;
         let jit = chunk.jit_code.as_ref()?.clone();
         let uses_cons = chunk.jit_uses_cons;
         let uses_floats = chunk.jit_uses_floats;
         let has_loop = chunk.has_loop;
+        if hit_spec_gate
+            && let Some(&first_arg) = args.first()
+            && let Some((0, root_c)) = first_arg.as_function()
+        {
+            self.specialize_hot_closure_chain(root_c, ctx);
+        }
         let min_spare = if uses_cons {
             if has_loop { 65_536 } else { 16 }
         } else {
@@ -15488,34 +15495,7 @@ fn splice_inlined_jit_ops(sub_ops: &[JitOp], base: u16, out_ops: &mut Vec<JitOp>
 }
 
 impl crate::Vm {
-    fn try_compile_chunk_jit_idx(&mut self, bc_idx: u32, visiting: &mut Vec<u32>) -> bool {
-        if self.jit_entries.len() < self.bytecode_chunks.len() {
-            self.jit_entries.resize(self.bytecode_chunks.len(), 0);
-        }
-        if self.jit_arities.len() < self.bytecode_chunks.len() {
-            self.jit_arities.resize(self.bytecode_chunks.len(), 0);
-        }
-        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() {
-            if self.is_jit_valid(bc_idx) {
-                return true;
-            }
-            self.invalidate_jit_idx(bc_idx);
-        }
-        if self.bytecode_chunks[bc_idx as usize].jit_attempted || visiting.contains(&bc_idx) {
-            return false;
-        }
-        self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
-        let chunk = self.bytecode_chunks[bc_idx as usize].clone();
-        let Some(abi) = jit_chunk_abi(&chunk) else {
-            return false;
-        };
-        visiting.push(bc_idx);
-        let lowered = self.lower_chunk_to_jit_ops(bc_idx, &chunk, 0, visiting);
-        visiting.pop();
-
-        let Some(lowered) = lowered else {
-            return false;
-        };
+    fn build_fast_builtin_ids(&self) -> FastBuiltinIds {
         let cl_pkg = self.heap.symbols.find_package("COMMON-LISP");
         let cl_builtin_idx = |name: &str| -> u32 {
             cl_pkg
@@ -15524,7 +15504,7 @@ impl crate::Vm {
                 .and_then(|(kind, idx)| if kind == 1 { Some(idx) } else { None })
                 .unwrap_or(u32::MAX)
         };
-        let fast_builtins = FastBuiltinIds {
+        FastBuiltinIds {
             evenp: cl_builtin_idx("EVENP"),
             oddp: cl_builtin_idx("ODDP"),
             plusp: cl_builtin_idx("PLUSP"),
@@ -15553,7 +15533,194 @@ impl crate::Vm {
             parse_integer_id: cl_builtin_idx("PARSE-INTEGER"),
             make_array_id: self.make_array_builtin_idx,
             kw_init_elem_id: self.make_array_syms[0],
+        }
+    }
+
+    /// Hot-gated per-closure direct-call specialization: walks up to 64 reachable flat
+    /// closures from `root_c`, clones their lowered `JitOp`s, and replaces captured
+    /// `GetFlatUpval(u); ...; CallIndirect(1)` hops with `CallDirectClosure { argc: 1, c_idx }`
+    /// without mutating shared `jit_entries[bc_idx]` or slowing down `create-scanner`.
+    fn specialize_hot_closure_chain(&mut self, root_c: u32, ctx: &mut JitRuntimeCtx) {
+        if self.jit_closure_descs_dirty {
+            return;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        queue.push_back(root_c);
+        visited.insert(root_c);
+        let fast_builtins = self.build_fast_builtin_ids();
+        let mut specialized_any = false;
+        let mut budget = 64usize;
+
+        while let Some(c_idx) = queue.pop_front() {
+            if budget == 0 {
+                break;
+            }
+            let ci = c_idx as usize;
+            let Some(&bc_idx) = self.jit_closure_bcs.get(ci) else {
+                continue;
+            };
+            if bc_idx == u32::MAX || ci >= self.jit_closure_descs.len() {
+                continue;
+            }
+            let Some(&flat_off) = self.jit_closure_flat_offs.get(ci) else {
+                continue;
+            };
+            if flat_off == u32::MAX {
+                continue;
+            }
+            let meta = self.jit_closure_upval_meta.get(ci).copied().unwrap_or(0);
+            let upval_len = (meta & 0xFFFF_FFFF) as usize;
+            let fo = flat_off as usize;
+            if fo + upval_len > self.jit_closure_flat_data.len() {
+                continue;
+            }
+            // Enqueue reachable flat closures first.
+            let mut has_callable_target = false;
+            for u in 0..upval_len {
+                let val = self.jit_closure_flat_data[fo + u];
+                if let Some((0, target_c)) = val.as_function() {
+                    let ti = target_c as usize;
+                    if ti < self.jit_closure_descs.len()
+                        && self.jit_closure_descs[ti].entry_addr != 0
+                        && self.jit_closure_descs[ti].arity_packed == 0x0001_0001
+                    {
+                        has_callable_target = true;
+                        if visited.insert(target_c) {
+                            queue.push_back(target_c);
+                        }
+                    }
+                }
+            }
+            if !has_callable_target || !self.jit_specialized_closures.insert(c_idx) {
+                continue;
+            }
+            let Some(chunk) = self.bytecode_chunks.get(bc_idx as usize).cloned() else {
+                continue;
+            };
+            let Some(abi) = jit_chunk_abi(&chunk) else {
+                continue;
+            };
+            if !abi.has_register_entry || abi.needs_prep || abi.frame_param_slots > 8 {
+                continue;
+            }
+            let mut visiting = vec![bc_idx];
+            let Some(mut lowered) = self.lower_chunk_to_jit_ops(bc_idx, &chunk, 0, &mut visiting)
+            else {
+                continue;
+            };
+            let ops_len = lowered.ops.len();
+            let mut is_branch_target = vec![false; ops_len];
+            for &op in &lowered.ops {
+                if let Some(t) = op.branch_target()
+                    && (t as usize) < ops_len
+                {
+                    is_branch_target[t as usize] = true;
+                }
+            }
+            let mut patched = false;
+            for pc in 0..ops_len {
+                if !matches!(lowered.ops[pc], JitOp::CallIndirect(1)) || is_branch_target[pc] {
+                    continue;
+                }
+                let fn_pc = if pc >= 2
+                    && matches!(lowered.ops[pc - 1], JitOp::GetLocal(_) | JitOp::Const(_))
+                    && matches!(lowered.ops[pc - 2], JitOp::GetFlatUpval(_))
+                    && !is_branch_target[pc - 1]
+                {
+                    Some(pc - 2)
+                } else if pc >= 4
+                    && matches!(lowered.ops[pc - 1], JitOp::Add2 | JitOp::Schar)
+                    && matches!(lowered.ops[pc - 2], JitOp::Const(_) | JitOp::GetLocal(_))
+                    && matches!(lowered.ops[pc - 3], JitOp::GetLocal(_) | JitOp::GetGlobal(_))
+                    && matches!(lowered.ops[pc - 4], JitOp::GetFlatUpval(_))
+                    && !is_branch_target[pc - 1]
+                    && !is_branch_target[pc - 2]
+                    && !is_branch_target[pc - 3]
+                {
+                    Some(pc - 4)
+                } else {
+                    None
+                };
+                let Some(fpc) = fn_pc else {
+                    continue;
+                };
+                let JitOp::GetFlatUpval(up_idx) = lowered.ops[fpc] else {
+                    continue;
+                };
+                if usize::from(up_idx) >= upval_len {
+                    continue;
+                }
+                let val = self.jit_closure_flat_data[fo + usize::from(up_idx)];
+                if let Some((0, target_c)) = val.as_function() {
+                    let ti = target_c as usize;
+                    if ti < self.jit_closure_descs.len()
+                        && self.jit_closure_descs[ti].entry_addr != 0
+                        && self.jit_closure_descs[ti].arity_packed == 0x0001_0001
+                    {
+                        lowered.ops[fpc] = JitOp::Const(Value::from_function(0, target_c));
+                        lowered.ops[pc] = JitOp::CallDirectClosure {
+                            argc: 1,
+                            c_idx: target_c,
+                        };
+                        patched = true;
+                    }
+                }
+            }
+            if !patched {
+                continue;
+            }
+            if let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
+                &JitProgram {
+                    arity: abi.frame_param_slots,
+                    ops: lowered.ops,
+                },
+                abi.min_arity,
+                chunk.safety_zero,
+                &fast_builtins,
+                chunk.declared_fixnum_params,
+                &self.heap.floats,
+            ) {
+                self.jit_closure_descs[ci].entry_addr = jit.internal_entry_addr();
+                self.jit_specialized_code.push(jit);
+                specialized_any = true;
+                budget = budget.saturating_sub(1);
+            }
+        }
+        if specialized_any {
+            ctx.set_closure_descs(&self.jit_closure_descs);
+        }
+    }
+
+    fn try_compile_chunk_jit_idx(&mut self, bc_idx: u32, visiting: &mut Vec<u32>) -> bool {
+        if self.jit_entries.len() < self.bytecode_chunks.len() {
+            self.jit_entries.resize(self.bytecode_chunks.len(), 0);
+        }
+        if self.jit_arities.len() < self.bytecode_chunks.len() {
+            self.jit_arities.resize(self.bytecode_chunks.len(), 0);
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_code.is_some() {
+            if self.is_jit_valid(bc_idx) {
+                return true;
+            }
+            self.invalidate_jit_idx(bc_idx);
+        }
+        if self.bytecode_chunks[bc_idx as usize].jit_attempted || visiting.contains(&bc_idx) {
+            return false;
+        }
+        self.bytecode_chunks[bc_idx as usize].jit_attempted = true;
+        let chunk = self.bytecode_chunks[bc_idx as usize].clone();
+        let Some(abi) = jit_chunk_abi(&chunk) else {
+            return false;
         };
+        visiting.push(bc_idx);
+        let lowered = self.lower_chunk_to_jit_ops(bc_idx, &chunk, 0, visiting);
+        visiting.pop();
+
+        let Some(lowered) = lowered else {
+            return false;
+        };
+        let fast_builtins = self.build_fast_builtin_ids();
         let Some(jit) = rucl_jit::compile_jit_with_declared_and_floats(
             &JitProgram {
                 arity: abi.frame_param_slots,
