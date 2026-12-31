@@ -15599,6 +15599,8 @@ impl crate::Vm {
             parse_integer_id: cl_builtin_idx("PARSE-INTEGER"),
             make_array_id: self.make_array_builtin_idx,
             kw_init_elem_id: self.make_array_syms[0],
+            char_equal_id: cl_builtin_idx("CHAR-EQUAL"),
+            equal_id: cl_builtin_idx("EQUAL"),
         }
     }
 

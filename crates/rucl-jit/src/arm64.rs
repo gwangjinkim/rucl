@@ -4873,33 +4873,20 @@ impl Arm64Assembler {
         let br_not_cons_init = self.here();
         self.emit(0);
 
-        self.emit(enc::movz(13, 0, 0)); // step guard
+        self.emit(enc::ldp_base(11, 12, 28, 0));
+        self.emit(enc::ldp_base(13, 14, 28, 16));
+        self.emit(enc::movz(5, 0, 0)); // step guard
         let loop_start = self.here();
-        self.emit(enc::cmp_imm12(13, 4095));
+        self.emit(enc::cmp_imm12(5, 4095));
         self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
 
-        self.emit(enc::and_imm_0x1f(15, 9));
-        self.emit(enc::cmp_imm12(15, 0x11));
-        let br_not_nursery = self.here();
-        self.emit(0);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit_arena_field_load(11, 8, 0, 8, fallback_target);
-        let br_chk_next = self.here();
-        self.emit(0);
-
-        let load_old = self.here();
-        self.code[br_not_nursery] = enc::b_cond_off(Cond::Ne, (load_old - br_not_nursery) as i32);
-        self.emit(enc::lsr_32(10, 9));
-        self.emit_arena_field_load(11, 24, 16, 8, fallback_target);
-
-        let chk_next = self.here();
-        self.code[br_chk_next] = enc::b_off((chk_next - br_chk_next) as i32);
-        self.emit(enc::and_imm_0xf(15, 11));
+        self.emit_preloaded_cons_field(16, 9, 8, fallback_target); // x16 = cdr(x9)
+        self.emit(enc::and_imm_0xf(15, 16));
         self.emit(enc::cmp_imm12(15, 1));
         let br_done_loop = self.here();
         self.emit(0);
-        self.emit(enc::mov_reg(9, 11));
-        self.emit(enc::add_x_imm12(13, 13, 1));
+        self.emit(enc::mov_reg(9, 16));
+        self.emit(enc::add_x_imm12(5, 5, 1));
         self.emit(enc::b_off(-((self.here() - loop_start) as i32)));
 
         let ret_cur = self.here();
@@ -10458,6 +10445,177 @@ pub(crate) fn compile_arm64(
                     asm.store_slot(arg_base, rd_f);
                     let lbl_done = asm.here();
                     asm.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
+                } else if u32::from(kind) == host_op::CALL_BUILTIN
+                    && argc == 2
+                    && pushes == 1
+                    && builtins.char_equal_id != u32::MAX
+                    && arg == u64::from(builtins.char_equal_id)
+                {
+                    let fused = peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq);
+                    let (branch_after, fallback_branch, skip) = match fused {
+                        Some((is_truthy, br_cond, br_target, sk)) => (
+                            Some((br_cond, br_target)),
+                            Some(if is_truthy {
+                                FallbackBranch::JumpIfTrue(br_target)
+                            } else {
+                                FallbackBranch::JumpIfFalse(br_target)
+                            }),
+                            sk,
+                        ),
+                        None => (None, None, 0),
+                    };
+                    let ret_pc = (pc + 1 + skip) as u32;
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::CALL_BUILTIN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: Some((arg_base, 2)),
+                        dst_slot: Some(arg_base),
+                        branch_after: fallback_branch,
+                        return_pc: ret_pc,
+                    });
+                    let ra = asm.load_slot(arg_base, 9);
+                    let rb = asm.load_slot(arg_base + 1, 10);
+                    asm.emit(enc::and_imm_0xff(15, ra));
+                    asm.emit(enc::cmp_imm12(15, 0x03)); // IMM_CHAR
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::and_imm_0xff(15, rb));
+                    asm.emit(enc::cmp_imm12(15, 0x03)); // IMM_CHAR
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::lsr_imm(11, ra, 8));
+                    asm.emit(enc::lsr_imm(12, rb, 8));
+                    asm.emit(enc::orr_reg(15, 11, 12));
+                    asm.emit(enc::cmp_imm12(15, 128));
+                    asm.emit_branch(BranchKind::Cond(Cond::Hs), BranchTarget::Cold(fb_id));
+                    // Fold ASCII 'A'..='Z' -> 'a'..='z' branchlessly.
+                    asm.emit(enc::sub_w_imm12(15, 11, 65));
+                    asm.emit(enc::cmp_w_imm12(15, 25));
+                    asm.emit(enc::add_w_imm12(14, 11, 32));
+                    asm.emit(enc::csel(11, 14, 11, Cond::Ls));
+                    asm.emit(enc::sub_w_imm12(15, 12, 65));
+                    asm.emit(enc::cmp_w_imm12(15, 25));
+                    asm.emit(enc::add_w_imm12(14, 12, 32));
+                    asm.emit(enc::csel(12, 14, 12, Cond::Ls));
+                    asm.emit(enc::cmp_w_reg(11, 12));
+                    if let Some((br_cond, br_target)) = branch_after {
+                        asm.clear_mv_if_needed();
+                        asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                        skip_remaining = skip;
+                    } else {
+                        asm.emit_select_bool(arg_base, Cond::Eq);
+                        asm.clear_mv_if_needed();
+                    }
+                } else if u32::from(kind) == host_op::CALL_BUILTIN
+                    && argc == 2
+                    && pushes == 1
+                    && builtins.equal_id != u32::MAX
+                    && arg == u64::from(builtins.equal_id)
+                {
+                    let fused = peek_fused_bool_branch(program, &branch_targets, pc, Cond::Eq);
+                    let (branch_after, fallback_branch, skip) = match fused {
+                        Some((is_truthy, br_cond, br_target, sk)) => (
+                            Some((br_cond, br_target)),
+                            Some(if is_truthy {
+                                FallbackBranch::JumpIfTrue(br_target)
+                            } else {
+                                FallbackBranch::JumpIfFalse(br_target)
+                            }),
+                            sk,
+                        ),
+                        None => (None, None, 0),
+                    };
+                    let ret_pc = (pc + 1 + skip) as u32;
+                    let fb_id = asm.push_cold(ColdStub::HostFallback {
+                        kind: host_op::CALL_BUILTIN,
+                        op_arg: arg,
+                        arg0: None,
+                        arg1: None,
+                        arg_base_range: Some((arg_base, 2)),
+                        dst_slot: Some(arg_base),
+                        branch_after: fallback_branch,
+                        return_pc: ret_pc,
+                    });
+                    let ra = asm.load_slot(arg_base, 9);
+                    let rb = asm.load_slot(arg_base + 1, 10);
+                    // 1. EQ fast path (symbols, fixnums, chars, NIL, T, ShortStr, same object).
+                    asm.emit(enc::cmp_reg(ra, rb));
+                    let br_eq_fast = asm.here();
+                    asm.emit(0);
+                    // 2. Non-EQ: if both are heap ASCII strings, compare 8 bytes at a time.
+                    asm.emit(enc::and_imm_0xfff(15, ra));
+                    asm.emit(enc::cmp_imm12(15, 0x104));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+                    asm.emit(enc::and_imm_0xfff(15, rb));
+                    asm.emit(enc::cmp_imm12(15, 0x104));
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+
+                    asm.emit(enc::ldr_uimm(16, 28, 88)); // vec_descs_ptr
+                    asm.emit(enc::lsr_32(14, ra));
+                    asm.emit(enc::add_lsl(14, 16, 14, 4));
+                    asm.emit(enc::ldp_w_base(11, 12, 14, 8)); // len1, kind1
+                    asm.emit(enc::ldr_uimm(13, 14, 0)); // ptr1
+                    asm.emit(enc::and_w_imm_not4(12, 12));
+                    asm.emit(enc::cmp_w_imm12(12, 2)); // ASCII or ASCII_RO
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+
+                    asm.emit(enc::lsr_32(14, rb));
+                    asm.emit(enc::add_lsl(14, 16, 14, 4));
+                    asm.emit(enc::ldp_w_base(17, 12, 14, 8)); // len2, kind2
+                    asm.emit(enc::ldr_uimm(15, 14, 0)); // ptr2
+                    asm.emit(enc::and_w_imm_not4(12, 12));
+                    asm.emit(enc::cmp_w_imm12(12, 2)); // ASCII or ASCII_RO
+                    asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(fb_id));
+
+                    asm.emit(enc::cmp_w_reg(11, 17));
+                    let br_len_neq = asm.here();
+                    asm.emit(0);
+
+                    asm.emit(enc::movz(12, 0, 0)); // i = 0
+                    let lbl_wloop = asm.here();
+                    asm.emit(enc::add_x_imm12(17, 12, 8));
+                    asm.emit(enc::cmp_w_reg(17, 11));
+                    let br_wloop_done = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::ldr_x_reg(14, 13, 12));
+                    asm.emit(enc::ldr_x_reg(16, 15, 12));
+                    asm.emit(enc::cmp_reg(14, 16));
+                    let br_word_neq = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::mov_reg(12, 17));
+                    asm.emit(enc::b_off(-((asm.here() - lbl_wloop) as i32)));
+
+                    let lbl_tail = asm.here();
+                    asm.code[br_wloop_done] =
+                        enc::b_cond_off(Cond::Hi, (lbl_tail - br_wloop_done) as i32);
+                    asm.emit(enc::cmp_w_reg(12, 11));
+                    let br_eq_tail = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::ldrb_reg(14, 13, 12));
+                    asm.emit(enc::ldrb_reg(16, 15, 12));
+                    asm.emit(enc::cmp_w_reg(14, 16));
+                    let br_byte_neq = asm.here();
+                    asm.emit(0);
+                    asm.emit(enc::add_w_imm12(12, 12, 1));
+                    asm.emit(enc::b_off(-((asm.here() - lbl_tail) as i32)));
+
+                    let lbl_done = asm.here();
+                    asm.code[br_eq_fast] = enc::b_cond_off(Cond::Eq, (lbl_done - br_eq_fast) as i32);
+                    asm.code[br_len_neq] = enc::b_cond_off(Cond::Ne, (lbl_done - br_len_neq) as i32);
+                    asm.code[br_word_neq] =
+                        enc::b_cond_off(Cond::Ne, (lbl_done - br_word_neq) as i32);
+                    asm.code[br_eq_tail] = enc::b_cond_off(Cond::Eq, (lbl_done - br_eq_tail) as i32);
+                    asm.code[br_byte_neq] =
+                        enc::b_cond_off(Cond::Ne, (lbl_done - br_byte_neq) as i32);
+
+                    if let Some((br_cond, br_target)) = branch_after {
+                        asm.clear_mv_if_needed();
+                        asm.emit_branch(BranchKind::Cond(br_cond), BranchTarget::Op(br_target));
+                        skip_remaining = skip;
+                    } else {
+                        asm.emit_select_bool(arg_base, Cond::Eq);
+                        asm.clear_mv_if_needed();
+                    }
                 } else if u32::from(kind) == host_op::VALUES
                     && (2..=4).contains(&argc)
                     && pushes == 1
