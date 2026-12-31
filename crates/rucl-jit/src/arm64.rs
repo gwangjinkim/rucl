@@ -6920,8 +6920,7 @@ fn emit_inline_curry_to_reg(
     miss_cold: usize,
 ) {
     let (kind_reg, func_reg, fixed_reg) = nc_regs;
-    asm.emit_mov_imm64(11, 0xFFF);
-    asm.emit(enc::and_reg(11, func_reg, 11));
+    asm.emit(enc::and_imm_0xfff(11, func_reg));
     asm.emit(enc::cmp_imm12(11, 0x105));
     asm.emit_branch(BranchKind::Cond(Cond::Ne), BranchTarget::Cold(miss_cold));
 
@@ -6984,8 +6983,7 @@ fn emit_inline_callable1_to_reg(
     builtins: &FastBuiltinIds,
     miss_cold: usize,
 ) {
-    asm.emit_mov_imm64(11, 0xFFF);
-    asm.emit(enc::and_reg(11, fn_val_reg, 11));
+    asm.emit(enc::and_imm_0xfff(11, fn_val_reg));
     asm.emit(enc::cmp_imm12(11, 0x105));
     let br_not_builtin = asm.here();
     asm.emit(0);
@@ -9323,8 +9321,7 @@ pub(crate) fn compile_arm64(
                     return_pc: next_pc,
                 });
                 let fn_reg = asm.load_slot(fn_slot, 9);
-                asm.emit_mov_imm64(10, 0xFFF);
-                asm.emit(enc::and_reg(10, fn_reg, 10));
+                asm.emit(enc::and_imm_0xfff(10, fn_reg));
 
                 // Kind 0 (0x005) capturing closures FIRST for zero-taken-branch hops in
                 // higher-order code & `cl-ppcre` scanner chains!
