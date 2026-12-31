@@ -941,6 +941,8 @@ enum CompileOp {
     Typep,
     Not,
     Cons,
+    Rplaca,
+    Rplacd,
     List,
     Car,
     Cdr,
@@ -1078,6 +1080,8 @@ fn classify_compile_op(name: &str) -> CompileOp {
         "TYPEP" => CompileOp::Typep,
         "NOT" | "NULL" => CompileOp::Not,
         "CONS" => CompileOp::Cons,
+        "RPLACA" => CompileOp::Rplaca,
+        "RPLACD" => CompileOp::Rplacd,
         "LIST" => CompileOp::List,
         "CAR" | "FIRST" => CompileOp::Car,
         "CDR" | "REST" => CompileOp::Cdr,
@@ -6977,6 +6981,22 @@ impl Vm {
                         self.compile_expr(items[1], chunk, scope, macro_env)?;
                         self.compile_expr(items[2], chunk, scope, macro_env)?;
                         chunk.emit(op);
+                        scope.stack_depth -= 1;
+                    }
+                    CompileOp::Rplaca | CompileOp::Rplacd if items.len() == 3 => {
+                        let op = if matches!(compile_op, CompileOp::Rplaca) {
+                            Op::SetCar
+                        } else {
+                            Op::SetCdr
+                        };
+                        // Eval cons first, dup to preserve return value, eval new-val, mutate, pop new-val.
+                        self.compile_expr(items[1], chunk, scope, macro_env)?;
+                        chunk.emit(Op::Dup);
+                        scope.stack_depth += 1;
+                        self.compile_expr(items[2], chunk, scope, macro_env)?;
+                        chunk.emit(op);
+                        scope.stack_depth -= 1;
+                        chunk.emit(Op::Pop);
                         scope.stack_depth -= 1;
                     }
                     CompileOp::Funcall => {

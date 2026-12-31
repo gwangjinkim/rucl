@@ -2049,12 +2049,14 @@ impl Arm64Assembler {
 
         if known_cons {
             self.emit(enc::tst_imm16(r_cons));
-            self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
         } else {
-            self.emit(enc::and_imm_0x1f(15, r_cons));
-            self.emit(enc::cmp_imm12(15, 0x11));
+            self.emit(enc::and_imm_0xf(15, r_cons));
+            self.emit(enc::cmp_imm12(15, 1));
             self.emit_branch(BranchKind::Cond(Cond::Ne), fallback_target);
+            self.emit(enc::tst_imm16(r_cons));
         }
+        let br_old = self.here();
+        self.emit(0);
 
         // Nursery hot path: bounds-checked direct store, no write barrier required.
         self.emit(enc::lsr_32(10, r_cons));
@@ -2064,6 +2066,26 @@ impl Arm64Assembler {
         self.emit(enc::ldr_uimm(12, 28, 0)); // nursery_ptr
         self.emit(enc::add_lsl(12, 12, 10, 4));
         self.emit(enc::str_uimm(r_new, 12, field_byte_off));
+        let br_done = self.here();
+        self.emit(0);
+
+        // Old-gen fast path: direct store whenever `r_new` is NOT a nursery cons
+        // (remembered_set only tracks old-gen -> nursery cons edges in ConsArena).
+        let lbl_old = self.here();
+        self.code[br_old] = enc::b_cond_off(Cond::Eq, (lbl_old - br_old) as i32);
+        self.emit(enc::and_imm_0x1f(15, r_new));
+        self.emit(enc::cmp_imm12(15, 0x11));
+        self.emit_branch(BranchKind::Cond(Cond::Eq), fallback_target);
+        self.emit(enc::lsr_32(10, r_cons));
+        self.emit(enc::ldr_w_uimm(11, 28, 24)); // old_len
+        self.emit(enc::cmp_w_reg(10, 11));
+        self.emit_branch(BranchKind::Cond(Cond::Hs), fallback_target);
+        self.emit(enc::ldr_uimm(12, 28, 16)); // old_ptr
+        self.emit(enc::add_lsl(12, 12, 10, 4));
+        self.emit(enc::str_uimm(r_new, 12, field_byte_off));
+
+        let lbl_done = self.here();
+        self.code[br_done] = enc::b_off((lbl_done - br_done) as i32);
 
         let rd = self.dst_reg(cons_slot, 14);
         if rd != r_new {

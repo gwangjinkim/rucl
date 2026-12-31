@@ -392,6 +392,12 @@
   - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.42s`), Paul Dietz `cons` + `data-and-control-flow` **`147/147` (`3,310/3,310`, `100.0%`)**.
   - `bench_common_fns.lisp`: **`1k mapcar (1000)`** `5.25 →` **`3.03 ms` (`1.73×` faster, −42.3% — virtually tied with SBCL 2.7.0 `2.93 ms`!)**.
   - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): **`ALEXANDRIA-CSV-5K` `2.46 ms` (`1.24×` faster vs `3.05 ms` — NEW ALL-TIME RECORD!)**, `PPCRE-LOGS-10K` `24.17 ms` (`1.68×` slower vs `14.41 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.40×` faster), `JSON-PARSE-2K` **`1.93 ms`** (`1.67×` faster), **geomean `1.94×` vs SBCL 2.7.0**.
+- **Old-gen `emit_set_cons_field` fast path + inline `RPLACA`/`RPLACD` lowering (`arm64.rs`, `bytecode.rs`):**
+  - Previously `emit_set_cons_field` only handled nursery conses (`0x11`) and bailed to a host call on every old-gen cons (`0x01`), even though `ConsArena::remembered_set` only tracks `old -> nursery cons` edges. Now stores directly into `old[idx]` whenever `(r_new & 0x1f) != 0x11` (bounds-checked against `old_len`).
+  - Lowered `RPLACA` and `RPLACD` directly to `Op::Dup; <val>; Op::SetCar|Op::SetCdr; Op::Pop`, preserving exact evaluation order, return value (`cons`), and `TYPE-ERROR`.
+  - Verified: `make check` 0 warnings, `make test-ansi` `150/150` (`0.42s`), Paul Dietz `cons` **`71/71` (`1,882/1,882`, `100.0%`)**.
+  - JIT-compiled `bench_rplaca.lisp`: **`1M rplaca` `0.89 ms`**, **`1M rplacd` `0.89 ms`**, **`1M setf-car` `0.89 ms`** (was `24+ ms` via host call), **`1k remove-if evenp` `2.50 ms`** (**`1.53×` faster than SBCL 2.7.0 `3.83 ms`**).
+  - `bench_realworld_libs_vs_sbcl.py` (**vs SBCL 2.7.0**): `PPCRE-LOGS-10K` **`23.90 ms`** (`1.69×` slower vs `14.12 ms`), `FLEXI-UTF8-5K` **`0.97 ms`** (`11.42×` faster), `ALEXANDRIA-CSV-5K` **`2.54 ms`** (`1.21×` faster), `JSON-PARSE-2K` **`1.91 ms`** (`1.67×` faster), **geomean `1.92×` vs SBCL 2.7.0**.
 - **`CallIndirect` `closure_descs_len` bounds-check elision (`2ceae79`):** Pushed unmodified `PPCRE-LOGS-10K` to **`36.24 ms` vs SBCL `14.49 ms` (`2.50×`, new all-time best ratio)** and `ALEXANDRIA-CSV-5K` to **`2.79 ms` (`1.09×` faster, new best)**.
 - **`RUCL-REGEX:MATCH-P` (10K HTTP logs):** `9.53 ms` → **`2.69 ms`** (**`3.54×` faster**).
 - **Deferred (not attempted as quick patches):**
