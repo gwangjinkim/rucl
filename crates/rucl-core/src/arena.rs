@@ -60,6 +60,13 @@ pub struct Cons {
 pub enum SpecializedVector {
     /// General vector `#(...)` of tagged `Value`s.
     General(Vec<Value>),
+    /// Disjoint, fixed-length mutable slice backed by an internal `SpecializedVector::General`
+    /// slab at `base_idx` inside `VectorSlab` (eliminates per-vector `malloc`/`free`).
+    GeneralSlice {
+        base_idx: u32,
+        start: u32,
+        len: u32,
+    },
     /// Mutable UTF-8 Lisp string.
     String(String),
     /// Zero-copy Copy-on-Write slice backed by an immutable `SpecializedVector::String` at
@@ -123,6 +130,30 @@ pub fn vec_slice_as_str<'a>(
     }
 }
 
+/// Helper to resolve `&[Value]` from either `General` or `GeneralSlice` inside a `VectorSlab` slice.
+#[inline]
+pub fn vec_slice_as_values<'a>(
+    items: &'a [SpecializedVector],
+    sv: &'a SpecializedVector,
+) -> Option<&'a [Value]> {
+    match sv {
+        SpecializedVector::General(v) => Some(v.as_slice()),
+        SpecializedVector::GeneralSlice {
+            base_idx,
+            start,
+            len,
+        } => {
+            let s = *start as usize;
+            let e = s + (*len as usize);
+            match items.get(*base_idx as usize)? {
+                SpecializedVector::General(v) => v.get(s..e),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Contiguous storage for [`SpecializedVector`]s with dirty-index tracking so native JIT can
 /// synchronize fast flat vector/string descriptors in `O(dirty)` time without scanning the heap.
 #[derive(Debug, Default)]
@@ -149,6 +180,82 @@ impl Clone for VectorSlab {
 }
 
 impl VectorSlab {
+    #[inline]
+    pub fn general_at(&self, idx: usize) -> Option<&[Value]> {
+        let sv = self.items.get(idx)?;
+        vec_slice_as_values(&self.items, sv)
+    }
+
+    #[inline]
+    pub fn general_mut_at(&mut self, idx: usize) -> Option<&mut [Value]> {
+        match self.items.get(idx)? {
+            SpecializedVector::General(_) => match self.items.get_mut(idx)? {
+                SpecializedVector::General(v) => Some(v.as_mut_slice()),
+                _ => unreachable!(),
+            },
+            &SpecializedVector::GeneralSlice {
+                base_idx,
+                start,
+                len,
+            } => {
+                let s = start as usize;
+                let e = s + (len as usize);
+                match self.items.get_mut(base_idx as usize)? {
+                    SpecializedVector::General(v) => v.get_mut(s..e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Materialize a `GeneralSlice` into an owned `SpecializedVector::General` in place.
+    #[inline]
+    pub fn make_general_mut_at(&mut self, idx: usize) -> Option<&mut Vec<Value>> {
+        if let Some(&SpecializedVector::GeneralSlice {
+            base_idx,
+            start,
+            len,
+        }) = self.items.get(idx)
+        {
+            let s = start as usize;
+            let e = s + (len as usize);
+            let owned = match self.items.get(base_idx as usize)? {
+                SpecializedVector::General(v) => v.get(s..e)?.to_vec(),
+                _ => return None,
+            };
+            self.items[idx] = SpecializedVector::General(owned);
+            self.mark_dirty(idx as u32);
+        }
+        match self.items.get_mut(idx)? {
+            SpecializedVector::General(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Allocate `count` disjoint fixed-length `GeneralSlice` vectors of length `elem_len`
+    /// backed by a single contiguous `Vec<Value>` slab (1 `malloc` instead of `count`).
+    /// Returns `(base_idx, slice_indices)`.
+    pub fn alloc_general_slab_batch(
+        &mut self,
+        elem_len: usize,
+        count: usize,
+        fill: Value,
+    ) -> (u32, Vec<u32>) {
+        let total = elem_len * count;
+        let base_idx = self.alloc(SpecializedVector::General(vec![fill; total]));
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = self.alloc(SpecializedVector::GeneralSlice {
+                base_idx,
+                start: (i * elem_len) as u32,
+                len: elem_len as u32,
+            });
+            out.push(idx);
+        }
+        (base_idx, out)
+    }
+
     #[inline]
     pub fn str_at(&self, idx: usize) -> Option<&str> {
         let sv = self.items.get(idx)?;
@@ -1623,6 +1730,7 @@ impl Heap {
         }
         match self.vectors.get(idx as usize)? {
             SpecializedVector::General(v) => Some(v.len()),
+            SpecializedVector::GeneralSlice { len, .. } => Some(*len as usize),
             SpecializedVector::String(s) => Some(s.chars().count()),
             SpecializedVector::StringSlice {
                 base_idx,
@@ -1657,6 +1765,7 @@ impl Heap {
         }
         match self.vectors.get(idx as usize)? {
             SpecializedVector::General(v) => Some(v.len()),
+            SpecializedVector::GeneralSlice { len, .. } => Some(*len as usize),
             SpecializedVector::String(s) => Some(s.chars().count()),
             SpecializedVector::StringSlice {
                 base_idx,
@@ -1780,11 +1889,21 @@ impl Heap {
             self.vectors.mark_dirty(idx);
             return Some(val);
         }
+        if matches!(self.vectors.get(idx as usize), Some(SpecializedVector::GeneralSlice { .. })) {
+            let v = self.vectors.general_mut_at(idx as usize)?;
+            let end = meta_fp.unwrap_or(v.len()).min(v.len());
+            v[..end].reverse();
+            self.vectors.mark_dirty(idx);
+            return Some(val);
+        }
         let vec = self.vectors.get_mut(idx as usize)?;
         match vec {
             SpecializedVector::General(v) => {
                 let end = meta_fp.unwrap_or(v.len()).min(v.len());
                 v[..end].reverse();
+            }
+            SpecializedVector::GeneralSlice { .. } | SpecializedVector::StringSlice { .. } => {
+                unreachable!()
             }
             SpecializedVector::F64(v) => {
                 let end = meta_fp.unwrap_or(v.len()).min(v.len());
@@ -1802,7 +1921,6 @@ impl Heap {
                 let rev: String = s.chars().rev().collect();
                 *s = rev;
             }
-            SpecializedVector::StringSlice { .. } => unreachable!(),
         }
         self.vectors.mark_dirty(idx);
         Some(val)
@@ -1885,6 +2003,11 @@ impl Heap {
             }
             match &mut self.vectors[idx as usize] {
                 SpecializedVector::General(vec) => vec.resize(new_cap, Value::NIL),
+                SpecializedVector::GeneralSlice { .. } => {
+                    if let Some(vec) = self.vectors.make_general_mut_at(idx as usize) {
+                        vec.resize(new_cap, Value::NIL);
+                    }
+                }
                 SpecializedVector::F64(vec) => vec.resize(new_cap, 0.0),
                 SpecializedVector::I32(vec) => vec.resize(new_cap, 0),
                 SpecializedVector::U8(vec) => vec.resize(new_cap, 0),
@@ -1899,7 +2022,9 @@ impl Heap {
             U8(u8),
         }
         let val = match &self.vectors[idx as usize] {
-            SpecializedVector::General(_) => PushVal::General,
+            SpecializedVector::General(_) | SpecializedVector::GeneralSlice { .. } => {
+                PushVal::General
+            }
             SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => PushVal::Char(
                 item.as_char()
                     .ok_or_else(|| "Character vector requires CHARACTER element".to_string())?,
@@ -1923,6 +2048,11 @@ impl Heap {
         let target_idx = target_arr.as_vector().map_or(idx, |(_, i)| i);
         match (&mut self.vectors[target_idx as usize], val) {
             (SpecializedVector::General(vec), PushVal::General) => vec[target_fp] = item,
+            (SpecializedVector::GeneralSlice { .. }, PushVal::General) => {
+                if let Some(sl) = self.vectors.general_mut_at(target_idx as usize) {
+                    sl[target_fp] = item;
+                }
+            }
             (SpecializedVector::String(_) | SpecializedVector::StringSlice { .. }, PushVal::Char(ch)) => {
                 if let Some(meta) = self.vector_meta.get_mut(&target_idx)
                     && let Some(chars) = &mut meta.string_chars
@@ -1967,6 +2097,11 @@ impl Heap {
         let new_fp = fp - 1;
         let popped = match &self.vectors[idx as usize] {
             SpecializedVector::General(vec) => vec[new_fp],
+            SpecializedVector::GeneralSlice { .. } => self
+                .vectors
+                .general_at(idx as usize)
+                .and_then(|s| s.get(new_fp).copied())
+                .ok_or_else(|| "Invalid GeneralSlice backing".to_string())?,
             SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
                 let ch = self
                     .vector_meta
@@ -2033,6 +2168,21 @@ impl Heap {
 
         match self.vectors[target_idx as usize].clone() {
             SpecializedVector::General(mut vec) => {
+                if let Some(vals) = init_contents {
+                    vec = (0..new_len)
+                        .map(|i| vals.get(i).copied().unwrap_or(Value::NIL))
+                        .collect();
+                } else {
+                    vec.resize(new_len, init_elem.unwrap_or(Value::NIL));
+                }
+                self.vectors[target_idx as usize] = SpecializedVector::General(vec);
+            }
+            SpecializedVector::GeneralSlice { .. } => {
+                let mut vec = self
+                    .vectors
+                    .general_at(target_idx as usize)
+                    .unwrap_or(&[])
+                    .to_vec();
                 if let Some(vals) = init_contents {
                     vec = (0..new_len)
                         .map(|i| vals.get(i).copied().unwrap_or(Value::NIL))
@@ -2499,6 +2649,15 @@ impl Heap {
                             }
                             h ^= items.len() as u64;
                         }
+                        SpecializedVector::GeneralSlice { .. } => {
+                            if let Some(items) = self.vectors.general_at(idx as usize) {
+                                for &item in items.iter().take(16) {
+                                    h ^= self.hash_key_slow(test, item, depth + 1).rotate_left(7);
+                                    h = Self::mix64(h);
+                                }
+                                h ^= items.len() as u64;
+                            }
+                        }
                         SpecializedVector::U8(bytes) => return Self::hash_bytes(bytes),
                         _ => {}
                     }
@@ -2659,6 +2818,22 @@ impl Heap {
                                     .iter()
                                     .zip(eb.iter())
                                     .all(|(&xa, &xb)| self.keys_match_slow(test, xa, xb, depth + 1))
+                        }
+                        (
+                            SpecializedVector::General(_) | SpecializedVector::GeneralSlice { .. },
+                            SpecializedVector::General(_) | SpecializedVector::GeneralSlice { .. },
+                        ) => {
+                            if let (Some(ea), Some(eb)) = (
+                                self.vectors.general_at(ia as usize),
+                                self.vectors.general_at(ib as usize),
+                            ) {
+                                ea.len() == eb.len()
+                                    && ea.iter().zip(eb.iter()).all(|(&xa, &xb)| {
+                                        self.keys_match_slow(test, xa, xb, depth + 1)
+                                    })
+                            } else {
+                                false
+                            }
                         }
                         (SpecializedVector::U8(ea), SpecializedVector::U8(eb)) => ea == eb,
                         (SpecializedVector::I32(ea), SpecializedVector::I32(eb)) => ea == eb,
@@ -3332,6 +3507,25 @@ impl Heap {
                                 SpecializedVector::General(elems) => {
                                     worklist.extend_from_slice(elems);
                                 }
+                                SpecializedVector::GeneralSlice {
+                                    base_idx,
+                                    start,
+                                    len,
+                                } => {
+                                    let bi = *base_idx as usize;
+                                    if bi < self.vectors.len() {
+                                        bitset_set(&mut marks.vectors, bi);
+                                        if let Some(SpecializedVector::General(elems)) =
+                                            self.vectors.get(bi)
+                                        {
+                                            let s = *start as usize;
+                                            let e = (s + (*len as usize)).min(elems.len());
+                                            if s <= e {
+                                                worklist.extend_from_slice(&elems[s..e]);
+                                            }
+                                        }
+                                    }
+                                }
                                 SpecializedVector::StringSlice { base_idx, .. } => {
                                     worklist.push(Value::from_vector(1, *base_idx));
                                 }
@@ -3698,7 +3892,8 @@ impl Heap {
                         return;
                     }
                     match &self.vectors[idx as usize] {
-                        SpecializedVector::General(items) => {
+                        SpecializedVector::General(_) | SpecializedVector::GeneralSlice { .. } => {
+                            let items = self.vectors.general_at(idx as usize).unwrap_or(&[]);
                             let limit = self
                                 .vector_meta
                                 .get(&idx)

@@ -2611,6 +2611,11 @@ fn collect_seq_values(vm: &Vm, seq: Value, out: &mut Vec<Value>) -> Result<(), C
     if let Some((_, vec_idx)) = seq.as_vector() {
         match &vm.heap.vectors[vec_idx as usize] {
             SpecializedVector::General(items) => out.extend_from_slice(items),
+            SpecializedVector::GeneralSlice { .. } => {
+                if let Some(items) = vm.heap.vectors.general_at(vec_idx as usize) {
+                    out.extend_from_slice(items);
+                }
+            }
             SpecializedVector::String(s) => {
                 for ch in s.chars() {
                     out.push(Value::from_char(ch));

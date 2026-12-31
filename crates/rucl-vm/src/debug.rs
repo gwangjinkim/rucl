@@ -1441,6 +1441,29 @@ impl Vm {
                                 format!("General vector, length {}", items.len()),
                             )
                         }
+                        SpecializedVector::GeneralSlice { .. } => {
+                            let items = self
+                                .heap
+                                .vectors
+                                .general_at(v_idx as usize)
+                                .unwrap_or(&[]);
+                            let fs = items
+                                .iter()
+                                .take(64)
+                                .enumerate()
+                                .map(|(i, &v)| InspectField {
+                                    index: i,
+                                    label: format!("[{i}]"),
+                                    value: v,
+                                    editable: true,
+                                })
+                                .collect();
+                            (
+                                "SIMPLE-VECTOR",
+                                fs,
+                                format!("General vector, length {}", items.len()),
+                            )
+                        }
                         SpecializedVector::String(s) => (
                             "STRING",
                             Vec::new(),

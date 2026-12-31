@@ -900,6 +900,13 @@ impl Vm {
                 }
                 let snap = match &self.heap.vectors[v_idx as usize] {
                     SpecializedVector::General(items) => VecSnap::General(items.clone()),
+                    SpecializedVector::GeneralSlice { .. } => VecSnap::General(
+                        self.heap
+                            .vectors
+                            .general_at(v_idx as usize)
+                            .unwrap_or(&[])
+                            .to_vec(),
+                    ),
                     SpecializedVector::U8(b) => VecSnap::Bytes(b.clone()),
                     SpecializedVector::I32(v) => VecSnap::I32s(v.clone()),
                     SpecializedVector::F64(v) => VecSnap::F64s(v.clone()),

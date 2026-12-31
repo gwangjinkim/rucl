@@ -1892,26 +1892,46 @@ impl JitVecDesc {
 
     #[inline]
     pub fn from_sv_in(items: &mut [SpecializedVector], idx: usize) -> Self {
-        if let SpecializedVector::StringSlice {
-            base_idx,
-            start,
-            len,
-        } = items[idx]
-        {
-            if let Some(SpecializedVector::String(s)) = items.get(base_idx as usize) {
-                let st = start as usize;
-                let ln = len as usize;
-                if let Some(sub) = s.get(st..st + ln)
-                    && sub.is_ascii()
-                {
-                    return Self {
-                        ptr: sub.as_ptr().cast_mut(),
-                        len,
-                        kind: Self::KIND_ASCII_STR_RO,
-                    };
+        match items[idx] {
+            SpecializedVector::StringSlice {
+                base_idx,
+                start,
+                len,
+            } => {
+                if let Some(SpecializedVector::String(s)) = items.get(base_idx as usize) {
+                    let st = start as usize;
+                    let ln = len as usize;
+                    if let Some(sub) = s.get(st..st + ln)
+                        && sub.is_ascii()
+                    {
+                        return Self {
+                            ptr: sub.as_ptr().cast_mut(),
+                            len,
+                            kind: Self::KIND_ASCII_STR_RO,
+                        };
+                    }
                 }
+                return Self::default();
             }
-            return Self::default();
+            SpecializedVector::GeneralSlice {
+                base_idx,
+                start,
+                len,
+            } => {
+                if let Some(SpecializedVector::General(vec)) = items.get_mut(base_idx as usize) {
+                    let st = start as usize;
+                    let ln = len as usize;
+                    if let Some(sub) = vec.get_mut(st..st + ln) {
+                        return Self {
+                            ptr: sub.as_mut_ptr().cast::<u8>(),
+                            len,
+                            kind: Self::KIND_GENERAL,
+                        };
+                    }
+                }
+                return Self::default();
+            }
+            _ => {}
         }
         Self::from_sv(&mut items[idx])
     }
@@ -1924,6 +1944,9 @@ impl JitVecDesc {
                 len: vec.len().min(u32::MAX as usize) as u32,
                 kind: Self::KIND_GENERAL,
             },
+            SpecializedVector::GeneralSlice { .. } | SpecializedVector::StringSlice { .. } => {
+                Self::default()
+            }
             SpecializedVector::String(s) => {
                 if s.is_ascii() {
                     // SAFETY: Verified ASCII-only UTF-8 string; ARM64 JIT only writes bytes < 0x80.
@@ -1937,7 +1960,6 @@ impl JitVecDesc {
                     Self::default()
                 }
             }
-            SpecializedVector::StringSlice { .. } => Self::default(),
             SpecializedVector::U8(vec) => Self {
                 ptr: vec.as_mut_ptr(),
                 len: vec.len().min(u32::MAX as usize) as u32,

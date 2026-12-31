@@ -2099,6 +2099,15 @@ impl Vm {
                             rucl_core::SpecializedVector::General(v) => {
                                 Ok(v.into_iter().take(active).collect())
                             }
+                            rucl_core::SpecializedVector::GeneralSlice { .. } => Ok(vm
+                                .heap
+                                .vectors
+                                .general_at(v_idx as usize)
+                                .unwrap_or(&[])
+                                .iter()
+                                .take(active)
+                                .copied()
+                                .collect()),
                             rucl_core::SpecializedVector::I32(v) => Ok(v
                                 .into_iter()
                                 .take(active)
@@ -3238,7 +3247,8 @@ impl Vm {
                                         "BASE-STRING"
                                     }
                                 }
-                                SpecializedVector::General(_) => {
+                                SpecializedVector::General(_)
+                                | SpecializedVector::GeneralSlice { .. } => {
                                     if is_simple {
                                         "SIMPLE-VECTOR"
                                     } else {
@@ -7613,6 +7623,12 @@ impl Vm {
                                 SpecializedVector::General(items) => {
                                     items.get(i).copied().map(EqElem::Val)
                                 }
+                                SpecializedVector::GeneralSlice { .. } => vm
+                                    .heap
+                                    .vectors
+                                    .general_at(idx as usize)
+                                    .and_then(|s| s.get(i).copied())
+                                    .map(EqElem::Val),
                                 SpecializedVector::U8(items) => items.get(i).map(|&x| {
                                     let n = if sub == 5 { i64::from(x != 0) } else { i64::from(x) };
                                     EqElem::Val(Value::from_fixnum(n))
@@ -9207,6 +9223,15 @@ impl Vm {
                 rucl_core::SpecializedVector::General(v) => {
                     v.into_iter().take(active).collect()
                 }
+                rucl_core::SpecializedVector::GeneralSlice { .. } => self
+                    .heap
+                    .vectors
+                    .general_at(v_idx as usize)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take(active)
+                    .copied()
+                    .collect(),
                 rucl_core::SpecializedVector::U8(v) => v
                     .into_iter()
                     .take(active)

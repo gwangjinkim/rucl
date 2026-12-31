@@ -1709,6 +1709,11 @@ fn collect_array_dims_and_elems(
     } else if let Some((_, v_idx)) = val.as_vector() {
         let mut vec_items = match &heap.vectors[v_idx as usize] {
             rucl_core::SpecializedVector::General(v) => v.clone(),
+            rucl_core::SpecializedVector::GeneralSlice { .. } => heap
+                .vectors
+                .general_at(v_idx as usize)
+                .unwrap_or(&[])
+                .to_vec(),
             rucl_core::SpecializedVector::String(s) => s.chars().map(Value::from_char).collect(),
             rucl_core::SpecializedVector::StringSlice {
                 base_idx,

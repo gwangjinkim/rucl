@@ -4490,6 +4490,15 @@ impl Vm {
                 };
                 items[..limit.min(items.len())].to_vec()
             }
+            SpecializedVector::GeneralSlice { .. } => {
+                let items = self.heap.vectors.general_at(v_idx as usize)?;
+                let limit = if is_multidim {
+                    items.len()
+                } else {
+                    self.heap.vector_active_len(val).unwrap_or(items.len())
+                };
+                items[..limit.min(items.len())].to_vec()
+            }
             SpecializedVector::F64(items) => {
                 let limit = if is_multidim {
                     items.len()
@@ -10368,7 +10377,7 @@ impl Vm {
                 }
             }
             match &self.heap.vectors[v_idx as usize] {
-                SpecializedVector::General(_) => {
+                SpecializedVector::General(_) | SpecializedVector::GeneralSlice { .. } => {
                     let mut vec = snap;
                     vec.resize(new_cap, Value::NIL);
                     self.heap.vectors[v_idx as usize] = SpecializedVector::General(vec);
@@ -13112,6 +13121,13 @@ impl Vm {
                         vec[idx] = new_val;
                     }
                 }
+                SpecializedVector::GeneralSlice { .. } => {
+                    if let Some(sl) = self.heap.vectors.general_mut_at(v_idx as usize)
+                        && idx < sl.len()
+                    {
+                        sl[idx] = new_val;
+                    }
+                }
                 SpecializedVector::F64(vec) => {
                     if idx < vec.len() {
                         vec[idx] = f_opt.unwrap_or(0.0);
@@ -13147,6 +13163,12 @@ impl Vm {
                 SpecializedVector::General(vec) => {
                     Ok(vec.get(target_idx).copied().unwrap_or(Value::NIL))
                 }
+                SpecializedVector::GeneralSlice { .. } => Ok(self
+                    .heap
+                    .vectors
+                    .general_at(v_idx as usize)
+                    .and_then(|sl| sl.get(target_idx).copied())
+                    .unwrap_or(Value::NIL)),
                 SpecializedVector::String(_) | SpecializedVector::StringSlice { .. } => {
                     let ch = self
                         .heap
@@ -25745,6 +25767,15 @@ impl Vm {
             let active = self.heap.vector_active_len(seq).unwrap_or(0);
             return match self.heap.vectors[v_idx as usize].clone() {
                 SpecializedVector::General(v) => Ok(v.into_iter().take(active).collect()),
+                SpecializedVector::GeneralSlice { .. } => Ok(self
+                    .heap
+                    .vectors
+                    .general_at(v_idx as usize)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take(active)
+                    .copied()
+                    .collect()),
                 SpecializedVector::I32(v) => Ok(v
                     .into_iter()
                     .take(active)
@@ -25960,6 +25991,9 @@ impl Vm {
                     SpecializedVector::General(v) => {
                         Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
                     }
+                    SpecializedVector::GeneralSlice { len, .. } => {
+                        Some(self.heap.vector_active_len(seq).unwrap_or(*len as usize))
+                    }
                     SpecializedVector::U8(v) => {
                         Some(self.heap.vector_active_len(seq).unwrap_or(v.len()))
                     }
@@ -26002,6 +26036,11 @@ impl Vm {
                             .map(|&b| Value::from_char(b as char))
                     }
                     SpecializedVector::General(v) => v.get(idx).copied(),
+                    SpecializedVector::GeneralSlice { .. } => self
+                        .heap
+                        .vectors
+                        .general_at(v_idx as usize)
+                        .and_then(|sl| sl.get(idx).copied()),
                     SpecializedVector::U8(v) => {
                         v.get(idx).map(|&b| Value::from_fixnum(i64::from(b)))
                     }
@@ -29638,6 +29677,12 @@ impl Vm {
                                 SpecializedVector::General(v) => {
                                     v.get(abs_idx).copied().unwrap_or(Value::NIL)
                                 }
+                                SpecializedVector::GeneralSlice { .. } => vm
+                                    .heap
+                                    .vectors
+                                    .general_at(v_idx as usize)
+                                    .and_then(|sl| sl.get(abs_idx).copied())
+                                    .unwrap_or(Value::NIL),
                                 SpecializedVector::F64(v) => v
                                     .get(abs_idx)
                                     .copied()

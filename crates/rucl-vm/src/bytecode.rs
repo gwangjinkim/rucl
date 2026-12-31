@@ -10828,32 +10828,35 @@ impl JitHost for Vm {
                     if self.jit_vec_pools[b].is_empty() {
                         const REFILL: usize = 64;
                         self.jit_vec_pools[b].reserve(REFILL);
-                        for _ in 0..REFILL {
-                            let pv = self.heap.alloc_vector_filled(b, Value::NIL);
-                            if let Some((_, pidx)) = pv.as_vector() {
-                                let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
-                                let desc = rucl_jit::JitVecDesc::from_sv_in(items, pidx as usize);
-                                if self.jit_vec_descs.len() == pidx as usize
-                                    && self.jit_vec_fps.len() == pidx as usize
-                                    && dirty.is_empty()
-                                {
-                                    self.jit_vec_fps.push(-1);
-                                    self.jit_vec_descs.push(desc);
-                                } else {
-                                    sync_jit_vec_descs(
-                                        &mut self.jit_vec_descs,
-                                        &mut self.jit_vec_fps,
-                                        items,
-                                        dirty,
-                                        &self.heap.vector_meta,
-                                    );
-                                }
-                                self.jit_vec_pools[b].push(rucl_jit::JitVecPoolSlot {
-                                    data_ptr: desc.ptr,
-                                    vec_idx: pidx,
-                                    pad: 0,
-                                });
+                        let (_base_idx, slice_indices) =
+                            self.heap.vectors.alloc_general_slab_batch(b, REFILL, Value::NIL);
+                        let (items, dirty) = self.heap.vectors.items_and_dirty_mut();
+                        let need_full_sync = !dirty.is_empty()
+                            || self.jit_vec_descs.len() != self.jit_vec_fps.len();
+                        if need_full_sync {
+                            sync_jit_vec_descs(
+                                &mut self.jit_vec_descs,
+                                &mut self.jit_vec_fps,
+                                items,
+                                dirty,
+                                &self.heap.vector_meta,
+                            );
+                        } else {
+                            // Push descriptor for `_base_idx` and all newly allocated slices in order.
+                            while self.jit_vec_descs.len() < items.len() {
+                                let i = self.jit_vec_descs.len();
+                                let desc = rucl_jit::JitVecDesc::from_sv_in(items, i);
+                                self.jit_vec_fps.push(-1);
+                                self.jit_vec_descs.push(desc);
                             }
+                        }
+                        for pidx in slice_indices {
+                            let desc = self.jit_vec_descs[pidx as usize];
+                            self.jit_vec_pools[b].push(rucl_jit::JitVecPoolSlot {
+                                data_ptr: desc.ptr,
+                                vec_idx: pidx,
+                                pad: 0,
+                            });
                         }
                         self.jit_vec_pool_buckets[b] = rucl_jit::JitVecPoolBucket {
                             ptr: self.jit_vec_pools[b].as_ptr(),
